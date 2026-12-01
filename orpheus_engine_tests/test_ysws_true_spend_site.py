@@ -1115,7 +1115,8 @@ def test_hcb_dbt_sources_wait_for_the_real_mirror_asset():
     from dagster import AssetKey
     from dagster_dbt import DagsterDbtTranslator
 
-    source_file = Path(__file__).parents[1] / "orpheus_engine_dbt/models/sources.yml"
+    # sources.yml was split into one file per source (#91).
+    source_file = Path(__file__).parents[1] / "orpheus_engine_dbt/models/sources/hcb.yml"
     sources = yaml.safe_load(source_file.read_text())["sources"]
     source = next(s for s in sources if s["name"] == "hcb")
     translator = DagsterDbtTranslator()
