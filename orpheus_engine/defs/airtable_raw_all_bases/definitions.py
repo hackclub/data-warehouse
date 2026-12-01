@@ -18,14 +18,16 @@ Architecture:
   - Stale rows (with _synced_at < run start) are deleted
 """
 
+import functools
 import json
 import os
 import random
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Mapping, Tuple
 
 import psycopg2
 import requests.exceptions
@@ -125,8 +127,112 @@ def _clean_field_value(value: Any) -> Any:
     return _jsonb_safe(value)
 
 
-def _clean_record_fields(fields: Dict[str, Any]) -> Dict[str, Any]:
-    return {_jsonb_safe(k): _clean_field_value(v) for k, v in fields.items()}
+# --- Credential-named fields ---
+#
+# Every warehouse reader can read this schema (runbooks/secret-columns.md), and
+# program bases keep login tokens, one-time passwords and API keys in ordinary
+# fields. A field whose name says it holds a credential, and whose Airtable type
+# can hold one, is left out of `fields`. The schema JSON in `bases` still lists
+# the field, so it stays discoverable. Matching uses whole words of the field
+# name (split on punctuation, spaces and camelCase) and the field type, never
+# the value.
+
+# Field types whose values cannot be a credential string.
+_NON_CREDENTIAL_FIELD_TYPES = frozenset({
+    "number", "currency", "percent", "duration", "rating", "checkbox",
+    "date", "dateTime", "createdTime", "lastModifiedTime", "autoNumber",
+    "count", "multipleRecordLinks", "email", "phoneNumber",
+    "createdBy", "lastModifiedBy", "singleCollaborator", "multipleCollaborators",
+})
+# Words that make the name describe something about a credential (when it
+# expires, how often it was tried, whether it was used), not the credential.
+_ABOUT_A_CREDENTIAL_WORDS = frozenset({
+    "expires", "expiry", "expiration", "expired", "attempt", "attempts",
+    "scope", "scopes", "type", "generated", "clicked", "needs", "verified",
+    "sent", "requested", "enabled", "modified",
+})
+# Password words mark a credential even next to "hash": the inventory drops
+# password hashes too.
+_PASSWORD_WORDS = frozenset({"password", "passwords", "passwd", "passcode", "passphrase"})
+# Hashes and ciphertext only look like secrets (runbooks/secret-columns.md).
+_HASH_WORDS = frozenset({"hash", "hashed", "sha", "digest", "encrypted", "ciphertext"})
+# One of these words alone marks a credential.
+_CREDENTIAL_WORDS = frozenset({
+    "otp", "totp", "2fa", "mfa", "credential", "credentials",
+    "apikey", "apikeys", "accesstoken", "refreshtoken", "authtoken",
+    "sessiontoken", "bearer",
+})
+# A name that is only one of these words marks a credential ("Secret"), but
+# the word inside a longer name does not ("Secret Shop").
+_CREDENTIAL_WHOLE_NAMES = frozenset({"secret", "secrets"})
+# These adjacent pairs mark a credential.
+_CREDENTIAL_PAIRS = frozenset({
+    ("api", "key"), ("api", "keys"), ("api", "secret"), ("access", "key"),
+    ("secret", "key"), ("secret", "code"), ("private", "key"), ("auth", "key"),
+    ("voter", "key"), ("license", "key"), ("client", "secret"),
+    ("verification", "code"), ("auth", "code"), ("login", "code"),
+    ("magic", "code"), ("access", "code"),
+    ("magic", "link"), ("login", "link"), ("reset", "link"),
+})
+# "token(s)" marks a credential unless the name is about counting tokens
+# (an AI usage count, an in-game currency, a reward).
+_TOKEN_WORDS = frozenset({"token", "tokens"})
+_TOKEN_COUNTING_WORDS = frozenset({
+    "count", "counts", "earned", "earn", "balance", "usage", "used", "use",
+    "amount", "total", "totals", "spent", "spend", "limit", "limits", "cost",
+    "costs", "price", "number", "num", "awarded", "award", "reward", "rewards",
+    "input", "output", "prompt", "completion", "per", "max", "min", "remaining",
+    "left", "given", "granted", "bonus", "estimate", "estimated", "budget",
+})
+_CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_WORD_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _field_name_words(name: str) -> List[str]:
+    spaced = _CAMEL_RE.sub(" ", str(name))
+    return [w for w in _WORD_SPLIT_RE.split(spaced.lower()) if w]
+
+
+@functools.lru_cache(maxsize=65536)
+def is_credential_field_name(name: str, field_type: str | None = None) -> bool:
+    """True when an Airtable field's name says it holds a credential and its
+    type (when known) can hold one."""
+    if field_type in _NON_CREDENTIAL_FIELD_TYPES:
+        return False
+    words = _field_name_words(name)
+    if not words or any(w in _ABOUT_A_CREDENTIAL_WORDS for w in words):
+        return False
+    if any(w in _PASSWORD_WORDS for w in words):
+        return True
+    if any(w in _HASH_WORDS for w in words):
+        return False
+    joined = "".join(words)
+    if any(w in _CREDENTIAL_WORDS for w in words) or joined in _CREDENTIAL_WORDS:
+        return True
+    if joined in _CREDENTIAL_WHOLE_NAMES:
+        return True
+    if any(pair in _CREDENTIAL_PAIRS for pair in zip(words, words[1:])):
+        return True
+    if any(w in _TOKEN_WORDS for w in words):
+        return not any(w in _TOKEN_COUNTING_WORDS for w in words)
+    return False
+
+
+def _clean_record_fields(
+    fields: Dict[str, Any],
+    field_types: Mapping[str, str] | None = None,
+) -> Dict[str, Any]:
+    """Clean values for jsonb and leave out credential fields.
+
+    field_types maps the table's field names to their Airtable types (from the
+    base schema). A field it does not list is judged by its name alone.
+    """
+    field_types = field_types or {}
+    return {
+        _jsonb_safe(k): _clean_field_value(v)
+        for k, v in fields.items()
+        if not is_credential_field_name(k, field_types.get(k))
+    }
 
 
 def fetch_with_retry(fn, *, max_attempts=30, log=None):
@@ -340,7 +446,13 @@ class WriteQueue:
             )
 
 
-def _stream_table_records(table, base_id: str, table_id: str, queue: WriteQueue) -> int:
+def _stream_table_records(
+    table,
+    base_id: str,
+    table_id: str,
+    queue: WriteQueue,
+    field_types: Mapping[str, str] | None = None,
+) -> int:
     """Stream a table's records page-by-page into the write queue.
 
     table.all() materializes every record in memory at once; with several
@@ -353,7 +465,7 @@ def _stream_table_records(table, base_id: str, table_id: str, queue: WriteQueue)
     rows: List[Tuple] = []
     for page in table.iterate():
         for record in page:
-            fields = _clean_record_fields(record.get("fields", {}))
+            fields = _clean_record_fields(record.get("fields", {}), field_types)
             rows.append((base_id, table_id, record["id"], json.dumps(fields)))
         if len(rows) >= 1_000:
             queue.push_records(rows)
@@ -368,7 +480,7 @@ def _stream_table_records(table, base_id: str, table_id: str, queue: WriteQueue)
 def process_base(base, base_name: str, queue: WriteQueue, log) -> Dict[str, int]:
     """Process a single Airtable base: fetch schema + records, push to queue."""
     base_id = base.id
-    stats = {"tables": 0, "fields": 0, "records": 0, "table_errors": 0}
+    stats = {"tables": 0, "fields": 0, "records": 0, "table_errors": 0, "credential_fields": 0}
 
     log.info(f"[{base_name}] fetching schema...")
     try:
@@ -390,11 +502,17 @@ def process_base(base, base_name: str, queue: WriteQueue, log) -> Dict[str, int]
         table_id = table_schema.id
         table_name = table_schema.name
 
+        field_types = {f.name: f.type for f in table_schema.fields}
+        left_out = sorted(n for n, t in field_types.items() if is_credential_field_name(n, t))
+        if left_out:
+            stats["credential_fields"] += len(left_out)
+            log.info(f"[{base_name}] {table_name}: leaving out credential field(s) {left_out}")
+
         log.info(f"[{base_name}] fetching table {i+1}/{len(schema.tables)}: {table_name}...")
         try:
             table = base.table(table_id)
             table_records = fetch_with_retry(
-                lambda t=table: _stream_table_records(t, base_id, table_id, queue),
+                lambda t=table, ft=field_types: _stream_table_records(t, base_id, table_id, queue, ft),
                 log=log,
             )
         except Exception as e:
@@ -465,6 +583,7 @@ def airtable_raw_all_bases_sync(
     total_fields = 0
     base_errors = 0
     table_errors = 0
+    credential_fields = 0
     bases_done = 0
 
     with ThreadPoolExecutor(max_workers=CONCURRENT_BASES) as executor:
@@ -483,6 +602,7 @@ def airtable_raw_all_bases_sync(
                 total_fields += stats["fields"]
                 total_records += stats["records"]
                 table_errors += stats["table_errors"]
+                credential_fields += stats["credential_fields"]
             except Exception as e:
                 log.warning(f"Base {base_name} ({base.id}) failed: {e}")
                 base_errors += 1
@@ -518,6 +638,7 @@ def airtable_raw_all_bases_sync(
             "records": MetadataValue.int(total_records),
             "base_errors": MetadataValue.int(base_errors),
             "table_errors": MetadataValue.int(table_errors),
+            "credential_fields_left_out": MetadataValue.int(credential_fields),
             "skipped_records": MetadataValue.int(queue.skipped_records),
             "deleted_bases": MetadataValue.int(deleted_bases),
             "deleted_records": MetadataValue.int(deleted_records),

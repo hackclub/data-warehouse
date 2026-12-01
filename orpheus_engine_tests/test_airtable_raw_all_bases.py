@@ -180,3 +180,104 @@ def test_bad_row_does_not_drop_other_bases_rows(monkeypatch, pg_socket_dir):
         ("app_other", "rec2"),
     ]
     assert queue.skipped_records == 1
+
+
+# --- Credential-named fields --------------------------------------------------
+# Every warehouse reader can read airtable_raw_all_bases, so credential fields
+# never reach records.fields. Field names and values below are made up.
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "token", "Token", "Auth Token", "Checkin Token", "Hackatime Token",
+        "hackatimeAccessToken", "hca_access_token", "refreshToken", "oAuthToken",
+        "Auth Token (from User)", "Showcase User Auth Tokens", "OTP", "shop_otp",
+        "Password", "Wi-Fi Password", "password_hash", "Temporary Password",
+        "Registration Passphrase", "API Key", "Host API Secret", "Secret",
+        "Secret Code", "Voter Key", "auth_key", "Login Code", "Login Link",
+        "magic_link", "summerCampMagicLink", "Verification Code", "sessionToken",
+    ],
+)
+def test_credential_field_names_are_matched(name):
+    assert sync.is_credential_field_name(name)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Name", "Email", "Tokens Earned", "Token Count", "token_usage",
+        "Promo Code", "Zip Code", "Key Features", "Secret Shop", "secret_shop_access",
+        "Token SHA-256", "hashed_token", "tokenHash", "_encrypted_idv_token",
+        "shop_otp_expires_at", "OTPAttempts", "token_type", "Slack Token Scopes",
+        "Token-generated", "Automation - User clicked magic link via slack",
+        "Password needs reset?", "Keyboard", "Monkey", "Passage", "Tokyo",
+    ],
+)
+def test_non_credential_field_names_are_kept(name):
+    assert not sync.is_credential_field_name(name)
+
+
+@pytest.mark.parametrize("field_type", ["number", "checkbox", "dateTime", "multipleRecordLinks", "email"])
+def test_types_that_cannot_hold_a_credential_are_kept(field_type):
+    assert not sync.is_credential_field_name("Tokens", field_type)
+    assert not sync.is_credential_field_name("Secret", field_type)
+
+
+@pytest.mark.parametrize("field_type", ["singleLineText", "multilineText", "formula", "multipleLookupValues", "url", None])
+def test_text_like_types_are_still_stripped(field_type):
+    assert sync.is_credential_field_name("Auth Token", field_type)
+
+
+def test_clean_record_fields_strips_credentials_using_schema_types():
+    fields = {
+        "Name": "Example Person",
+        "Auth Token": "placeholder-token-value",
+        "Tokens": 12,  # a number field: a currency, not a credential
+        "OTP": "000000",
+        "Unlisted Password": "placeholder",  # not in the schema: judged by name
+    }
+    field_types = {"Name": "singleLineText", "Auth Token": "singleLineText", "Tokens": "number", "OTP": "singleLineText"}
+    assert sync._clean_record_fields(fields, field_types) == {"Name": "Example Person", "Tokens": 12}
+    # Without a schema, names alone decide.
+    assert sync._clean_record_fields(fields) == {"Name": "Example Person"}
+
+
+def test_streamed_rows_never_carry_credential_values():
+    pages = [[
+        {"id": "rec1", "fields": {"Name": "One", "Login Token": "placeholder-secret-1"}},
+        {"id": "rec2", "fields": {"Name": "Two", "Login Token": "placeholder-secret-2", "Score": 3}},
+    ]]
+    table = Mock(iterate=Mock(return_value=iter(pages)))
+    queue = Mock()
+    count = sync._stream_table_records(
+        table, "app1", "tbl1", queue, {"Name": "singleLineText", "Login Token": "singleLineText", "Score": "number"}
+    )
+    assert count == 2
+    rows = [r for c in queue.push_records.call_args_list for r in c.args[0]]
+    assert [json.loads(r[3]) for r in rows] == [{"Name": "One"}, {"Name": "Two", "Score": 3}]
+    assert all("placeholder-secret" not in r[3] for r in rows)
+
+
+def test_process_base_passes_field_types_and_counts_left_out_fields(monkeypatch):
+    field = lambda name, ftype: SimpleNamespace(id=f"fld_{name}", name=name, type=ftype)
+    table_schema = SimpleNamespace(
+        id="tbl1",
+        name="Users",
+        fields=[field("Name", "singleLineText"), field("Auth Token", "singleLineText"), field("Tokens", "number")],
+    )
+    pages = [[{"id": "rec1", "fields": {"Name": "One", "Auth Token": "placeholder", "Tokens": 5}}]]
+    base = SimpleNamespace(
+        id="app1",
+        schema=Mock(return_value=SimpleNamespace(tables=[table_schema])),
+        table=Mock(return_value=Mock(iterate=Mock(return_value=iter(pages)))),
+    )
+    monkeypatch.setattr(sync, "fetch_with_retry", lambda fn, **kwargs: fn())
+    queue = Mock()
+    log = Mock()
+    stats = sync.process_base(base, "Synthetic Base", queue, log)
+    assert stats["credential_fields"] == 1
+    rows = [r for c in queue.push_records.call_args_list for r in c.args[0]]
+    assert json.loads(rows[0][3]) == {"Name": "One", "Tokens": 5}
+    # The schema row keeps the field, so it stays discoverable.
+    schema_json = json.loads(queue.push_base.call_args.args[0][2])
+    assert [f["name"] for f in schema_json[0]["fields"]] == ["Name", "Auth Token", "Tokens"]
