@@ -296,7 +296,7 @@ class TestJobGuardrails:
         graph = dg.Definitions(assets=[mirror, my_dbt_assets]).resolve_asset_graph()
         ledger = dg.AssetKey(["hcb_ysws_true_spend_analytics", "ysws_spend_ledger"])
         # The model runs in the dbt job, without the mirror, so a failed mirror
-        # step cannot stop it.
+        # step cannot stop it. Models on the frequent and DAU jobs are not run twice.
         assert DBT_SELECTION.resolve(graph, allow_missing=True) == {ledger}
         assert materialize_dbt_job.selection.resolve(graph, allow_missing=True) == {ledger}
         # The mirror stays in the all-assets job, where its failure stays visible;
@@ -305,7 +305,7 @@ class TestJobGuardrails:
         assert dg.AssetKey("hcb_warehouse_mirror") in all_keys
         assert ledger not in all_keys
         assert FREQUENT_DBT_ASSETS[0] not in all_keys
-        # Models on faster jobs are not run twice.
+        # Every 6 h at :30 from 03:30 (02:30 is skipped on the spring DST change).
         assert dbt_6h_schedule.cron_schedule == "30 3-23/6 * * *"
 
         assert dbt_6h_schedule.job_name == materialize_dbt_job.name

@@ -214,7 +214,7 @@ _WORD_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 _SINGULAR = {
     "passwords": "password", "passcodes": "passcode", "passphrases": "passphrase",
     "passkeys": "passkey", "passes": "pass", "secrets": "secret",
-    "credentials": "credential", "creds": "creds", "apikeys": "apikey",
+    "credentials": "credential", "apikeys": "apikey",
     "keys": "key", "codes": "code", "links": "link", "tokens": "token",
     "otps": "otp", "jwts": "jwt", "counts": "count", "totals": "total",
     "limits": "limit", "costs": "cost", "rewards": "reward", "awards": "award",
