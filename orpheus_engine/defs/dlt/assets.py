@@ -234,6 +234,50 @@ def _dlt_scalar_columns_from_polars(df: pl.DataFrame) -> dict[str, dict[str, Any
     return columns
 
 
+def _prune_dropped_columns_from_stored_schema(
+    pipeline: dlt.Pipeline,
+    table_name: str,
+    drop_columns: Iterable[str],
+) -> list[str]:
+    """
+    Remove dropped columns from the schema dlt restores from the destination.
+
+    Each load starts from an empty working directory, so dlt restores its
+    schema from the destination's _dlt_version table. A schema stored before a
+    credential column was dropped still lists that column, and the
+    insert_values writer emits every column the schema knows, filling absent
+    ones with NULL. Once the purge job has dropped the column from the table,
+    every load then fails with 'column "<name>" of relation "<table>" does not
+    exist'. Removing the column from the restored schema before the load stops
+    dlt from writing it; the load then stores the pruned schema as a new
+    version, so later runs restore it already pruned.
+
+    Nested tables dlt made from a dropped list field (<table>__<field>) stay in
+    the schema: they get no new rows, and replace still truncates them.
+
+    Returns the schema column names removed.
+    """
+    drop_columns = list(drop_columns)
+    if not drop_columns:
+        return []
+    pipeline.sync_destination()
+    if not pipeline.default_schema_name:
+        return []  # first load: nothing stored yet
+    schema = pipeline.default_schema
+    naming = schema.naming
+    table = schema.tables.get(naming.normalize_table_identifier(table_name))
+    if not table:
+        return []
+    removed = []
+    for column in drop_columns:
+        name = naming.normalize_identifier(sanitize_postgres_column_name(column))
+        if table["columns"].pop(name, None) is not None:
+            removed.append(name)
+    if removed:
+        pipeline.schemas.save_schema(schema)
+    return removed
+
+
 def create_airtable_sync_assets(
     base_name: str,
     tables: list[str],
@@ -545,6 +589,16 @@ def create_airtable_sync_assets(
                         progress="log",
                         pipelines_dir=active_dir,
                     )
+                    pruned = _prune_dropped_columns_from_stored_schema(
+                        pipeline,
+                        table_name_warehouse,
+                        (drop_columns or {}).get(specific_table_name, []),
+                    )
+                    if pruned:
+                        context.log.info(
+                            f"Removed dropped column(s) {pruned} from the stored dlt "
+                            f"schema for '{table_name_warehouse}'."
+                        )
                     # Convert to dict iterator - DLT will create child tables for
                     # nested structures. Use insert_values format (PostgreSQL
                     # doesn't support parquet directly).
