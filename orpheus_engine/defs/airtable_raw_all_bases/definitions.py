@@ -218,6 +218,19 @@ def is_credential_field_name(name: str, field_type: str | None = None) -> bool:
     return False
 
 
+def _effective_field_type(field) -> str | None:
+    """The type a field's values have: a formula, lookup or rollup's result
+    type when the schema gives one (a "Tokens" formula that counts tokens
+    yields numbers), otherwise the field's own type."""
+    options = getattr(field, "options", None)
+    result = getattr(options, "result", None) if options is not None else None
+    if isinstance(result, dict):
+        result_type = result.get("type")
+    else:
+        result_type = getattr(result, "type", None)
+    return result_type or getattr(field, "type", None)
+
+
 def _clean_record_fields(
     fields: Dict[str, Any],
     field_types: Mapping[str, str] | None = None,
@@ -502,7 +515,7 @@ def process_base(base, base_name: str, queue: WriteQueue, log) -> Dict[str, int]
         table_id = table_schema.id
         table_name = table_schema.name
 
-        field_types = {f.name: f.type for f in table_schema.fields}
+        field_types = {f.name: _effective_field_type(f) for f in table_schema.fields}
         left_out = sorted(n for n, t in field_types.items() if is_credential_field_name(n, t))
         if left_out:
             stats["credential_fields"] += len(left_out)

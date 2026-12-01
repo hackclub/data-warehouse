@@ -281,3 +281,22 @@ def test_process_base_passes_field_types_and_counts_left_out_fields(monkeypatch)
     # The schema row keeps the field, so it stays discoverable.
     schema_json = json.loads(queue.push_base.call_args.args[0][2])
     assert [f["name"] for f in schema_json[0]["fields"]] == ["Name", "Auth Token", "Tokens"]
+
+
+def test_formula_and_lookup_fields_use_their_result_type():
+    number_formula = SimpleNamespace(
+        name="Tokens", type="formula", options=SimpleNamespace(result=SimpleNamespace(type="number"))
+    )
+    text_lookup = SimpleNamespace(
+        name="Auth Token (from User)",
+        type="multipleLookupValues",
+        options=SimpleNamespace(result={"type": "singleLineText"}),
+    )
+    no_result = SimpleNamespace(name="token", type="formula", options=SimpleNamespace(result=None))
+    plain = SimpleNamespace(name="Login Token", type="singleLineText")
+    assert sync._effective_field_type(number_formula) == "number"
+    assert sync._effective_field_type(text_lookup) == "singleLineText"
+    assert sync._effective_field_type(no_result) == "formula"
+    assert sync._effective_field_type(plain) == "singleLineText"
+    assert not sync.is_credential_field_name("Tokens", sync._effective_field_type(number_formula))
+    assert sync.is_credential_field_name("token", sync._effective_field_type(no_result))
