@@ -1,5 +1,6 @@
 """Dagster assets for Loops campaign and metrics export."""
 
+import hashlib
 import logging
 import time
 import requests
@@ -352,6 +353,36 @@ def _http_get_html(
     return resp.text
 
 
+# A campaign deleted in Loops stays in loops.campaigns. Signed in, its /compose
+# page answers 307 to the bare app root "/" (seen 2026-12-01 for every failing
+# id; none of them was on the team's campaign list, while live Draft and Sent
+# campaigns answered 200). Signed out, Loops answers 307 to
+# "/?nextUrl=...", which raise_for_loops_redirect treats as fatal first.
+COMPOSE_APP_ROOT_CLASS = "app_root"
+# Before skipping a campaign for an app-root redirect, confirm once that the
+# session is still signed in: this page answers 200 with a live session and
+# redirects to sign-in without one.
+LOOPS_SESSION_CHECK_PATH = "/home"
+_SESSION_CHECK_TTL_SECONDS = 600
+_confirmed_sessions: Dict[str, float] = {}
+
+
+def _confirm_loops_session_signed_in(session_token: str) -> None:
+    """Raise LoopsAuthError unless the session token is still signed in.
+
+    Cached per token (by hash) for _SESSION_CHECK_TTL_SECONDS, so a run with
+    many deleted campaigns makes one check, not one per campaign.
+    """
+    key = hashlib.sha256(session_token.encode("utf-8")).hexdigest()
+    now = time.monotonic()
+    checked_at = _confirmed_sessions.get(key)
+    if checked_at is not None and now - checked_at < _SESSION_CHECK_TTL_SECONDS:
+        return
+    # Any redirect raises LoopsAuthError inside loops_session_request.
+    _http_get_html(LOOPS_SESSION_CHECK_PATH, session_token)
+    _confirmed_sessions[key] = now
+
+
 def _resolve_email_message_id_from_campaign(
     session_token: str,
     campaign_id: str,
@@ -369,6 +400,7 @@ def _resolve_email_message_id_from_campaign(
     """
     path = LOOPS_COMPOSE_PATH_TEMPLATE.format(campaignId=campaign_id)
     allowed_redirects = {
+        "/": COMPOSE_APP_ROOT_CLASS,
         "/campaigns": "campaigns_index",
         f"/campaigns/{campaign_id}": "campaign_detail",
     }
@@ -380,11 +412,17 @@ def _resolve_email_message_id_from_campaign(
             allowed_redirect_paths=allowed_redirects,
         )
     except LoopsRedirectError as exc:
-        # Allow-listed per-campaign redirect (/campaigns or /campaigns/<same id>);
+        # Allow-listed per-campaign redirect (/, /campaigns or /campaigns/<same id>);
         # log only the redacted path class (never Location or cookies) and skip this campaign.
+        if exc.path_class == COMPOSE_APP_ROOT_CLASS:
+            # Only a signed-in session makes this redirect mean "campaign gone".
+            _confirm_loops_session_signed_in(session_token)
+            reason = "campaign no longer exists in Loops; session confirmed signed in"
+        else:
+            reason = "allow-listed /compose redirect"
         logger = log if log is not None else logging.getLogger(__name__)
         logger.warning(
-            f"Skipping campaign {campaign_id}: allow-listed /compose redirect (class={exc.path_class})"
+            f"Skipping campaign {campaign_id}: {reason} (class={exc.path_class})"
         )
         return None
     m = _NEXT_DATA_RE.search(html)

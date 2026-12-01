@@ -1,7 +1,8 @@
 """Helpers for authenticated requests to app.loops.so using LOOPS_SESSION_TOKEN."""
 
+import re
 from typing import Any, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import requests
 from requests.cookies import RequestsCookieJar
@@ -54,6 +55,63 @@ def _match_allowed_loops_redirect(
     return allowed_redirect_paths.get(normalised)
 
 
+# Where app.loops.so sends a request that is not signed in: the app root (or a
+# sign-in page) with the page it came from in a nextUrl / callbackUrl query.
+# Seen 2026-12-01 for no cookie and for an invalid cookie, on every page tried.
+_SIGN_IN_PATHS = frozenset({"/", "/login", "/signin", "/sign-in", "/api/auth/signin"})
+_SIGN_IN_QUERY_KEYS = frozenset({"nexturl", "callbackurl", "next", "callback", "redirect"})
+_ID_SEGMENT_RE = re.compile(r"^(cm|cl|ck)[a-z0-9]{15,}$|^[0-9a-f-]{16,}$|^[A-Za-z0-9_-]{24,}$")
+
+
+def redact_loops_location(location: str | None) -> str:
+    """Describe a redirect Location without its values.
+
+    Keeps the host (app.loops.so, or "<other host>"), the path with id-like segments replaced by <id>, and the
+    query parameter names only, so it can go in logs and error messages.
+    """
+    if location is None:
+        return "<no Location header>"
+    raw = location.strip()
+    if not raw:
+        return "<empty Location header>"
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return "<unparseable Location header>"
+    segments = [
+        "<id>" if _ID_SEGMENT_RE.match(seg) else seg[:40]
+        for seg in parsed.path.split("/")
+    ]
+    path = "/".join(segments) or "/"
+    host = parsed.netloc.rsplit("@", 1)[-1].lower() if parsed.netloc else ""
+    if host and host != LOOPS_COOKIE_DOMAIN:
+        host = "<other host>"  # never name where an off-origin redirect points
+    described = f"{host}{path}" if host else path
+    keys = sorted({k for k, _ in parse_qsl(parsed.query, keep_blank_values=True)})
+    if keys:
+        described += "?" + "&".join(f"{k[:40]}=…" for k in keys)
+    if parsed.fragment:
+        described += "#…"
+    return described
+
+
+def is_loops_sign_in_redirect(location: str | None) -> bool:
+    """True when Location is app.loops.so sending the request to sign in."""
+    if not location or not location.strip():
+        return False
+    try:
+        parsed = urlsplit(location.strip())
+    except ValueError:
+        return False
+    if parsed.netloc and parsed.netloc.lower() != LOOPS_COOKIE_DOMAIN:
+        return False
+    path = parsed.path.rstrip("/").lower() or "/"
+    if path in _SIGN_IN_PATHS - {"/"}:
+        return True
+    query_keys = {k.lower() for k, _ in parse_qsl(parsed.query, keep_blank_values=True)}
+    return path in _SIGN_IN_PATHS and bool(query_keys & _SIGN_IN_QUERY_KEYS)
+
+
 def build_loops_cookie_jar(session_token: str) -> RequestsCookieJar:
     """Build a cookie jar scoping the Loops session cookie strictly to https://app.loops.so/."""
     jar = RequestsCookieJar()
@@ -73,14 +131,28 @@ def raise_for_loops_redirect(
     *,
     allowed_redirect_paths: Mapping[str, str] | None = None,
 ) -> None:
-    """Raise LoopsRedirectError (carrying only the redacted path class) for explicitly
-    allow-listed same-origin paths; raise LoopsAuthError for every other 3xx. Never
-    follows or logs Location/cookie values; the caller logs the path class."""
+    """Raise on any 3xx; never follow it.
+
+    - A sign-in redirect (see is_loops_sign_in_redirect) raises LoopsAuthError:
+      the session token has expired or was revoked. It is checked first, so an
+      allow-list can never hide it.
+    - An explicitly allow-listed same-origin path raises LoopsRedirectError
+      carrying only its path class.
+    - Any other redirect raises LoopsAuthError naming the redacted Location.
+
+    Messages carry the redacted Location only (redact_loops_location), never
+    its values or the cookie.
+    """
     if 300 <= response.status_code < 400:
-        path_class = _match_allowed_loops_redirect(
-            response.headers.get("Location"),
-            allowed_redirect_paths,
-        )
+        location = response.headers.get("Location")
+        redacted = redact_loops_location(location)
+        if is_loops_sign_in_redirect(location):
+            raise LoopsAuthError(
+                f"HTTP {response.status_code} redirect to sign-in ({redacted}) for "
+                f"{context_label}; LOOPS_SESSION_TOKEN has expired or was revoked "
+                "(refusing to follow redirect)"
+            )
+        path_class = _match_allowed_loops_redirect(location, allowed_redirect_paths)
         if path_class is not None:
             raise LoopsRedirectError(
                 f"HTTP {response.status_code} allow-listed redirect (class={path_class}) "
@@ -88,8 +160,10 @@ def raise_for_loops_redirect(
                 path_class=path_class,
             )
         raise LoopsAuthError(
-            f"HTTP {response.status_code} redirect for {context_label}; "
-            "LOOPS_SESSION_TOKEN has likely expired (refusing to follow redirect)"
+            f"HTTP {response.status_code} unexpected redirect to {redacted} for "
+            f"{context_label} (refusing to follow redirect). It is not a sign-in "
+            "redirect, so LOOPS_SESSION_TOKEN may still be valid: check whether "
+            "Loops changed this page."
         )
 
 

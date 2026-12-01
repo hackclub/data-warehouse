@@ -25,6 +25,14 @@ from orpheus_engine.defs.shared.loops_session import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _fresh_session_check_cache():
+    """The compose resolver caches a confirmed session; no test may inherit one."""
+    loops_campaign_defs._confirmed_sessions.clear()
+    yield
+    loops_campaign_defs._confirmed_sessions.clear()
+
+
 def _assert_scoped_loops_jar(jar, expected_token: str) -> None:
     assert isinstance(jar, RequestsCookieJar)
     cookies = list(jar)
@@ -359,8 +367,8 @@ def test_compose_allow_listed_redirect_skips_campaign_with_redacted_class(monkey
         "/login",
         "/LOGIN",
         "/sign-in?next=/campaigns/cm1",
-        "/",
-        "https://app.loops.so/",
+        "/?nextUrl=%2Fcampaigns%2Fcm1%2Fcompose",
+        "https://app.loops.so/?callbackUrl=%2Fcampaigns",
         "/register",
         "/home",
         "/campaigns/other_id",
@@ -446,7 +454,10 @@ def test_loops_campaign_email_contents_succeeds_empty_when_unresolvable_campaign
     assert out.height == 0
 
 
-@pytest.mark.parametrize("loc", ["/login", "/", "/campaigns?error=SessionRequired", "/campaigns#login"])
+@pytest.mark.parametrize(
+    "loc",
+    ["/login", "/?nextUrl=%2Fcampaigns%2Fc1%2Fcompose", "/", "/campaigns?error=SessionRequired", "/campaigns#login"],
+)
 def test_loops_campaign_email_contents_dead_session_redirect_raises_auth_error(monkeypatch, loc):
     """Dead-session login or non-allow-listed redirect -> fatal LoopsAuthError."""
     monkeypatch.setattr(loops_campaign_defs.time, "sleep", lambda s: None)
@@ -464,3 +475,164 @@ def test_loops_campaign_email_contents_dead_session_redirect_raises_auth_error(m
     ctx = dg.build_asset_context(resources={"loops_session_token": Tok()})
     with pytest.raises(LoopsAuthError):
         loops_campaign_defs.loops_campaign_email_contents(ctx, df)
+
+
+# ---------------------------------------------------------------------------
+# Redirect classes seen on app.loops.so (2026-12-01, read-only probe):
+#   signed out (no or invalid cookie), any page -> 307 "/?nextUrl=<page>"
+#   signed in, /compose of a campaign deleted in Loops -> 307 "/"
+#   signed in, /compose of a live campaign -> 200
+# ---------------------------------------------------------------------------
+
+from orpheus_engine.defs.shared.loops_session import (  # noqa: E402
+    is_loops_sign_in_redirect,
+    redact_loops_location,
+)
+
+
+@pytest.mark.parametrize(
+    "loc,expected",
+    [
+        ("/?nextUrl=%2Fcampaigns%2Fcm1%2Fcompose", True),
+        ("https://app.loops.so/?callbackUrl=%2Fhome", True),
+        ("/login", True),
+        ("/api/auth/signin?callbackUrl=x", True),
+        ("/", False),
+        ("https://app.loops.so/", False),
+        ("/home", False),
+        ("/campaigns/cm1", False),
+        ("https://evil.example/?nextUrl=x", False),
+        ("", False),
+        (None, False),
+    ],
+)
+def test_sign_in_redirect_classification(loc, expected):
+    assert is_loops_sign_in_redirect(loc) is expected
+
+
+def test_redacted_location_keeps_shape_and_drops_values():
+    loc = "https://user:pw@app.loops.so/campaigns/cmexampleexampleexample01/compose?nextUrl=%2Fsecret&a=1#frag"
+    redacted = redact_loops_location(loc)
+    assert redacted == "app.loops.so/campaigns/<id>/compose?a=…&nextUrl=…#…"
+    for leaked in ("cmexampleexampleexample01", "%2Fsecret", "pw", "user", "frag"):
+        assert leaked not in redacted
+    assert redact_loops_location(None) == "<no Location header>"
+    assert redact_loops_location("https://evil.example/x") == "<other host>/x"
+
+
+def test_signed_out_compose_redirect_is_fatal_and_says_sign_in(monkeypatch):
+    monkeypatch.setattr(
+        requests,
+        "get",
+        lambda *a, **k: _make_response(
+            status_code=307, headers={"Location": "/?nextUrl=%2Fcampaigns%2Fcm1%2Fcompose%3Fsecret%3Dx"}
+        ),
+    )
+    with pytest.raises(LoopsAuthError) as exc:
+        loops_campaign_defs._resolve_email_message_id_from_campaign("tok-value", "cm1")
+    msg = str(exc.value)
+    assert "redirect to sign-in" in msg
+    assert "expired or was revoked" in msg
+    assert "secret" not in msg and "%2F" not in msg and "tok-value" not in msg
+
+
+def _route(compose_response, home_response, calls):
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        assert kwargs["allow_redirects"] is False
+        if "/compose" in url:
+            return compose_response()
+        if url == "https://app.loops.so/home":
+            return home_response()
+        raise AssertionError(f"unexpected URL {url}")
+
+    return fake_get
+
+
+def test_deleted_campaign_app_root_redirect_is_skipped_after_one_session_check(monkeypatch, caplog):
+    import logging
+
+    calls = []
+    monkeypatch.setattr(
+        requests,
+        "get",
+        _route(
+            lambda: _make_response(status_code=307, headers={"Location": "/"}),
+            lambda: _make_response(status_code=200, text="<html>home</html>"),
+            calls,
+        ),
+    )
+    with caplog.at_level(logging.WARNING):
+        assert loops_campaign_defs._resolve_email_message_id_from_campaign("tok", "cm1") is None
+        assert loops_campaign_defs._resolve_email_message_id_from_campaign("tok", "cm2") is None
+    # One session check for the run, not one per deleted campaign.
+    assert calls.count("https://app.loops.so/home") == 1
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 2
+    assert all("class=app_root" in w and "no longer exists" in w for w in warnings)
+    assert all("tok" not in w.replace("Skipping", "") for w in warnings)
+
+
+@pytest.mark.parametrize(
+    "home",
+    [
+        {"status_code": 307, "headers": {"Location": "/?nextUrl=%2Fhome"}},
+        {"status_code": 307, "headers": {"Location": "/"}},
+        {"status_code": 401},
+    ],
+)
+def test_app_root_redirect_is_fatal_when_the_session_is_not_signed_in(monkeypatch, home):
+    calls = []
+    monkeypatch.setattr(
+        requests,
+        "get",
+        _route(
+            lambda: _make_response(status_code=307, headers={"Location": "/"}),
+            lambda: _make_response(**home),
+            calls,
+        ),
+    )
+    with pytest.raises(LoopsAuthError):
+        loops_campaign_defs._resolve_email_message_id_from_campaign("tok", "cm1")
+    assert not loops_campaign_defs._confirmed_sessions
+
+
+def test_unexpected_redirect_names_redacted_location_without_blaming_the_token(monkeypatch):
+    monkeypatch.setattr(
+        requests,
+        "get",
+        lambda *a, **k: _make_response(
+            status_code=307,
+            headers={"Location": "/campaigns/cmabcdefghijklmnopqrstuvw/editor?draft=private-value"},
+        ),
+    )
+    with pytest.raises(LoopsAuthError) as exc:
+        loops_campaign_defs._fetch_email_message_by_id("tok", "em1")
+    msg = str(exc.value)
+    assert "unexpected redirect to /campaigns/<id>/editor?draft=…" in msg
+    assert "may still be valid" in msg
+    assert "private-value" not in msg and "cmabcdefghijklmnopqrstuvw" not in msg
+
+
+def test_loops_campaign_email_contents_skips_deleted_campaigns(monkeypatch):
+    monkeypatch.setattr(loops_campaign_defs.time, "sleep", lambda s: None)
+    calls = []
+    monkeypatch.setattr(
+        requests,
+        "get",
+        _route(
+            lambda: _make_response(status_code=307, headers={"Location": "/"}),
+            lambda: _make_response(status_code=200, text="<html>home</html>"),
+            calls,
+        ),
+    )
+    df = pl.DataFrame({"id": ["c1", "c2", "c3"], "name": ["n1", "n2", "n3"], "emoji": ["", "", ""]})
+
+    class Tok:
+        def get_value(self):
+            return "tok"
+
+    ctx = dg.build_asset_context(resources={"loops_session_token": Tok()})
+    out = loops_campaign_defs.loops_campaign_email_contents(ctx, df)
+    assert out.height == 0
+    assert calls.count("https://app.loops.so/home") == 1
