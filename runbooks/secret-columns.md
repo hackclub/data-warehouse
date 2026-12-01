@@ -196,6 +196,7 @@ Columns still under review are tracked in the private ops notes.
 | `fallout.users.device_token` | push notification token | frozen copy dropped |
 | `fallout.users.hca_token` | Hack Club Auth token | frozen copy dropped |
 | `fallout.users.lapse_token` | Lapse token | frozen copy dropped |
+| `airtable_arcade__summer_24__app4kcwulfb02bv8q.cohorts.showcase_user_auth_tokens` | login token | frozen copy dropped |
 | `airtable_arcade__summer_24__app4kcwulfb02bv8q.projects.user_auth_token` | login token | frozen copy dropped |
 | `airtable_arcade__summer_24__app4kcwulfb02bv8q.showcase.creator_auth_token` | login token | frozen copy dropped |
 | `airtable_arcade__summer_24__app4kcwulfb02bv8q.users.auth_token` | login token | frozen copy dropped |

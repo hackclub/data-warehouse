@@ -143,6 +143,7 @@ SECRET_COLUMNS: tuple[SecretColumn, ...] = (
     _frozen("fallout", "users", "hca_token", "Hack Club Auth token"),
     _frozen("fallout", "users", "lapse_token", "Lapse token"),
     # --- Paused Fivetran snapshots of ended programs' Airtable bases ---
+    _frozen(_ARCADE, "cohorts", "showcase_user_auth_tokens", "login token"),
     _frozen(_ARCADE, "projects", "user_auth_token", "login token"),
     _frozen(_ARCADE, "showcase", "creator_auth_token", "login token"),
     _frozen(_ARCADE, "users", "auth_token", "login token"),
