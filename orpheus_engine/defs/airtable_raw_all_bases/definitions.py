@@ -167,7 +167,7 @@ _CREDENTIAL_WORDS = frozenset({
 })
 # A name that is only one of these words marks a credential ("Secret"), but
 # the word inside a longer name does not ("Secret Shop").
-_CREDENTIAL_WHOLE_NAMES = frozenset({"secret"})
+_CREDENTIAL_WHOLE_NAMES = frozenset({"secret", "webhook"})
 # "auth" marks a credential ("ShipStation Auth", "magic_auth_link") unless the
 # name is about an account or a step of signing in, not the credential.
 _AUTH_WORD = "auth"
@@ -179,10 +179,12 @@ _AUTH_NOT_CREDENTIAL_WORDS = frozenset({
 # second ("magic ... link" matches "magic_auth_link").
 _CREDENTIAL_PAIRS = frozenset({
     ("api", "secret"), ("client", "secret"), ("secret", "code"),
-    ("verification", "code"), ("auth", "code"), ("login", "code"),
+    ("verification", "code"), ("verify", "code"), ("auth", "code"), ("login", "code"),
     ("magic", "code"), ("access", "code"), ("code", "verifier"),
     ("magic", "link"), ("login", "link"), ("reset", "link"), ("auth", "link"),
     ("oauth", "state"),
+    # An incoming-webhook URL carries its own secret.
+    ("webhook", "url"),
 })
 # "<qualifier> ... key(s)" marks a credential: an API, access or service key.
 # A key named for anything else ("Primary Key", "Survey Key") does not.

@@ -315,7 +315,8 @@ def test_formula_and_lookup_fields_use_their_result_type():
         "Generated API Key", "API Keys", "JWT", "jwt_token", "Brain Wifi Pass",
         "Wi-Fi Pass", "Venue WiFi Passwords", "Generated Password",
         "Password needs reset", "Token-generated", "Client Secrets",
-        "Verification Codes", "hca_id_token",
+        "Verification Codes", "hca_id_token", "verifyCode", "Webhook",
+        "Slack Webhook URL",
     ],
 )
 def test_previously_missed_credential_names_are_matched(name):
@@ -332,6 +333,7 @@ def test_previously_missed_credential_names_are_matched(name):
         "Two-factor auth enabled", "Authed Account", "Author", "Authors",
         "Second Pass", "Pass 1 reviewer", "Bus Pass", "Wi-Fi SSID", "Public Key",
         "Session ID", "Secret Shop", "Secrets of the Game", "oauthScope",
+        "Raw Webhook Events",
     ],
 )
 def test_lookalike_names_are_kept(name):
