@@ -117,7 +117,8 @@ Interpretation guide:
 - The dlt syncs now use `LockSafePostgres`
   (`orpheus_engine/defs/dlt/lock_safe_postgres.py`): they load into
   `<dataset>_staging`, then replace the live rows with `DELETE` + `INSERT` in
-  one transaction (ROW EXCLUSIVE, which readers do not conflict with), with
+  one transaction (ROW EXCLUSIVE, which readers do not conflict with; only the
+  private staging tables are cleared with `TRUNCATE`), with
   `lock_timeout=10s` and `client_connection_check_interval=10s`. Readers see the
   old rows until the swap commits. Only a schema change (a new Airtable field:
   `ALTER TABLE ADD COLUMN`) still needs ACCESS EXCLUSIVE; during a long read it
@@ -125,8 +126,11 @@ Interpretation guide:
   the column. That error on a dlt asset is expected and harmless; it is not a
   wedge. The 15-minute jobs also carry `dagster/max_retries=0`, so a run killed
   at its max_runtime is not retried next to itself.
-- If you see a sync's `TRUNCATE` or `DELETE` waiting on a lock now, something
-  regressed: check `orpheus_engine_tests/test_dlt_lock_safe_replace.py`. Cancel
+- This covers the dlt syncs only. Sling full-refresh mirrors and dbt `table`
+  models (which rename the new table into place) still take ACCESS EXCLUSIVE
+  locks, so one of those waiting on a lock is not a dlt regression.
+- If you see a dlt sync's `TRUNCATE` or `DELETE` on a live table waiting on a
+  lock now, something regressed: check `orpheus_engine_tests/test_dlt_lock_safe_replace.py`. Cancel
   the waiting sync statement, not the long reader, with
   `bin/warehouse-admin-psql --reason "<why>" -c "SELECT pg_cancel_backend(<pid>);"`
   (the agents' login cannot signal the sync login's sessions, §10).

@@ -96,11 +96,11 @@ class LockSafePsycopg2SqlClient(Psycopg2SqlClient):
     def truncate_tables(self, *tables: str) -> None:
         # Called before a load to clear tables. Staging tables are private to the
         # load, so TRUNCATE is fine there; anything else is a live table.
-        if self.is_staging_dataset_active:
-            return super().truncate_tables(*tables)
-        statements = [
-            f"DELETE FROM {self.make_qualified_table_name(table)};" for table in tables
-        ]
+        # The statements are built here, not by super(): dlt's truncate_tables
+        # goes through _truncate_table_sql, which this class turns into DELETE.
+        # DELETE on staging would leave a full table of dead rows every load.
+        verb = "TRUNCATE TABLE" if self.is_staging_dataset_active else "DELETE FROM"
+        statements = [f"{verb} {self.make_qualified_table_name(table)};" for table in tables]
         self.execute_many(statements)
 
     def _truncate_table_sql(self, qualified_table_name: str) -> str:

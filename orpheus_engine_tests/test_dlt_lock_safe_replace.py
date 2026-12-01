@@ -366,3 +366,32 @@ def test_ducklake_leaves_out_dlt_staging_schemas():
         ("events_staging", "rows"),
     ]
     assert dlt_staging_schemas(tables) == {"airtable_unified_ysws_projects_db_staging"}
+
+
+def test_staging_is_truncated_and_live_tables_are_deleted(pg_url, tmp_path, monkeypatch):
+    """Staging (private to the load) is TRUNCATEd; live tables only ever see DELETE."""
+    executed: list[str] = []
+    original = lock_safe_postgres.LockSafePsycopg2SqlClient.execute_sql
+
+    def recording_execute_sql(self, sql, *args, **kwargs):
+        executed.append(sql if isinstance(sql, str) else str(sql))
+        return original(self, sql, *args, **kwargs)
+
+    monkeypatch.setattr(
+        lock_safe_postgres.LockSafePsycopg2SqlClient, "execute_sql", recording_execute_sql
+    )
+    _load(pg_url, tmp_path, V1, name="clear_test")
+    _load(pg_url, tmp_path, V2_SAME_COLUMNS, name="clear_test")
+
+    statements = [s.strip() for sql in executed for s in sql.split(";") if s.strip()]
+    live = f'"{DATASET}".'
+    staging = f'"{DATASET}_staging".'
+    truncates = [s for s in statements if s.upper().startswith("TRUNCATE")]
+    deletes = [s for s in statements if s.upper().startswith("DELETE FROM")]
+
+    assert any(f"{staging}\"clear_test\"" in s for s in truncates), statements
+    assert any(f"{staging}\"clear_test__tags\"" in s for s in truncates), statements
+    assert all(staging in s for s in truncates), truncates  # never a live table
+    assert any(f"{live}\"clear_test\"" in s for s in deletes), statements
+    assert any(f"{live}\"clear_test__tags\"" in s for s in deletes), statements
+    assert not any(staging in s for s in deletes), deletes
