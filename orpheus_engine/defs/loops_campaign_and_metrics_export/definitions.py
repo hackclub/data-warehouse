@@ -8,15 +8,14 @@ import polars as pl
 import json
 import os
 import re
-import dlt
 import asyncio
 import unicodedata
-from dlt.destinations import postgres
 from datetime import datetime
 from dagster import asset, AssetExecutionContext, Output, MetadataValue
 from typing import Dict, Any, Optional, List
 from pydantic import BaseModel
 
+from orpheus_engine.defs.dlt.lock_safe_postgres import sync_session_timeout_options
 from orpheus_engine.defs.shared.loops_session import (
     LoopsAuthError,
     LoopsRedirectError,
@@ -305,14 +304,6 @@ def loops_mailing_lists(context: AssetExecutionContext) -> pl.DataFrame:
 
 
 # --- Helper Functions ---
-
-def warehouse_coolify_destination() -> postgres:
-    """Creates and returns a configured postgres destination instance for DLT."""
-    creds = os.getenv("WAREHOUSE_COOLIFY_URL")
-    if not creds:
-        raise ValueError("Environment variable WAREHOUSE_COOLIFY_URL is not set or empty.")
-    return dlt.destinations.postgres(credentials=creds)
-
 
 def _http_get_html(
     path: str,
@@ -2603,7 +2594,7 @@ def loops_audience_mailing_lists_to_warehouse(
         # cannot leave its backend, and its locks, behind.
         with psycopg2.connect(
             conn_string,
-            options="-c lock_timeout=10000 -c client_connection_check_interval=10000",
+            options=sync_session_timeout_options(),
         ) as conn:
             with conn.cursor() as cursor:
                 # Ensure schema exists

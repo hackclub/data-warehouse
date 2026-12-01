@@ -69,13 +69,17 @@ CLIENT_CONNECTION_CHECK_INTERVAL_MS = 10_000
 LOCK_SAFE_REPLACE_STRATEGY = "insert-from-staging"
 
 
-def connection_options(search_path: str) -> str:
-    """libpq ``options`` for a sync connection (search path, lock timeout, liveness check)."""
+def sync_session_timeout_options() -> str:
+    """libpq ``options`` setting the lock timeout and liveness check for any sync connection."""
     return (
-        f"-c search_path={search_path} "
         f"-c lock_timeout={int(SYNC_LOCK_TIMEOUT_MS)} "
         f"-c client_connection_check_interval={int(CLIENT_CONNECTION_CHECK_INTERVAL_MS)}"
     )
+
+
+def connection_options(search_path: str) -> str:
+    """libpq ``options`` for a dlt sync connection (search path plus the timeouts)."""
+    return f"-c search_path={search_path} {sync_session_timeout_options()}"
 
 
 class LockSafePsycopg2SqlClient(Psycopg2SqlClient):

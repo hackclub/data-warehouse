@@ -87,6 +87,21 @@ def test_no_sync_code_truncates_warehouse_tables():
     assert not offenders, "TRUNCATE on a warehouse table:\n" + "\n".join(offenders)
 
 
+def test_warehouse_dlt_loads_use_the_lock_safe_destination():
+    """Only lock_safe_postgres.py may build dlt's plain Postgres destination (it TRUNCATEs)."""
+    plain = re.compile(r"destinations\.postgres\(|\bpostgres\(\s*credentials")
+    offenders = []
+    for path in (REPO_ROOT / "orpheus_engine").rglob("*.py"):
+        if path.name == "lock_safe_postgres.py":
+            continue
+        for lineno, line in enumerate(path.read_text().splitlines(), 1):
+            if plain.search(line):
+                offenders.append(f"{path.relative_to(REPO_ROOT)}:{lineno}: {line.strip()}")
+    assert not offenders, (
+        "Use warehouse_coolify_destination() (LockSafePostgres):\n" + "\n".join(offenders)
+    )
+
+
 # --- Local Postgres ------------------------------------------------------------
 
 
