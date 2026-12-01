@@ -101,10 +101,35 @@ GROUP BY 1,3,4,5,6 ORDER BY blocks_n DESC LIMIT 10;
 
 Interpretation guide:
 
-- The sync jobs TRUNCATE their target tables every run. TRUNCATE needs an
-  ACCESS EXCLUSIVE lock, so **any long-lived reader of a synced table blocks
-  the TRUNCATE, and the queued TRUNCATE then blocks every later reader**. One
-  long transaction can freeze the entire warehouse this way.
+- **A waiting ACCESS EXCLUSIVE lock request blocks every later reader.**
+  Postgres grants table locks in arrival order, so a TRUNCATE, DROP or
+  `ALTER TABLE` queued behind one long reader (a dbt model, a long Metabase
+  query) makes every later SELECT on that table wait behind it. One long
+  transaction can freeze a whole dashboard this way.
+- Until December 2026 every dlt Airtable sync (and `loops.audience`) used dlt's
+  default replace, which runs `TRUNCATE` on the live table, with no lock
+  timeout. The recurring Unified YSWS wedge (2026-11-26 twice, 2026-12-01) was
+  this: `unified_analytics.hack_clubbers` (dbt, 1-2 h) read
+  `airtable_unified_ysws_projects_db.*`, the 15-minute `unified_ysws` sync's
+  TRUNCATE queued behind it, and Metabase queued behind the TRUNCATE. At
+  60 minutes run monitoring failed the run, but its step was still blocked
+  inside Postgres, and the automatic run retry queued a second TRUNCATE.
+- The dlt syncs now use `LockSafePostgres`
+  (`orpheus_engine/defs/dlt/lock_safe_postgres.py`): they load into
+  `<dataset>_staging`, then replace the live rows with `DELETE` + `INSERT` in
+  one transaction (ROW EXCLUSIVE, which readers do not conflict with), with
+  `lock_timeout=10s` and `client_connection_check_interval=10s`. Readers see the
+  old rows until the swap commits. Only a schema change (a new Airtable field:
+  `ALTER TABLE ADD COLUMN`) still needs ACCESS EXCLUSIVE; during a long read it
+  fails with `canceling statement due to lock timeout` and the next run adds
+  the column. That error on a dlt asset is expected and harmless; it is not a
+  wedge. The 15-minute jobs also carry `dagster/max_retries=0`, so a run killed
+  at its max_runtime is not retried next to itself.
+- If you see a sync's `TRUNCATE` or `DELETE` waiting on a lock now, something
+  regressed: check `orpheus_engine_tests/test_dlt_lock_safe_replace.py`. Cancel
+  the waiting sync statement, not the long reader, with
+  `bin/warehouse-admin-psql --reason "<why>" -c "SELECT pg_cancel_backend(<pid>);"`
+  (the agents' login cannot signal the sync login's sessions, §10).
 - **`application_name = pg_dump` holding locks is a red alert.** pg_dump takes
   ACCESS SHARE on every table in the database for its entire duration. A
   full-database pg_dump of this warehouse (~2 TB) runs for many hours and

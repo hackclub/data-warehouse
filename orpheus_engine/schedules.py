@@ -231,6 +231,15 @@ DBT_SELECTION = (
 # reset so quota exhaustion cannot fail the 6-hourly materialize_all_assets_job.
 ZOOM_SELECTION = dg.AssetSelection.groups("zoom")
 
+# The 15-minute jobs opt out of the instance-wide automatic run retry
+# (docker_deploy/dagster.yaml run_retries). Their next tick is at most 15 minutes
+# away, so a retry gains little. And when run monitoring kills a run at its
+# max_runtime, Dagster marks it failed while its step process can still be inside
+# a blocked database call: the retry then starts a second copy of the same sync
+# next to it (2026-11-26 and 2026-12-01, two TRUNCATEs on unified_ysws queued
+# behind one dbt model).
+NO_AUTO_RETRY_TAGS = {"dagster/max_retries": "0"}
+
 # ---------------------------------------------------------------------------
 # Jobs
 #
@@ -285,6 +294,7 @@ materialize_unified_ysws_job = dg.define_asset_job(
     tags={
         "dagster/max_runtime": "3600",  # 60 min
         "orpheus/serial-job": "materialize_unified_ysws_job",
+        **NO_AUTO_RETRY_TAGS,
     },
 )
 
@@ -323,6 +333,7 @@ materialize_frequent_job = dg.define_asset_job(
     tags={
         "dagster/max_runtime": "3600",  # 60 min
         "orpheus/serial-job": "materialize_frequent_job",
+        **NO_AUTO_RETRY_TAGS,
     },
 )
 

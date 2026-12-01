@@ -209,6 +209,20 @@ class TestJobGuardrails:
                 "to get the run-queue concurrency limit"
             )
 
+    def test_fifteen_minute_jobs_are_not_auto_retried(self):
+        # A retry of a run killed at max_runtime can start while the killed
+        # run's step is still blocked in Postgres: two copies of one sync
+        # (2026-11-26, 2026-12-01). The next 15-minute tick retries anyway.
+        from orpheus_engine.schedules import (
+            frequent_15min_schedule,
+            unified_ysws_15min_schedule,
+        )
+
+        for schedule in (unified_ysws_15min_schedule, frequent_15min_schedule):
+            assert schedule.cron_schedule == "*/15 * * * *"
+            job = schedule.job
+            assert job.tags.get("dagster/max_retries") == "0", job.name
+
     def test_schedule_names_unchanged(self):
         # Schedule on/off state in the instance DB is keyed by name; renaming
         # them would silently disable prod schedules on deploy.
