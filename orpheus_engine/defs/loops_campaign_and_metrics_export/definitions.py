@@ -2596,9 +2596,15 @@ def loops_audience_mailing_lists_to_warehouse(
         raise ValueError("Environment variable WAREHOUSE_COOLIFY_URL is not set")
     
     log.info("Starting audience mailing lists join table creation")
-    
+
     try:
-        with psycopg2.connect(conn_string) as conn:
+        # lock_timeout: never wait long for a table lock while readers queue
+        # behind us. client_connection_check_interval: a killed step process
+        # cannot leave its backend, and its locks, behind.
+        with psycopg2.connect(
+            conn_string,
+            options="-c lock_timeout=10000 -c client_connection_check_interval=10000",
+        ) as conn:
             with conn.cursor() as cursor:
                 # Ensure schema exists
                 cursor.execute("CREATE SCHEMA IF NOT EXISTS loops")
@@ -2679,9 +2685,13 @@ def loops_audience_mailing_lists_to_warehouse(
                 # Start transaction
                 cursor.execute("BEGIN")
                 
-                # TRUNCATE table
-                cursor.execute("TRUNCATE loops.audience_mailing_lists")
-                log.info("Truncated audience_mailing_lists table")
+                # Replace the rows with DELETE, not TRUNCATE. TRUNCATE takes an
+                # ACCESS EXCLUSIVE lock that blocks every reader of the table, and
+                # queues every later reader, until the COPYs below commit. DELETE
+                # takes ROW EXCLUSIVE, so readers keep seeing the old rows until
+                # this transaction commits.
+                cursor.execute("DELETE FROM loops.audience_mailing_lists")
+                log.info(f"Deleted {cursor.rowcount} old audience_mailing_lists rows")
                 
                 # Process each mailing list column
                 total_records = 0
@@ -2742,7 +2752,7 @@ def loops_audience_mailing_lists_to_warehouse(
             metadata={
                 "num_records": total_records,
                 "num_mailing_lists": len(mailing_list_mapping),
-                "operation": "TRUNCATE + COPY (chunked)"
+                "operation": "DELETE + COPY (chunked, one transaction)"
             }
         )
         

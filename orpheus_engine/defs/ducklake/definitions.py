@@ -277,8 +277,26 @@ def get_all_tables(conn) -> List[Tuple[str, str]]:
             ORDER BY schemaname, tablename
         """, (tuple(EXCLUDED_SCHEMAS),))
         tables = cur.fetchall()
-    return [(schema, table) for schema, table in tables 
-            if f"{schema}.{table}" not in EXCLUDED_TABLES]
+    staging_schemas = dlt_staging_schemas(tables)
+    return [(schema, table) for schema, table in tables
+            if f"{schema}.{table}" not in EXCLUDED_TABLES
+            and schema not in staging_schemas]
+
+
+def dlt_staging_schemas(tables: List[Tuple[str, str]]) -> set[str]:
+    """
+    Schemas that are dlt's private staging copies, to leave out of DuckLake.
+
+    The dlt syncs load into "<dataset>_staging" first and then swap the rows into
+    "<dataset>" (orpheus_engine/defs/dlt/lock_safe_postgres.py). The staging copy
+    only duplicates the live tables. A schema counts as staging when its name is
+    "<dataset>_staging" and "<dataset>" holds dlt's _dlt_version table.
+    """
+    dlt_datasets = {schema for schema, table in tables if table == "_dlt_version"}
+    return {
+        schema for schema, _ in tables
+        if schema.endswith("_staging") and schema[: -len("_staging")] in dlt_datasets
+    }
 
 
 def ensure_rowhash_extension(conn):

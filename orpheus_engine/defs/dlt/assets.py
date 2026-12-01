@@ -14,16 +14,22 @@ from dagster import AssetExecutionContext, asset, Output, MetadataValue, AssetIn
 # Removed DagsterDltResource, dlt_assets imports as they are no longer used
 
 from ..airtable.generated_ids import AirtableIDs
+from .lock_safe_postgres import LockSafePostgres
 
 # --- Helper Function for Destination ---
 def warehouse_coolify_destination() -> postgres:
-    """Creates and returns a configured postgres destination instance for DLT."""
+    """
+    The warehouse as a dlt destination for full-refresh ("replace") loads.
+
+    LockSafePostgres loads into a staging schema, then swaps the rows in with
+    DELETE + INSERT in one transaction under a lock timeout, instead of dlt's
+    default TRUNCATE. The TRUNCATE queued behind long dbt reads and froze
+    Metabase (2026-11-26, 2026-12-01). See lock_safe_postgres.py.
+    """
     creds = os.getenv("WAREHOUSE_COOLIFY_URL")
     if not creds:
         raise ValueError("Environment variable WAREHOUSE_COOLIFY_URL is not set or empty.")
-    # Initialize the destination with credentials
-    # DLT handles the connection details internally
-    return dlt.destinations.postgres(credentials=creds)
+    return LockSafePostgres(credentials=creds)
 
 
 # --- Run-scoped dlt working directories ---
@@ -253,7 +259,7 @@ def _prune_dropped_columns_from_stored_schema(
     version, so later runs restore it already pruned.
 
     Nested tables dlt made from a dropped list field (<table>__<field>) stay in
-    the schema: they get no new rows, and replace still truncates them.
+    the schema: they get no new rows, and replace still empties them.
 
     Returns the schema column names removed.
     """
