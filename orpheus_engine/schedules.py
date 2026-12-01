@@ -212,6 +212,21 @@ PROJECT_SEARCH_SELECTION = dg.AssetSelection.groups("unified_ysws_db_processing"
 # every 15 h instead of every 6 h. Its own job keeps it on a 6 h cadence.
 AIRTABLE_RAW_ALL_BASES_SELECTION = dg.AssetSelection.assets("airtable_raw_all_bases_sync")
 
+# dbt models not already refreshed by the frequent or Hackatime DAU jobs.
+# my_dbt_assets is one multi-asset step. Inside materialize_all_assets_job,
+# Dagster does not start that step while any upstream step in the same run has
+# failed, so one broken mirror (HCB, a program DB, an Airtable base) stopped
+# every model from rebuilding: in late November 2026 the step ran in only a
+# handful of all-assets runs over ten days. In their own job the models rebuild from whatever
+# the mirrors last loaded. A failing mirror stays visible: its own step still
+# fails in the all-assets run, and warehouse_metadata.mirror_freshness marks it
+# stale.
+DBT_SELECTION = (
+    dg.AssetSelection.kind("dbt")
+    - dg.AssetSelection.assets(*FREQUENT_DBT_ASSETS)
+    - dg.AssetSelection.assets(*HACKATIME_DAU_DBT_ASSETS)
+)
+
 # Zoom report assets run once daily right after Zoom's 00:00 UTC daily quota
 # reset so quota exhaustion cannot fail the 6-hourly materialize_all_assets_job.
 ZOOM_SELECTION = dg.AssetSelection.groups("zoom")
@@ -229,6 +244,7 @@ ZOOM_SELECTION = dg.AssetSelection.groups("zoom")
 #   project_search: new job, no p50 data yet   -> 2 h cap
 #   zoom:          new job, no p50 data yet   -> 4 h cap (daily, after quota reset)
 #   airtable_raw_all_bases: p50 ~4.1 h, max ~4.6 h -> 5.5 h cap (under its 6 h cadence)
+#   dbt:           2 min to 2 h inside all-assets -> 4 h cap (under its 6 h cadence)
 #   all_assets:    takes hours                -> 6 h cap (its own cadence)
 # ---------------------------------------------------------------------------
 
@@ -247,6 +263,7 @@ materialize_all_assets_job = dg.define_asset_job(
         - PROJECT_SEARCH_SELECTION
         - ZOOM_SELECTION
         - AIRTABLE_RAW_ALL_BASES_SELECTION
+        - DBT_SELECTION
     ),
     tags={
         "dagster/max_runtime": "21600",  # 6 h
@@ -367,7 +384,28 @@ airtable_raw_all_bases_6h_schedule = _make_skip_if_running_schedule(
     default_status=dg.DefaultScheduleStatus.RUNNING,
 )
 
-# 10. Wrap in a Definitions so Dagster can find it
+# 10. dbt models job and schedule (every 6 hours, its own job; see DBT_SELECTION)
+materialize_dbt_job = dg.define_asset_job(
+    name="materialize_dbt_job",
+    selection=DBT_SELECTION,
+    tags={
+        "dagster/max_runtime": "14400",  # 4 h
+        "orpheus/serial-job": "materialize_dbt_job",
+    },
+)
+
+dbt_6h_schedule = _make_skip_if_running_schedule(
+    name="dbt_6h_schedule",
+    job=materialize_dbt_job,
+    # Three hours after each all-assets tick (:30 every 6 h), so most mirrors
+    # in that run have loaded; offset from hackatime :10 and project search :50.
+    # (Not 02:30: that hour is skipped on the spring DST change.)
+    cron_schedule="30 3-23/6 * * *",
+    # Replaces cadence the all-assets job used to give, so it starts on deploy.
+    default_status=dg.DefaultScheduleStatus.RUNNING,
+)
+
+# 11. Wrap in a Definitions so Dagster can find it
 defs = dg.Definitions(
     jobs=[
         materialize_all_assets_job,
@@ -377,6 +415,7 @@ defs = dg.Definitions(
         materialize_project_search_job,
         materialize_zoom_job,
         materialize_airtable_raw_all_bases_job,
+        materialize_dbt_job,
     ],
     schedules=[
         materialize_all_assets_schedule,
@@ -386,5 +425,6 @@ defs = dg.Definitions(
         project_search_2h_schedule,
         zoom_daily_schedule,
         airtable_raw_all_bases_6h_schedule,
+        dbt_6h_schedule,
     ],
 )

@@ -47,6 +47,7 @@ _SCHEDULED_JOB_CADENCES: tuple[tuple[str, int, int], ...] = (
     ("project_search_2h_schedule", 120, 360),
     ("materialize_all_assets_schedule", 360, 720),
     ("airtable_raw_all_bases_6h_schedule", 360, 720),
+    ("dbt_6h_schedule", 360, 720),
     ("zoom_daily_schedule", 1440, 2160),
 )
 
@@ -194,7 +195,7 @@ def resolve_asset_schedule_map(
     for keys, sched_attr in (
         (frequent_dbt_keys, "frequent_15min_schedule"),
         (dau_dbt_keys, "hackatime_dau_hourly_schedule"),
-        ({key for _, key in _discover_dbt_model_assets()}, "materialize_all_assets_schedule"),
+        ({key for _, key in _discover_dbt_model_assets()}, "dbt_6h_schedule"),
     ):
         sched_name = getattr(schedules, sched_attr).name
         cadence, stale_after = cadence_by_attr[sched_attr]

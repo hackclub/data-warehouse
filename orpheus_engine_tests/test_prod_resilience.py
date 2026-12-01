@@ -221,6 +221,7 @@ class TestJobGuardrails:
             "project_search_2h_schedule",
             "zoom_daily_schedule",
             "airtable_raw_all_bases_6h_schedule",
+            "dbt_6h_schedule",
         }
 
     def test_zoom_daily_schedule_runs_at_0010_utc_and_skips_when_running(self):
@@ -260,6 +261,61 @@ class TestJobGuardrails:
             assert _evaluate(airtable_raw_all_bases_6h_schedule, inst).run_requests
             _fake_run(inst, materialize_airtable_raw_all_bases_job.name, dg.DagsterRunStatus.STARTED)
             assert not _evaluate(airtable_raw_all_bases_6h_schedule, inst).run_requests
+
+    def test_dbt_models_have_their_own_job_so_a_failed_mirror_cannot_block_them(self):
+        # dbt assets only load with warehouse credentials, so build a stand-in:
+        # one mirror and one dbt model downstream of it.
+        from orpheus_engine.schedules import (
+            DBT_SELECTION,
+            FREQUENT_DBT_ASSETS,
+            HACKATIME_DAU_DBT_ASSETS,
+            dbt_6h_schedule,
+            materialize_all_assets_job,
+            materialize_dbt_job,
+        )
+
+        @dg.asset(name="hcb_warehouse_mirror")
+        def mirror():
+            return None
+
+        @dg.multi_asset(
+            specs=[
+                dg.AssetSpec(
+                    ["hcb_ysws_true_spend_analytics", "ysws_spend_ledger"],
+                    deps=["hcb_warehouse_mirror"],
+                    kinds={"dbt", "postgres"},
+                ),
+                dg.AssetSpec(FREQUENT_DBT_ASSETS[0], kinds={"dbt", "postgres"}),
+                dg.AssetSpec(HACKATIME_DAU_DBT_ASSETS[0], kinds={"dbt", "postgres"}),
+            ],
+            can_subset=True,
+        )
+        def my_dbt_assets():
+            return None
+
+        graph = dg.Definitions(assets=[mirror, my_dbt_assets]).resolve_asset_graph()
+        ledger = dg.AssetKey(["hcb_ysws_true_spend_analytics", "ysws_spend_ledger"])
+        # The model runs in the dbt job, without the mirror, so a failed mirror
+        # step cannot stop it.
+        assert DBT_SELECTION.resolve(graph, allow_missing=True) == {ledger}
+        assert materialize_dbt_job.selection.resolve(graph, allow_missing=True) == {ledger}
+        # The mirror stays in the all-assets job, where its failure stays visible;
+        # no dbt model runs there any more.
+        all_keys = materialize_all_assets_job.selection.resolve(graph, allow_missing=True)
+        assert dg.AssetKey("hcb_warehouse_mirror") in all_keys
+        assert ledger not in all_keys
+        assert FREQUENT_DBT_ASSETS[0] not in all_keys
+        # Models on faster jobs are not run twice.
+        assert dbt_6h_schedule.cron_schedule == "30 3-23/6 * * *"
+
+        assert dbt_6h_schedule.job_name == materialize_dbt_job.name
+        assert dbt_6h_schedule.default_status == dg.DefaultScheduleStatus.RUNNING
+        max_runtime = int(materialize_dbt_job.tags["dagster/max_runtime"])
+        assert 2 * 3600 < max_runtime < 6 * 3600
+        with dg.instance_for_test() as inst:
+            assert _evaluate(dbt_6h_schedule, inst).run_requests
+            _fake_run(inst, materialize_dbt_job.name, dg.DagsterRunStatus.STARTED)
+            assert not _evaluate(dbt_6h_schedule, inst).run_requests
 
     def test_secret_column_purge_job_is_scheduled_hourly_and_on(self):
         import orpheus_engine.definitions as defs_mod

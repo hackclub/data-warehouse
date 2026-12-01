@@ -96,6 +96,7 @@ def test_derived_cadence_matches_actual_dagster_job_selection():
         "airtable_raw_all_bases_6h_schedule": schedules.AIRTABLE_RAW_ALL_BASES_SELECTION.resolve(
             asset_graph, allow_missing=True
         ),
+        "dbt_6h_schedule": schedules.DBT_SELECTION.resolve(asset_graph, allow_missing=True),
     }
 
     specs = build_asset_specs(defs_mod.defs)
@@ -121,6 +122,10 @@ def test_derived_cadence_matches_actual_dagster_job_selection():
     # The raw all-bases Airtable sync has its own 6-hourly job.
     assert schedule_map["airtable_raw_all_bases_sync"] == (
         "airtable_raw_all_bases_6h_schedule", 360, 720
+    )
+    # dbt models outside the frequent and DAU jobs follow the dbt job.
+    assert schedule_map["hcb_ysws_true_spend_analytics/ysws_spend_ledger"] == (
+        "dbt_6h_schedule", 360, 720
     )
     # QuickBooks keeps its daily stale window inside the 6-hourly job.
     assert schedule_map["quickbooks_online_sync"] == ("materialize_all_assets", 360, 1440)
