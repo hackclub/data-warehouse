@@ -38,8 +38,11 @@ contd_replication_config = {
         "public.devlogs": None,
         "public.hackatime_activity": None,
         "public.orders": {
-            # Shipping address
-            "select": ["-address"],
+            # Shipping address. estimated_cost_cents and runway_state were added
+            # to the source table later, and hc_warehouse_reader has no grant on
+            # them, so selecting them fails the whole mirror ("permission denied
+            # for table orders"). Leave them out until the reader is granted them.
+            "select": ["-address", "-estimated_cost_cents", "-runway_state"],
         },
         "public.pool_projects": None,
         "public.review_events": None,

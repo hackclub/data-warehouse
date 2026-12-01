@@ -339,7 +339,8 @@ EXCLUDED_COLUMNS = {
     },
     "contd": {
         "public.users": ["hackatime_token", "address"],
-        "public.orders": ["address"],
+        # estimated_cost_cents, runway_state: the reader has no grant on them.
+        "public.orders": ["address", "estimated_cost_cents", "runway_state"],
         "public.beta_invite_links": ["token"],
         "public.airtable_exports": ["fields"],
     },
