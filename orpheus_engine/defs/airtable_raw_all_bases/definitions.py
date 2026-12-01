@@ -144,66 +144,113 @@ _NON_CREDENTIAL_FIELD_TYPES = frozenset({
     "count", "multipleRecordLinks", "email", "phoneNumber",
     "createdBy", "lastModifiedBy", "singleCollaborator", "multipleCollaborators",
 })
+# Password words mark a credential whatever else the name says ("Generated
+# Password", "password_hash": the inventory drops password hashes too).
+_PASSWORD_WORDS = frozenset({"password", "passwd", "passcode", "passphrase", "passkey"})
+# "pass" alone is usually a review pass or a ticket; next to Wi-Fi it is a password.
+_PASS_WORD = "pass"
+_NETWORK_WORDS = frozenset({"wifi", "wlan", "network"})
 # Words that make the name describe something about a credential (when it
-# expires, how often it was tried, whether it was used), not the credential.
+# expires, how often it was tried, what it allows), not the credential.
+# A timestamp name ending in "at" ("token_generated_at") counts as well.
 _ABOUT_A_CREDENTIAL_WORDS = frozenset({
     "expires", "expiry", "expiration", "expired", "attempt", "attempts",
-    "scope", "scopes", "type", "generated", "clicked", "needs", "verified",
-    "sent", "requested", "enabled", "modified",
+    "scope", "scopes", "type", "clicked", "needs", "verified", "sent",
+    "requested", "enabled", "modified",
 })
-# Password words mark a credential even next to "hash": the inventory drops
-# password hashes too.
-_PASSWORD_WORDS = frozenset({"password", "passwords", "passwd", "passcode", "passphrase"})
 # Hashes and ciphertext only look like secrets (runbooks/secret-columns.md).
 _HASH_WORDS = frozenset({"hash", "hashed", "sha", "digest", "encrypted", "ciphertext"})
-# One of these words alone marks a credential.
+# One of these words anywhere marks a credential.
 _CREDENTIAL_WORDS = frozenset({
-    "otp", "totp", "2fa", "mfa", "credential", "credentials",
-    "apikey", "apikeys", "accesstoken", "refreshtoken", "authtoken",
-    "sessiontoken", "bearer",
+    "otp", "totp", "2fa", "mfa", "jwt", "credential", "apikey", "accesstoken",
+    "refreshtoken", "authtoken", "sessiontoken", "bearer",
 })
 # A name that is only one of these words marks a credential ("Secret"), but
 # the word inside a longer name does not ("Secret Shop").
-_CREDENTIAL_WHOLE_NAMES = frozenset({"secret", "secrets"})
-# These adjacent pairs mark a credential.
-_CREDENTIAL_PAIRS = frozenset({
-    ("api", "key"), ("api", "keys"), ("api", "secret"), ("access", "key"),
-    ("secret", "key"), ("secret", "code"), ("private", "key"), ("auth", "key"),
-    ("voter", "key"), ("license", "key"), ("client", "secret"),
-    ("verification", "code"), ("auth", "code"), ("login", "code"),
-    ("magic", "code"), ("access", "code"),
-    ("magic", "link"), ("login", "link"), ("reset", "link"),
+_CREDENTIAL_WHOLE_NAMES = frozenset({"secret"})
+# "auth" marks a credential ("ShipStation Auth", "magic_auth_link") unless the
+# name is about an account or a step of signing in, not the credential.
+_AUTH_WORD = "auth"
+_AUTH_NOT_CREDENTIAL_WORDS = frozenset({
+    "id", "email", "flow", "status", "provider", "method", "started",
+    "finished", "completed", "linked", "account", "user", "username",
 })
-# "token(s)" marks a credential unless the name is about counting tokens
+# These pairs mark a credential when the first word comes anywhere before the
+# second ("magic ... link" matches "magic_auth_link").
+_CREDENTIAL_PAIRS = frozenset({
+    ("api", "secret"), ("client", "secret"), ("secret", "code"),
+    ("verification", "code"), ("auth", "code"), ("login", "code"),
+    ("magic", "code"), ("access", "code"), ("code", "verifier"),
+    ("magic", "link"), ("login", "link"), ("reset", "link"), ("auth", "link"),
+    ("oauth", "state"),
+})
+# "<qualifier> ... key(s)" marks a credential: an API, access or service key.
+# A key named for anything else ("Primary Key", "Survey Key") does not.
+_KEY_QUALIFIERS = frozenset({
+    "api", "access", "secret", "private", "auth", "voter", "license", "stream",
+    "signing", "encryption", "ssh", "activation", "product", "host",
+    # Redeemable game and product keys.
+    "game", "steam", "mc", "minecraft",
+    # Services whose keys turn up in program bases.
+    "airtable", "hackatime", "wakatime", "github", "slack", "openai",
+    "anthropic", "stripe", "hcb", "loops", "fillout", "twilio", "sendgrid",
+    "shipstation", "zenventory",
+})
+# "token" marks a credential unless the name is about counting tokens
 # (an AI usage count, an in-game currency, a reward).
-_TOKEN_WORDS = frozenset({"token", "tokens"})
+_TOKEN_WORD = "token"
 _TOKEN_COUNTING_WORDS = frozenset({
-    "count", "counts", "earned", "earn", "balance", "usage", "used", "use",
-    "amount", "total", "totals", "spent", "spend", "limit", "limits", "cost",
-    "costs", "price", "number", "num", "awarded", "award", "reward", "rewards",
+    "count", "earned", "earn", "balance", "usage", "used", "use",
+    "amount", "total", "spent", "spend", "limit", "cost",
+    "price", "number", "num", "awarded", "award", "reward",
     "input", "output", "prompt", "completion", "per", "max", "min", "remaining",
     "left", "given", "granted", "bonus", "estimate", "estimated", "budget",
 })
 _CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _WORD_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+# Plurals that matter here; "keys" and "tokens" match like "key" and "token".
+_SINGULAR = {
+    "passwords": "password", "passcodes": "passcode", "passphrases": "passphrase",
+    "passkeys": "passkey", "passes": "pass", "secrets": "secret",
+    "credentials": "credential", "creds": "creds", "apikeys": "apikey",
+    "keys": "key", "codes": "code", "links": "link", "tokens": "token",
+    "otps": "otp", "jwts": "jwt", "counts": "count", "totals": "total",
+    "limits": "limit", "costs": "cost", "rewards": "reward", "awards": "award",
+}
 
 
 def _field_name_words(name: str) -> List[str]:
     spaced = _CAMEL_RE.sub(" ", str(name))
-    return [w for w in _WORD_SPLIT_RE.split(spaced.lower()) if w]
+    words = [w for w in _WORD_SPLIT_RE.split(spaced.lower()) if w]
+    # "Wi-Fi" and "wi_fi" split in two.
+    joined = []
+    for w in words:
+        if w == "fi" and joined and joined[-1] == "wi":
+            joined[-1] = "wifi"
+        else:
+            joined.append(_SINGULAR.get(w, w))
+    return joined
 
 
-@functools.lru_cache(maxsize=65536)
+def _has_ordered_pair(words: List[str], first: str, second: str) -> bool:
+    return first in words and second in words[words.index(first) + 1:]
+
+
+@functools.lru_cache(maxsize=131072)
 def is_credential_field_name(name: str, field_type: str | None = None) -> bool:
     """True when an Airtable field's name says it holds a credential and its
     type (when known) can hold one."""
     if field_type in _NON_CREDENTIAL_FIELD_TYPES:
         return False
     words = _field_name_words(name)
-    if not words or any(w in _ABOUT_A_CREDENTIAL_WORDS for w in words):
+    if not words:
         return False
     if any(w in _PASSWORD_WORDS for w in words):
         return True
+    if _PASS_WORD in words and any(w in _NETWORK_WORDS for w in words):
+        return True
+    if any(w in _ABOUT_A_CREDENTIAL_WORDS for w in words) or (len(words) > 1 and words[-1] == "at"):
+        return False
     if any(w in _HASH_WORDS for w in words):
         return False
     joined = "".join(words)
@@ -211,9 +258,13 @@ def is_credential_field_name(name: str, field_type: str | None = None) -> bool:
         return True
     if joined in _CREDENTIAL_WHOLE_NAMES:
         return True
-    if any(pair in _CREDENTIAL_PAIRS for pair in zip(words, words[1:])):
+    if any(_has_ordered_pair(words, a, b) for a, b in _CREDENTIAL_PAIRS):
         return True
-    if any(w in _TOKEN_WORDS for w in words):
+    if "key" in words and any(q in words[: len(words) - words[::-1].index("key") - 1] for q in _KEY_QUALIFIERS):
+        return True
+    if _AUTH_WORD in words and not any(w in _AUTH_NOT_CREDENTIAL_WORDS for w in words):
+        return True
+    if _TOKEN_WORD in words:
         return not any(w in _TOKEN_COUNTING_WORDS for w in words)
     return False
 

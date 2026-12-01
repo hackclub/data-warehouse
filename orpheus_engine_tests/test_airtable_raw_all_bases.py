@@ -209,8 +209,8 @@ def test_credential_field_names_are_matched(name):
         "Promo Code", "Zip Code", "Key Features", "Secret Shop", "secret_shop_access",
         "Token SHA-256", "hashed_token", "tokenHash", "_encrypted_idv_token",
         "shop_otp_expires_at", "OTPAttempts", "token_type", "Slack Token Scopes",
-        "Token-generated", "Automation - User clicked magic link via slack",
-        "Password needs reset?", "Keyboard", "Monkey", "Passage", "Tokyo",
+        "Automation - User clicked magic link via slack",
+        "Keyboard", "Monkey", "Passage", "Tokyo",
     ],
 )
 def test_non_credential_field_names_are_kept(name):
@@ -300,3 +300,52 @@ def test_formula_and_lookup_fields_use_their_result_type():
     assert sync._effective_field_type(plain) == "singleLineText"
     assert not sync.is_credential_field_name("Tokens", sync._effective_field_type(number_formula))
     assert sync.is_credential_field_name("token", sync._effective_field_type(no_result))
+
+
+
+# Names that once slipped through: words between a pair, plurals, service keys,
+# bare "auth", JWTs, Wi-Fi passes, and metadata words next to password words.
+@pytest.mark.parametrize(
+    "name",
+    [
+        "magic_auth_link", "magic_auth_message", "Magic Sign In Link",
+        "Login Email Link", "ShipStation Auth", "Auth", "Auth State", "OAuth State",
+        "hackatime_keys", "sidekick_hackatime_keys", "Allowed Voter Keys",
+        "Airtable Key", "Stream Key", "Host Key", "mc key", "Steam Game Key",
+        "Generated API Key", "API Keys", "JWT", "jwt_token", "Brain Wifi Pass",
+        "Wi-Fi Pass", "Venue WiFi Passwords", "Generated Password",
+        "Password needs reset", "Token-generated", "Client Secrets",
+        "Verification Codes", "hca_id_token",
+    ],
+)
+def test_previously_missed_credential_names_are_matched(name):
+    assert sync.is_credential_field_name(name)
+    assert sync.is_credential_field_name(name, "singleLineText")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "token_generated_at", "is_generated", "Generated At", "Primary Key",
+        "Survey Key", "Submission Key", "Key", "Key Color", "auth_id",
+        "Hack Club Auth ID", "Hack Club Auth Email", "Auth Provider",
+        "Two-factor auth enabled", "Authed Account", "Author", "Authors",
+        "Second Pass", "Pass 1 reviewer", "Bus Pass", "Wi-Fi SSID", "Public Key",
+        "Session ID", "Secret Shop", "Secrets of the Game", "oauthScope",
+    ],
+)
+def test_lookalike_names_are_kept(name):
+    assert not sync.is_credential_field_name(name)
+
+
+def test_password_words_win_over_metadata_words_but_not_over_types():
+    assert sync.is_credential_field_name("Generated Password")
+    assert sync.is_credential_field_name("Password (generated)", "formula")
+    # A checkbox cannot hold the password itself.
+    assert not sync.is_credential_field_name("Password needs reset?", "checkbox")
+
+
+def test_bare_auth_follows_field_type():
+    assert sync.is_credential_field_name("Auth", "formula")
+    assert sync.is_credential_field_name("Auth", "multilineText")
+    assert not sync.is_credential_field_name("Auth", "checkbox")
