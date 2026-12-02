@@ -90,6 +90,36 @@ PYTHONPATH=. .venv/bin/python scripts/verify_secret_columns.py --env-file <file>
 It prints each inventory column as `absent` or with the number of non-null values that
 login can read, never a value, and exits 1 if any is readable.
 
+## Raw Airtable records (`airtable_raw_all_bases.records`)
+
+`airtable_raw_all_bases_sync` copies every base's records into one `fields` jsonb
+column, so it cannot drop credentials by column. It leaves credential fields out of
+`fields` before the upsert instead. `bases.schema` still lists them by name and type,
+so they stay discoverable. The rules are in
+`orpheus_engine/defs/airtable_raw_all_bases/definitions.py` (`is_credential_field_name`,
+`credential_field_ids`):
+
+- A field whose name says it holds a credential, and whose type can hold one, is left
+  out. Numbers, dates, checkboxes, collaborators and the like are kept.
+- A lookup, rollup, formula or link field is left out when its own name says it holds
+  a credential, whatever its result type. A link's values are record ids, but a link
+  named for a credential points at the credential's records.
+- A lookup, rollup or formula is also left out when a field it reads is a credential,
+  following chains of lookups, rollups and formulas. The link a lookup goes through is
+  not its source. A source left out by name whose values are numbers or booleans (a
+  "Tokens" count, an "Is Token Set" checkbox) does not pass it on.
+
+After each sync, a count-only check counts the stored records that still carry a key
+the sync left out. The run fails if there are any, and its metadata has
+`records_with_left_out_keys`. The check reads no values.
+
+To check it by hand, count only and never select `fields`:
+
+```sql
+SELECT count(*) FROM airtable_raw_all_bases.records
+WHERE fields ?| array['<field name>', ...];
+```
+
 ## Adding a column
 
 1. Add it to `SECRET_COLUMNS` in `inventory.py` with its treatment.
