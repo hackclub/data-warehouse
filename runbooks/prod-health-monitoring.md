@@ -780,6 +780,38 @@ change them with `SET`. The following exclusions were **approved on
 No role exclusion is set on the MCP auth DB (low query volume; all queries
 from `warehouse_mcp_auth` use extended-protocol bind parameters).
 
+### Approved exception (2026-12-02): one shared login for the Dagster web UI
+
+The Dagster web UI does not identify each person. It sits behind the edge
+proxy's HTTP basic auth with **one shared login**, not per-person logins or Hack
+Club Auth. This exception was **approved on 2026-12-02** and is the only
+exception to per-person attribution for web access to the warehouse.
+
+What is still recorded:
+
+- The edge proxy (Traefik) writes a JSON access log line for every request to the
+  UI and ships it to the central log store: time, client address, host, path and
+  query, status, and the basic-auth username that was sent. For hosts behind
+  Cloudflare, the real caller is in the `CF-Connecting-IP` field. Only that header
+  and `X-Forwarded-For` are kept, so the password is never logged. Failed logins
+  (`401`) are logged the same way.
+- Dagster records each run, its job and its start time in its own database, but not
+  who launched it.
+
+What is not recorded, and how to make up for it:
+
+- The username names the shared login, not the person. To attribute UI activity,
+  correlate the client address and time in the access log with what the people who
+  hold the login report, or with their other sessions.
+- Only people use this login. Scripts and agents reach Dagster on the private
+  Docker network, never through the public UI.
+- The password is long and random, is kept in the team password manager, and is
+  rotated whenever someone who held it no longer needs it or exposure is suspected
+  (last rotated 2026-12-01).
+
+Revisit this exception when the UI can sit behind Hack Club Auth (SSO) or get
+per-person logins; either one removes the need for it.
+
 ### Configuration durability, rollout, and rollback
 
 The custom warehouse image (`ghcr.io/hackclub/warehouse-postgres:17`) bakes the
