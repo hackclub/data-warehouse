@@ -39,6 +39,7 @@ from urllib3.util.retry import Retry
 from dagster import (
     AssetExecutionContext,
     Definitions,
+    Failure,
     MetadataValue,
     Output,
     asset,
@@ -135,7 +136,10 @@ def _clean_field_value(value: Any) -> Any:
 # can hold one, is left out of `fields`. The schema JSON in `bases` still lists
 # the field, so it stays discoverable. Matching uses whole words of the field
 # name (split on punctuation, spaces and camelCase) and the field type, never
-# the value.
+# the value. Lookup, rollup, formula and link fields go by their own name
+# whatever their result type, and lookups, rollups and formulas also inherit
+# from the fields they read (credential_field_ids). After each sync a
+# count-only check fails the run if any stored record still has a left-out key.
 
 # Field types whose values cannot be a credential string.
 _NON_CREDENTIAL_FIELD_TYPES = frozenset({
@@ -284,20 +288,110 @@ def _effective_field_type(field) -> str | None:
     return result_type or getattr(field, "type", None)
 
 
+# Fields that copy or compute from other fields. Their result type does not
+# make them safe: an "Auth Token" lookup can come back as record ids, numbers
+# or text depending on the source, and a "Login URL" formula can wrap a token.
+_DERIVED_FIELD_TYPES = frozenset({"multipleLookupValues", "rollup", "formula"})
+# A link field's values are record ids, but a link named for a credential
+# points at the credential's records, and a formula that reads the link gets
+# their primary field. It is left out like the credential it is named for.
+_LINK_FIELD_TYPE = "multipleRecordLinks"
+
+
+def _field_option(options, snake: str, camel: str):
+    if options is None:
+        return None
+    if isinstance(options, dict):
+        return options.get(camel, options.get(snake))
+    return getattr(options, snake, None)
+
+
+def _source_field_ids(field) -> List[str]:
+    """Ids of the fields a lookup, rollup or formula reads its values from.
+
+    A lookup or rollup reads `field_id_in_linked_table` through its link field;
+    the link field itself only says which records, so it is not a source. A
+    formula or rollup also lists `referenced_field_ids`.
+    """
+    options = getattr(field, "options", None)
+    link_id = _field_option(options, "record_link_field_id", "recordLinkFieldId")
+    ids: List[str] = []
+    looked_up = _field_option(options, "field_id_in_linked_table", "fieldIdInLinkedTable")
+    if looked_up:
+        ids.append(looked_up)
+    for ref in _field_option(options, "referenced_field_ids", "referencedFieldIds") or []:
+        if ref and ref != link_id and ref not in ids:
+            ids.append(ref)
+    return ids
+
+
+def credential_field_ids(fields_by_id: Mapping[str, Any]) -> frozenset:
+    """Ids of a base's fields whose values are left out of records.fields.
+
+    fields_by_id holds every field of the base (lookups reach across tables).
+    A field is a credential when:
+    - its name says so and its type can hold one (is_credential_field_name);
+    - it is a lookup, rollup, formula or link field and its own name says so,
+      whatever its result type; or
+    - it is a lookup, rollup or formula that reads a credential field whose
+      values can hold one, following chains of lookups, rollups and formulas.
+    """
+    memo: Dict[str, bool] = {}
+    visiting: set = set()
+
+    def is_credential(field_id: str) -> bool:
+        if field_id in memo:
+            return memo[field_id]
+        field = fields_by_id.get(field_id)
+        if field is None or field_id in visiting:
+            return False
+        visiting.add(field_id)
+        name = getattr(field, "name", "")
+        field_type = getattr(field, "type", None)
+        if field_type in _DERIVED_FIELD_TYPES or field_type == _LINK_FIELD_TYPE:
+            result = is_credential_field_name(name)
+        else:
+            result = is_credential_field_name(name, _effective_field_type(field))
+        if not result and field_type in _DERIVED_FIELD_TYPES:
+            result = any(carries_credential(src) for src in _source_field_ids(field))
+        visiting.discard(field_id)
+        memo[field_id] = result
+        return result
+
+    def carries_credential(field_id: str) -> bool:
+        # A source passes a credential on only if its values can hold one: a
+        # "Tokens" count or an "Is Token Set" checkbox is left out by its own
+        # name, but a formula reading it gets a number or a boolean. A link
+        # passes it on, because a formula reading a link gets the linked
+        # records' primary field.
+        if not is_credential(field_id):
+            return False
+        field = fields_by_id[field_id]
+        if getattr(field, "type", None) == _LINK_FIELD_TYPE:
+            return True
+        return _effective_field_type(field) not in _NON_CREDENTIAL_FIELD_TYPES
+
+    return frozenset(fid for fid in fields_by_id if is_credential(fid))
+
+
 def _clean_record_fields(
     fields: Dict[str, Any],
     field_types: Mapping[str, str] | None = None,
+    left_out: frozenset | set | None = None,
 ) -> Dict[str, Any]:
     """Clean values for jsonb and leave out credential fields.
 
-    field_types maps the table's field names to their Airtable types (from the
-    base schema). A field it does not list is judged by its name alone.
+    left_out names the table's credential fields (credential_field_ids, from
+    the base schema). field_types maps the table's field names to their
+    Airtable types. A field neither lists (added after the schema was read)
+    is judged by its name alone.
     """
     field_types = field_types or {}
+    left_out = left_out or frozenset()
     return {
         _jsonb_safe(k): _clean_field_value(v)
         for k, v in fields.items()
-        if not is_credential_field_name(k, field_types.get(k))
+        if k not in left_out and not is_credential_field_name(k, field_types.get(k))
     }
 
 
@@ -518,6 +612,7 @@ def _stream_table_records(
     table_id: str,
     queue: WriteQueue,
     field_types: Mapping[str, str] | None = None,
+    left_out: frozenset | None = None,
 ) -> int:
     """Stream a table's records page-by-page into the write queue.
 
@@ -531,7 +626,7 @@ def _stream_table_records(
     rows: List[Tuple] = []
     for page in table.iterate():
         for record in page:
-            fields = _clean_record_fields(record.get("fields", {}), field_types)
+            fields = _clean_record_fields(record.get("fields", {}), field_types, left_out)
             rows.append((base_id, table_id, record["id"], json.dumps(fields)))
         if len(rows) >= 1_000:
             queue.push_records(rows)
@@ -543,10 +638,17 @@ def _stream_table_records(
     return count
 
 
-def process_base(base, base_name: str, queue: WriteQueue, log) -> Dict[str, int]:
-    """Process a single Airtable base: fetch schema + records, push to queue."""
+def process_base(base, base_name: str, queue: WriteQueue, log) -> Dict[str, Any]:
+    """Process a single Airtable base: fetch schema + records, push to queue.
+
+    stats["left_out_keys"] lists (base_id, table_id, [field names]) for every
+    table with credential fields, for the post-sync check.
+    """
     base_id = base.id
-    stats = {"tables": 0, "fields": 0, "records": 0, "table_errors": 0, "credential_fields": 0}
+    stats: Dict[str, Any] = {
+        "tables": 0, "fields": 0, "records": 0, "table_errors": 0, "credential_fields": 0,
+        "left_out_keys": [],
+    }
 
     log.info(f"[{base_name}] fetching schema...")
     try:
@@ -562,6 +664,9 @@ def process_base(base, base_name: str, queue: WriteQueue, log) -> Dict[str, int]
     queue.push_base((base_id, base_name, json.dumps(schema_json)))
     log.info(f"[{base_name}] schema OK — {stats['tables']} tables, {stats['fields']} fields")
 
+    fields_by_id = {f.id: f for t in schema.tables for f in t.fields}
+    credential_ids = credential_field_ids(fields_by_id)
+
     for i, table_schema in enumerate(schema.tables):
         if i > 0:
             time.sleep(TABLE_FETCH_DELAY)
@@ -569,16 +674,19 @@ def process_base(base, base_name: str, queue: WriteQueue, log) -> Dict[str, int]
         table_name = table_schema.name
 
         field_types = {f.name: _effective_field_type(f) for f in table_schema.fields}
-        left_out = sorted(n for n, t in field_types.items() if is_credential_field_name(n, t))
+        left_out = sorted(f.name for f in table_schema.fields if f.id in credential_ids)
         if left_out:
             stats["credential_fields"] += len(left_out)
+            stats["left_out_keys"].append((base_id, table_id, left_out))
             log.info(f"[{base_name}] {table_name}: leaving out credential field(s) {left_out}")
 
         log.info(f"[{base_name}] fetching table {i+1}/{len(schema.tables)}: {table_name}...")
         try:
             table = base.table(table_id)
             table_records = fetch_with_retry(
-                lambda t=table, ft=field_types: _stream_table_records(t, base_id, table_id, queue, ft),
+                lambda t=table, ft=field_types, lo=frozenset(left_out): _stream_table_records(
+                    t, base_id, table_id, queue, ft, lo
+                ),
                 log=log,
             )
         except Exception as e:
@@ -606,6 +714,39 @@ def delete_stale_rows(conn, run_ts: datetime) -> Tuple[int, int]:
         deleted_records = cur.rowcount
     conn.commit()
     return deleted_bases, deleted_records
+
+
+def records_with_left_out_keys(
+    conn, left_out_keys: List[Tuple[str, str, List[str]]]
+) -> List[Tuple[str, str, int]]:
+    """Count, per table, the stored records that still carry a key the sync
+    left out. Returns (base_id, table_id, count) for tables with any.
+
+    Count only: the query never reads a value. One statement for all tables,
+    each matched on the (base_id, table_id) primary-key prefix.
+    """
+    if not left_out_keys:
+        return []
+    payload = json.dumps(
+        [{"base_id": b, "table_id": t, "keys": list(keys)} for b, t, keys in left_out_keys]
+    )
+    with conn.cursor() as cur:
+        cur.execute("SET LOCAL statement_timeout = '600s'")
+        cur.execute(
+            f"""
+            SELECT v.base_id, v.table_id, count(*)
+            FROM jsonb_to_recordset(%s::jsonb) AS v(base_id text, table_id text, keys text[])
+            JOIN {SCHEMA_NAME}.records r
+              ON r.base_id = v.base_id AND r.table_id = v.table_id
+            WHERE r.fields ?| v.keys
+            GROUP BY v.base_id, v.table_id
+            ORDER BY v.base_id, v.table_id
+            """,
+            (payload,),
+        )
+        rows = [(b, t, int(n)) for b, t, n in cur.fetchall()]
+    conn.rollback()
+    return rows
 
 
 @asset(
@@ -650,6 +791,7 @@ def airtable_raw_all_bases_sync(
     base_errors = 0
     table_errors = 0
     credential_fields = 0
+    left_out_keys: List[Tuple[str, str, List[str]]] = []
     bases_done = 0
 
     with ThreadPoolExecutor(max_workers=CONCURRENT_BASES) as executor:
@@ -669,6 +811,7 @@ def airtable_raw_all_bases_sync(
                 total_records += stats["records"]
                 table_errors += stats["table_errors"]
                 credential_fields += stats["credential_fields"]
+                left_out_keys.extend(stats["left_out_keys"])
             except Exception as e:
                 log.warning(f"Base {base_name} ({base.id}) failed: {e}")
                 base_errors += 1
@@ -690,10 +833,37 @@ def airtable_raw_all_bases_sync(
         conn.close()
     log.info(f"Deleted {deleted_bases} stale bases, {deleted_records} stale records")
 
+    # Post-sync check, count only: no stored record may carry a key the sync
+    # left out (runbooks/secret-columns.md). It reads no values.
+    conn = get_db_connection()
+    try:
+        leaked = records_with_left_out_keys(conn, left_out_keys)
+    finally:
+        conn.close()
+    leaked_records = sum(n for _, _, n in leaked)
+    log.info(
+        f"Credential check: {leaked_records} stored records carry a left-out key "
+        f"across {len(left_out_keys)} tables with credential fields"
+    )
+
     log.info(
         f"Sync complete: {len(bases)} bases, {total_tables} tables, "
         f"{total_fields} fields, {total_records} records"
     )
+
+    if leaked:
+        tables = ", ".join(f"{b}/{t}: {n}" for b, t, n in leaked[:20])
+        raise Failure(
+            description=(
+                f"{leaked_records} stored records still carry a credential key the sync "
+                f"left out ({len(leaked)} tables; first: {tables}). Counts only. "
+                "See runbooks/secret-columns.md."
+            ),
+            metadata={
+                "records_with_left_out_keys": MetadataValue.int(leaked_records),
+                "tables_with_left_out_keys": MetadataValue.int(len(leaked)),
+            },
+        )
 
     return Output(
         value=None,
@@ -705,6 +875,7 @@ def airtable_raw_all_bases_sync(
             "base_errors": MetadataValue.int(base_errors),
             "table_errors": MetadataValue.int(table_errors),
             "credential_fields_left_out": MetadataValue.int(credential_fields),
+            "records_with_left_out_keys": MetadataValue.int(leaked_records),
             "skipped_records": MetadataValue.int(queue.skipped_records),
             "deleted_bases": MetadataValue.int(deleted_bases),
             "deleted_records": MetadataValue.int(deleted_records),

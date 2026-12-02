@@ -351,3 +351,240 @@ def test_bare_auth_follows_field_type():
     assert sync.is_credential_field_name("Auth", "formula")
     assert sync.is_credential_field_name("Auth", "multilineText")
     assert not sync.is_credential_field_name("Auth", "checkbox")
+
+
+# --- Lookup, rollup, formula and link fields (credential_field_ids) -----------
+# A derived or link field is left out when its own name is a credential name,
+# whatever its result type, and a lookup, rollup or formula is also left out
+# when a field it reads is a credential. Field names and ids are made up.
+
+def _f(fid, name, ftype, **options):
+    return SimpleNamespace(
+        id=fid, name=name, type=ftype, options=SimpleNamespace(**options) if options else None
+    )
+
+
+def _ids(*fields):
+    return sync.credential_field_ids({f.id: f for f in fields})
+
+
+def test_credential_named_link_field_is_left_out():
+    # The case the type exemption missed: a link named "Auth Token" whose values
+    # are record ids of a tokens table.
+    link = _f("fldLink", "Auth Token", "multipleRecordLinks", linked_table_id="tblTokens")
+    plural = _f("fldLinks", "Auth Tokens", "multipleRecordLinks", linked_table_id="tblTokens")
+    other = _f("fldUser", "User", "multipleRecordLinks", linked_table_id="tblUsers")
+    assert _ids(link, plural, other) == {"fldLink", "fldLinks"}
+    # A link named for something else is kept, as is a non-derived number.
+    assert not sync.is_credential_field_name("Tokens", "number")
+    assert _ids(_f("fldN", "Tokens", "number")) == frozenset()
+
+
+@pytest.mark.parametrize(
+    "result_type", ["multipleRecordLinks", "number", "checkbox", "singleLineText", None]
+)
+@pytest.mark.parametrize("ftype", ["multipleLookupValues", "rollup", "formula"])
+def test_derived_field_named_for_a_credential_is_left_out_whatever_its_result(ftype, result_type):
+    result = SimpleNamespace(type=result_type) if result_type else None
+    field = _f("fldD", "Auth Token", ftype, result=result)
+    assert _ids(field) == {"fldD"}
+
+
+def test_lookup_of_a_credential_field_is_left_out_whatever_its_name():
+    token = _f("fldTok", "Token", "singleLineText")
+    link = _f("fldLink", "Code Record", "multipleRecordLinks", linked_table_id="tblTokens")
+    lookup = _f(
+        "fldLk", "Value (from Code Record)", "multipleLookupValues",
+        record_link_field_id="fldLink", field_id_in_linked_table="fldTok",
+        result=SimpleNamespace(type="singleLineText"),
+    )
+    assert _ids(token, link, lookup) == {"fldTok", "fldLk"}
+
+
+def test_rollup_and_formula_inherit_from_the_fields_they_read():
+    token = _f("fldTok", "Login Token", "singleLineText")
+    link = _f("fldLink", "Person", "multipleRecordLinks", linked_table_id="tblPeople")
+    rollup = _f(
+        "fldRu", "Joined", "rollup",
+        record_link_field_id="fldLink", field_id_in_linked_table="fldTok",
+        referenced_field_ids=["fldTok"], result=SimpleNamespace(type="number"),
+    )
+    formula = _f(
+        "fldFx", "Sign-in URL", "formula",
+        referenced_field_ids=["fldTok"], result=SimpleNamespace(type="singleLineText"),
+    )
+    assert _ids(token, link, rollup, formula) == {"fldTok", "fldRu", "fldFx"}
+
+
+def test_chained_lookups_and_formulas_are_followed():
+    secret = _f("fldS", "API Secret", "singleLineText")
+    f1 = _f("fldF1", "Combined", "formula", referenced_field_ids=["fldS"])
+    lk = _f("fldL", "Combined (from Host)", "multipleLookupValues",
+            record_link_field_id="fldLnk", field_id_in_linked_table="fldF1")
+    f2 = _f("fldF2", "Display", "formula", referenced_field_ids=["fldL"])
+    lnk = _f("fldLnk", "Host", "multipleRecordLinks", linked_table_id="tblHosts")
+    assert _ids(secret, f1, lk, f2, lnk) == {"fldS", "fldF1", "fldL", "fldF2"}
+
+
+def test_lookups_through_a_credential_named_link_of_safe_fields_are_kept():
+    # The link "Auth Tokens" is left out, but a lookup of the tokens' Created
+    # date through it reads only the date: the link is not a source. (Airtable's
+    # default name, "Created (from Auth Tokens)", would match by its own name.)
+    created = _f("fldC", "Created", "dateTime")
+    link = _f("fldLink", "Auth Tokens", "multipleRecordLinks", linked_table_id="tblTokens")
+    lookup = _f("fldLk", "Issued On", "multipleLookupValues",
+                record_link_field_id="fldLink", field_id_in_linked_table="fldC",
+                result=SimpleNamespace(type="dateTime"))
+    rollup = _f("fldRu", "Latest login", "rollup",
+                record_link_field_id="fldLink", field_id_in_linked_table="fldC",
+                referenced_field_ids=["fldLink", "fldC"])
+    assert _ids(created, link, lookup, rollup) == {"fldLink"}
+    default_named = _f("fldLk2", "Created (from Auth Tokens)", "multipleLookupValues",
+                       record_link_field_id="fldLink", field_id_in_linked_table="fldC")
+    assert _ids(created, link, default_named) == {"fldLink", "fldLk2"}
+
+
+def test_derived_fields_of_safe_sources_keep_their_result_type_rules():
+    count = _f("fldN", "Tokens Earned", "number")
+    lookup = _f("fldLk", "Tokens Earned (from Users)", "multipleLookupValues",
+                field_id_in_linked_table="fldN", result=SimpleNamespace(type="number"))
+    formula = _f("fldFx", "Score", "formula", referenced_field_ids=["fldN"])
+    # A number field called "Tokens" is not a credential, so a lookup of it is not.
+    tokens = _f("fldT", "Tokens", "number")
+    lk2 = _f("fldLk2", "Balance (from Users)", "multipleLookupValues", field_id_in_linked_table="fldT")
+    assert _ids(count, lookup, formula, tokens, lk2) == frozenset()
+
+
+def test_reference_cycles_and_missing_sources_do_not_break_matching():
+    a = _f("fldA", "A", "formula", referenced_field_ids=["fldB"])
+    b = _f("fldB", "B", "formula", referenced_field_ids=["fldA", "fldGone"])
+    assert _ids(a, b) == frozenset()
+    c = _f("fldC", "C", "formula", referenced_field_ids=["fldD"])
+    d = _f("fldD", "D", "formula", referenced_field_ids=["fldC", "fldP"])
+    p = _f("fldP", "Password", "singleLineText")
+    assert _ids(c, d, p) == {"fldC", "fldD", "fldP"}
+
+
+def test_raw_camel_case_options_are_read_too():
+    token = SimpleNamespace(id="fldTok", name="OTP", type="singleLineText", options=None)
+    lookup = SimpleNamespace(
+        id="fldLk", name="Code (from Person)", type="multipleLookupValues",
+        options={"recordLinkFieldId": "fldLink", "fieldIdInLinkedTable": "fldTok"},
+    )
+    assert sync.credential_field_ids({"fldTok": token, "fldLk": lookup}) == {"fldTok", "fldLk"}
+
+
+def test_process_base_leaves_out_link_and_derived_values_and_reports_keys(monkeypatch):
+    users = SimpleNamespace(id="tblUsers", name="Users", fields=[
+        _f("fldName", "Name", "singleLineText"),
+        _f("fldAT", "Auth Tokens", "multipleRecordLinks", linked_table_id="tblTokens"),
+        _f("fldLk", "Value (from Auth Tokens)", "multipleLookupValues",
+           record_link_field_id="fldAT", field_id_in_linked_table="fldTok",
+           result=SimpleNamespace(type="singleLineText")),
+        _f("fldCr", "Issued On", "multipleLookupValues",
+           record_link_field_id="fldAT", field_id_in_linked_table="fldCreated",
+           result=SimpleNamespace(type="dateTime")),
+    ])
+    tokens = SimpleNamespace(id="tblTokens", name="Tokens", fields=[
+        _f("fldTok", "Token", "singleLineText"),
+        _f("fldCreated", "Created", "dateTime"),
+    ])
+    pages = {
+        "tblUsers": [[{"id": "rec1", "fields": {
+            "Name": "One", "Auth Tokens": ["recAAAAAAAAAAAAAA"],
+            "Value (from Auth Tokens)": ["placeholder-secret"], "Issued On": ["2026-01-01"],
+        }}]],
+        "tblTokens": [[{"id": "rec2", "fields": {"Token": "placeholder-secret", "Created": "2026-01-01"}}]],
+    }
+    base = SimpleNamespace(
+        id="app1",
+        schema=Mock(return_value=SimpleNamespace(tables=[users, tokens])),
+        table=Mock(side_effect=lambda tid: Mock(iterate=Mock(return_value=iter(pages[tid])))),
+    )
+    monkeypatch.setattr(sync, "fetch_with_retry", lambda fn, **kwargs: fn())
+    monkeypatch.setattr(sync.time, "sleep", Mock())
+    queue = Mock()
+    stats = sync.process_base(base, "Synthetic Base", queue, Mock())
+    rows = [r for c in queue.push_records.call_args_list for r in c.args[0]]
+    assert [json.loads(r[3]) for r in rows] == [
+        {"Name": "One", "Issued On": ["2026-01-01"]},
+        {"Created": "2026-01-01"},
+    ]
+    assert all("placeholder-secret" not in r[3] for r in rows)
+    assert stats["credential_fields"] == 3
+    assert stats["left_out_keys"] == [
+        ("app1", "tblUsers", ["Auth Tokens", "Value (from Auth Tokens)"]),
+        ("app1", "tblTokens", ["Token"]),
+    ]
+
+
+def test_records_with_left_out_keys_counts_without_reading_values(pg_socket_dir):
+    connect = lambda: psycopg2.connect(host=pg_socket_dir, user="postgres", dbname="postgres")
+    conn = connect()
+    try:
+        sync.ensure_schema_and_tables(conn)
+        with conn.cursor() as cur:
+            cur.execute(f"TRUNCATE {sync.SCHEMA_NAME}.records")
+            cur.executemany(
+                f"INSERT INTO {sync.SCHEMA_NAME}.records (base_id, table_id, record_id, fields) "
+                "VALUES (%s, %s, %s, %s::jsonb)",
+                [
+                    ("appA", "tbl1", "rec1", json.dumps({"Name": "x"})),
+                    ("appA", "tbl1", "rec2", json.dumps({"Auth Token": ["recX"]})),
+                    ("appA", "tbl1", "rec3", json.dumps({"Token": "placeholder"})),
+                    ("appA", "tbl2", "rec4", json.dumps({"Auth Token": ["recY"]})),  # not left out there
+                    ("appB", "tbl1", "rec5", json.dumps({"Name": "y"})),
+                ],
+            )
+        conn.commit()
+        assert sync.records_with_left_out_keys(conn, []) == []
+        assert sync.records_with_left_out_keys(
+            conn, [("appA", "tbl1", ["Auth Token", "Token"]), ("appB", "tbl1", ["OTP"])]
+        ) == [("appA", "tbl1", 2)]
+        assert sync.records_with_left_out_keys(conn, [("appB", "tbl1", ["OTP"])]) == []
+    finally:
+        conn.close()
+
+
+def test_sync_fails_after_writing_when_a_left_out_key_is_still_stored(monkeypatch):
+    api = Mock()
+    api.session.get.return_value = Mock(json=Mock(return_value={"bases": [{"id": "app1", "name": "B"}]}))
+    api.base.return_value = SimpleNamespace(id="app1")
+    queue = Mock(skipped_records=0)
+    monkeypatch.setattr(sync, "get_airtable_api", lambda: api)
+    monkeypatch.setattr(sync, "get_db_connection", Mock())
+    monkeypatch.setattr(sync, "ensure_schema_and_tables", Mock())
+    monkeypatch.setattr(sync, "delete_stale_rows", Mock(return_value=(0, 0)))
+    monkeypatch.setattr(sync, "WriteQueue", Mock(return_value=queue))
+    monkeypatch.setattr(sync, "fetch_with_retry", lambda fn, **kwargs: fn())
+    stats = {"tables": 1, "fields": 2, "records": 3, "table_errors": 0, "credential_fields": 1,
+             "left_out_keys": [("app1", "tbl1", ["Auth Token"])]}
+    monkeypatch.setattr(sync, "process_base", Mock(return_value=stats))
+
+    check = Mock(return_value=[])
+    monkeypatch.setattr(sync, "records_with_left_out_keys", check)
+    with build_asset_context() as context:
+        output = sync.airtable_raw_all_bases_sync(context)
+    assert check.call_args.args[1] == [("app1", "tbl1", ["Auth Token"])]
+    assert output.metadata["records_with_left_out_keys"].value == 0
+
+    check.return_value = [("app1", "tbl1", 3)]
+    with build_asset_context() as context:
+        with pytest.raises(sync.Failure) as failure:
+            sync.airtable_raw_all_bases_sync(context)
+    assert "3 stored records" in failure.value.description
+    queue.flush_all.assert_called()
+
+
+def test_number_or_checkbox_fields_left_out_by_name_do_not_pass_it_on():
+    # "Is Token Set" is left out by its own name, but formulas reading the
+    # boolean, or a "tokens" count, get no credential from it.
+    flag = _f("fldFlag", "Is Token Set", "formula", result=SimpleNamespace(type="checkbox"))
+    body = _f("fldBody", "Status Text", "formula", referenced_field_ids=["fldFlag"])
+    count = _f("fldCnt", "tokens", "formula", result=SimpleNamespace(type="number"))
+    total = _f("fldTot", "Total", "formula", referenced_field_ids=["fldCnt"])
+    assert _ids(flag, body, count, total) == {"fldFlag", "fldCnt"}
+    # A link named for a credential does pass it on to a formula that reads it.
+    link = _f("fldL", "Auth Tokens", "multipleRecordLinks", linked_table_id="tblTokens")
+    shown = _f("fldS", "Shown", "formula", referenced_field_ids=["fldL"])
+    assert _ids(link, shown) == {"fldL", "fldS"}
