@@ -600,6 +600,63 @@ created again.
 
 The syncs are not affected either way.
 
+### Logins that read only some schemas
+
+An app that needs a few schemas gets its own login from
+`scripts/provision_warehouse_schema_reader.py`, not the agents' URL. Each login is
+listed in `READERS` in that script:
+
+| Reader | Role | Schemas | Used as |
+| --- | --- | --- | --- |
+| `hcb_growth` | `hcb_growth_reader` | `hcb` | the HCB growth app's `HC_WAREHOUSE_URL` |
+
+Such a login has no predefined role (no `pg_read_all_data`) and no membership. It
+gets `CONNECT`, `USAGE` on its schemas and `SELECT` on every table and view in them,
+plus default privileges, so tables that `hc_warehouse_dagster` or `postgres` create
+there later are readable too. It is `NOINHERIT`, has no `TEMP`, and starts read-only
+with the timeouts in `ROLE_SETTINGS`. Outside its schemas it can read only what every
+login can: the `public` schema's `PUBLIC` grants and the system catalogs (table and
+column names, not rows).
+
+- **Create or rotate:** `--render-sql-file` with `--write-env-file`, then
+  `bin/warehouse-admin-psql --reason "..." -f <sql>`. As in the agents' script, the SQL
+  holds only a SCRAM verifier and turns statement logging off for its transaction.
+  The URL keeps the agents' host and port unless `--server <host:port>` names the
+  one the app connects to, such as the app's own relay.
+- **Check from the catalog:** `--check-catalog --env-file <agents' .env>
+  [--reader-env-file <staged.env>]` runs as the agents' login and needs no network
+  route for the new login. It checks attributes, settings, memberships, database and
+  schema privileges, `SELECT` on every table in its schemas, no write privilege
+  anywhere, no grant outside its schemas, and the default privileges. With
+  `--reader-env-file` it also checks the staged password against the stored verifier
+  locally.
+- **Check by logging in:** `--verify --reader-env-file <staged.env>` reads its probe
+  table, and must be refused (`permission denied`) on tables in other schemas, on
+  `UPDATE`/`DELETE`, `CREATE TABLE`, `CREATE SCHEMA`, `CREATE TEMP TABLE`,
+  `COPY ... PROGRAM` and server file reads, and a write in a default transaction must
+  fail as read-only. It needs a `pg_hba` line for the role from where you run it.
+  When only the app can reach the URL's host, `--connect-via <host:port>` logs in with
+  the same URL through another route: a local bridge into the app's route, or a
+  relay this machine is allowed to use.
+- **A table a third login made** is not covered by the default privileges, and
+  `--check-catalog` reports `cannot SELECT <table>`. `--render-grants-sql-file` renders
+  the grants alone and keeps the password. It only adds grants. To remove a schema
+  from a reader, render the drop SQL before you edit `READERS`, apply it, then
+  apply the new setup SQL. If you skip the drop, `--check-catalog` reports the
+  grants left on the old schema.
+- **Roll back:** `--render-drop-sql-file`, applied the same way, revokes each grant and
+  drops the role. `DROP ROLE` fails if a grant made elsewhere is left, so it is never
+  silently kept. Remove the role's `pg_hba` lines too.
+
+A new login also needs a `pg_hba` line, because the server rejects every login it
+does not list. An app that runs outside the warehouse's networks, such as one on
+Orchard, has no route at all: the server is reached only through relays that admit
+named sources, never a public port. Each such app gets its own private route: the
+app joins the tailnet from inside its process with an app-specific tag, a relay that
+admits only that tag forwards it from a source address of its own, and the `pg_hba`
+line admits that app's login from that address only. Network routes and `pg_hba`
+are kept in the private sysadmin notes.
+
 ## 11. The agents' read-only Dagster login
 
 `PROD_DAGSTER_DB_URL` in the parent `.env` and the Vaultwarden `.env` note logs in as
@@ -742,7 +799,8 @@ Why these settings:
   Inline literals in simple-protocol queries (including SQLAlchemy + `psycopg2`)
   are still logged verbatim; password-provisioning scripts
   (`scripts/dagster_db_reader.py`, `scripts/provision_warehouse_agent_login.py`,
-  and `scripts/provision_warehouse_reader.py`) send only SCRAM-SHA-256 verifiers
+  `scripts/provision_warehouse_reader.py` and
+  `scripts/provision_warehouse_schema_reader.py`) send only SCRAM-SHA-256 verifiers
   and suppress statement and error-statement logging
   (`SET [LOCAL] log_statement = 'none'`, `SET [LOCAL] log_min_error_statement = 'panic'`)
   for the role DDL transaction.

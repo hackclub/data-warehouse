@@ -12,6 +12,7 @@ import pytest
 from scripts import postgres_audit_logging as pal
 from scripts import provision_warehouse_agent_login as pwal
 from scripts import provision_warehouse_reader as pwr
+from scripts import provision_warehouse_schema_reader as pwsr
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PG_DOCKER_DIR = REPO_ROOT / "warehouse-postgres-docker"
@@ -239,8 +240,9 @@ def test_cli_check_subcommand_exists_and_handles_missing_env():
 def test_provisioning_scripts_suppress_statement_logging_for_scram_ddl():
     verifier = pwr._scram_sha256_verifier("dummy-test-password-only")
 
-    for login in pwal.LOGINS.values():
-        agent_sql = pwal.render_setup_sql(login, verifier)
+    setup_sqls = [pwal.render_setup_sql(login, verifier) for login in pwal.LOGINS.values()]
+    setup_sqls += [pwsr.render_setup_sql(reader, verifier) for reader in pwsr.READERS.values()]
+    for agent_sql in setup_sqls:
         assert "SET LOCAL log_statement = 'none';" in agent_sql
         assert "SET LOCAL log_min_duration_statement = -1;" in agent_sql
         assert "SET LOCAL log_min_error_statement = 'panic';" in agent_sql
