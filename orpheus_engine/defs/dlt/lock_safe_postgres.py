@@ -41,6 +41,38 @@ How this destination avoids it
 4. Every connection sets ``client_connection_check_interval``, so if the step
    process dies (run termination, OOM, redeploy) the server ends its backend
    within seconds instead of keeping its locks or lock request alive.
+
+Staging tables take the live tables' column types
+-------------------------------------------------
+dlt never changes the type of a column that already exists, so a live table
+keeps the types it was created with while dlt's stored schema can move on.
+Airtable type detection works from a 100-row sample, so a column can be a
+timestamp in one load and text in the next. Many live tables therefore differ
+from dlt's schema: on 2026-12-02, 90 columns in 12 datasets did, for example
+``airtable_flavortown.projects.deleted_at`` (live timestamptz, schema text) and
+``loops.audience.unsubscribed`` (live boolean, schema bigint).
+
+``truncate-and-insert`` never noticed: it inserted quoted literals straight into
+the live table, and Postgres converts a literal to the column's type. The
+staging tables are new, though, so dlt creates them with its schema's types,
+and ``INSERT INTO live SELECT ... FROM staging`` converts typed values only
+where Postgres has an assignment cast. text to timestamptz and bigint to boolean
+have none, and the loads failed from 2026-12-01 on. Where a cast exists, it
+quietly changed values: a timestamp copied into a live text column is written
+as ``2026-01-02 03:04:05+00`` instead of dlt's ``2026-01-02T03:04:05+00:00``.
+
+So after dlt creates or migrates the staging tables, this destination changes
+each staging column whose type differs from its live column to the live type.
+Staging is private to the load, so that ALTER blocks no reader. dlt's literals
+then convert into staging exactly as they used to convert into the live
+table, and the copy moves values between identical types.
+
+The copy also lists only columns that both tables have. A column that
+``warehouse_secret_column_purge_job`` dropped from the live table (such as
+``airtable_milkyway.users__otp.value``) stays in dlt's schema and in staging,
+and naming it in the INSERT would fail the load. If a type still differs at copy
+time, the copy casts it explicitly through text, so a bad value fails the whole
+swap (the live rows stay as they were) instead of loading something else.
 """
 
 from __future__ import annotations
@@ -49,11 +81,14 @@ import typing as t
 
 import psycopg2
 
+from dlt.common import logger
+from dlt.common.schema.utils import get_columns_names_with_prop
 from dlt.destinations import postgres
 from dlt.destinations.impl.postgres.postgres import HINT_TO_POSTGRES_ATTR, PostgresClient
 from dlt.destinations.impl.postgres.sql_client import Psycopg2SqlClient
 from dlt.destinations.insert_job_client import InsertValuesJobClient
 from dlt.destinations.sql_client import raise_open_connection_error
+from dlt.destinations.sql_jobs import SqlStagingCopyFollowupJob
 
 # Longest a sync statement may wait for a table lock. Readers queue behind a
 # waiting ACCESS EXCLUSIVE request for at most this long.
@@ -82,8 +117,35 @@ def connection_options(search_path: str) -> str:
     return f"-c search_path={search_path} {sync_session_timeout_options()}"
 
 
+# Column name -> type (as format_type prints it) of one table; no rows if the
+# table does not exist.
+_COLUMN_TYPES_SQL = """
+SELECT a.attname, format_type(a.atttypid, a.atttypmod)
+FROM pg_catalog.pg_attribute a
+WHERE a.attrelid = to_regclass(%s) AND a.attnum > 0 AND NOT a.attisdropped
+"""
+
+
 class LockSafePsycopg2SqlClient(Psycopg2SqlClient):
     """Psycopg2 client that sets lock and liveness timeouts and never TRUNCATEs live tables."""
+
+    def __init__(self, dataset_name, staging_dataset_name, credentials, capabilities) -> None:  # type: ignore[no-untyped-def]
+        super().__init__(dataset_name, staging_dataset_name, credentials, capabilities)
+        # dataset_name changes while with_staging_dataset() is active.
+        self.live_dataset_name = dataset_name
+
+    def live_table_name(self, table_name: str) -> str:
+        with self.with_alternative_dataset_name(self.live_dataset_name):
+            return self.make_qualified_table_name(table_name)
+
+    def staging_table_name(self, table_name: str) -> str:
+        with self.with_staging_dataset():
+            return self.make_qualified_table_name(table_name)
+
+    def column_types(self, qualified_table_name: str) -> dict[str, str]:
+        """Column types of a table, or {} if it does not exist."""
+        rows = self.execute_sql(_COLUMN_TYPES_SQL, qualified_table_name) or []
+        return {name: type_ for name, type_ in rows}
 
     @raise_open_connection_error
     def open_connection(self) -> "psycopg2.connection":
@@ -113,6 +175,63 @@ class LockSafePsycopg2SqlClient(Psycopg2SqlClient):
         return f"DELETE FROM {qualified_table_name};"
 
 
+class LockSafeStagingCopyJob(SqlStagingCopyFollowupJob):
+    """Staging-to-live copy that copies only shared columns and casts to the live types."""
+
+    @classmethod
+    def _generate_insert_sql(cls, table_chain, sql_client, params=None):  # type: ignore[no-untyped-def]
+        # dlt builds this job on a client it has not connected.
+        opened = sql_client.native_connection is None
+        if opened:
+            sql_client.open_connection()
+        try:
+            return [
+                statement
+                for table in table_chain
+                for statement in cls._copy_table_sql(table, sql_client, params)
+            ]
+        finally:
+            if opened:
+                sql_client.close_connection()
+
+    @classmethod
+    def _copy_table_sql(cls, table, sql_client, params) -> list[str]:  # type: ignore[no-untyped-def]
+        live_name = sql_client.live_table_name(table["name"])
+        staging_name = sql_client.staging_table_name(table["name"])
+        live_types = sql_client.column_types(live_name)
+        staging_types = sql_client.column_types(staging_name)
+
+        columns, expressions, left_out = [], [], []
+        for column in get_columns_names_with_prop(table, "name"):
+            live_type, staging_type = live_types.get(column), staging_types.get(column)
+            # An empty dict means the table does not exist yet: copy as dlt would.
+            if (live_types and live_type is None) or (staging_types and staging_type is None):
+                left_out.append(column)
+                continue
+            escaped = sql_client.escape_column_name(column)
+            columns.append(escaped)
+            if live_type and staging_type and live_type != staging_type:
+                expressions.append(f"CAST(CAST({escaped} AS text) AS {live_type})")
+            else:
+                expressions.append(escaped)
+        if left_out:
+            logger.warning(
+                f"Not copying {left_out} into {live_name}: the column is missing from the "
+                "live or staging table (dropped on purpose, e.g. a credential column)."
+            )
+        if not columns:
+            raise ValueError(f"No column of {live_name} is in both the live and staging tables.")
+
+        sql = []
+        if params["replace"]:
+            sql.append(sql_client._truncate_table_sql(live_name))
+        sql.append(
+            f"INSERT INTO {live_name}({', '.join(columns)}) "
+            f"SELECT {', '.join(expressions)} FROM {staging_name};"
+        )
+        return sql
+
+
 class LockSafePostgresClient(PostgresClient):
     """PostgresClient that uses LockSafePsycopg2SqlClient and only allows insert-from-staging."""
 
@@ -135,6 +254,48 @@ class LockSafePostgresClient(PostgresClient):
         self.sql_client = sql_client
         self.active_hints = HINT_TO_POSTGRES_ATTR if self.config.create_indexes else {}
         self.type_mapper = self.capabilities.get_type_mapper()
+
+    def update_stored_schema(self, only_tables=None, expected_update=None):  # type: ignore[no-untyped-def]
+        applied_update = super().update_stored_schema(only_tables, expected_update)
+        # dlt migrates the live dataset first, then staging (load/utils.py init_client).
+        if self.sql_client.is_staging_dataset_active:
+            tables = only_tables if only_tables is not None else self.schema.data_table_names()
+            for table_name in tables:
+                if not table_name.startswith("_dlt"):
+                    self._align_staging_column_types(table_name)
+        return applied_update
+
+    def _align_staging_column_types(self, table_name: str) -> None:
+        """Give each staging column that has a live counterpart the live column's type."""
+        sql_client = self.sql_client
+        live_types = sql_client.column_types(sql_client.live_table_name(table_name))
+        staging_name = sql_client.staging_table_name(table_name)
+        staging_types = sql_client.column_types(staging_name)
+        drift = {
+            column: live_type
+            for column, live_type in live_types.items()
+            if column in staging_types and staging_types[column] != live_type
+        }
+        if not drift:
+            return
+        logger.warning(
+            f"Changing {len(drift)} column type(s) of {staging_name} to match the live "
+            f"table: {', '.join(f'{c} {staging_types[c]} -> {t}' for c, t in sorted(drift.items()))}"
+        )
+        # Staging is emptied before every load anyway. Emptying it first means the
+        # USING expression is never evaluated, so no old staging row can fail it.
+        sql_client.truncate_tables(table_name)
+        alterations = ", ".join(
+            f"ALTER COLUMN {sql_client.escape_column_name(column)} TYPE {live_type} "
+            f"USING CAST(CAST({sql_client.escape_column_name(column)} AS text) AS {live_type})"
+            for column, live_type in sorted(drift.items())
+        )
+        sql_client.execute_sql(f"ALTER TABLE {staging_name} {alterations};")
+
+    def _create_replace_followup_jobs(self, table_chain):  # type: ignore[no-untyped-def]
+        # PostgresClient's version only special-cases "staging-optimized", which
+        # __init__ refuses, so this replaces the generic insert-from-staging job.
+        return [LockSafeStagingCopyJob.from_table_chain(table_chain, self.sql_client, {"replace": True})]
 
 
 class LockSafePostgres(postgres):

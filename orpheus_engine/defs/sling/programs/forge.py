@@ -15,6 +15,10 @@ forge_db_connection = SlingConnectionResource(
 # Not mirrored: app_settings, versions, airtable_queue_items, the solid_queue
 # and solid_cache tables, active_storage_variant_records, schema_migrations
 # and ar_internal_metadata. Personal and free-text columns are excluded below.
+# referral_prize_pools was added to Forge after the mirror's reader was granted
+# its tables, and the reader cannot read it, so selecting it fails the whole
+# mirror ("did not find any columns ... user does not have read permission").
+# Leave it out until the reader is granted it.
 forge_replication_config = {
     "source": "FORGE_DB",
     "target": "WAREHOUSE_DB",
@@ -51,7 +55,6 @@ forge_replication_config = {
         "public.reel_payout_requests": None,
         "public.reel_views": None,
         "public.reels": None,
-        "public.referral_prize_pools": None,
         "public.referrals": None,
         "public.review_sessions": None,
         "public.rsvps": None,

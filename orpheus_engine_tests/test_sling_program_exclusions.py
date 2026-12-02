@@ -134,6 +134,12 @@ UNMIRRORED_TABLES = {
     ],
 }
 
+# Tables the program's warehouse reader has no grant on. Selecting one fails
+# the whole mirror, so they stay out until the reader is granted them.
+NOT_GRANTED_TABLES = {
+    "forge": ["public.referral_prize_pools"],
+}
+
 # Secret or contact columns that must stay excluded wherever their table is
 # mirrored, checked against each program's live schema when it was added.
 EXCLUDED_COLUMNS = {
@@ -557,6 +563,7 @@ def test_streams_are_listed_explicitly(program):
         table = stream.split(".", 1)[1]
         assert not UNMIRRORED_TABLE.search(table), stream
         assert stream not in UNMIRRORED_TABLES.get(program, []), stream
+        assert stream not in NOT_GRANTED_TABLES.get(program, []), stream
         # Exclusion lists only: a new column is reviewed by adding it here.
         for column in (options or {}).get("select", []):
             assert column.startswith("-"), (stream, column)

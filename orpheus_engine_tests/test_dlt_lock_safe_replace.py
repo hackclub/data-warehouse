@@ -153,11 +153,18 @@ def _connect(url: str):
     return conn
 
 
-def _load(url: str, tmp_path: Path, rows: list[dict], name: str = "projects"):
+def _load(
+    url: str,
+    tmp_path: Path,
+    rows: list[dict],
+    name: str = "projects",
+    columns: dict | None = None,
+    destination=None,
+):
     """Load rows the way create_airtable_sync_assets does."""
     pipeline = dlt.pipeline(
         pipeline_name=f"lock_test_{name}",
-        destination=LockSafePostgres(credentials=url),
+        destination=destination or LockSafePostgres(credentials=url),
         dataset_name=DATASET,
         pipelines_dir=str(tmp_path / f"pipelines_{time.monotonic_ns()}"),
     )
@@ -166,6 +173,7 @@ def _load(url: str, tmp_path: Path, rows: list[dict], name: str = "projects"):
         table_name=name,
         write_disposition="replace",
         primary_key="id",
+        columns=columns,
         loader_file_format="insert_values",
     )
 
@@ -410,3 +418,169 @@ def test_staging_is_truncated_and_live_tables_are_deleted(pg_url, tmp_path, monk
     assert any(f"{live}\"clear_test\"" in s for s in deletes), statements
     assert any(f"{live}\"clear_test__tags\"" in s for s in deletes), statements
     assert not any(staging in s for s in deletes), deletes
+
+
+# --- Live tables whose columns differ from dlt's schema ------------------------
+#
+# dlt never changes an existing column's type, so live tables keep the types
+# they were created with while dlt's stored schema moves on. Each test below
+# builds one such table the way production has it (2026-12-02) and loads it again.
+
+
+def _column_type(cur, schema: str, table: str, column: str):
+    rows = _rows(
+        cur,
+        "SELECT data_type FROM information_schema.columns "
+        f"WHERE table_schema = '{schema}' AND table_name = '{table}' AND column_name = '{column}'",
+    )
+    return rows[0][0] if rows else None
+
+
+def _alter_live(url: str, sql: str):
+    with closing(_connect(url)) as conn, conn.cursor() as cur:
+        cur.execute(sql)
+
+
+TS_TEXT = {"deleted_at": {"data_type": "text", "nullable": True}}
+
+
+def _make_text_schema_timestamptz_live(url, tmp_path, name):
+    """Like airtable_flavortown.projects.deleted_at: dlt schema text, live timestamptz."""
+    _load(url, tmp_path, [{"id": "rec1", "deleted_at": None}], name=name, columns=TS_TEXT)
+    _alter_live(
+        url,
+        f"ALTER TABLE {DATASET}.{name} ALTER COLUMN deleted_at TYPE timestamptz "
+        "USING deleted_at::timestamptz",
+    )
+
+
+TS_ROWS = [
+    {"id": "rec1", "deleted_at": "2026-11-30T15:04:05.000Z"},
+    {"id": "rec2", "deleted_at": None},
+]
+
+
+def test_text_into_timestamptz_live_column(pg_url, tmp_path):
+    """Flavortown projects.deleted_at (runs 2d701a50, 387d4b00)."""
+    _make_text_schema_timestamptz_live(pg_url, tmp_path, "drift_ts")
+    _load(pg_url, tmp_path, TS_ROWS, name="drift_ts", columns=TS_TEXT)
+    with closing(_connect(pg_url)) as conn, conn.cursor() as cur:
+        cur.execute("SET TIME ZONE 'UTC'")
+        assert _rows(
+            cur, f"SELECT id, deleted_at::text FROM {DATASET}.drift_ts ORDER BY id"
+        ) == [("rec1", "2026-11-30 15:04:05+00"), ("rec2", None)]
+        assert _column_type(cur, DATASET, "drift_ts", "deleted_at") == "timestamp with time zone"
+        # Staging took the live type, so dlt's literals convert as they did into live.
+        assert (
+            _column_type(cur, f"{DATASET}_staging", "drift_ts", "deleted_at")
+            == "timestamp with time zone"
+        )
+
+
+def test_generic_dlt_copy_fails_on_the_same_drift(pg_url, tmp_path, monkeypatch):
+    """Control: without the alignment, dlt's own copy job fails as production did."""
+    _make_text_schema_timestamptz_live(pg_url, tmp_path, "drift_ts_control")
+    monkeypatch.setattr(
+        lock_safe_postgres.LockSafePostgresClient,
+        "_align_staging_column_types",
+        lambda self, table_name: None,
+    )
+    monkeypatch.setattr(
+        lock_safe_postgres.LockSafePostgresClient,
+        "_create_replace_followup_jobs",
+        lock_safe_postgres.PostgresClient._create_replace_followup_jobs,
+    )
+    with pytest.raises(Exception, match="is of type timestamp with time zone but expression"):
+        _load(pg_url, tmp_path, TS_ROWS, name="drift_ts_control", columns=TS_TEXT)
+    with closing(_connect(pg_url)) as conn, conn.cursor() as cur:
+        # The failed swap left the live rows alone.
+        assert _rows(cur, f"SELECT id, deleted_at FROM {DATASET}.drift_ts_control") == [
+            ("rec1", None)
+        ]
+
+
+def test_copy_casts_when_staging_still_differs(pg_url, tmp_path, monkeypatch):
+    """The copy's explicit cast is the fallback if the staging types were not aligned."""
+    _make_text_schema_timestamptz_live(pg_url, tmp_path, "drift_ts_cast")
+    monkeypatch.setattr(
+        lock_safe_postgres.LockSafePostgresClient,
+        "_align_staging_column_types",
+        lambda self, table_name: None,
+    )
+    _load(pg_url, tmp_path, TS_ROWS, name="drift_ts_cast", columns=TS_TEXT)
+    with closing(_connect(pg_url)) as conn, conn.cursor() as cur:
+        cur.execute("SET TIME ZONE 'UTC'")
+        assert (
+            _column_type(cur, f"{DATASET}_staging", "drift_ts_cast", "deleted_at")
+            == "character varying"
+        )
+        assert _rows(
+            cur, f"SELECT id, deleted_at::text FROM {DATASET}.drift_ts_cast ORDER BY id"
+        ) == [("rec1", "2026-11-30 15:04:05+00"), ("rec2", None)]
+
+
+def test_bad_value_fails_the_swap_and_keeps_live_rows(pg_url, tmp_path):
+    _make_text_schema_timestamptz_live(pg_url, tmp_path, "drift_ts_bad")
+    with pytest.raises(Exception, match="timestamp"):
+        _load(
+            pg_url, tmp_path, [{"id": "recX", "deleted_at": "not a date"}],
+            name="drift_ts_bad", columns=TS_TEXT,
+        )
+    with closing(_connect(pg_url)) as conn, conn.cursor() as cur:
+        assert _rows(cur, f"SELECT id FROM {DATASET}.drift_ts_bad") == [("rec1",)]
+
+
+def test_null_bigint_into_boolean_live_column(pg_url, tmp_path):
+    """Loops audience.unsubscribed: dlt schema bigint, live boolean, every value NULL."""
+    hint = {"unsubscribed": {"data_type": "bigint", "nullable": True}}
+    _load(pg_url, tmp_path, [{"id": "a", "unsubscribed": None}], name="drift_bool", columns=hint)
+    _alter_live(
+        pg_url,
+        f"ALTER TABLE {DATASET}.drift_bool ALTER COLUMN unsubscribed TYPE boolean USING NULL",
+    )
+    rows = [{"id": "a", "unsubscribed": None}, {"id": "b", "unsubscribed": None}]
+    _load(pg_url, tmp_path, rows, name="drift_bool", columns=hint)
+    with closing(_connect(pg_url)) as conn, conn.cursor() as cur:
+        assert _rows(cur, f"SELECT id, unsubscribed FROM {DATASET}.drift_bool ORDER BY id") == [
+            ("a", None), ("b", None),
+        ]
+        assert _column_type(cur, DATASET, "drift_bool", "unsubscribed") == "boolean"
+
+
+def test_column_dropped_from_live_nested_table(pg_url, tmp_path):
+    """Milkyway users__otp: the secret-column purge dropped "value" from the live table."""
+    _load(pg_url, tmp_path, V1, name="drift_nested")
+    _alter_live(pg_url, f"ALTER TABLE {DATASET}.drift_nested__tags DROP COLUMN value")
+    # The asset drops the list field, so the nested table gets no rows.
+    _load(pg_url, tmp_path, [{"id": "rec5", "name": "five"}], name="drift_nested")
+    with closing(_connect(pg_url)) as conn, conn.cursor() as cur:
+        assert _rows(cur, f"SELECT id, name FROM {DATASET}.drift_nested") == [("rec5", "five")]
+        assert _rows(cur, f"SELECT count(*) FROM {DATASET}.drift_nested__tags") == [(0,)]
+        assert _column_type(cur, DATASET, "drift_nested__tags", "value") is None
+
+
+def test_text_live_column_keeps_dlts_timestamp_format(pg_url, tmp_path):
+    """Loops *_approved_at: dlt schema timestamp, live varchar(256).
+
+    Before the staging swap, dlt's ISO literal went straight into the live text
+    column. A typed copy from a timestamptz staging column writes Postgres's
+    format instead. The staging alignment keeps the old text.
+    """
+    from datetime import datetime, timezone
+
+    rows = [{"id": "a", "approved_at": datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)}]
+    stored = {}
+    for name, destination in (
+        ("fmt_lock_safe", LockSafePostgres(credentials=pg_url)),
+        ("fmt_plain_dlt", dlt.destinations.postgres(credentials=pg_url)),
+    ):
+        _load(pg_url, tmp_path, rows, name=name, destination=destination)
+        _alter_live(
+            pg_url,
+            f"ALTER TABLE {DATASET}.{name} ALTER COLUMN approved_at TYPE varchar(256) USING NULL",
+        )
+        _load(pg_url, tmp_path, rows, name=name, destination=destination)
+        with closing(_connect(pg_url)) as conn, conn.cursor() as cur:
+            stored[name] = _rows(cur, f"SELECT approved_at FROM {DATASET}.{name}")
+    assert stored["fmt_lock_safe"] == stored["fmt_plain_dlt"]
+    assert "T" in stored["fmt_lock_safe"][0][0], stored
