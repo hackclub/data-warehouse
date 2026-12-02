@@ -126,6 +126,13 @@ Interpretation guide:
   the column. That error on a dlt asset is expected and harmless; it is not a
   wedge. The 15-minute jobs also carry `dagster/max_retries=0`, so a run killed
   at its max_runtime is not retried next to itself.
+- Two `LockSafePostgres` warnings in a dlt step's logs are expected, not
+  failures. `Changing N column type(s) of <dataset>_staging...` means the live
+  table's column types differ from dlt's schema (dlt never changes an existing
+  column's type), so staging took the live types before the load. `Not copying
+  [...] into ...` means a column is missing from the live table, usually one the
+  secret-column purge dropped on purpose. A value that cannot convert to the live
+  type fails the whole swap and leaves the live rows unchanged.
 - This covers the dlt syncs only. Sling full-refresh mirrors and dbt `table`
   models (which rename the new table into place) still take ACCESS EXCLUSIVE
   locks, so one of those waiting on a lock is not a dlt regression.
