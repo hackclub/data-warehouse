@@ -760,7 +760,7 @@ def test_live_loopback_postgres_end_to_end_provision_verify_and_counts(
             )
 
         # 3. Simulate an app migration adding a column to a -col table while env_path
-        # already uses hc_warehouse_reader (Runbook §8.3 + Finding 1).
+        # already uses hc_warehouse_reader.
         with src_admin.cursor() as cur:
             cur.execute('ALTER TABLE "public"."users" ADD COLUMN "new_migrated_col" text')
         with pytest.raises(RuntimeError, match="Column privilege mismatch on public.users.new_migrated_col"):

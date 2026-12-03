@@ -22,7 +22,7 @@ relay, so its URL needs that relay's host and port):
 
 The plaintext password goes only to --write-env-file, with mode 0600. The SQL holds
 only a SCRAM verifier and turns statement logging off for its own transaction, so
-the server log never gets the password or the verifier (runbook §12). Delete the SQL
+the server log never gets the password or the verifier. Delete the SQL
 file after applying it.
 
 Grants only, keeping the password (for a table a login outside TABLE_CREATORS made):

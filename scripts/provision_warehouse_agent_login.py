@@ -61,7 +61,7 @@ ROLE_SETTINGS = {
     # An agent query must not sit in the lock queue behind a TRUNCATE, blocking
     # everyone who queues behind it.
     "lock_timeout": "30s",
-    # One long reader can freeze the warehouse (§3 of the runbook).
+    # One long reader can freeze the warehouse.
     "statement_timeout": "30min",
     "idle_in_transaction_session_timeout": "5min",
     # Caps sort and hash spill files per process. Postgres does not count temporary
