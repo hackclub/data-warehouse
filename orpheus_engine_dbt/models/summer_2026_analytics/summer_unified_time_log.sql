@@ -275,7 +275,10 @@ WITH program_windows AS (
         ('mipmap', TIMESTAMP WITH TIME ZONE '2026-10-01 00:00:00+00',
                    NULL::timestamptz),
         ('shredder', TIMESTAMP WITH TIME ZONE '2026-11-09 00:00:00+00',
+                   NULL::timestamptz),
+        ('crossroads', TIMESTAMP WITH TIME ZONE '2026-11-05 00:00:00+00',
                    NULL::timestamptz)
+    
     
     
     
@@ -1994,6 +1997,26 @@ shredder_ht_claims AS (
     WHERE hp."hackatime_projects" IS NOT NULL AND hp."hackatime_projects" <> ''
 ),
 
+crossroads_ht_claims as (
+  select
+    'crossroads'::text as program_name,
+    case
+      when position('@' in lower(btrim(u.email))) > 0
+        then split_part(split_part(lower(btrim(u.email)), '@', 1), '+', 1)
+             || '@' || split_part(lower(btrim(u.email)), '@', 2)
+      else split_part(lower(btrim(u.email)), '+', 1)
+    end                               as user_email,
+    btrim(php.hackatime_project)      as hackatime_alias,
+    p.name                            as project_name,
+    p.repo_url                        as code_url,
+    p.created_at                      as claim_start_ts
+  from {{ source('crossroads', 'project_hackatime_projects') }} php
+  join {{ source('crossroads', 'users') }}    u on u.id = php.user_id
+  join {{ source('crossroads', 'projects') }} p on p.id = php.project_id
+  where nullif(btrim(php.hackatime_project), '') is not null
+    and nullif(btrim(u.email), '') is not null
+),
+
 all_claims_raw AS (
     SELECT * FROM stardance_ht_claims
     UNION ALL SELECT * FROM flavortown_ht_claims
@@ -2024,6 +2047,7 @@ all_claims_raw AS (
     UNION ALL SELECT * FROM wrong_tool_ht_claims
     UNION ALL SELECT * FROM mipmap_ht_claims
     UNION ALL SELECT * FROM shredder_ht_claims
+    UNION ALL SELECT * FROM crossroads_ht_claims
 ),
 
 all_claims AS (
