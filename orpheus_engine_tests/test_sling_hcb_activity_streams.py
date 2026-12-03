@@ -207,7 +207,7 @@ def cluster(tmp_path_factory):
             cur.execute(schema_reader.render_grants_sql(reader))
         yield {"port": port, "sling": sling_bin, "connect": connect, "root": root}
     finally:
-        subprocess.run([pg_ctl, "-D", str(pgdata), "-m", "immediate", "-w", "stop"], capture_output=True)
+        subprocess.run([pg_ctl, "-D", str(pgdata), "-m", "immediate", "-w", "stop"], capture_output=True, check=False)
 
 
 def _run_sling(cluster, *, with_override: bool) -> subprocess.CompletedProcess:
@@ -230,7 +230,7 @@ def _run_sling(cluster, *, with_override: bool) -> subprocess.CompletedProcess:
     env = dict(os.environ, HCB_DB=json.dumps(source), WAREHOUSE_DB=json.dumps(target),
                SLING_HOME_DIR=str(cluster["root"] / "sling-home"))
     return subprocess.run([cluster["sling"], "run", "-r", str(path)], env=env,
-                          capture_output=True, text=True, timeout=600)
+                          capture_output=True, text=True, timeout=600, check=False)
 
 
 def _columns(cur, table: str) -> list[str]:
