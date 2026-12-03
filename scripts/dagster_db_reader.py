@@ -3,7 +3,7 @@
 
 The Dagster app's write-capable database password belongs only in Coolify's store,
 the host `.env` and the app container. See "The agents' read-only Dagster login" in
-runbooks/prod-health-monitoring.md.
+the private ops runbook.
 
 Subcommands, run as `PYTHONPATH=. .venv/bin/python scripts/dagster_db_reader.py <command>`:
 

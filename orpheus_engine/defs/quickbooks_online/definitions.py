@@ -14,7 +14,7 @@ only the seed for first boot / re-authorization. The token table is excluded
 from the DuckLake mirror (see ducklake EXCLUDED_TABLES) -- it must never leave
 the warehouse -- and has row-level security with no policy, so only its owner
 (this sync's login) sees the row; pg_read_all_data logins such as the agents'
-and warehouse-mcp's see none (runbooks/secret-columns.md). Access tokens last
+and warehouse-mcp's see none (the private ops runbook). Access tokens last
 ~1h; a 401 mid-run triggers one re-refresh.
 If every candidate token is rejected, re-authorize with scripts/qbo_auth.py.
 

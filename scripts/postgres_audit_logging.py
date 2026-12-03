@@ -17,7 +17,7 @@ pipe rendered SQL into ``psql`` over an authorized admin channel, or run
     .venv/bin/python scripts/postgres_audit_logging.py check --dsn-env <VAR> \\
         --pg-major <17|18> [--exclude-role ROLE=LEVEL] [--suppress-error-role ROLE]
 
-See runbooks/prod-health-monitoring.md §12.
+See the private ops runbook.
 """
 
 from __future__ import annotations

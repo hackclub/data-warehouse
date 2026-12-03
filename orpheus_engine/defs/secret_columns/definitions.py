@@ -13,7 +13,7 @@ def purge_warehouse_secret_columns(context: dg.OpExecutionContext):
     snapshots) are known, documented state with a one-time admin step, so they
     do not turn the hourly run red; they are logged as a warning and listed in the
     run's `not_owned` metadata every run until the admin step removes them.
-    See orpheus_engine/defs/secret_columns/inventory.py and runbooks/secret-columns.md.
+    See orpheus_engine/defs/secret_columns/inventory.py and the private ops runbook.
     """
     conn = connect_warehouse()
     try:
@@ -32,7 +32,7 @@ def purge_warehouse_secret_columns(context: dg.OpExecutionContext):
         context.log.warning(
             f"{len(not_owned)} credential column(s) are on tables owned by "
             f"{', '.join(owners)}, which this login cannot alter. Drop them once with "
-            "bin/warehouse-admin-psql (runbooks/secret-columns.md, 'Columns the sync "
+            "bin/warehouse-admin-psql (the private ops runbook, 'Columns the sync "
             "login does not own'):\n" + "\n".join(not_owned)
         )
     if report.failures:
@@ -41,7 +41,7 @@ def purge_warehouse_secret_columns(context: dg.OpExecutionContext):
         raise dg.Failure(
             description=(
                 f"{len(report.failures)} secret column(s) still readable. "
-                f"See runbooks/secret-columns.md.\n{summary}"
+                f"See the private ops runbook.\n{summary}"
             )
         )
     yield dg.Output(

@@ -1,7 +1,7 @@
 """The recorded inventory of credential columns in the warehouse.
 
 Every logged-in warehouse-mcp user reads the warehouse as hc_warehouse_mcp, which
-has pg_read_all_data (runbooks/prod-health-monitoring.md section 10). So does the
+has pg_read_all_data (the private ops runbook). So does the
 agents' login. A credential copied into the warehouse is therefore readable by
 all of them. Each column below gets one treatment:
 
@@ -13,7 +13,7 @@ all of them. Each column below gets one treatment:
 - DROP_FROZEN_COPY: nothing syncs the table any more (an ended program's mirror,
   a paused connector's snapshot). The purge job drops the column when the sync
   login owns the table. The paused Fivetran snapshots are owned by `fivetran`, so
-  their columns need the one-time admin step in runbooks/secret-columns.md; the
+  their columns need the one-time admin step in the private ops runbook; the
   purge reports them as `not_owned` until then.
 - HIDE_ROWS: the sync itself needs the value (the QuickBooks refresh token). The
   table gets row-level security with no policy. Its owner, the sync login,
@@ -22,7 +22,7 @@ all of them. Each column below gets one treatment:
 
 Columns that only look like secrets (hashes, blind indexes, ciphertext, token
 counts, analytics visit ids) are listed by class in
-runbooks/secret-columns.md, with the open questions.
+the private ops runbook, with the open questions.
 
 Keep this file free of values, counts and people's names: the repo is public.
 """

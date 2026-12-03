@@ -10,7 +10,7 @@ job runs as the sync login, which owns what the syncs create, but not, for
 example, the paused Fivetran snapshots, which the `fivetran` login owns. Those
 columns are reported as `not_owned`, not attempted, and do not fail the run:
 they are a known state with a one-time admin step (render_admin_drop_sql,
-`bin/warehouse-admin-psql`). See runbooks/secret-columns.md.
+`bin/warehouse-admin-psql`). See the private ops runbook.
 """
 
 from __future__ import annotations

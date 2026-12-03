@@ -25,7 +25,7 @@ both logins, and needs the agent login's URL too:
     PYTHONPATH=. .venv/bin/python scripts/provision_warehouse_agent_login.py \\
         --login mcp --env-file <staged.env> --agent-env-file <agent.env> --verify
 
-See runbooks/prod-health-monitoring.md §10.
+See the private ops runbook.
 """
 
 from __future__ import annotations

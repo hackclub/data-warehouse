@@ -130,7 +130,7 @@ def _clean_field_value(value: Any) -> Any:
 
 # --- Credential-named fields ---
 #
-# Every warehouse reader can read this schema (runbooks/secret-columns.md), and
+# Every warehouse reader can read this schema (the private ops runbook), and
 # program bases keep login tokens, one-time passwords and API keys in ordinary
 # fields. A field whose name says it holds a credential, and whose Airtable type
 # can hold one, is left out of `fields`. The schema JSON in `bases` still lists
@@ -162,7 +162,7 @@ _ABOUT_A_CREDENTIAL_WORDS = frozenset({
     "scope", "scopes", "type", "clicked", "needs", "verified", "sent",
     "requested", "enabled", "modified",
 })
-# Hashes and ciphertext only look like secrets (runbooks/secret-columns.md).
+# Hashes and ciphertext only look like secrets (the private ops runbook).
 _HASH_WORDS = frozenset({"hash", "hashed", "sha", "digest", "encrypted", "ciphertext"})
 # One of these words anywhere marks a credential.
 _CREDENTIAL_WORDS = frozenset({
@@ -834,7 +834,7 @@ def airtable_raw_all_bases_sync(
     log.info(f"Deleted {deleted_bases} stale bases, {deleted_records} stale records")
 
     # Post-sync check, count only: no stored record may carry a key the sync
-    # left out (runbooks/secret-columns.md). It reads no values.
+    # left out (the private ops runbook). It reads no values.
     conn = get_db_connection()
     try:
         leaked = records_with_left_out_keys(conn, left_out_keys)
@@ -857,7 +857,7 @@ def airtable_raw_all_bases_sync(
             description=(
                 f"{leaked_records} stored records still carry a credential key the sync "
                 f"left out ({len(leaked)} tables; first: {tables}). Counts only. "
-                "See runbooks/secret-columns.md."
+                "See the private ops runbook."
             ),
             metadata={
                 "records_with_left_out_keys": MetadataValue.int(leaked_records),

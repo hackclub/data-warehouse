@@ -48,7 +48,7 @@ Remove it:
 
     ... --reader hcb_growth --render-drop-sql-file <scratch.sql>
 
-See runbooks/prod-health-monitoring.md §10, "Logins that read only some schemas".
+See the private ops runbook, "Logins that read only some schemas".
 """
 
 from __future__ import annotations

@@ -452,15 +452,6 @@ def test_verify_script_reports_what_the_query_tool_login_can_read(server):
     assert "fake-" not in repr(results) + repr(failures)  # names and counts only
 
 
-def test_runbook_lists_exactly_the_inventory():
-    runbook = (Path(__file__).resolve().parents[1] / "runbooks" / "secret-columns.md").read_text()
-    inventory_section = runbook.split("## Inventory", 1)[1]
-    import re
-
-    listed = re.findall(r"^\| `([^`]+)` \|", inventory_section, re.MULTILINE)
-    assert sorted(listed) == sorted(c.qualified for c in SECRET_COLUMNS)
-
-
 def test_purge_skips_and_reports_tables_another_login_owns(server):
     """A paused-connector snapshot owned by another login: not a failure, but listed,
     and the rendered admin SQL drops it when run as an owner (here the superuser)."""

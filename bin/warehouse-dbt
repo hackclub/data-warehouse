@@ -12,7 +12,7 @@
         on this checkout's orpheus_engine_dbt/ tree. That is how a branch is built
         and tested before any merge. Uses SSH to the host; no password reaches this
         machine. Only with a written reason, and only for a runbook step that names
-        it or a request that asks for the write: runbooks/prod-health-monitoring.md §10.
+        it or a request that asks for the write: the private ops runbook.
 
 The temporary profile holds only references to environment variables.
 """

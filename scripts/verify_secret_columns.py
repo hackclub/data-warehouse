@@ -15,7 +15,7 @@ another login owns), read-only, to a 0600 file for bin/warehouse-admin-psql -f:
     PYTHONPATH=. .venv/bin/python scripts/verify_secret_columns.py --env-file <file> \\
         --render-admin-sql <scratch.sql> --sync-role hc_warehouse_dagster
 
-See runbooks/secret-columns.md.
+See the private ops runbook.
 """
 
 from __future__ import annotations

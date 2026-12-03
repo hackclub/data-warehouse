@@ -1,6 +1,6 @@
 """
 Daily read-only check that hc_warehouse_reader's column grants still match the
-replication configs (runbooks/prod-health-monitoring.md §9).
+replication configs (the private ops runbook).
 
 A `-col` stream asks Postgres for every column the reader can see, so a column
 an app migration adds after the grants were made is left out of the warehouse
@@ -211,7 +211,7 @@ def check_warehouse_reader_grants(context: dg.OpExecutionContext) -> None:
         raise dg.Failure(
             description=(
                 f"hc_warehouse_reader grant drift, {len(problems)} problem(s). "
-                f"See runbooks/prod-health-monitoring.md section 9.\n{summary}"
+                f"See the private ops runbook.\n{summary}"
             )
         )
 

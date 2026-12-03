@@ -1,4 +1,4 @@
-"""Guard PostgreSQL direct-access & statement audit logging config, script, and runbook docs."""
+"""Guard PostgreSQL direct-access & statement audit logging config and script."""
 
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ PG_DOCKER_DIR = REPO_ROOT / "warehouse-postgres-docker"
 LOGGING_CONF = PG_DOCKER_DIR / "logging.conf"
 DOCKERFILE = PG_DOCKER_DIR / "Dockerfile"
 CONF_SH = PG_DOCKER_DIR / "conf.sh"
-RUNBOOK = REPO_ROOT / "runbooks" / "prod-health-monitoring.md"
 MCP_DIR = REPO_ROOT / "warehouse-mcp"
 
 # Postmaster-context settings that need a restart; the reload-only apply SQL skips them.
@@ -96,36 +95,6 @@ def test_conf_sh_includes_logging_conf(tmp_path):
     generated = _parse_pg_conf(pg_conf.read_text(encoding="utf-8"))
     assert generated.get("include") == "/etc/postgresql/logging.conf"
     assert generated.get("archive_mode") == "on"
-
-
-def test_runbook_settings_match_logging_conf_and_document_limits():
-    # Operators paste the runbook's copies into Coolify for the Dagster DB (PG 17)
-    # and MCP auth DB (PG 18), so both blocks must stay in sync with logging.conf.
-    text = RUNBOOK.read_text(encoding="utf-8")
-    section = text.split("## 12. Direct database access logging", 1)
-    assert len(section) == 2, "runbook §12 heading not found"
-    body = section[1]
-    blocks = re.findall(r"```ini\n(.*?)```", body, flags=re.DOTALL)
-    assert len(blocks) >= 2, "runbook §12 must contain PG 17 and PG 18 ini blocks"
-
-    pg17_expected = pal.expected_settings(17)
-    pg18_expected = pal.expected_settings(18)
-
-    assert _parse_pg_conf(blocks[0]) == pg17_expected
-    assert _parse_pg_conf(blocks[1]) == pg18_expected
-    assert pg18_expected["log_connections"] == "all"
-
-    # The exclusions were approved on 2026-11-25; no "pending" wording may remain.
-    assert "Approved per-role exclusions" in body
-    assert "pending approval" not in body
-    assert "hc_warehouse_dagster" in body
-    assert "dagster_app" in body
-    assert "fivetran" in body
-    # Extended protocol, superuser bypass limit, and multi-line limit documented.
-    assert "execute <name>:" in body
-    assert "PGOPTIONS" in body
-    assert "auditd" in body
-    assert "Multi-line SQL statements" in body
 
 
 def test_render_apply_sql_pg17_places_role_exclusion_before_cluster_reload():

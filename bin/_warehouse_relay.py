@@ -3,7 +3,7 @@
 Finds settings, reaches the warehouse host over SSH and picks one running
 container. The relay and the container names stay out of this public repo: they
 come from the environment or the parent repo's .env (see
-runbooks/prod-health-monitoring.md §10).
+the private ops runbook).
 """
 
 from __future__ import annotations

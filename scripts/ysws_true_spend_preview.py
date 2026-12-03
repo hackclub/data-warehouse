@@ -87,7 +87,7 @@ def run_dbt(models=TRUE_SPEND_MODELS) -> None:
     """Rebuild the true-spend models in the warehouse, from this checkout's code.
 
     The agents' login cannot change existing tables, so this takes the elevated
-    route, which needs SSH access to the warehouse host (runbooks/prod-health-monitoring.md §10).
+    route, which needs SSH access to the warehouse host (the private ops runbook).
     """
     started = time.time()
     result = subprocess.run(
