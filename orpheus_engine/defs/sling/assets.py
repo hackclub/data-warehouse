@@ -108,6 +108,10 @@ auth_db_connection = SlingConnectionResource(
 )
 
 
+# 30 minutes, in milliseconds.
+HCB_SOURCE_STATEMENT_TIMEOUT_MS = "1800000"
+
+
 def _get_hcb_ssh_private_key() -> str:
     """Decode base64-encoded SSH private key from env var."""
     key_b64 = os.getenv("HCB_SSH_PRIVATE_KEY_B64", "")
@@ -125,6 +129,13 @@ hcb_db_connection = SlingConnectionResource(
     password=EnvVar("HCB_DB_PASSWORD"),
     ssh_tunnel=EnvVar("HCB_SSH_TUNNEL"),
     ssh_private_key=_get_hcb_ssh_private_key(),
+    # HCB's replication role has a 30s statement_timeout. Sling reads each stream
+    # in one SELECT, so a first load of a large table (hcb.activities has
+    # millions of rows) is cancelled at 30s and never finishes. This session
+    # setting (milliseconds) raises the limit for the mirror's own reads only,
+    # and keeps a cap so a stuck query still ends. Sling's chunked reads would
+    # avoid it, but they need a paid Sling Pro token.
+    statement_timeout=HCB_SOURCE_STATEMENT_TIMEOUT_MS,
 )
 
 # 2. Target Connection (Warehouse Database)
@@ -678,6 +689,31 @@ hcb_replication_config = {
         "public.users": None,
         "public.user_seen_at_histories": None,
         "public.organizer_positions": None,
+        # The dashboard activity feed (public_activity gem): who did what, to
+        # which record, in which org. Metadata only: `parameters` is free-form
+        # YAML that can hold names, emails and amounts, so it is not mirrored.
+        # The first load reads every row in one query; see statement_timeout
+        # on hcb_db_connection.
+        "public.activities": {
+            "primary_key": ["id"],
+            "update_key": "updated_at",
+            "select": [
+                "id", "key", "owner_id", "owner_type", "recipient_id",
+                "recipient_type", "trackable_id", "trackable_type", "event_id",
+                "created_at", "updated_at",
+            ],
+        },
+        # Comments on HCB records, including the team's admin-only notes.
+        # Metadata only: the body (content_ciphertext) is not mirrored.
+        "public.comments": {
+            "primary_key": ["id"],
+            "update_key": "updated_at",
+            "select": [
+                "id", "user_id", "commentable_type", "commentable_id",
+                "admin_only", "action", "has_untracked_edit", "deleted_at",
+                "created_at", "updated_at",
+            ],
+        },
 
         # --- Core Financial Tables ---
         "public.events": None,
@@ -743,9 +779,9 @@ hcb_replication_config = {
         # Modern card-transaction detail (merchant, card, cardholder, auth
         # method) lives in the stripe_transaction jsonb of these two tables.
         # NOTE: the replication role has a 30s source-side statement_timeout;
-        # incremental catch-ups fit easily, but a from-scratch reload of
-        # raw_pending_stripe_transactions (~1 GB) needs the session override
-        # `options=-c statement_timeout=0` on the source connection.
+        # hcb_db_connection raises it for the mirror's session (see there), so
+        # a from-scratch reload of raw_pending_stripe_transactions (~1 GB)
+        # fits as long as it reads in under that cap.
         "public.raw_stripe_transactions": None,
         "public.raw_pending_stripe_transactions": None,
 
