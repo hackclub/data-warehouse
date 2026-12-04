@@ -694,7 +694,10 @@ hcb_replication_config = {
         # YAML that can hold names, emails and amounts, so it is not mirrored.
         # The first load reads every row in one query; see statement_timeout
         # on hcb_db_connection.
+        # Disabled until the HCB source login is granted SELECT on these
+        # columns: without it the stream fails, and with it the whole mirror.
         "public.activities": {
+            "disabled": True,
             "primary_key": ["id"],
             "update_key": "updated_at",
             "select": [
@@ -705,7 +708,9 @@ hcb_replication_config = {
         },
         # Comments on HCB records, including the team's admin-only notes.
         # Metadata only: the body (content_ciphertext) is not mirrored.
+        # Disabled for the same reason as public.activities above.
         "public.comments": {
+            "disabled": True,
             "primary_key": ["id"],
             "update_key": "updated_at",
             "select": [

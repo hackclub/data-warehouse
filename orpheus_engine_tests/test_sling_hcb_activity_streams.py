@@ -2,14 +2,18 @@
 
 Config tests: each stream copies only its metadata columns (never the activity
 `parameters` YAML or the comment body), syncs incrementally on (updated_at, id), and
-the HCB source connection raises the replication role's 30s statement_timeout.
+the HCB source connection raises the replication role's 30s statement_timeout. Both
+streams are disabled in production until the HCB source login can read them; the tests
+below enable them on their own copy of the config so the sync itself stays tested.
 
 End-to-end test (skipped without initdb/pg_ctl or the Sling binary): the real
 replication config and connection settings run through Sling against a throwaway
 loopback Postgres whose source role has a short statement_timeout, as HCB's does.
 The first load is cancelled without the override and finishes with it; a second run
 picks up only changed rows; and the schema reader for the HCB growth app can read
-the tables Sling created. All data is fake.
+the tables Sling created. With the production config (streams disabled), Sling skips
+both tables without reading them, so the rest of the mirror runs for a source login
+that has no SELECT on them. All data is fake.
 """
 
 from __future__ import annotations
@@ -50,6 +54,16 @@ def _effective(stream: str) -> dict:
     return {**hcb_replication_config["defaults"], **(hcb_replication_config["streams"][stream] or {})}
 
 
+def _enabled_config(streams) -> dict:
+    """A copy of the HCB config with only `streams`, each one turned on."""
+    config = copy.deepcopy(hcb_replication_config)
+    config["streams"] = {k: v for k, v in config["streams"].items() if k in streams}
+    for options in config["streams"].values():
+        if options:
+            options.pop("disabled", None)
+    return config
+
+
 # --- Config ---
 
 
@@ -82,7 +96,13 @@ def test_stream_is_incremental_on_updated_at_and_id(stream):
     assert options["primary_key"] == ["id"]
     assert options["update_key"] == "updated_at"
     assert options["object"] == "hcb.{stream_table}"
-    assert not options.get("disabled")
+
+
+@pytest.mark.parametrize("stream", STREAMS)
+def test_stream_is_disabled_until_the_source_login_can_read_it(stream):
+    # Production: the HCB source login has no SELECT on these tables yet, and a
+    # failing stream fails the whole hcb_warehouse_mirror asset.
+    assert _effective(stream)["disabled"] is True
 
 
 @pytest.mark.parametrize("stream", STREAMS)
@@ -105,7 +125,7 @@ def test_statement_timeout_reaches_sling_in_the_connection_env():
 
 @pytest.mark.parametrize("table", ["activities", "comments"])
 def test_mirror_indexes_the_new_streams_id_and_watermark(table):
-    specs = set(_replication_index_specs(hcb_replication_config))
+    specs = set(_replication_index_specs(_enabled_config(STREAMS)))
     assert ("hcb", table, ("id",)) in specs
     assert ("hcb", table, ("updated_at",)) in specs
 
@@ -132,6 +152,8 @@ def _sling_bin() -> str | None:
 
 
 SOURCE_ROLE = "fake_hcb_replica"
+NO_GRANT_ROLE = "fake_hcb_replica_no_grant"  # like production today: no SELECT on the two tables
+OTHER_STREAM = "public.organizer_positions"  # an enabled HCB stream the no-grant login can read
 SYNC_ROLE = "hc_warehouse_dagster"  # a TABLE_CREATOR, so the reader's default privileges apply
 SOURCE_ROLE_TIMEOUT = "200ms"  # HCB's 30s, scaled to this test's data
 ACTIVITY_ROWS = 300_000
@@ -170,6 +192,7 @@ def cluster(tmp_path_factory):
             cur.execute("CREATE DATABASE warehouse")
             cur.execute(f"CREATE ROLE {SOURCE_ROLE} LOGIN")
             cur.execute(f"ALTER ROLE {SOURCE_ROLE} SET statement_timeout = '{SOURCE_ROLE_TIMEOUT}'")
+            cur.execute(f"CREATE ROLE {NO_GRANT_ROLE} LOGIN")
             cur.execute(f"CREATE ROLE {SYNC_ROLE} LOGIN")
         with closing(connect("hcb_source")) as conn, conn.cursor() as cur:
             # Column sets follow HCB's db/schema.rb.
@@ -199,7 +222,16 @@ def cluster(tmp_path_factory):
                 "FROM (SELECT g, timestamp '2024-01-01' + g * interval '1 hour' AS ts "
                 "FROM generate_series(1, 1000) g) s"
             )
+            cur.execute(
+                "CREATE TABLE public.organizer_positions (id bigserial PRIMARY KEY, user_id bigint, "
+                "event_id bigint, created_at timestamp NOT NULL, updated_at timestamp NOT NULL)"
+            )
+            cur.execute(
+                "INSERT INTO public.organizer_positions (user_id, event_id, created_at, updated_at) "
+                "SELECT g, g, now(), now() FROM generate_series(1, 10) g"
+            )
             cur.execute(f"GRANT SELECT ON ALL TABLES IN SCHEMA public TO {SOURCE_ROLE}")
+            cur.execute(f"GRANT SELECT ON public.organizer_positions TO {NO_GRANT_ROLE}")
         with closing(connect("warehouse")) as conn, conn.cursor() as cur:
             cur.execute(f"CREATE SCHEMA hcb AUTHORIZATION {SYNC_ROLE}")
             reader = schema_reader.READERS["hcb_growth"]
@@ -210,7 +242,9 @@ def cluster(tmp_path_factory):
         subprocess.run([pg_ctl, "-D", str(pgdata), "-m", "immediate", "-w", "stop"], capture_output=True, check=False)
 
 
-def _run_sling(cluster, *, with_override: bool) -> subprocess.CompletedProcess:
+def _run_sling(
+    cluster, *, with_override: bool = True, user: str = SOURCE_ROLE, config: dict | None = None,
+) -> subprocess.CompletedProcess:
     # The real connection's settings, minus where it connects and how it logs in.
     settings = {
         k: v for k, v in dict(hcb_db_connection).items()
@@ -220,11 +254,11 @@ def _run_sling(cluster, *, with_override: bool) -> subprocess.CompletedProcess:
     if not with_override:
         settings.pop("statement_timeout", None)
     source = {"type": "postgres", "host": "127.0.0.1", "port": cluster["port"],
-              "database": "hcb_source", "user": SOURCE_ROLE, "sslmode": "disable", **settings}
+              "database": "hcb_source", "user": user, "sslmode": "disable", **settings}
     target = {"type": "postgres", "host": "127.0.0.1", "port": cluster["port"],
               "database": "warehouse", "user": SYNC_ROLE, "sslmode": "disable"}
-    config = copy.deepcopy(hcb_replication_config)
-    config["streams"] = {k: v for k, v in config["streams"].items() if k in STREAMS}
+    if config is None:
+        config = _enabled_config(STREAMS)
     path = cluster["root"] / "replication.yaml"
     path.write_text(yaml.safe_dump(config))
     env = dict(os.environ, HCB_DB=json.dumps(source), WAREHOUSE_DB=json.dumps(target),
@@ -294,3 +328,34 @@ def test_hcb_growth_reader_can_read_the_tables_sling_created(cluster, first_load
         for table in ("hcb.activities", "hcb.comments"):
             cur.execute("SELECT has_table_privilege(%s, %s, 'SELECT')", (role, table))
             assert cur.fetchone() == (True,), table
+
+
+def _production_config(streams) -> dict:
+    """A copy of the HCB config as deployed (disabled flags kept), with only `streams`."""
+    config = copy.deepcopy(hcb_replication_config)
+    config["streams"] = {k: v for k, v in config["streams"].items() if k in streams}
+    return config
+
+
+def test_without_select_the_enabled_streams_fail_like_production(cluster):
+    # Control: this is the production failure the disabled flags avoid.
+    run = _run_sling(cluster, user=NO_GRANT_ROLE, config=_enabled_config([*STREAMS, OTHER_STREAM]))
+    assert run.returncode != 0
+    assert "permission denied for table activities" in run.stdout + run.stderr
+    assert "permission denied for table comments" in run.stdout + run.stderr
+
+
+def test_disabled_streams_are_skipped_without_select_and_the_mirror_succeeds(cluster):
+    config = _production_config([*STREAMS, OTHER_STREAM])
+    assert all(config["streams"][s]["disabled"] for s in STREAMS)
+    with closing(cluster["connect"]("warehouse")) as conn, conn.cursor() as cur:
+        cur.execute("DROP TABLE IF EXISTS hcb.organizer_positions")
+    run = _run_sling(cluster, user=NO_GRANT_ROLE, config=config)
+    output = run.stdout + run.stderr
+    assert run.returncode == 0, output[-2000:]
+    assert "permission denied" not in output
+    assert '"public"."activities"' not in output
+    assert '"public"."comments"' not in output
+    with closing(cluster["connect"]("warehouse")) as conn, conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM hcb.organizer_positions")
+        assert cur.fetchone() == (10,)
