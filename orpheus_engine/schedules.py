@@ -231,6 +231,18 @@ DBT_SELECTION = (
 # reset so quota exhaustion cannot fail the 6-hourly materialize_all_assets_job.
 ZOOM_SELECTION = dg.AssetSelection.groups("zoom")
 
+# The HCB Postgres mirror (Sling, schema `hcb`) on its own 15-minute job.
+# Every HCB stream is an incremental upsert on (id, updated_at), so a run only
+# reads what changed since the last one (about 100 s a run inside the 6-hourly
+# all-assets job in December 2026). Only the raw mirror moves: the dbt models
+# built on it keep their own cadence (DBT_SELECTION, FREQUENT_DBT_ASSETS).
+# Skipping a tick loses nothing: the next run reads from the warehouse's own
+# max(updated_at). The asset must stay in no other job selection, and it holds
+# a warehouse advisory lock while it writes (orpheus_engine_tests/
+# test_hcb_mirror_schedule.py checks both).
+HCB_MIRROR_ASSET_KEY = dg.AssetKey("hcb_warehouse_mirror")
+HCB_MIRROR_SELECTION = dg.AssetSelection.assets(HCB_MIRROR_ASSET_KEY)
+
 # The 15-minute jobs opt out of the instance-wide automatic run retry
 # (docker_deploy/dagster.yaml run_retries). Their next tick is at most 15 minutes
 # away, so a retry gains little. And when run monitoring kills a run at its
@@ -254,6 +266,8 @@ NO_AUTO_RETRY_TAGS = {"dagster/max_retries": "0"}
 #   zoom:          new job, no p50 data yet   -> 4 h cap (daily, after quota reset)
 #   airtable_raw_all_bases: p50 ~4.1 h, max ~4.6 h -> 5.5 h cap (under its 6 h cadence)
 #   dbt:           2 min to 2 h inside all-assets -> 4 h cap (under its 6 h cadence)
+#   hcb_mirror:    98-103 s inside all-assets -> 40 min cap (above the 30 min
+#                  HCB source statement_timeout, so Postgres ends a stuck read first)
 #   all_assets:    takes hours                -> 6 h cap (its own cadence)
 # ---------------------------------------------------------------------------
 
@@ -273,6 +287,7 @@ materialize_all_assets_job = dg.define_asset_job(
         - ZOOM_SELECTION
         - AIRTABLE_RAW_ALL_BASES_SELECTION
         - DBT_SELECTION
+        - HCB_MIRROR_SELECTION
     ),
     tags={
         "dagster/max_runtime": "21600",  # 6 h
@@ -416,7 +431,30 @@ dbt_6h_schedule = _make_skip_if_running_schedule(
     default_status=dg.DefaultScheduleStatus.RUNNING,
 )
 
-# 11. Wrap in a Definitions so Dagster can find it
+# 11. HCB mirror job and schedule (every 15 minutes, its own job; see
+# HCB_MIRROR_SELECTION). Ticks at :02/:17/:32/:47, clear of the :00/:15/:30/:45
+# jobs, hackatime :10, project search :50 and the secret-column purge :40.
+materialize_hcb_mirror_job = dg.define_asset_job(
+    name="materialize_hcb_mirror_job",
+    selection=HCB_MIRROR_SELECTION,
+    tags={
+        "dagster/max_runtime": "2400",  # 40 min
+        "orpheus/serial-job": "materialize_hcb_mirror_job",
+        **NO_AUTO_RETRY_TAGS,
+    },
+)
+
+hcb_mirror_15min_schedule = _make_skip_if_running_schedule(
+    name="hcb_mirror_15min_schedule",
+    job=materialize_hcb_mirror_job,
+    cron_schedule="2,17,32,47 * * * *",
+    # The same change takes the mirror out of the all-assets job, so this
+    # schedule must start on deploy or HCB stops syncing. To go back to the
+    # 6-hourly cadence, revert the change; the data needs no reload.
+    default_status=dg.DefaultScheduleStatus.RUNNING,
+)
+
+# 12. Wrap in a Definitions so Dagster can find it
 defs = dg.Definitions(
     jobs=[
         materialize_all_assets_job,
@@ -427,6 +465,7 @@ defs = dg.Definitions(
         materialize_zoom_job,
         materialize_airtable_raw_all_bases_job,
         materialize_dbt_job,
+        materialize_hcb_mirror_job,
     ],
     schedules=[
         materialize_all_assets_schedule,
@@ -437,5 +476,6 @@ defs = dg.Definitions(
         zoom_daily_schedule,
         airtable_raw_all_bases_6h_schedule,
         dbt_6h_schedule,
+        hcb_mirror_15min_schedule,
     ],
 )

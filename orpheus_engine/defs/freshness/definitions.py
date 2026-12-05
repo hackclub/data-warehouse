@@ -40,7 +40,13 @@ FRESHNESS_VIEW = f"{FRESHNESS_SCHEMA}.mirror_freshness"
 # selections takes the first (fastest) one. The cadence must equal the schedule's
 # cron interval; test_scheduled_cadences_match_cron enforces that.
 # (schedule attribute name, expected_cadence_minutes, default_stale_after_minutes)
+#
+# The HCB mirror is stale after 30 minutes: two missed 15-minute ticks. Its age
+# is measured from its last successful materialization (fetch_latest_materializations),
+# never from schedule ticks, so skipped or failed runs let it age. It covers the
+# raw `hcb` schema only; the dbt models built on it keep their own rows and cadence.
 _SCHEDULED_JOB_CADENCES: tuple[tuple[str, int, int], ...] = (
+    ("hcb_mirror_15min_schedule", 15, 30),
     ("frequent_15min_schedule", 15, 60),
     ("unified_ysws_15min_schedule", 15, 60),
     ("hackatime_dau_hourly_schedule", 120, 360),

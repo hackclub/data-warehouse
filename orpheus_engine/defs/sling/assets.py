@@ -14,6 +14,7 @@ from ._helpers import (
     _drop_invalid_indexes,
     _ensure_target_indexes,
     _ensure_incremental_target_indexes,
+    _exclusive_warehouse_sync,
     _sling_connection_url,
 )
 
@@ -924,6 +925,10 @@ def hcer_public_github_data_warehouse_mirror(
     return None
 
 
+# Name of the warehouse advisory lock held while hcb_warehouse_mirror runs.
+HCB_MIRROR_LOCK_NAME = "hcb_warehouse_mirror"
+
+
 @dg.asset(
     name="hcb_warehouse_mirror",
     group_name="sling",
@@ -933,15 +938,21 @@ def hcb_warehouse_mirror(
     context: dg.AssetExecutionContext,
     sling: SlingResource,
 ) -> Nothing:
-    """Replicates HCB users and user_seen_at_histories → warehouse via SSH tunnel."""
-    context.log.info("Starting HCB → warehouse Sling replication")
-    _ensure_incremental_target_indexes(context, hcb_replication_config)
+    """Replicates HCB's tables (hcb_replication_config) → warehouse schema `hcb` via SSH tunnel.
 
-    for _ in sling.replicate(
-        context=context,
-        replication_config=hcb_replication_config,
-    ):
-        pass
+    Runs every 15 minutes in its own job (orpheus_engine/schedules.py). The
+    advisory lock makes sure only one copy writes the `hcb` tables at a time,
+    whatever started it.
+    """
+    with _exclusive_warehouse_sync(HCB_MIRROR_LOCK_NAME):
+        context.log.info("Starting HCB → warehouse Sling replication")
+        _ensure_incremental_target_indexes(context, hcb_replication_config)
+
+        for _ in sling.replicate(
+            context=context,
+            replication_config=hcb_replication_config,
+        ):
+            pass
 
     context.log.info("Replication finished")
     context.add_output_metadata({"replicated": True})

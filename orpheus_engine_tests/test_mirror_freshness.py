@@ -97,6 +97,9 @@ def test_derived_cadence_matches_actual_dagster_job_selection():
             asset_graph, allow_missing=True
         ),
         "dbt_6h_schedule": schedules.DBT_SELECTION.resolve(asset_graph, allow_missing=True),
+        "hcb_mirror_15min_schedule": schedules.HCB_MIRROR_SELECTION.resolve(
+            asset_graph, allow_missing=True
+        ),
     }
 
     specs = build_asset_specs(defs_mod.defs)
@@ -131,6 +134,63 @@ def test_derived_cadence_matches_actual_dagster_job_selection():
     assert schedule_map["quickbooks_online_sync"] == ("materialize_all_assets", 360, 1440)
 
 
+def test_raw_hcb_mirror_is_15_minutes_and_stale_after_30_apart_from_its_dbt_models():
+    import orpheus_engine.definitions as defs_mod
+
+    schedule_map = resolve_asset_schedule_map(defs_mod.defs)
+    assert schedule_map["hcb_warehouse_mirror"] == ("hcb_mirror_15min_schedule", 15, 30)
+    # dbt models built on the mirror keep their own cadence and freshness rows.
+    for model in (
+        "hcb_analytics/ledger",
+        "hcb_analytics/hcb_code_enrichment",
+        "hcb_ysws_true_spend_analytics/ysws_spend_ledger",
+    ):
+        assert schedule_map[model] == ("dbt_6h_schedule", 360, 720), model
+    assert schedule_map["finance_2026_analytics/monthly_summary"] == (
+        "frequent_15min_schedule", 15, 60
+    )
+
+    specs = build_asset_specs(defs_mod.defs)
+    raw = [s for s in specs if s.schema_name == "hcb"]
+    assert [(s.asset_key, s.sync_type, s.expected_cadence_minutes, s.stale_after_minutes) for s in raw] == [
+        ("hcb_warehouse_mirror", "sling", 15, 30)
+    ]
+    hcb_dbt = {s.schema_name for s in specs if s.asset_key.startswith("hcb_") and s.sync_type == "dbt"}
+    assert hcb_dbt == {"public_hcb_analytics", "public_hcb_ysws_true_spend_analytics"}
+
+
+def test_hcb_freshness_counts_successful_materializations_only():
+    """Age comes from the last successful materialization: a failed run, or a
+    tick that starts no run, leaves last_synced_at where it was."""
+    spec = next(
+        s for s in build_asset_specs() if s.asset_key == "hcb_warehouse_mirror"
+    )
+    fail = {"on": False}
+
+    @dg.asset(name="hcb_warehouse_mirror")
+    def mirror():
+        if fail["on"]:
+            raise RuntimeError("source unreachable")
+        return None
+
+    with dg.instance_for_test() as instance:
+        assert fetch_latest_materializations(instance, [spec]) == {"hcb_warehouse_mirror": None}
+
+        fail["on"] = True
+        assert not dg.materialize([mirror], instance=instance, raise_on_error=False).success
+        assert fetch_latest_materializations(instance, [spec]) == {"hcb_warehouse_mirror": None}
+
+        fail["on"] = False
+        assert dg.materialize([mirror], instance=instance).success
+        synced = fetch_latest_materializations(instance, [spec])["hcb_warehouse_mirror"]
+        assert synced is not None
+        assert datetime.now(timezone.utc) - synced < timedelta(minutes=1)
+
+        fail["on"] = True
+        assert not dg.materialize([mirror], instance=instance, raise_on_error=False).success
+        assert fetch_latest_materializations(instance, [spec])["hcb_warehouse_mirror"] == synced
+
+
 def test_freshness_asset_is_in_frequent_schedule_and_not_all_assets():
     import orpheus_engine.definitions as defs_mod
     from orpheus_engine.schedules import FREQUENT_SELECTION, materialize_all_assets_job
@@ -158,6 +218,32 @@ def test_fetch_latest_materializations_returns_none_for_unsynced_assets():
     with dg.instance_for_test() as instance:
         result = fetch_latest_materializations(instance, [spec])
     assert result == {"example_warehouse_mirror": None}
+
+
+def test_hcb_schema_is_stale_after_30_minutes_while_its_dbt_schema_is_judged_alone(server):
+    now = datetime.now(timezone.utc)
+    hcb = AssetFreshnessSpec("hcb", "hcb_warehouse_mirror", "sling", "hcb_mirror_15min_schedule", 15, 30)
+    ledger = AssetFreshnessSpec(
+        "public_hcb_analytics", "hcb_analytics/ledger", "dbt", "dbt_6h_schedule", 360, 720
+    )
+
+    def statuses(mirror_age: timedelta) -> dict[str, str]:
+        with server.admin() as conn:
+            write_mirror_freshness(
+                conn,
+                [hcb, ledger],
+                {"hcb_warehouse_mirror": now - mirror_age, "hcb_analytics/ledger": now - timedelta(hours=2)},
+                recorded_at=now,
+            )
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT schema_name, status FROM {FRESHNESS_VIEW} "
+                    "WHERE schema_name IN ('hcb', 'public_hcb_analytics')"
+                )
+                return dict(cur.fetchall())
+
+    assert statuses(timedelta(minutes=25)) == {"hcb": "fresh", "public_hcb_analytics": "fresh"}
+    assert statuses(timedelta(minutes=31)) == {"hcb": "stale", "public_hcb_analytics": "fresh"}
 
 
 def test_worst_of_rollup_untracked_discovery_and_reader_access(server):

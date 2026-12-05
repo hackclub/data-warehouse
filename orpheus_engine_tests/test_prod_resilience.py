@@ -215,6 +215,7 @@ class TestJobGuardrails:
         # (2026-11-26, 2026-12-01). The next 15-minute tick retries anyway.
         from orpheus_engine.schedules import (
             frequent_15min_schedule,
+            hcb_mirror_15min_schedule,
             unified_ysws_15min_schedule,
         )
 
@@ -222,6 +223,7 @@ class TestJobGuardrails:
             assert schedule.cron_schedule == "*/15 * * * *"
             job = schedule.job
             assert job.tags.get("dagster/max_retries") == "0", job.name
+        assert hcb_mirror_15min_schedule.job.tags.get("dagster/max_retries") == "0"
 
     def test_schedule_names_unchanged(self):
         # Schedule on/off state in the instance DB is keyed by name; renaming
@@ -236,6 +238,7 @@ class TestJobGuardrails:
             "zoom_daily_schedule",
             "airtable_raw_all_bases_6h_schedule",
             "dbt_6h_schedule",
+            "hcb_mirror_15min_schedule",
         }
 
     def test_zoom_daily_schedule_runs_at_0010_utc_and_skips_when_running(self):
@@ -313,10 +316,10 @@ class TestJobGuardrails:
         # step cannot stop it. Models on the frequent and DAU jobs are not run twice.
         assert DBT_SELECTION.resolve(graph, allow_missing=True) == {ledger}
         assert materialize_dbt_job.selection.resolve(graph, allow_missing=True) == {ledger}
-        # The mirror stays in the all-assets job, where its failure stays visible;
-        # no dbt model runs there any more.
+        # The mirror runs in its own 15-minute job, where its failure stays
+        # visible; no dbt model runs in the all-assets job any more.
         all_keys = materialize_all_assets_job.selection.resolve(graph, allow_missing=True)
-        assert dg.AssetKey("hcb_warehouse_mirror") in all_keys
+        assert dg.AssetKey("hcb_warehouse_mirror") not in all_keys
         assert ledger not in all_keys
         assert FREQUENT_DBT_ASSETS[0] not in all_keys
         # Every 6 h at :30 from 03:30 (02:30 is skipped on the spring DST change).

@@ -1,5 +1,6 @@
+from contextlib import contextmanager
 from dagster import EnvVar, AssetExecutionContext
-from typing import Mapping, Any
+from typing import Iterator, Mapping, Any
 from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 import hashlib
 import os
@@ -209,3 +210,64 @@ def _ensure_incremental_target_indexes(
     )
 
 
+class WarehouseSyncAlreadyRunning(RuntimeError):
+    """Another process holds the warehouse advisory lock for this sync."""
+
+
+def _advisory_lock_key(lock_name: str) -> int:
+    """A stable signed 64-bit key for pg_advisory_lock, derived from a name."""
+    digest = hashlib.sha256(lock_name.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
+@contextmanager
+def _exclusive_warehouse_sync(
+    lock_name: str,
+    warehouse_url: str | None = None,
+) -> Iterator[None]:
+    """Hold a session-level Postgres advisory lock on the warehouse while a sync runs.
+
+    The skip-if-running schedule and the orpheus/serial-job tag only stop runs
+    of the same job. They do not stop a manual subset run of the same asset
+    from the UI or GraphQL, or a run that starts while the step process of a
+    run killed at its max_runtime is still writing. Two Sling replications into
+    the same tables race on the same _tmp tables (see
+    orpheus_engine/schedules.py). The lock is taken with pg_try_advisory_lock,
+    so a second copy fails at once with WarehouseSyncAlreadyRunning instead of
+    waiting or writing. Postgres releases the lock when the holding session
+    ends, including when its process dies.
+    """
+    url = warehouse_url or os.getenv("WAREHOUSE_COOLIFY_URL")
+    if not url:
+        raise ValueError("WAREHOUSE_COOLIFY_URL is required for the sync lock")
+
+    key = _advisory_lock_key(lock_name)
+    conn = psycopg2.connect(
+        url,
+        application_name=f"orpheus sync lock {lock_name}"[:63],
+        # Notice a dead peer within about a minute, so a lost session cannot
+        # look like a held lock for long.
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=3,
+    )
+    conn.autocommit = True
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT pg_try_advisory_lock(%s)", (key,))
+            if not cursor.fetchone()[0]:
+                raise WarehouseSyncAlreadyRunning(
+                    f"Another {lock_name} sync holds warehouse advisory lock {key}; "
+                    "not starting a second copy. The next scheduled tick will run "
+                    "once it ends."
+                )
+        yield
+    finally:
+        # Closing the session releases the lock even if the unlock fails.
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("SELECT pg_advisory_unlock(%s)", (key,))
+        except psycopg2.Error:
+            pass
+        conn.close()
