@@ -46,8 +46,9 @@ def _make_skip_if_running_schedule(
       - Sling mirrors raced on the same _tmp tables ("duplicate key value
         violates unique constraint pg_type_typname_nsp_index", and a temp table
         with exactly 2x the stream row count from two concurrent inserts).
-    Skipping a tick is always safe here: every one of these jobs is a
-    full-refresh sync, so the next tick does the same work.
+    Skipping a tick is always safe here: these jobs are full-refresh syncs,
+    so the next tick does the same work, or incremental syncs (the HCB
+    mirror) whose next run reads from the warehouse's own watermark.
     """
 
     def _evaluation_fn(context: dg.ScheduleEvaluationContext):

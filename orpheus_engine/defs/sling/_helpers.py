@@ -252,22 +252,26 @@ def _exclusive_warehouse_sync(
         keepalives_interval=10,
         keepalives_count=3,
     )
-    conn.autocommit = True
+    acquired = False
     try:
+        conn.autocommit = True
         with conn.cursor() as cursor:
             cursor.execute("SELECT pg_try_advisory_lock(%s)", (key,))
-            if not cursor.fetchone()[0]:
-                raise WarehouseSyncAlreadyRunning(
-                    f"Another {lock_name} sync holds warehouse advisory lock {key}; "
-                    "not starting a second copy. The next scheduled tick will run "
-                    "once it ends."
-                )
+            acquired = bool(cursor.fetchone()[0])
+        if not acquired:
+            raise WarehouseSyncAlreadyRunning(
+                f"Another {lock_name} sync holds warehouse advisory lock {key}; "
+                "not starting a second copy. The next scheduled tick will run "
+                "once it ends."
+            )
         yield
     finally:
         # Closing the session releases the lock even if the unlock fails.
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("SELECT pg_advisory_unlock(%s)", (key,))
-        except psycopg2.Error:
-            pass
+        # Unlock only a lock this session holds; Postgres warns otherwise.
+        if acquired:
+            try:
+                with conn.cursor() as cursor:
+                    cursor.execute("SELECT pg_advisory_unlock(%s)", (key,))
+            except psycopg2.Error:
+                pass
         conn.close()
