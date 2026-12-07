@@ -152,33 +152,48 @@ def test_setup_sql_holds_only_a_verifier_and_no_broad_grant():
     assert f"CONNECTION LIMIT {READER.connection_limit} " in sql
     for broad in ("pg_read_all_data", "pg_read_all_stats", "pg_signal_backend", "ALL PRIVILEGES"):
         assert broad not in sql
-    assert 'GRANT USAGE ON SCHEMA "hcb" TO "hcb_growth_reader";' in sql
-    assert 'GRANT SELECT ON ALL TABLES IN SCHEMA "hcb" TO "hcb_growth_reader";' in sql
-    for creator in provision.TABLE_CREATORS:
-        assert (
-            f'ALTER DEFAULT PRIVILEGES FOR ROLE "{creator}" IN SCHEMA "hcb" '
-            'GRANT SELECT ON TABLES TO "hcb_growth_reader";'
-        ) in sql
-    assert "public_hcb_analytics" not in sql
+    _assert_grants_both_schemas(sql)
+    assert "loops" not in sql
     assert "ALTER ROLE \"hcb_growth_reader\" SET default_transaction_read_only = 'on';" in sql
     with pytest.raises(ValueError):
         provision.render_setup_sql(READER, password)
 
 
+def _assert_grants_both_schemas(sql: str) -> None:
+    for schema in ("hcb", "public_hcb_analytics"):
+        assert f'GRANT USAGE ON SCHEMA "{schema}" TO "hcb_growth_reader";' in sql
+        assert f'GRANT SELECT ON ALL TABLES IN SCHEMA "{schema}" TO "hcb_growth_reader";' in sql
+        for creator in provision.TABLE_CREATORS:
+            assert (
+                f'ALTER DEFAULT PRIVILEGES FOR ROLE "{creator}" IN SCHEMA "{schema}" '
+                'GRANT SELECT ON TABLES TO "hcb_growth_reader";'
+            ) in sql
+
+
 def test_grants_sql_keeps_the_password_and_drop_sql_undoes_every_grant():
     grants = provision.render_grants_sql(READER)
-    assert "PASSWORD" not in grants and "ALTER ROLE" not in grants
-    assert "GRANT SELECT ON ALL TABLES IN SCHEMA \"hcb\"" in grants
+    assert "PASSWORD" not in grants and "SCRAM" not in grants and "CREATE ROLE" not in grants
+    # The only role change is the connection limit: no settings, attributes or password.
+    alter_role = [line for line in grants.splitlines() if line.startswith("ALTER ROLE")]
+    assert alter_role == [f'ALTER ROLE "hcb_growth_reader" CONNECTION LIMIT {READER.connection_limit};']
+    _assert_grants_both_schemas(grants)
+    for broad in ("pg_read_all_data", "ALL PRIVILEGES", "loops"):
+        assert broad not in grants
+    assert grants.startswith("BEGIN;\n") and grants.endswith("COMMIT;\n")
     drop = provision.render_drop_sql(READER)
     assert drop.rstrip().endswith('DROP ROLE "hcb_growth_reader";\nCOMMIT;')
-    assert drop.count("REVOKE SELECT ON TABLES") == len(provision.TABLE_CREATORS)
+    assert drop.count("REVOKE SELECT ON TABLES") == len(provision.TABLE_CREATORS) * len(READER.schemas)
+    assert 'REVOKE USAGE ON SCHEMA "public_hcb_analytics"' in drop
 
 
-def test_hcb_growth_reader_reads_only_hcb():
-    assert READER.schemas == ("hcb",)
+def test_hcb_growth_reader_reads_only_the_hcb_schemas():
+    assert READER.schemas == ("hcb", "public_hcb_analytics")
+    # The HCB growth app's 6 warehouse assets, with room for a reconnect.
+    assert READER.connection_limit == 8
     assert READER.url_env_var == "HC_WAREHOUSE_URL"
     assert READER.probe_table.startswith("hcb.")
-    assert all(not t.startswith("hcb.") for t in READER.denied_tables)
+    assert "loops.audience" in READER.denied_tables
+    assert all(t.split(".", 1)[0] not in READER.schemas for t in READER.denied_tables)
 
 
 def test_verifier_match_uses_the_stored_salt_and_iterations():
@@ -205,6 +220,17 @@ def test_reads_hcb_including_tables_created_after_the_role(server):
         assert cur.fetchone() == (9,)
 
 
+def test_reads_public_hcb_analytics_including_tables_created_after_the_role(server):
+    with server.as_sync() as conn, conn.cursor() as cur:
+        cur.execute("CREATE TABLE public_hcb_analytics.orgs (event_id int)")
+        cur.execute("INSERT INTO public_hcb_analytics.orgs VALUES (7)")
+    with server.reader() as conn, conn.cursor() as cur:
+        cur.execute("SELECT amount_cents FROM public_hcb_analytics.ledger")
+        assert cur.fetchone() == (500,)
+        cur.execute("SELECT event_id FROM public_hcb_analytics.orgs")
+        assert cur.fetchone() == (7,)
+
+
 def test_settings_apply_at_login(server):
     with server.reader() as conn, conn.cursor() as cur:
         for name, value in provision.ROLE_SETTINGS.items():
@@ -216,7 +242,6 @@ def test_settings_apply_at_login(server):
 @pytest.mark.parametrize(
     "sql",
     [
-        "SELECT * FROM public_hcb_analytics.ledger",
         "SELECT * FROM loops.audience",
     ],
 )
@@ -233,6 +258,10 @@ def test_other_schemas_are_refused(server, sql):
         "INSERT INTO hcb.fees VALUES (2, 'MANUAL', 1)",
         "TRUNCATE hcb.fees",
         "CREATE TABLE hcb.reader_made (i int)",
+        "UPDATE public_hcb_analytics.ledger SET org_id = org_id",
+        "DELETE FROM public_hcb_analytics.ledger",
+        "TRUNCATE public_hcb_analytics.ledger",
+        "CREATE TABLE public_hcb_analytics.reader_made (i int)",
         "CREATE TEMP TABLE reader_temp (i int)",
         "CREATE SCHEMA reader_schema",
     ],
@@ -256,7 +285,6 @@ def test_verify_login_passes_and_names_each_check(server):
     assert failures == []
     joined = "\n".join(passes)
     assert "SELECT on hcb.fees succeeded" in joined
-    assert "SELECT on public_hcb_analytics.ledger: permission denied" in joined
     assert "SELECT on loops.audience: permission denied" in joined
     assert "UPDATE on hcb.fees: permission denied" in joined
     assert "CREATE TEMP TABLE: permission denied" in joined
@@ -268,14 +296,24 @@ def test_verify_login_passes_and_names_each_check(server):
     "grant, revoke, expected",
     [
         (
-            f"GRANT SELECT ON public_hcb_analytics.ledger TO {ROLE}",
-            f"REVOKE SELECT ON public_hcb_analytics.ledger FROM {ROLE}",
-            "has table or column grants in schemas ['public_hcb_analytics']",
+            f"GRANT SELECT ON loops.audience TO {ROLE}",
+            f"REVOKE SELECT ON loops.audience FROM {ROLE}",
+            "has table or column grants in schemas ['loops']",
         ),
         (
-            f"GRANT SELECT (org_id) ON public_hcb_analytics.ledger TO {ROLE}",
-            f"REVOKE SELECT (org_id) ON public_hcb_analytics.ledger FROM {ROLE}",
-            "has table or column grants in schemas ['public_hcb_analytics']",
+            f"GRANT SELECT (id) ON loops.audience TO {ROLE}",
+            f"REVOKE SELECT (id) ON loops.audience FROM {ROLE}",
+            "has table or column grants in schemas ['loops']",
+        ),
+        (
+            f"GRANT INSERT ON public_hcb_analytics.ledger TO {ROLE}",
+            f"REVOKE INSERT ON public_hcb_analytics.ledger FROM {ROLE}",
+            "holds INSERT on public_hcb_analytics.ledger",
+        ),
+        (
+            f"ALTER ROLE {ROLE} CONNECTION LIMIT 5",
+            f"ALTER ROLE {ROLE} CONNECTION LIMIT {READER.connection_limit}",
+            f"connection limit is 5, not {READER.connection_limit}",
         ),
         (
             f"GRANT USAGE ON SCHEMA loops TO {ROLE}",
@@ -340,6 +378,46 @@ def test_grants_refresh_covers_a_table_from_another_creator(server):
             "DROP TABLE hcb.by_someone_else; REVOKE USAGE, CREATE ON SCHEMA hcb FROM someone_else; "
             "DROP ROLE someone_else"
         )
+
+
+def test_grants_sql_brings_the_hcb_only_role_up_to_date_and_keeps_its_password(server):
+    """Production before this change: schema hcb only, connection limit 5."""
+    old = provision.SchemaReader(
+        role=ROLE, schemas=("hcb",), connection_limit=5, url_env_var=READER.url_env_var,
+        probe_table=READER.probe_table, denied_tables=("public_hcb_analytics.ledger", "loops.audience"),
+    )
+    revoke = provision.render_drop_sql(READER).split("DO $$ BEGIN")[0]
+    revoke = "\n".join(line for line in revoke.splitlines() if "public_hcb_analytics" in line)
+    server.apply(f"BEGIN;\n{revoke}\nALTER ROLE {ROLE} CONNECTION LIMIT 5;\nCOMMIT;")
+    try:
+        with server.agent() as conn, conn.cursor() as cur:
+            assert provision.check_catalog(old, cur, PASSWORD) == []
+        failures = server.catalog_failures(PASSWORD)
+        assert f"connection limit is 5, not {READER.connection_limit}" in failures
+        assert "no USAGE on schema public_hcb_analytics" in failures
+        with server.reader() as conn, conn.cursor() as cur:
+            with pytest.raises(errors.InsufficientPrivilege):
+                cur.execute("SELECT * FROM public_hcb_analytics.ledger")
+        server.apply(provision.render_grants_sql(READER))
+        assert server.catalog_failures(PASSWORD) == []
+        # The same password still logs in, and now reads the dbt schema.
+        with server.reader(PASSWORD) as conn, conn.cursor() as cur:
+            cur.execute("SELECT amount_cents FROM public_hcb_analytics.ledger")
+            assert cur.fetchone() == (500,)
+            with pytest.raises(errors.InsufficientPrivilege):
+                cur.execute("SELECT * FROM loops.audience")
+    finally:
+        server.apply(provision.render_grants_sql(READER))
+    assert server.catalog_failures(PASSWORD) == []
+
+
+def test_grants_sql_refuses_a_missing_role(server):
+    missing = provision.SchemaReader(
+        role="no_such_reader", schemas=("hcb",), connection_limit=1, url_env_var="X",
+        probe_table="hcb.fees", denied_tables=(),
+    )
+    with pytest.raises(psycopg2.errors.RaiseException):
+        server.apply(provision.render_grants_sql(missing))
 
 
 def test_setup_refuses_a_role_with_a_membership(server):

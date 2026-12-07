@@ -7,7 +7,8 @@ in its own schemas, including ones the syncs create later, and nothing else.
 
 Readers are listed in READERS. Today there is one:
 
-    hcb_growth  hcb_growth_reader, schema hcb, for the HCB growth app's HC_WAREHOUSE_URL
+    hcb_growth  hcb_growth_reader, schemas hcb and public_hcb_analytics, for the
+                HCB growth app's HC_WAREHOUSE_URL
 
 Create it, or give it a new password (running this again does that). --env-file is
 any file with the agents' WAREHOUSE_COOLIFY_URL; the new URL keeps its options and
@@ -25,7 +26,8 @@ only a SCRAM verifier and turns statement logging off for its own transaction, s
 the server log never gets the password or the verifier. Delete the SQL
 file after applying it.
 
-Grants only, keeping the password (for a table a login outside TABLE_CREATORS made):
+Grants only, keeping the password (for a new schema in READERS, a changed connection
+limit, or a table a login outside TABLE_CREATORS made):
 
     ... --reader hcb_growth --render-grants-sql-file <scratch.sql>
 
@@ -119,12 +121,14 @@ class SchemaReader:
 READERS = {
     "hcb_growth": SchemaReader(
         role="hcb_growth_reader",
-        schemas=("hcb",),
-        # The HCB growth app runs 3 warehouse assets, each with one connection.
-        connection_limit=5,
+        # hcb: the raw mirror. public_hcb_analytics: the dbt models (ledger, orgs, ...).
+        schemas=("hcb", "public_hcb_analytics"),
+        # The HCB growth app runs 6 warehouse assets, each with one connection, and
+        # its analytics asset reconnects after a dropped one; 8 leaves room for overlap.
+        connection_limit=8,
         url_env_var="HC_WAREHOUSE_URL",
         probe_table="hcb.fees",
-        denied_tables=("public_hcb_analytics.ledger", "loops.audience"),
+        denied_tables=("loops.audience",),
     ),
 }
 
@@ -193,7 +197,7 @@ def render_setup_sql(reader: SchemaReader, scram_verifier: str) -> str:
 
 
 def render_grants_sql(reader: SchemaReader) -> str:
-    """The grants alone, for an existing role; the password stays as it is."""
+    """The grants and connection limit, for an existing role; the password stays as it is."""
     literal = _quote_literal(reader.role)
     return _wrap(
         [
@@ -202,6 +206,8 @@ def render_grants_sql(reader: SchemaReader) -> str:
             f"    RAISE EXCEPTION '{reader.role} does not exist: render the setup SQL instead';",
             "  END IF;",
             "END $$;",
+            # Only the limit: no PASSWORD, so the app's URL keeps working.
+            f"ALTER ROLE {_quote_ident(reader.role)} CONNECTION LIMIT {reader.connection_limit};",
             *_grant_lines(reader),
         ]
     )
