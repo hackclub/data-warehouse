@@ -752,13 +752,56 @@ def ysws_programs_sign_up_stats_candidates(
     )
 
 
+def signup_analysis_sql(search_terms: List[str]) -> str:
+    """SQL counting each program's sign-ups in public_unified_analytics.
+
+    - sign_ups: subscribed Hack Clubbers with a Loops event whose name contains
+      the term (the same people the retired Loops-only hack_clubbers dbt model
+      counted through its events_overview column).
+    - sign_ups_new_to_hack_club: those whose first_meaningful_event (the unified
+      "where did this person come into Hack Club from" attribution) contains
+      the term.
+
+    One row per term, in term order, including terms nobody matched.
+    """
+    if not search_terms:
+        raise ValueError("No search terms provided")
+    # Escape single quotes: the terms come from the YSWS Programs Airtable base.
+    escaped_terms = [term.replace("'", "''") for term in search_terms]
+    search_terms_array = "ARRAY['" + "', '".join(escaped_terms) + "']::text[]"
+    return f"""
+    WITH search_terms AS (
+        SELECT DISTINCT unnest({search_terms_array}) AS search_term
+    ),
+    matched AS (
+        SELECT DISTINCT st.search_term, e.email
+        FROM search_terms st
+        JOIN public_unified_analytics.events e
+          ON e.source_system = 'loops'
+         AND e.subscribed
+         AND strpos(e.event, st.search_term) > 0
+    )
+    SELECT
+        st.search_term AS loops_engagement_prefix,
+        COUNT(m.email) AS sign_ups,
+        COUNT(m.email) FILTER (
+            WHERE strpos(hc.first_meaningful_event, st.search_term) > 0
+        ) AS sign_ups_new_to_hack_club
+    FROM search_terms st
+    LEFT JOIN matched m ON m.search_term = st.search_term
+    LEFT JOIN public_unified_analytics.hack_clubbers hc ON hc.email = m.email
+    GROUP BY st.search_term
+    ORDER BY st.search_term
+    """
+
+
 def _get_signup_analysis_data(search_terms: List[str]) -> pl.DataFrame:
     """
-    Get sign-up analysis data from hack_clubbers for the given search terms.
-    
+    Get sign-up analysis data from public_unified_analytics for the given search terms.
+
     Args:
         search_terms: List of program engagement prefixes to search for
-        
+
     Returns:
         Polars DataFrame with sign-up analysis results
     """
@@ -766,28 +809,9 @@ def _get_signup_analysis_data(search_terms: List[str]) -> pl.DataFrame:
     warehouse_url = os.getenv("WAREHOUSE_COOLIFY_URL")
     if not warehouse_url:
         raise ValueError("WAREHOUSE_COOLIFY_URL environment variable is not set")
-    
-    if not search_terms:
-        raise ValueError("No search terms provided")
-    
-    # Convert search terms to SQL array format, escaping single quotes
-    escaped_terms = [term.replace("'", "''") for term in search_terms]
-    search_terms_array = "ARRAY['" + "', '".join(escaped_terms) + "']"
-    
-    query = f"""
-    WITH search_terms AS (
-        SELECT unnest({search_terms_array}) AS search_term
-    )
-    SELECT
-        st.search_term AS loops_engagement_prefix,
-        COUNT(CASE WHEN hc.events_overview LIKE '%' || st.search_term || '%' THEN 1 END) AS sign_ups,
-        COUNT(CASE WHEN hc.sign_up_day_events LIKE '%' || st.search_term || '%' THEN 1 END) AS sign_ups_new_to_hack_club
-    FROM search_terms st
-    CROSS JOIN public_loops_analytics.hack_clubbers hc
-    GROUP BY st.search_term
-    ORDER BY st.search_term
-    """
-    
+
+    query = signup_analysis_sql(search_terms)
+
     print(f"DEBUG: Generated SQL query:\n{query}")
     
     # Execute query using polars
@@ -1549,7 +1573,10 @@ def approved_projects_update_status(
     group_name="unified_ysws_db_processing",
     description="Calculates sign-up stats for YSWS programs with Airtable field mappings",
     compute_kind="signup_analysis",
-    deps=[AssetKey(["loops_analytics", "hack_clubbers"])]
+    deps=[
+        AssetKey(["unified_analytics", "events"]),
+        AssetKey(["unified_analytics", "unified_hack_clubbers"]),
+    ]
 )
 def ysws_programs_sign_up_stats(
     context: AssetExecutionContext,
