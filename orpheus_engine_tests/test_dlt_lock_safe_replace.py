@@ -29,9 +29,11 @@ from orpheus_engine.defs.dlt import lock_safe_postgres
 from orpheus_engine.defs.dlt.assets import warehouse_coolify_destination
 from orpheus_engine.defs.dlt.lock_safe_postgres import (
     LOCK_SAFE_REPLACE_STRATEGY,
+    OPS_SCHEMA,
     LockSafePostgres,
     LockSafePostgresClient,
     connection_options,
+    staging_table_identifier,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -209,10 +211,14 @@ def test_replace_swaps_live_rows_including_nested_tables(pg_url, tmp_path):
             ("rec2", "two (edited)", 4), ("rec4", "four", None),
         ]
         assert _rows(cur, f"SELECT value FROM {DATASET}.projects__tags") == [("d",)]
-        # The rows went through the staging schema.
+        # The rows went through staging tables in ops, not a <dataset>_staging schema.
         assert _rows(
             cur, f"SELECT count(*) FROM pg_namespace WHERE nspname = '{DATASET}_staging'"
-        ) == [(1,)]
+        ) == [(0,)]
+        for table in ("projects", "projects__tags"):
+            staging = staging_table_identifier(DATASET, table)
+            # The staging table exists and was emptied once the swap committed.
+            assert _rows(cur, f'SELECT count(*) FROM {OPS_SCHEMA}."{staging}"') == [(0,)]
 
     # A load whose nested list is empty everywhere still clears the nested table.
     _load(pg_url, tmp_path, [{"id": "rec5", "name": "five", "tags": []}])
@@ -408,16 +414,24 @@ def test_staging_is_truncated_and_live_tables_are_deleted(pg_url, tmp_path, monk
 
     statements = [s.strip() for sql in executed for s in sql.split(";") if s.strip()]
     live = f'"{DATASET}".'
-    staging = f'"{DATASET}_staging".'
+    staging = f'"{OPS_SCHEMA}".'
+    staging_root = f'{staging}"{staging_table_identifier(DATASET, "clear_test")}"'
+    staging_nested = f'{staging}"{staging_table_identifier(DATASET, "clear_test__tags")}"'
     truncates = [s for s in statements if s.upper().startswith("TRUNCATE")]
     deletes = [s for s in statements if s.upper().startswith("DELETE FROM")]
 
-    assert any(f"{staging}\"clear_test\"" in s for s in truncates), statements
-    assert any(f"{staging}\"clear_test__tags\"" in s for s in truncates), statements
+    assert any(staging_root in s for s in truncates), statements
+    assert any(staging_nested in s for s in truncates), statements
     assert all(staging in s for s in truncates), truncates  # never a live table
     assert any(f"{live}\"clear_test\"" in s for s in deletes), statements
     assert any(f"{live}\"clear_test__tags\"" in s for s in deletes), statements
     assert not any(staging in s for s in deletes), deletes
+    # Each load ends with a post-swap TRUNCATE of both staging tables: the last
+    # TRUNCATEs come after the last DELETE on a live table.
+    last_delete = max(i for i, s in enumerate(statements) if s.upper().startswith("DELETE FROM"))
+    post_swap = [s for s in statements[last_delete:] if s.upper().startswith("TRUNCATE")]
+    assert any(staging_root in s for s in post_swap), post_swap
+    assert any(staging_nested in s for s in post_swap), post_swap
 
 
 # --- Live tables whose columns differ from dlt's schema ------------------------
@@ -472,7 +486,7 @@ def test_text_into_timestamptz_live_column(pg_url, tmp_path):
         assert _column_type(cur, DATASET, "drift_ts", "deleted_at") == "timestamp with time zone"
         # Staging took the live type, so dlt's literals convert as they did into live.
         assert (
-            _column_type(cur, f"{DATASET}_staging", "drift_ts", "deleted_at")
+            _column_type(cur, OPS_SCHEMA, staging_table_identifier(DATASET, "drift_ts"), "deleted_at")
             == "timestamp with time zone"
         )
 
@@ -511,7 +525,9 @@ def test_copy_casts_when_staging_still_differs(pg_url, tmp_path, monkeypatch):
     with closing(_connect(pg_url)) as conn, conn.cursor() as cur:
         cur.execute("SET TIME ZONE 'UTC'")
         assert (
-            _column_type(cur, f"{DATASET}_staging", "drift_ts_cast", "deleted_at")
+            _column_type(
+                cur, OPS_SCHEMA, staging_table_identifier(DATASET, "drift_ts_cast"), "deleted_at"
+            )
             == "character varying"
         )
         assert _rows(
