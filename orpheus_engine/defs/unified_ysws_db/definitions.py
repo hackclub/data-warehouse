@@ -1569,14 +1569,15 @@ def approved_projects_update_status(
     )
 
 
+# Deliberately omit unified_analytics Dagster deps: those dbt models depend on
+# the refreshed unified_ysws_*_warehouse tables downstream of
+# unified_ysws_db_processing_done, so declaring them here creates a Dagster
+# asset-graph cycle. materialize_dbt_job refreshes public_unified_analytics on
+# its own schedule, and this asset queries the latest materialized tables.
 @asset(
     group_name="unified_ysws_db_processing",
     description="Calculates sign-up stats for YSWS programs with Airtable field mappings",
     compute_kind="signup_analysis",
-    deps=[
-        AssetKey(["unified_analytics", "events"]),
-        AssetKey(["unified_analytics", "unified_hack_clubbers"]),
-    ]
 )
 def ysws_programs_sign_up_stats(
     context: AssetExecutionContext,
