@@ -673,6 +673,94 @@ hcer_public_github_data_replication_config = {
     }
 }
 
+# --- HCB admin-workflow history (PaperTrail) ---
+# HCB records who approved a transfer, closed a request or reviewed an invoice in
+# its PaperTrail `versions` table (whodunnit = the acting user's id), not in
+# public_activity. The mirror's login cannot read most of the admin-queue tables
+# themselves (governance_admin_transfer_approval_attempts,
+# organizer_position_deletion_requests, g_suite_accounts, fee_reimbursements,
+# lost_receipt_statements, admin_ledger_audits, admin_ledger_audit_tasks,
+# payroll_invoices, payroll_positions, w9s, tax_forms), but it can read
+# `versions`, so `hcb.admin_workflow_versions` copies the versions of these
+# models only. If HCB grants one of those tables later, add it as its own
+# stream with an allowlisted `select`, as check_deposits below.
+#
+# `versions` holds full before/after snapshots, including bank details, addresses,
+# names, emails, free text and ciphertext. Neither `object` nor the raw
+# `object_changes` is copied. The stream keeps:
+#   - row metadata (who, when, which record, which event);
+#   - `changed_fields`: the names of the changed attributes, never their values;
+#   - `changes`: `object_changes` cut down on the source to the attributes in
+#     HCB_VERSION_CHANGE_KEYS (states, actor and record ids, timestamps, amounts).
+HCB_VERSION_ITEM_TYPES = (
+    # Transfers an admin approves, rejects or sends.
+    "AchTransfer", "Check", "CheckDeposit", "Disbursement", "IncreaseCheck",
+    "PaypalTransfer", "Wire", "WiseTransfer",
+    # Who approved a transfer, against which admin limit.
+    "Governance::Admin::Transfer::ApprovalAttempt",
+    "Governance::Admin::Transfer::Limit",
+    # Admin review queues.
+    "Contract", "Employee::Payment", "Event", "Event::Application",
+    "FeeReimbursement", "GSuite", "GSuite::Revocation", "GSuiteAccount", "Invoice",
+    "OrganizerPositionDeletionRequest", "Payroll::Invoice", "Payroll::Position",
+    "Reimbursement::Report", "Tax::Form", "W9",
+)
+HCB_VERSION_CHANGE_KEYS = (
+    # States and outcomes (enumerations)
+    "aasm_state", "status", "result", "denial_reason", "increase_status",
+    "column_status", "column_delivery_status", "rejection_reason", "form_type",
+    "transfer_type", "payout_type", "currency", "same_day",
+    # Who did it, or who it is for
+    "user_id", "creator_id", "created_by_id", "processor_id", "fulfilled_by_id",
+    "requested_by_id", "reviewed_by_id", "reviewer_id", "approved_by_id",
+    "closed_by_id", "submitted_by_id", "assignee_id", "archived_by_id",
+    "voided_by_id", "manually_marked_as_paid_user_id", "uploaded_by_id",
+    "sent_by_id", "manager_id", "point_of_contact_id",
+    # Which record it belongs to
+    "event_id", "source_event_id", "transfer_id", "organizer_position_id",
+    "organizer_position_invite_id", "governance_admin_transfer_limit_id",
+    "governance_request_context_id", "g_suite_id", "payroll_position_id",
+    "payment_id", "payout_id", "disbursement_id", "legal_entity_id",
+    "fee_reimbursement_group_id", "entity_id", "entity_type",
+    "contractable_id", "contractable_type",
+    # When
+    "approved_at", "rejected_at", "canceled_at", "processed_at", "fulfilled_at",
+    "deposited_at", "errored_at", "in_transit_at", "pending_at", "closed_at",
+    "accepted_at", "verified_at", "suspended_at", "sent_at", "completed_at",
+    "failed_at", "signed_at", "submitted_at", "under_review_at", "archived_at",
+    "void_at", "void_v2_at", "finalized_at", "manually_marked_as_paid_at",
+    "deleted_at", "onboarding_at", "onboarded_at", "terminated_at",
+    "scheduled_on", "scheduled_at", "activated_at", "hidden_at",
+    "reimbursement_requested_at", "reimbursement_approved_at", "reimbursed_at",
+    # How much
+    "amount", "amount_cents", "attempted_amount_cents", "current_limit_amount_cents",
+    "current_limit_used_amount_cents", "current_limit_remaining_amount_cents",
+    "amount_due", "amount_paid", "total",
+    # Organization controls an admin toggles
+    "financially_frozen", "demo_mode", "risk_level", "can_front_balance",
+)
+
+
+def _sql_text_array(values: tuple[str, ...]) -> str:
+    for value in values:
+        if not value.replace("_", "").replace(":", "").isalnum():
+            raise ValueError(f"unexpected character in {value!r}")
+    return "array[" + ", ".join(f"'{v}'" for v in values) + "]::text[]"
+
+
+HCB_ADMIN_WORKFLOW_VERSIONS_SQL = f"""
+select v.id, v.item_type, v.item_id, v.event, v.whodunnit, v.impersonated_by_id,
+       v.user_session_id, v.api_token_id, v.created_at,
+       (select string_agg(k.key, ',' order by k.key)
+          from jsonb_object_keys(v.object_changes) as k(key)) as changed_fields,
+       (select jsonb_object_agg(c.key, c.value)
+          from jsonb_each(v.object_changes) as c(key, value)
+         where c.key = any({_sql_text_array(HCB_VERSION_CHANGE_KEYS)})) as changes
+from public.versions v
+where v.item_type = any({_sql_text_array(HCB_VERSION_ITEM_TYPES)})
+  and {{incremental_where_cond}}
+"""
+
 # For calculating monthly actives and transaction ledger
 hcb_replication_config = {
     "source": "HCB_DB",
@@ -745,6 +833,47 @@ hcb_replication_config = {
             ],  # Excludes recipient bank/address/phone and *_ciphertext PII
         },
         "public.paypal_transfers": None,
+        # Mobile check deposits an admin reviews. Excludes front_file_id and
+        # back_file_id (the check images).
+        "public.check_deposits": {
+            "select": [
+                "id", "event_id", "created_by_id", "amount_cents",
+                "increase_status", "rejection_reason", "increase_id",
+                "column_id", "created_at", "updated_at",
+            ],
+        },
+        # Invoices to sponsors, and an admin marking one paid or voiding it.
+        # Excludes memo, item_description and statement_descriptor (free text),
+        # the hosted invoice and PDF links, Stripe ids, the payer's card and bank
+        # details, and manually_marked_as_paid_reason (free text).
+        "public.invoices": {
+            "select": [
+                "id", "sponsor_id", "creator_id", "aasm_state", "status",
+                "amount_due", "amount_paid", "amount_remaining", "subtotal",
+                "total", "due_date", "finalized_at", "attempted", "attempt_count",
+                "auto_advance", "livemode", "payment_method_type",
+                "manually_marked_as_paid_at", "manually_marked_as_paid_user_id",
+                "archived_at", "archived_by_id", "voided_by_id", "void_v2_at",
+                "payout_id", "payout_creation_queued_at",
+                "payout_creation_queued_for",
+                "payout_creation_balance_available_at",
+                "payout_creation_balance_net",
+                "payout_creation_balance_stripe_fee", "reimbursable",
+                "fee_reimbursement_id", "created_at", "updated_at",
+            ],
+        },
+
+        # --- Admin workflow history ---
+        # See HCB_VERSION_ITEM_TYPES. PaperTrail rows are written once, so the
+        # stream appends by id. The source has no index on created_at; it reads
+        # through the (item_type, item_id) index on a first load and the id
+        # index after that.
+        "public.versions": {
+            "sql": HCB_ADMIN_WORKFLOW_VERSIONS_SQL,
+            "primary_key": ["id"],
+            "update_key": "id",
+            "object": "hcb.admin_workflow_versions",
+        },
 
         # --- Reimbursements ---
         # The chain behind every HCB-710 expense-payout ledger row:

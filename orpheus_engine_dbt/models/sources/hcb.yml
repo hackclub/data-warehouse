@@ -70,6 +70,24 @@ sources:
       - name: paypal_transfers
         description: "Outgoing PayPal transfers - HCB-350 codes."
         meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
+      - name: check_deposits
+        description: "Mobile check deposits (status, amount, depositor, rejection reason). No check images."
+        meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
+      - name: invoices
+        description: "Invoices to sponsors: status, amounts, creator, who marked it paid, archived or voided it. No free text, links or payer card/bank details."
+        meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
+      # Admin workflow history
+      - name: admin_workflow_versions
+        description: >
+          PaperTrail versions of HCB's admin-workflow models (transfers, admin
+          transfer approval attempts, invoices, check deposits, deletion requests,
+          Google Workspace, payroll, tax forms, reimbursement reports,
+          applications, organization controls). whodunnit is the acting user's
+          id as text. changed_fields lists the changed attribute names only;
+          changes is object_changes ({attribute: [before, after]}) cut down to an
+          allowlist of state, actor, record-id, timestamp and amount attributes.
+          Append-only by id.
+        meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
       # Reimbursements
       - name: reimbursement_reports
         description: "Reimbursement reports: title, person reimbursed (user_id), lifecycle timestamps."
