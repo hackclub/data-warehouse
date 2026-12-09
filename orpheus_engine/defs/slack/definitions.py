@@ -183,13 +183,59 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON slack.audit_logs (action);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_ip_address ON slack.audit_logs (ip_address);
 """
 
-_AUDIT_LOGS_SYNC_STATE_SCHEMA = """
-CREATE TABLE IF NOT EXISTS slack._audit_logs_sync_state (
+# Sync bookkeeping (the backfill_complete flag) lives in the hidden ops schema
+# (warehouse_catalog.json), not next to the Slack data. It used to be
+# slack._audit_logs_sync_state; ensure_audit_logs_sync_state_table moves it.
+AUDIT_LOGS_SYNC_STATE_SCHEMA_NAME = "ops"
+AUDIT_LOGS_SYNC_STATE_TABLE_NAME = "slack_audit_logs_sync_state"
+AUDIT_LOGS_SYNC_STATE_TABLE = f"{AUDIT_LOGS_SYNC_STATE_SCHEMA_NAME}.{AUDIT_LOGS_SYNC_STATE_TABLE_NAME}"
+LEGACY_AUDIT_LOGS_SYNC_STATE_TABLE = "slack._audit_logs_sync_state"
+
+_AUDIT_LOGS_SYNC_STATE_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS {AUDIT_LOGS_SYNC_STATE_TABLE} (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
 """
+
+
+def ensure_audit_logs_sync_state_table(cur) -> bool:
+    """Create ops.slack_audit_logs_sync_state, moving the old slack._audit_logs_sync_state.
+
+    The old table moves with ALTER TABLE ... SET SCHEMA in the caller's
+    transaction, so the backfill_complete flag (which saves a full history
+    re-fetch) moves with it. Returns True if it moved the old table.
+    """
+    cur.execute(f"CREATE SCHEMA IF NOT EXISTS {AUDIT_LOGS_SYNC_STATE_SCHEMA_NAME}")
+    cur.execute(
+        "SELECT to_regclass(%s) IS NOT NULL, to_regclass(%s) IS NOT NULL",
+        (LEGACY_AUDIT_LOGS_SYNC_STATE_TABLE, AUDIT_LOGS_SYNC_STATE_TABLE),
+    )
+    legacy_exists, new_exists = cur.fetchone()
+    moved = False
+    if legacy_exists and not new_exists:
+        cur.execute("SET LOCAL lock_timeout = '10s'")
+        cur.execute(
+            f"ALTER TABLE {LEGACY_AUDIT_LOGS_SYNC_STATE_TABLE} "
+            f"SET SCHEMA {AUDIT_LOGS_SYNC_STATE_SCHEMA_NAME}"
+        )
+        cur.execute(
+            f"ALTER TABLE {AUDIT_LOGS_SYNC_STATE_SCHEMA_NAME}._audit_logs_sync_state "
+            f"RENAME TO {AUDIT_LOGS_SYNC_STATE_TABLE_NAME}"
+        )
+        cur.execute(
+            "SELECT to_regclass(%s) IS NOT NULL",
+            (f"{AUDIT_LOGS_SYNC_STATE_SCHEMA_NAME}._audit_logs_sync_state_pkey",),
+        )
+        if cur.fetchone()[0]:
+            cur.execute(
+                f"ALTER INDEX {AUDIT_LOGS_SYNC_STATE_SCHEMA_NAME}._audit_logs_sync_state_pkey "
+                f"RENAME TO {AUDIT_LOGS_SYNC_STATE_TABLE_NAME}_pkey"
+            )
+        moved = True
+    cur.execute(_AUDIT_LOGS_SYNC_STATE_SCHEMA)
+    return moved
 
 AUDIT_LOGS_COLUMNS = [
     "id", "date_create", "action", "ip_address", "actor", "entity", "context", "details", "app"
@@ -1026,7 +1072,9 @@ def _get_backfill_complete(conn) -> bool:
     """Check if audit logs backfill has completed."""
     with conn.cursor() as cur:
         try:
-            cur.execute("SELECT value FROM slack._audit_logs_sync_state WHERE key = 'backfill_complete'")
+            cur.execute(
+                f"SELECT value FROM {AUDIT_LOGS_SYNC_STATE_TABLE} WHERE key = 'backfill_complete'"
+            )
             row = cur.fetchone()
             return row is not None and row[0] == "true"
         except psycopg2.errors.UndefinedTable:
@@ -1038,8 +1086,8 @@ def _set_backfill_complete(conn, complete: bool):
     """Set the backfill_complete flag in sync state."""
     value = "true" if complete else "false"
     with conn.cursor() as cur:
-        cur.execute("""
-            INSERT INTO slack._audit_logs_sync_state (key, value, updated_at)
+        cur.execute(f"""
+            INSERT INTO {AUDIT_LOGS_SYNC_STATE_TABLE} (key, value, updated_at)
             VALUES ('backfill_complete', %s, NOW())
             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
         """, (value,))
@@ -1081,7 +1129,8 @@ def slack_audit_logs(
         ensure_schema_exists(conn)
         with conn.cursor() as cur:
             cur.execute(AUDIT_LOGS_SCHEMA)
-            cur.execute(_AUDIT_LOGS_SYNC_STATE_SCHEMA)
+            if ensure_audit_logs_sync_state_table(cur):
+                log.info(f"Moved {LEGACY_AUDIT_LOGS_SYNC_STATE_TABLE} to {AUDIT_LOGS_SYNC_STATE_TABLE}")
         conn.commit()
 
         backfill_complete = _get_backfill_complete(conn)

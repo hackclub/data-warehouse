@@ -9,13 +9,18 @@ convenient querying; dbt models can dig into the JSONB for the rest.
 
 Auth: OAuth2 refresh-token flow against oauth.platform.intuit.com. Intuit
 ROTATES refresh tokens (roughly daily; old values eventually die), so the
-current token is persisted in quickbooks._qbo_oauth and QBO_REFRESH_TOKEN is
-only the seed for first boot / re-authorization. The token table is excluded
-from the DuckLake mirror (see ducklake EXCLUDED_TABLES) -- it must never leave
-the warehouse -- and has row-level security with no policy, so only its owner
-(this sync's login) sees the row; pg_read_all_data logins such as the agents'
-and warehouse-mcp's see none (the private ops runbook). Access tokens last
-~1h; a 401 mid-run triggers one re-refresh.
+current token is persisted in private.quickbooks_oauth and QBO_REFRESH_TOKEN is
+only the seed for first boot / re-authorization. The token table lives in the
+hidden `private` schema (warehouse_catalog.json), which the DuckLake mirror
+skips -- it must never leave the warehouse -- and has row-level security with
+no policy, so only its owner (this sync's login) sees the row; pg_read_all_data
+logins such as the agents' and warehouse-mcp's see none (the private ops
+runbook). Access tokens last ~1h; a 401 mid-run triggers one re-refresh.
+
+The table used to be quickbooks._qbo_oauth. ensure_schema_and_tables moves it
+(ALTER TABLE ... SET SCHEMA, so the stored token moves with it) the first time
+this code runs, and until then the old table is still read as a fallback, so
+the move needs no manual step and no deploy ordering.
 If every candidate token is rejected, re-authorize with scripts/qbo_auth.py.
 
 API: GET /v3/company/{realm}/query with entity SQL, 1000 rows/page.
@@ -60,7 +65,12 @@ logger = logging.getLogger(__name__)
 
 
 SCHEMA_NAME = "quickbooks"
-TOKEN_TABLE = "_qbo_oauth"
+# The rotating refresh token: credentials go in the hidden private schema.
+TOKEN_SCHEMA = "private"
+TOKEN_TABLE = "quickbooks_oauth"
+# Where the token lived before the schema reorg (moved on first run).
+LEGACY_TOKEN_SCHEMA = "quickbooks"
+LEGACY_TOKEN_TABLE = "_qbo_oauth"
 TOKEN_URL = "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer"
 DEFAULT_API_BASE = "https://quickbooks.api.intuit.com"
 MINOR_VERSION = "75"
@@ -107,7 +117,7 @@ ENTITIES = {
 }
 
 TOKEN_DDL = f"""
-CREATE TABLE IF NOT EXISTS {SCHEMA_NAME}.{TOKEN_TABLE} (
+CREATE TABLE IF NOT EXISTS {TOKEN_SCHEMA}.{TOKEN_TABLE} (
     client_id     TEXT PRIMARY KEY,
     refresh_token TEXT NOT NULL,
     updated_at    TIMESTAMP WITH TIME ZONE NOT NULL
@@ -149,17 +159,61 @@ def get_api_base() -> str:
     return os.getenv("QBO_API_BASE", DEFAULT_API_BASE).rstrip("/")
 
 
+def move_legacy_token_table(cur) -> bool:
+    """Move quickbooks._qbo_oauth to private.quickbooks_oauth, keeping its row.
+
+    Only when the old table exists and the new one does not; returns True if it
+    moved. SET SCHEMA keeps the row, its row-level security and its owner, and
+    runs in the caller's transaction, so a failure leaves the old table as it was.
+    """
+    cur.execute(
+        "SELECT to_regclass(%s) IS NOT NULL, to_regclass(%s) IS NOT NULL",
+        (f"{LEGACY_TOKEN_SCHEMA}.{LEGACY_TOKEN_TABLE}", f"{TOKEN_SCHEMA}.{TOKEN_TABLE}"),
+    )
+    legacy_exists, new_exists = cur.fetchone()
+    if not legacy_exists or new_exists:
+        return False
+    # Only this sync touches the token table; do not queue behind anything.
+    cur.execute("SET LOCAL lock_timeout = '10s'")
+    cur.execute(sql.SQL("ALTER TABLE {}.{} SET SCHEMA {}").format(
+        sql.Identifier(LEGACY_TOKEN_SCHEMA), sql.Identifier(LEGACY_TOKEN_TABLE),
+        sql.Identifier(TOKEN_SCHEMA),
+    ))
+    cur.execute(sql.SQL("ALTER TABLE {}.{} RENAME TO {}").format(
+        sql.Identifier(TOKEN_SCHEMA), sql.Identifier(LEGACY_TOKEN_TABLE),
+        sql.Identifier(TOKEN_TABLE),
+    ))
+    cur.execute(
+        "SELECT to_regclass(%s) IS NOT NULL",
+        (f"{TOKEN_SCHEMA}.{LEGACY_TOKEN_TABLE}_pkey",),
+    )
+    if cur.fetchone()[0]:
+        cur.execute(sql.SQL("ALTER INDEX {}.{} RENAME TO {}").format(
+            sql.Identifier(TOKEN_SCHEMA), sql.Identifier(f"{LEGACY_TOKEN_TABLE}_pkey"),
+            sql.Identifier(f"{TOKEN_TABLE}_pkey"),
+        ))
+    return True
+
+
 def ensure_schema_and_tables(conn):
     with conn.cursor() as cur:
         cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(
             sql.Identifier(SCHEMA_NAME)
         ))
+        cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(
+            sql.Identifier(TOKEN_SCHEMA)
+        ))
+        if move_legacy_token_table(cur):
+            logger.info(
+                "Moved %s.%s to %s.%s",
+                LEGACY_TOKEN_SCHEMA, LEGACY_TOKEN_TABLE, TOKEN_SCHEMA, TOKEN_TABLE,
+            )
         cur.execute(TOKEN_DDL)
         # Hide the refresh token from every login but this table's owner. Only
         # runs ALTER when it is off; a FORCE or a policy is left for
         # warehouse_secret_column_purge_job to report, not to fail the sync.
         try:
-            ensure_row_security(cur, SCHEMA_NAME, TOKEN_TABLE)
+            ensure_row_security(cur, TOKEN_SCHEMA, TOKEN_TABLE)
         except RuntimeError as error:
             logger.warning("QuickBooks token table: %s", error)
         for table in ENTITIES.values():
@@ -171,9 +225,42 @@ class QboAuthError(Exception):
     pass
 
 
+def stored_refresh_tokens(conn, client_id: str) -> List[Tuple[str, str]]:
+    """Stored refresh tokens for client_id, newest first.
+
+    Reads private.quickbooks_oauth and, while it still exists, the old
+    quickbooks._qbo_oauth (for example if an older deploy re-created it after
+    the move), so a rotated token is never left behind in either table.
+    """
+    found: List[Tuple[Any, str, str]] = []
+    with conn.cursor() as cur:
+        for source, schema, table in (
+            ("stored", TOKEN_SCHEMA, TOKEN_TABLE),
+            ("stored-legacy", LEGACY_TOKEN_SCHEMA, LEGACY_TOKEN_TABLE),
+        ):
+            cur.execute("SELECT to_regclass(%s) IS NOT NULL", (f"{schema}.{table}",))
+            if not cur.fetchone()[0]:
+                continue
+            cur.execute(
+                sql.SQL("SELECT refresh_token, updated_at FROM {}.{} WHERE client_id = %s").format(
+                    sql.Identifier(schema), sql.Identifier(table)
+                ),
+                (client_id,),
+            )
+            row = cur.fetchone()
+            if row and row[0]:
+                found.append((row[1], source, row[0]))
+    found.sort(key=lambda item: item[0] or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+    result: List[Tuple[str, str]] = []
+    for _, source, token in found:
+        if token not in {t for _, t in result}:
+            result.append((source, token))
+    return result
+
+
 class TokenManager:
     """Holds the current access token; refreshes via OAuth and persists rotated
-    refresh tokens to quickbooks._qbo_oauth. Tries the stored token first, then
+    refresh tokens to private.quickbooks_oauth. Tries the stored token first, then
     the QBO_REFRESH_TOKEN env seed, so re-running scripts/qbo_auth.py after the
     stored token dies is all it takes to heal the connection."""
 
@@ -222,22 +309,15 @@ class TokenManager:
         )
 
     def _candidate_refresh_tokens(self) -> Iterator[Tuple[str, str]]:
-        stored = None
         conn = get_db_connection()
         try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"SELECT refresh_token FROM {SCHEMA_NAME}.{TOKEN_TABLE} WHERE client_id = %s",
-                    (self._client_id,),
-                )
-                row = cur.fetchone()
-                stored = row[0] if row else None
+            stored = stored_refresh_tokens(conn, self._client_id)
         finally:
             conn.close()
-        if stored:
-            yield "stored", stored
+        for source, token in stored:
+            yield source, token
         env_seed = os.getenv("QBO_REFRESH_TOKEN")
-        if env_seed and env_seed != stored:
+        if env_seed and env_seed not in {token for _, token in stored}:
             yield "env-seed", env_seed
 
     def _persist_refresh_token(self, refresh_token: str):
@@ -246,7 +326,7 @@ class TokenManager:
             with conn.cursor() as cur:
                 cur.execute(
                     f"""
-                    INSERT INTO {SCHEMA_NAME}.{TOKEN_TABLE} (client_id, refresh_token, updated_at)
+                    INSERT INTO {TOKEN_SCHEMA}.{TOKEN_TABLE} (client_id, refresh_token, updated_at)
                     VALUES (%s, %s, NOW())
                     ON CONFLICT (client_id) DO UPDATE SET
                         refresh_token = EXCLUDED.refresh_token,

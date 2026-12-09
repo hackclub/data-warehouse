@@ -156,7 +156,7 @@ SECRET_COLUMNS: tuple[SecretColumn, ...] = (
     _frozen(_JUICE, "signups", "token", "login token"),
     _frozen(_JUICE, "ysws_project_submission", "token", "login token"),
     # --- Needed by its own sync ---
-    SecretColumn("quickbooks", "_qbo_oauth", "refresh_token", HIDE_ROWS, "QuickBooks OAuth refresh token"),
+    SecretColumn("private", "quickbooks_oauth", "refresh_token", HIDE_ROWS, "QuickBooks OAuth refresh token"),
 )
 
 DROPPED_COLUMNS: tuple[SecretColumn, ...] = tuple(

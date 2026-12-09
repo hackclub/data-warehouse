@@ -96,15 +96,15 @@ def test_the_contract_columns_are_in_the_inventory():
         "hackatime.sign_in_tokens.token",
         "hackatime.admin_api_keys.token",
         "hcer_public_github_data.access_tokens.access_token",
-        "quickbooks._qbo_oauth.refresh_token",
+        "private.quickbooks_oauth.refresh_token",
     ):
         assert required in names, required
 
 
 def test_only_the_quickbooks_token_is_hidden_rather_than_dropped():
     hidden = [c.qualified for c in SECRET_COLUMNS if c.treatment == HIDE_ROWS]
-    assert hidden == ["quickbooks._qbo_oauth.refresh_token"]
-    assert inventory.HIDDEN_TABLES == (("quickbooks", "_qbo_oauth"),)
+    assert hidden == ["private.quickbooks_oauth.refresh_token"]
+    assert inventory.HIDDEN_TABLES == (("private", "quickbooks_oauth"),)
 
 
 # --- Live syncs leave every EXCLUDE_AT_SOURCE column out ---
@@ -306,10 +306,11 @@ def synced(server):
         cur.execute("CREATE TABLE fabricate.users (id int, session_token text, slack_user_token text)")
         cur.execute("CREATE VIEW fabricate.user_tokens AS SELECT id, session_token FROM fabricate.users")
         cur.execute("CREATE SCHEMA quickbooks")
+        cur.execute("CREATE SCHEMA private")
         from orpheus_engine.defs.quickbooks_online.definitions import TOKEN_DDL
 
         cur.execute(TOKEN_DDL)
-        cur.execute("INSERT INTO quickbooks._qbo_oauth VALUES ('client', 'fake-refresh', now())")
+        cur.execute("INSERT INTO private.quickbooks_oauth VALUES ('client', 'fake-refresh', now())")
     return server
 
 
@@ -318,16 +319,16 @@ def test_query_tool_login_reads_tokens_before_the_purge(synced):
     with closing(synced.connect(provision.MCP_ROLE)) as conn, conn.cursor() as cur:
         cur.execute("SELECT count(token) FROM hackatime.api_keys")
         assert cur.fetchone()[0] == 1
-        cur.execute("SELECT count(refresh_token) FROM quickbooks._qbo_oauth")
+        cur.execute("SELECT count(refresh_token) FROM private.quickbooks_oauth")
         assert cur.fetchone()[0] == 1
 
 
 def test_column_revoke_does_not_hide_from_pg_read_all_data(synced):
     # Why the QuickBooks token uses row security: a column REVOKE is not enough.
     with closing(synced.connect(SYNC_ROLE)) as conn, conn.cursor() as cur:
-        cur.execute(f"REVOKE SELECT (refresh_token) ON quickbooks._qbo_oauth FROM {provision.MCP_ROLE}")
+        cur.execute(f"REVOKE SELECT (refresh_token) ON private.quickbooks_oauth FROM {provision.MCP_ROLE}")
     with closing(synced.connect(provision.MCP_ROLE)) as conn, conn.cursor() as cur:
-        cur.execute("SELECT count(refresh_token) FROM quickbooks._qbo_oauth")
+        cur.execute("SELECT count(refresh_token) FROM private.quickbooks_oauth")
         assert cur.fetchone()[0] == 1
 
 
@@ -341,20 +342,20 @@ def test_purge_drops_copies_hides_quickbooks_and_spares_views(synced):
             # slack_user_token has no view on it, session_token does.
             assert _columns(cur, "fabricate", "users") == ["id", "session_token"]
             # The owner, the sync login, still reads and writes the token.
-            cur.execute("SELECT count(refresh_token) FROM quickbooks._qbo_oauth")
+            cur.execute("SELECT count(refresh_token) FROM private.quickbooks_oauth")
             assert cur.fetchone()[0] == 1
-            cur.execute("UPDATE quickbooks._qbo_oauth SET refresh_token = 'fake-rotated'")
+            cur.execute("UPDATE private.quickbooks_oauth SET refresh_token = 'fake-rotated'")
             assert cur.rowcount == 1
     assert "hackatime.api_keys.token" in report.dropped
     assert "hcer_public_github_data.access_tokens.access_token" in report.dropped
-    assert report.row_security_enabled == ["quickbooks._qbo_oauth"]
+    assert report.row_security_enabled == ["private.quickbooks_oauth"]
     assert len(report.failures) == 1
     assert "fabricate.users.session_token" in report.failures[0]
     assert "fabricate.user_tokens" in report.failures[0]
 
     for role in (provision.MCP_ROLE, provision.AGENT_ROLE):
         with closing(synced.connect(role)) as conn, conn.cursor() as cur:
-            cur.execute("SELECT count(*), count(refresh_token) FROM quickbooks._qbo_oauth")
+            cur.execute("SELECT count(*), count(refresh_token) FROM private.quickbooks_oauth")
             assert cur.fetchone() == (0, 0)
             cur.execute("SELECT count(*) FROM hackatime.users")
             assert cur.fetchone()[0] == 1  # the rest of the data is still readable
@@ -371,33 +372,34 @@ def test_quickbooks_table_setup_turns_row_security_on(server):
 
     with closing(server.connect(SYNC_ROLE)) as conn, conn.cursor() as cur:
         cur.execute("DROP SCHEMA IF EXISTS quickbooks CASCADE")
+        cur.execute("DROP SCHEMA IF EXISTS private CASCADE")
     conn = server.connect(SYNC_ROLE)
     conn.autocommit = False
     try:
         qbo.ensure_schema_and_tables(conn)
         with conn.cursor() as cur:
-            cur.execute("INSERT INTO quickbooks._qbo_oauth VALUES ('client', 'fake-refresh', now())")
-            cur.execute("SELECT relrowsecurity FROM pg_class WHERE oid = 'quickbooks._qbo_oauth'::regclass")
+            cur.execute("INSERT INTO private.quickbooks_oauth VALUES ('client', 'fake-refresh', now())")
+            cur.execute("SELECT relrowsecurity FROM pg_class WHERE oid = 'private.quickbooks_oauth'::regclass")
             assert cur.fetchone()[0] is True
         conn.commit()
         qbo.ensure_schema_and_tables(conn)  # again: no error, no change
     finally:
         conn.close()
     with closing(server.connect(provision.MCP_ROLE)) as conn, conn.cursor() as cur:
-        cur.execute("SELECT count(refresh_token) FROM quickbooks._qbo_oauth")
+        cur.execute("SELECT count(refresh_token) FROM private.quickbooks_oauth")
         assert cur.fetchone()[0] == 0
 
 
 def test_purge_reports_a_policy_on_the_hidden_table(server):
     with closing(server.connect(SYNC_ROLE)) as conn, conn.cursor() as cur:
         cur.execute(
-            f"CREATE POLICY leak ON quickbooks._qbo_oauth FOR SELECT TO {provision.MCP_ROLE} USING (true)"
+            f"CREATE POLICY leak ON private.quickbooks_oauth FOR SELECT TO {provision.MCP_ROLE} USING (true)"
         )
         try:
             report = purge(conn, log=lambda _: None)
         finally:
-            cur.execute("DROP POLICY leak ON quickbooks._qbo_oauth")
-    assert any("quickbooks._qbo_oauth" in f and "policy" in f for f in report.failures)
+            cur.execute("DROP POLICY leak ON private.quickbooks_oauth")
+    assert any("private.quickbooks_oauth" in f and "policy" in f for f in report.failures)
 
 
 def test_reconciliation_finds_a_row_below_the_watermark(server):
@@ -444,7 +446,7 @@ def test_verify_script_reports_what_the_query_tool_login_can_read(server):
     assert login == provision.MCP_ROLE
     by_name = dict(results)
     assert by_name["hackatime.api_keys.token"] == "absent"
-    assert by_name["quickbooks._qbo_oauth.refresh_token"] == "0 non-null readable"
+    assert by_name["private.quickbooks_oauth.refresh_token"] == "0 non-null readable"
     assert failures == [
         f"fabricate.users.session_token: 1 non-null values readable as {provision.MCP_ROLE}"
     ]
