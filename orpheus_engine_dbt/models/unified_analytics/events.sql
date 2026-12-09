@@ -1,7 +1,9 @@
 {{ config(
     schema='unified_analytics',
     materialized='table',
-    post_hook="CREATE INDEX IF NOT EXISTS idx_events_ranking ON {{ this }} (event_type, event_date, email);"
+    indexes=[
+        {'columns': ['event_type', 'event_date', 'email']},
+    ]
 ) }}
 
 WITH loops_events AS (

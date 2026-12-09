@@ -2,9 +2,9 @@
     schema='unified_analytics',
     alias='hack_clubbers',
     materialized='table',
-    post_hook=[
-        "CREATE INDEX IF NOT EXISTS idx_unified_hack_clubbers_email ON {{ this }} (email);",
-        "CREATE INDEX IF NOT EXISTS idx_unified_hack_clubbers_first_meaningful_event_at ON {{ this }} (first_meaningful_event_at);"
+    indexes=[
+        {'columns': ['email']},
+        {'columns': ['first_meaningful_event_at']},
     ]
 ) }}
 
@@ -55,9 +55,113 @@ loops_profiles_raw AS (
     WHERE NULLIF(btrim(a.email), '') IS NOT NULL
 ),
 
+-- Compute each user's raw first event in a single pass over events_normalized
+-- instead of self-joining events_normalized against raw_first_events. The
+-- self-join caused Postgres to misestimate join cardinality by >1000x, which
+-- inflated the top-level plan cost into the billions and let the 1% fuzz
+-- factor pick O(N*M) nested-loop joins on email_join_key.
+events_with_raw_first AS (
+    SELECT
+        e.email,
+        e.email_join_key,
+        e.event_date,
+        e.event,
+        e.event_type,
+        e.source_system,
+        first_value(e.event_date) OVER w AS raw_first_event_at,
+        first_value(e.event) OVER w AS raw_first_event,
+        first_value(e.source_system) OVER w AS raw_first_source_system,
+        row_number() OVER w AS raw_event_rn
+    FROM events_normalized AS e
+    WINDOW w AS (
+        PARTITION BY e.email
+        ORDER BY e.event_date ASC, e.source_system ASC, e.event_type ASC, e.event ASC
+    )
+),
+
+first_event_candidates AS (
+    SELECT
+        e.email,
+        e.email_join_key,
+        e.raw_first_event_at,
+        e.raw_first_event,
+        CASE
+            WHEN e.raw_first_source_system = 'hackClubAuth' THEN 'auth_30d_window'
+            ELSE '24h_conflict_window'
+        END AS attribution_window_label,
+        e.event_date,
+        e.event,
+        e.event_type,
+        e.source_system,
+        COALESCE(
+            event_override.source_system_priority,
+            source_default.source_system_priority,
+            100
+        ) AS event_priority,
+        COALESCE(
+            event_override.first_meaningful_event_justification,
+            source_default.first_meaningful_event_justification,
+            'preferred_unprioritized_source_system'
+        ) AS priority_justification
+    FROM events_with_raw_first AS e
+    LEFT JOIN {{ ref('event_priorities') }} AS event_override
+      ON event_override.priority_scope = 'event_override'
+     AND event_override.source_system = e.source_system
+     AND event_override.event = e.event
+    LEFT JOIN {{ ref('event_priorities') }} AS source_default
+      ON source_default.priority_scope = 'source_system_default'
+     AND source_default.source_system = e.source_system
+     AND source_default.event IS NULL
+    WHERE (
+        e.event_date >= e.raw_first_event_at
+        AND e.event_date < e.raw_first_event_at + CASE
+            WHEN e.raw_first_source_system = 'hackClubAuth' THEN INTERVAL '30 days'
+            ELSE INTERVAL '24 hours'
+        END
+    )
+    OR (e.raw_first_event_at IS NULL AND e.raw_event_rn = 1)
+),
+
+first_meaningful_events AS (
+    SELECT *
+    FROM (
+        SELECT
+            c.*,
+            row_number() OVER (
+                PARTITION BY c.email
+                ORDER BY
+                    c.event_priority ASC,
+                    c.event_date ASC,
+                    c.source_system ASC,
+                    c.event_type ASC,
+                    c.event ASC
+            ) AS rn
+        FROM first_event_candidates AS c
+    ) AS ranked
+    WHERE rn = 1
+),
+
+first_meaningful_with_justification AS (
+    SELECT
+        f.email,
+        f.email_join_key,
+        CASE
+            WHEN f.event_date IS NOT NULL THEN f.event
+        END AS first_meaningful_event,
+        f.event_date AS first_meaningful_event_at,
+        CASE
+            WHEN f.event_date IS NULL THEN NULL
+            WHEN f.event = f.raw_first_event
+              AND f.event_date = f.raw_first_event_at
+                THEN 'raw_first_event'
+            ELSE f.priority_justification || '_' || f.attribution_window_label
+        END AS first_meaningful_event_justification
+    FROM first_meaningful_events AS f
+),
+
 base_users AS (
-    SELECT DISTINCT email, email_join_key
-    FROM events_normalized
+    SELECT email, email_join_key
+    FROM first_meaningful_with_justification
 
     UNION
 
@@ -66,17 +170,17 @@ base_users AS (
     WHERE user_group = 'Hack Clubber'
 ),
 
-loops_subscription AS (
-    SELECT
-        email_join_key,
-        bool_or(loops_subscribed) AS loops_subscribed
-    FROM loops_profiles_raw
-    GROUP BY email_join_key
-),
-
 loops_profiles_ranked AS (
     SELECT
-        *,
+        email_join_key,
+        first_name,
+        last_name,
+        bool_or(loops_subscribed) OVER (PARTITION BY email_join_key) AS loops_subscribed,
+        gender_best_known,
+        country,
+        country_code,
+        latitude,
+        longitude,
         row_number() OVER (
             PARTITION BY email_join_key
             ORDER BY
@@ -92,6 +196,7 @@ loops_profiles AS (
         email_join_key,
         first_name,
         last_name,
+        loops_subscribed,
         gender_best_known,
         country,
         country_code,
@@ -132,7 +237,18 @@ approved_projects_normalized AS (
 
 approved_project_profiles_ranked AS (
     SELECT
-        *,
+        email_join_key,
+        country,
+        country_code,
+        latitude,
+        longitude,
+        SUM(
+            COALESCE(
+                ysws_weighted_project_contribution_per_author,
+                ysws_weighted_project_contribution,
+                0
+            )
+        ) FILTER (WHERE approved_at IS NOT NULL) OVER (PARTITION BY email_join_key)::double precision AS weighted_projects_count,
         row_number() OVER (
             PARTITION BY email_join_key
             ORDER BY
@@ -152,122 +268,10 @@ approved_project_profiles AS (
         country,
         country_code,
         latitude,
-        longitude
+        longitude,
+        weighted_projects_count
     FROM approved_project_profiles_ranked
     WHERE rn = 1
-),
-
-project_metrics AS (
-    SELECT
-        email_join_key,
-        SUM(
-            COALESCE(
-                ysws_weighted_project_contribution_per_author,
-                ysws_weighted_project_contribution,
-                0
-            )
-        )::double precision AS weighted_projects_count
-    FROM approved_projects_normalized
-    WHERE approved_at IS NOT NULL
-    GROUP BY 1
-),
-
-raw_first_events AS (
-    SELECT *
-    FROM (
-        SELECT
-            e.*,
-            row_number() OVER (
-                PARTITION BY e.email
-                ORDER BY e.event_date ASC, e.source_system ASC, e.event_type ASC, e.event ASC
-            ) AS rn
-        FROM events_normalized AS e
-    ) AS ranked
-    WHERE rn = 1
-),
-
-raw_first_events_with_window AS (
-    SELECT
-        *,
-        CASE
-            WHEN source_system = 'hackClubAuth' THEN INTERVAL '30 days'
-            ELSE INTERVAL '24 hours'
-        END AS attribution_window,
-        CASE
-            WHEN source_system = 'hackClubAuth' THEN 'auth_30d_window'
-            ELSE '24h_conflict_window'
-        END AS attribution_window_label
-    FROM raw_first_events
-),
-
-first_event_candidates AS (
-    SELECT
-        r.email,
-        r.event_date AS raw_first_event_at,
-        r.event AS raw_first_event,
-        r.attribution_window_label,
-        e.event_date,
-        e.event,
-        e.event_type,
-        e.source_system,
-        event_override.source_system_priority AS event_override_priority,
-        source_default.source_system_priority AS source_default_priority,
-        COALESCE(
-            event_override.source_system_priority,
-            source_default.source_system_priority,
-            100
-        ) AS event_priority,
-        COALESCE(
-            event_override.first_meaningful_event_justification,
-            source_default.first_meaningful_event_justification,
-            'preferred_unprioritized_source_system'
-        ) AS priority_justification
-    FROM raw_first_events_with_window AS r
-    JOIN events_normalized AS e
-      ON e.email = r.email
-     AND e.event_date >= r.event_date
-     AND e.event_date < r.event_date + r.attribution_window
-    LEFT JOIN {{ ref('event_priorities') }} AS event_override
-      ON event_override.priority_scope = 'event_override'
-     AND event_override.source_system = e.source_system
-     AND event_override.event = e.event
-    LEFT JOIN {{ ref('event_priorities') }} AS source_default
-      ON source_default.priority_scope = 'source_system_default'
-     AND source_default.source_system = e.source_system
-     AND source_default.event IS NULL
-),
-
-first_meaningful_events AS (
-    SELECT *
-    FROM (
-        SELECT
-            c.*,
-            row_number() OVER (
-                PARTITION BY c.email
-                ORDER BY
-                    c.event_priority ASC,
-                    c.event_date ASC,
-                    c.source_system ASC,
-                    c.event_type ASC,
-                    c.event ASC
-            ) AS rn
-        FROM first_event_candidates AS c
-    ) AS ranked
-    WHERE rn = 1
-),
-
-first_meaningful_with_justification AS (
-    SELECT
-        f.email,
-        f.event AS first_meaningful_event,
-        f.event_date AS first_meaningful_event_at,
-        CASE
-            WHEN f.event = f.raw_first_event
-              AND f.event_date = f.raw_first_event_at
-                THEN 'raw_first_event'
-            ELSE f.priority_justification || '_' || f.attribution_window_label
-        END AS first_meaningful_event_justification
-    FROM first_meaningful_events AS f
 ),
 
 users_enriched AS (
@@ -275,7 +279,7 @@ users_enriched AS (
         lp.first_name,
         lp.last_name,
         u.email,
-        ls.loops_subscribed,
+        lp.loops_subscribed,
         lp.gender_best_known,
         f.first_meaningful_event,
         f.first_meaningful_event_at,
@@ -284,18 +288,14 @@ users_enriched AS (
         COALESCE(lp.country_code, app.country_code) AS country_code,
         COALESCE(lp.latitude, app.latitude) AS raw_latitude,
         COALESCE(lp.longitude, app.longitude) AS raw_longitude,
-        COALESCE(pm.weighted_projects_count, 0::double precision) AS weighted_projects_count
+        COALESCE(app.weighted_projects_count, 0::double precision) AS weighted_projects_count
     FROM base_users AS u
     LEFT JOIN loops_profiles AS lp
       ON lp.email_join_key = u.email_join_key
     LEFT JOIN approved_project_profiles AS app
       ON app.email_join_key = u.email_join_key
-    LEFT JOIN loops_subscription AS ls
-      ON ls.email_join_key = u.email_join_key
     LEFT JOIN first_meaningful_with_justification AS f
       ON f.email = u.email
-    LEFT JOIN project_metrics AS pm
-      ON pm.email_join_key = u.email_join_key
 ),
 
 location_fuzz_inputs AS (
