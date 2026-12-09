@@ -3,19 +3,23 @@
     materialized='table'
 ) }}
 
-WITH fivetran_syncs AS (
-  SELECT
-    c.connection_name,
-    MAX(l.time_stamp) AS last_sync_completed_at
-  FROM {{ source('fivetran_log', 'log') }} l
-  JOIN {{ source('fivetran_log', 'connection') }} c ON c.connection_id = l.connection_id
-  WHERE c.connection_name LIKE 'finance_2026.%'
-    AND l.message_event = 'sync_end'
-  GROUP BY c.connection_name
-)
+{#-
+  When Fivetran last delivered each finance_2026 sheet.
 
+  Fivetran's own log schema (_fivetran_log) stopped updating on 2026-07-19, so
+  it is no longer read. Fivetran stamps every row it writes with
+  _fivetran_synced, and the Google Sheets connector rewrites a whole sheet
+  whenever it changes, so MAX(_fivetran_synced) is when that sheet's current
+  data arrived. A sheet nobody edits keeps an older stamp even while the
+  connector runs.
+-#}
+{%- set finance_tables = ['hcb_expense_reporting', 'major_gifts', 'monthly_finances'] %}
+
+{% for table_name in finance_tables %}
 SELECT
-  REPLACE(connection_name, 'finance_2026.', '') AS source_table,
+  '{{ table_name }}'::text AS source_table,
   NOW() AS last_materialized_at,
-  last_sync_completed_at AS last_fivetran_synced_at
-FROM fivetran_syncs
+  MAX(_fivetran_synced) AS last_fivetran_synced_at
+FROM {{ source('finance_2026', table_name) }}
+{% if not loop.last %}UNION ALL{% endif %}
+{% endfor %}

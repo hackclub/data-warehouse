@@ -1,9 +1,9 @@
 """Per-asset and per-schema warehouse freshness tables and live SQL views.
 
 Materializes ``warehouse_metadata.asset_sync_status`` from Dagster's latest
-successful ``ASSET_MATERIALIZATION`` timestamps (plus Fivetran's
-``_fivetran_log`` metadata and explicit untracked entries for unmanaged
-warehouse schemas) and exposes two live SQL views:
+successful ``ASSET_MATERIALIZATION`` timestamps (plus the newest
+``_fivetran_synced`` stamp of each live Fivetran schema and explicit untracked
+entries for unmanaged warehouse schemas) and exposes two live SQL views:
 
 - ``warehouse_metadata.asset_freshness``: one row per tracked asset (or
   untracked schema), evaluating ``age_hours``, ``is_stale``, and ``status``
@@ -108,13 +108,46 @@ _KNOWN_UNTRACKED_REASONS: dict[str, str] = {
     "highway_github": "Manual-only one-time backfill (Highway ended Oct 2025; excluded from scheduled jobs)",
     "metabase_user_uploads": "Metabase user-uploaded tables (not synced by Dagster)",
     "moonshot": "Historical/legacy schema (not synced by Dagster)",
-    "public": "Warehouse top-level views and Postgres extension views (not a mirror)",
-    "review": "Retired mirror (source DB decommissioned; disabled in Dagster)",
+    "public": "Postgres default schema: shared extension functions (not a mirror)",
     "warehouse_metadata": "Internal warehouse freshness metadata schema",
+    "ops": "Hidden internal schema: dlt staging tables and sync bookkeeping (not data)",
+    "private": "Hidden internal schema: sync credentials (not data)",
+    "internal": "Hidden internal schema: Postgres extensions (not data)",
 }
+
+# Fivetran connectors that still sync. Fivetran's own _fivetran_log stopped on
+# 2026-07-19 (and is dropped), so freshness comes from the data itself: Fivetran
+# stamps every row it writes with _fivetran_synced, and the Google Sheets
+# connector rewrites a whole sheet when it changes. Every other schema with
+# _fivetran_synced columns is a paused snapshot.
+LIVE_FIVETRAN_SCHEMAS: tuple[str, ...] = ("finance_2026",)
 
 _FIVETRAN_CADENCE_MINUTES = 360
 _FIVETRAN_STALE_MINUTES = 1440
+
+
+def fivetran_synced_sql(tables: Sequence[tuple[str, str]]) -> str:
+    """SQL for MAX(_fivetran_synced) per schema over the given (schema, table) pairs."""
+    if not tables:
+        raise ValueError("no Fivetran tables")
+    parts = [
+        f"SELECT {_sql_literal(schema)} AS schema_name, MAX(_fivetran_synced) AS last_synced "
+        f"FROM {_sql_ident(schema)}.{_sql_ident(table)}"
+        for schema, table in sorted(tables)
+    ]
+    return (
+        "SELECT schema_name, MAX(last_synced) FROM (\n"
+        + "\nUNION ALL\n".join(parts)
+        + "\n) t GROUP BY schema_name"
+    )
+
+
+def _sql_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _sql_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
 
 
 @dataclass(frozen=True)
@@ -446,7 +479,7 @@ def discover_warehouse_extra_specs(
     tracked_schemas: set[str],
 ) -> tuple[list[AssetFreshnessSpec], dict[str, datetime | None]]:
     """Inspect the warehouse Postgres read-only for:
-    1. Fivetran-managed schemas (reading _fivetran_log.connection / log when present), and
+    1. Live Fivetran schemas (LIVE_FIVETRAN_SCHEMAS: MAX(_fivetran_synced) over their tables), and
     2. Any remaining non-system schemas with tables, recorded explicitly as untracked.
     """
     extra_specs: list[AssetFreshnessSpec] = []
@@ -467,31 +500,27 @@ def discover_warehouse_extra_specs(
         )
         all_schemas = [row[0] for row in cur.fetchall()]
 
-        # 2. Check Fivetran sync metadata if _fivetran_log.connection + log exist.
+        # 2. Live Fivetran schemas: newest _fivetran_synced over their tables.
         cur.execute(
             """
-            SELECT to_regclass('_fivetran_log.connection') IS NOT NULL
-               AND to_regclass('_fivetran_log.log') IS NOT NULL
-            """
+            SELECT c.table_schema, c.table_name
+            FROM information_schema.columns c
+            JOIN information_schema.tables t
+              ON t.table_schema = c.table_schema AND t.table_name = c.table_name
+            WHERE c.column_name = '_fivetran_synced'
+              AND t.table_type = 'BASE TABLE'
+              AND c.table_schema = ANY(%s)
+            ORDER BY 1, 2
+            """,
+            (list(LIVE_FIVETRAN_SCHEMAS),),
         )
-        has_fivetran_log = bool(cur.fetchone()[0])
+        live_fivetran_tables = [(row[0], row[1]) for row in cur.fetchall()]
 
         fivetran_schemas: dict[str, tuple[bool, datetime | None]] = {}
-        if has_fivetran_log:
-            cur.execute(
-                """
-                SELECT
-                    split_part(c.connection_name, '.', 1) AS schema_name,
-                    BOOL_AND(c.paused) AS all_paused,
-                    MAX(l.time_stamp) FILTER (WHERE l.message_event = 'sync_end') AS last_sync_end
-                FROM _fivetran_log.connection c
-                LEFT JOIN _fivetran_log.log l ON l.connection_id = c.connection_id
-                GROUP BY 1
-                """
-            )
-            for sch, all_paused, last_sync in cur.fetchall():
-                if sch:
-                    fivetran_schemas[sch] = (bool(all_paused), last_sync)
+        if live_fivetran_tables:
+            cur.execute(fivetran_synced_sql(live_fivetran_tables))
+            for sch, last_sync in cur.fetchall():
+                fivetran_schemas[sch] = (False, last_sync)
 
         # Also identify legacy Fivetran-created schemas via _fivetran_synced column.
         cur.execute(

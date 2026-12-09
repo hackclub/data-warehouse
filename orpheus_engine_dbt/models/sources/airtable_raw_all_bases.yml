@@ -10,6 +10,6 @@ sources:
 
   # High Seas, Arcade, and Juice are ended programs whose Airtable backends are
   # replicated by Fivetran (note the _fivetran_synced column), NOT by a Dagster
-  # Sling/dlt mirror — so, like the fivetran_log source above, these have no
+  # Sling/dlt mirror — so, like the finance_2026 source, these have no
   # Dagster `deps`. Only the columns the DAU models read are documented here;
   # _fivetran_synced is the mirror-freshness signal used in summer_2026_metadata.

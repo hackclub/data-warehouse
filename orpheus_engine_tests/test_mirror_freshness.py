@@ -417,3 +417,55 @@ def test_changing_a_description_changes_the_ddl_hash(monkeypatch):
     changed[FRESHNESS_VIEW]["status"] = "reworded"
     monkeypatch.setattr(fresh, "FRESHNESS_COLUMN_DESCRIPTIONS", changed)
     assert fresh._view_ddl_comment(FRESHNESS_VIEW) != before
+
+
+def test_live_fivetran_freshness_reads_fivetran_synced_not_the_dead_log(server):
+    """finance_2026 freshness is MAX(_fivetran_synced); _fivetran_log is never read."""
+    from orpheus_engine.defs.freshness.definitions import LIVE_FIVETRAN_SCHEMAS
+
+    assert LIVE_FIVETRAN_SCHEMAS == ("finance_2026",)
+    newest = datetime(2026, 12, 9, 5, 1, 15, tzinfo=timezone.utc)
+    with server.admin() as conn:
+        with conn.cursor() as cur:
+            cur.execute("CREATE SCHEMA IF NOT EXISTS finance_2026")
+            for table, synced in (
+                ("hcb_expense_reporting", newest),
+                ("major_gifts", newest - timedelta(hours=8)),
+                ("monthly_finances", newest - timedelta(days=9)),
+            ):
+                cur.execute(f"CREATE TABLE IF NOT EXISTS finance_2026.{table} (_row bigint, _fivetran_synced timestamptz)")
+                cur.execute(f"INSERT INTO finance_2026.{table} VALUES (1, %s)", (synced,))
+            # A paused snapshot with the same column, and a stale log that must be ignored.
+            cur.execute("CREATE SCHEMA IF NOT EXISTS facebook_pages")
+            cur.execute("CREATE TABLE IF NOT EXISTS facebook_pages.page (id int, _fivetran_synced timestamptz)")
+            cur.execute("CREATE SCHEMA IF NOT EXISTS _fivetran_log")
+            cur.execute("CREATE TABLE IF NOT EXISTS _fivetran_log.connection (connection_id text, connection_name text, paused bool)")
+            cur.execute("CREATE TABLE IF NOT EXISTS _fivetran_log.log (connection_id text, time_stamp timestamptz, message_event text)")
+            cur.execute("INSERT INTO _fivetran_log.connection VALUES ('c1', 'finance_2026.major_gifts', false)")
+            cur.execute("INSERT INTO _fivetran_log.log VALUES ('c1', '2026-07-19 22:16:44+00', 'sync_end')")
+        specs, times = discover_warehouse_extra_specs(conn, set())
+    by_schema = {s.schema_name: s for s in specs}
+    finance = by_schema["finance_2026"]
+    assert (finance.sync_type, finance.tracking_status, finance.asset_key) == ("fivetran", "tracked", "fivetran/finance_2026")
+    assert times["fivetran/finance_2026"] == newest
+    assert by_schema["facebook_pages"].tracking_status == "untracked"
+    assert "Legacy Fivetran snapshot" in by_schema["facebook_pages"].untracked_reason
+    # The dead log schema is just another untracked schema, not a Fivetran source.
+    assert by_schema["_fivetran_log"].sync_type == "untracked"
+    assert "fivetran/_fivetran_log" not in times
+
+
+def test_no_code_reads_the_dead_fivetran_log():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    offenders = []
+    for folder in ("orpheus_engine", "orpheus_engine_dbt/models", "warehouse-mcp", "scripts"):
+        for path in (root / folder).rglob("*"):
+            if path.suffix not in {".py", ".sql", ".yml", ".yaml"} or not path.is_file():
+                continue
+            for lineno, line in enumerate(path.read_text().splitlines(), 1):
+                code = line.split("#", 1)[0] if path.suffix == ".py" else line
+                if "_fivetran_log." in code or "source('fivetran_log'" in code:
+                    offenders.append(f"{path.relative_to(root)}:{lineno}")
+    assert not offenders, offenders
