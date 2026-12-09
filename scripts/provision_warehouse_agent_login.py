@@ -42,6 +42,7 @@ from urllib.parse import quote, urlparse, urlunparse
 import psycopg2
 from psycopg2 import errors
 
+from orpheus_engine.warehouse_catalog import HIDDEN_SCHEMAS
 from scripts.provision_warehouse_reader import (
     _parse_env_text,
     _quote_ident,
@@ -91,6 +92,29 @@ LOGINS = {
 CANCEL_GRANT_OPTIONS = "INHERIT TRUE, SET FALSE, ADMIN FALSE"
 
 
+def render_hidden_schema_revokes(role_name: str) -> list[str]:
+    """Revoke every explicit grant on the hidden schemas (ops, private, internal).
+
+    pg_read_all_data still implies USAGE and SELECT there, so this is the
+    explicit half: the login holds no grant of its own on them, warehouse-mcp
+    does not list them, and private's tables hide their rows with row-level
+    security. Skips a schema that does not exist yet.
+    """
+    role = _quote_ident(role_name)
+    schemas = ", ".join(_quote_literal(name) for name in HIDDEN_SCHEMAS)
+    return [
+        "DO $$ DECLARE s text; BEGIN",
+        f"  FOREACH s IN ARRAY ARRAY[{schemas}] LOOP",
+        "    IF EXISTS (SELECT FROM pg_namespace WHERE nspname = s) THEN",
+        f"      EXECUTE format('REVOKE ALL ON SCHEMA %I FROM {role}', s);",
+        f"      EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM {role}', s);",
+        f"      EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM {role}', s);",
+        "    END IF;",
+        "  END LOOP;",
+        "END $$;",
+    ]
+
+
 def render_setup_sql(login: Login, scram_verifier: str) -> str:
     """One transaction that creates the role, or brings an existing one to this state."""
     if not _SCRAM_RE.match(scram_verifier):
@@ -120,6 +144,7 @@ def render_setup_sql(login: Login, scram_verifier: str) -> str:
             f"GRANT {_quote_ident(MCP_ROLE)} TO {_quote_ident(AGENT_ROLE)} "
             f"WITH {CANCEL_GRANT_OPTIONS};"
         )
+    lines += render_hidden_schema_revokes(login.role)
     lines.append("COMMIT;")
     return "\n".join(lines) + "\n"
 
@@ -204,6 +229,36 @@ def _probe_refused(conn, label: str, sql: str, params=None) -> str | None:
         conn.rollback()
 
 
+def hidden_schema_failures(cur, role_name: str) -> list[str]:
+    """Explicit grants the login holds on a hidden schema or its tables, and private
+    tables that could show it rows (no row-level security, FORCE off is fine)."""
+    failures = []
+    cur.execute(
+        """
+        SELECT n.nspname
+        FROM pg_namespace n, aclexplode(n.nspacl) a
+        WHERE n.nspname = ANY(%(hidden)s) AND a.grantee = %(r)s::regrole
+        UNION
+        SELECT format('%%I.%%I', n.nspname, c.relname)
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace, aclexplode(c.relacl) a
+        WHERE n.nspname = ANY(%(hidden)s) AND a.grantee = %(r)s::regrole
+        ORDER BY 1
+        """,
+        {"hidden": list(HIDDEN_SCHEMAS), "r": role_name},
+    )
+    failures += [f"has an explicit grant on hidden {row[0]}" for row in cur.fetchall()]
+    cur.execute(
+        """
+        SELECT format('%I.%I', n.nspname, c.relname)
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'private' AND c.relkind IN ('r', 'p') AND NOT c.relrowsecurity
+        ORDER BY 1
+        """
+    )
+    failures += [f"{row[0]} has no row-level security" for row in cur.fetchall()]
+    return failures
+
+
 def verify_login(login: Login, url: str) -> list[str]:
     """Failures for the login at url, as text with no row data. Empty means it passed.
 
@@ -254,6 +309,7 @@ def verify_login(login: Login, url: str) -> list[str]:
                 """
             )
             table_row = cur.fetchone()
+            failures += hidden_schema_failures(cur, login.role)
         conn.rollback()
 
         if not other_sessions_query_text:

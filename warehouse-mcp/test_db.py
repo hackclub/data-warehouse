@@ -597,3 +597,26 @@ def test_temp_tables_cannot_be_written_even_with_read_only_mode_off(server, monk
         return rows[0]["n"]
 
     assert _on_database(server.mcp_url(), monkeypatch, use) == 0
+
+
+def test_hidden_internal_schemas_are_not_listed_or_described(server, monkeypatch):
+    """ops, private and internal (warehouse_catalog.json) stay out of the catalog tools."""
+    with server.admin() as conn, conn.cursor() as cur:
+        for schema in sorted(warehouse_db.HIDDEN_SCHEMAS):
+            cur.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+            cur.execute(f"CREATE TABLE IF NOT EXISTS {schema}.hidden_probe (id int, note text)")
+
+    async def use(database):
+        return {
+            "schemas": await database.list_schemas(),
+            "describe": {s: await database.describe_schema(s) for s in ("ops", "private", "internal", "OPS")},
+            "columns": await database.list_columns("private", "hidden_probe"),
+        }
+
+    for url in (server.mcp_url(), server.admin_url()):
+        answers = _on_database(url, monkeypatch, use)
+        assert not set(answers["schemas"]) & warehouse_db.HIDDEN_SCHEMAS
+        assert "synced" in answers["schemas"]
+        for schema, text in answers["describe"].items():
+            assert "not found" in text and "hidden_probe" not in text, schema
+        assert answers["columns"] == ([], 0)

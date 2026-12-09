@@ -68,6 +68,7 @@ from urllib.parse import unquote, urlparse, urlunparse
 import psycopg2
 from psycopg2 import errors
 
+from orpheus_engine.warehouse_catalog import HIDDEN_SCHEMAS
 from scripts.provision_warehouse_agent_login import (
     URL_ENV_VAR as AGENT_URL_ENV_VAR,
     Login,
@@ -112,6 +113,14 @@ class SchemaReader:
     # A table the reader must be able to SELECT, and ones it must be refused.
     probe_table: str
     denied_tables: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        hidden = set(self.schemas) & set(HIDDEN_SCHEMAS)
+        if hidden:
+            raise ValueError(
+                f"{self.role} may not read the hidden internal schemas {sorted(hidden)} "
+                "(warehouse_catalog.json)"
+            )
 
     @property
     def login(self) -> Login:

@@ -40,6 +40,20 @@ RETRY_BACKOFF_SECONDS = 0.25
 # fast with a clear error instead of hanging an interactive request.
 POOL_ACQUIRE_TIMEOUT_SECONDS = 10.0
 
+# Hidden internal schemas (warehouse_catalog.json, "discoverable": false):
+# dlt staging copies and sync bookkeeping (ops), credentials (private) and
+# Postgres extensions (internal). They are not data to query, so the catalog
+# tools neither list nor describe them. The database is the real guard: the
+# login's schema grants are revoked and private's tables have row-level
+# security with no policy (pg_read_all_data still implies USAGE and SELECT).
+HIDDEN_SCHEMAS = frozenset({"ops", "private", "internal"})
+
+
+def is_hidden_schema(schema_name: str) -> bool:
+    """True for a hidden internal schema (compared case-insensitively)."""
+    return (schema_name or "").lower() in HIDDEN_SCHEMAS
+
+
 # AdminShutdown, CrashShutdown and CannotConnectNow. A running query dies with these
 # when its backend ends, whatever the login's limits are.
 CONNECTION_LOST_SQLSTATES = {"57P01", "57P02", "57P03"}
@@ -735,7 +749,7 @@ class Database:
         raise RuntimeError("query retry loop exited without a result")
 
     async def list_schemas(self) -> List[str]:
-        """List all non-system schemas in the database."""
+        """List all non-system schemas in the database, except the hidden internal ones."""
         sql = """
             SELECT schema_name
             FROM information_schema.schemata
@@ -745,7 +759,7 @@ class Database:
             ORDER BY schema_name;
         """
         rows, _ = await self.execute_query(sql)
-        return [row['schema_name'] for row in rows]
+        return [row['schema_name'] for row in rows if not is_hidden_schema(row['schema_name'])]
 
     async def describe_schema(
         self,
@@ -774,6 +788,8 @@ class Database:
         # Validate schema name format
         if not re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', schema_name):
             raise ValueError(f"Invalid schema name: {schema_name}")
+        if is_hidden_schema(schema_name):
+            return f"Schema '{schema_name}' not found or has no tables."
 
         # Get all tables and views in schema, with their comments. Views are
         # listed too: some (warehouse_metadata.mirror_freshness) are the main
@@ -926,6 +942,8 @@ class Database:
             raise ValueError(f"Invalid schema name: {schema_name}")
         if not re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', table_name):
             raise ValueError(f"Invalid table name: {table_name}")
+        if is_hidden_schema(schema_name):
+            return [], 0
 
         # Get total count
         count_sql = """
