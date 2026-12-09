@@ -120,19 +120,39 @@ def _drop_invalid_indexes(
         conn.close()
 
 
+def _is_lock_timeout_error(exc: psycopg2.Error) -> bool:
+    """Return True if a psycopg2 error is a Postgres lock_timeout (55P03)."""
+    if isinstance(exc, psycopg2.errors.LockNotAvailable):
+        return True
+    if getattr(exc, "pgcode", None) == "55P03":
+        return True
+    return "lock timeout" in str(exc).lower()
+
+
 def _ensure_target_indexes(
     context: AssetExecutionContext,
     index_specs: list[tuple[str, str, tuple[str, ...]]],
     lock_timeout_ms: int | None = None,
+    concurrently: bool = True,
 ) -> None:
-    """CREATE INDEX CONCURRENTLY IF NOT EXISTS for (schema, table, columns)
-    specs, skipping tables no sync has created yet."""
+    """CREATE INDEX [CONCURRENTLY] IF NOT EXISTS for (schema, table, columns)
+    specs, skipping tables no sync has created yet.
+
+    Lock timeouts (SQLSTATE 55P03) are downgraded to warnings rather than hard
+    failures so a contended pre-run index build does not block the Sling sync.
+    """
     warehouse_url = os.getenv("WAREHOUSE_COOLIFY_URL")
     if not warehouse_url:
         raise ValueError("WAREHOUSE_COOLIFY_URL is required for the target index preflight")
 
     if not index_specs:
         return
+
+    create_clause = (
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS {} ON {}.{} ({})"
+        if concurrently
+        else "CREATE INDEX IF NOT EXISTS {} ON {}.{} ({})"
+    )
 
     conn = psycopg2.connect(warehouse_url)
     conn.autocommit = True
@@ -179,20 +199,36 @@ def _ensure_target_indexes(
 
                 index_name = _safe_index_name(schema_name, table_name, *columns)
                 context.log.info(
-                    "Ensuring target index %s on %s.%s(%s)",
+                    "Ensuring target index %s on %s.%s(%s)%s",
                     index_name,
                     schema_name,
                     table_name,
                     ", ".join(columns),
+                    "" if concurrently else " (non-concurrent)",
                 )
-                cursor.execute(
-                    sql.SQL("CREATE INDEX CONCURRENTLY IF NOT EXISTS {} ON {}.{} ({})").format(
-                        sql.Identifier(index_name),
-                        sql.Identifier(schema_name),
-                        sql.Identifier(table_name),
-                        sql.SQL(", ").join(sql.Identifier(column) for column in columns),
+                try:
+                    cursor.execute(
+                        sql.SQL(create_clause).format(
+                            sql.Identifier(index_name),
+                            sql.Identifier(schema_name),
+                            sql.Identifier(table_name),
+                            sql.SQL(", ").join(sql.Identifier(column) for column in columns),
+                        )
                     )
-                )
+                except psycopg2.Error as exc:
+                    if _is_lock_timeout_error(exc):
+                        context.log.warning(
+                            "Skipping index %s on %s.%s(%s) due to lock timeout (%sms): %s. "
+                            "Sync will proceed and retry index creation on a future run.",
+                            index_name,
+                            schema_name,
+                            table_name,
+                            ", ".join(columns),
+                            lock_timeout_ms,
+                            exc,
+                        )
+                        continue
+                    raise
     finally:
         conn.close()
 
@@ -201,12 +237,14 @@ def _ensure_incremental_target_indexes(
     context: AssetExecutionContext,
     replication_config: Mapping[str, Any],
     lock_timeout_ms: int | None = None,
+    concurrently: bool = True,
 ) -> None:
     """Keep Sling incremental cursor lookups and merges off full-table scans."""
     _ensure_target_indexes(
         context,
         _replication_index_specs(replication_config),
         lock_timeout_ms=lock_timeout_ms,
+        concurrently=concurrently,
     )
 
 

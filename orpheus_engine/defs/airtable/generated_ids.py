@@ -3440,15 +3440,46 @@ class AirtableIDs:
             status = "fldzBh1iYkSETkrQv"  # Name: status
             created = "fldxFp65yNfxOf1nS"  # Name: created
 
-        class reviews:
-            """IDs for Table 'reviews' (ID: tbl7d6nSBEL0CFB57)"""
-            TABLE_ID = "tbl7d6nSBEL0CFB57"
+        class ships:
+            """IDs for Table 'ships' (ID: tblSxcqn3OOmfkpxr)"""
+            TABLE_ID = "tblSxcqn3OOmfkpxr"
 
-            project = "fldthiz1spJBeXhL2"  # Name: Project
-            notes = "fldFmLD7QSOhaLD5l"  # Name: Notes
-            assignee = "fldY0XQbf3sytFuFf"  # Name: Assignee
-            status = "fldB66s17Q4cEdEJI"  # Name: Status
-            attachments = "fldsdGImpAScu5t5I"  # Name: Attachments
+            name = "fldRftmN9oJVI3btA"  # Name: name
+            project = "fldBmwoiKR7jwXwkd"  # Name: project
+            project_owner = "fldadiBfnSqSrWFv4"  # Name: project_owner
+            project_id = "fld5gc9cSON8CLqzY"  # Name: project_id
+            description = "fldHMbLfUrklsfrax"  # Name: description
+            repo_url = "fldtNWREPxGtRokCt"  # Name: repo_url
+            demo_url = "fldbZnzCvG5AKMl47"  # Name: demo_url
+            screenshot = "flduEieuuDvMwkqGa"  # Name: screenshot
+            hackatime_projects = "fldciVCC4boS2jAWk"  # Name: hackatime_projects
+            hours = "fldzoPLsEP0umhodz"  # Name: hours
+            counted_from = "fld86H5dUfxPDECAP"  # Name: counted_from
+            shipped_at = "fldfJCjN5n4QyHbtC"  # Name: shipped_at
+            status = "fldDOLgxOchSfpfQp"  # Name: status
+            assigned_to_id = "fldgG05TSiIV8wHH5"  # Name: assigned_to_id
+            assigned_at = "fldOLW48tKyuUU47X"  # Name: assigned_at
+            reviewer = "fldPiOlwlBOoiFf59"  # Name: reviewer
+            reviewer_id = "fld5eTw0gxDADTUe2"  # Name: reviewer_id
+            reviewed_at = "fldIUOdggv2vHounW"  # Name: reviewed_at
+            approved_hours = "fld9xesKzMybfGAE1"  # Name: approved_hours
+            note = "fldeoVXS1IthqKjdt"  # Name: note
+            technical_features = "fldIBlVawDrM5vYgC"  # Name: technical_features
+            deflation_reason = "fldQwpyuVxBLS33ry"  # Name: deflation_reason
+            additional = "fldQzGYPOJEgWF1s4"  # Name: additional
+            ysws_project_submission = "fld3aI9VO5xSfwPCE"  # Name: YSWS Project Submission
+            justification_hackatime_projects = "fldUGmh4a9aVIFypR"  # Name: justification_hackatime_projects
+            address_line_1 = "fldYa9B5AgF46mFmx"  # Name: address_line_1
+            address_line_2 = "fldEWJC9KaKTMdvZa"  # Name: address_line_2
+            address_city = "fld81XPMvbq7XkTdP"  # Name: address_city
+            address_state = "fldUENSs6JLtuI5TY"  # Name: address_state
+            address_postal_code = "fld7S5M3cWWOrPPTl"  # Name: address_postal_code
+            address_country = "fldadjyuk97DxXdZS"  # Name: address_country
+            email = "fldhWhNjE2IK0akLd"  # Name: email
+            first_name = "fldiztgLMhnDrl8PG"  # Name: first_name
+            last_name = "fldPmEMYTMPqtxlYg"  # Name: last_name
+            hackatime_id = "fldJCivT538YK6xe1"  # Name: hackatime_id
+            birthday = "flddUlismJm89iLzL"  # Name: birthday
 
 
 # fmt: on

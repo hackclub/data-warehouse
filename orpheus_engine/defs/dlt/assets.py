@@ -805,7 +805,7 @@ mipmap_assets = create_airtable_sync_assets(
 
 shredder_assets = create_airtable_sync_assets(
     base_name="shredder",
-    tables=["rsvp_emails", "projects", "shop", "orders", "reviews"],
+    tables=["rsvp_emails", "projects", "shop", "orders", "ships"],
     description="Loads shredder data into the warehouse.airtable_shredder schema."
 )
 

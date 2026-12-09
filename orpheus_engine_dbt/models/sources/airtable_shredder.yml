@@ -16,6 +16,6 @@ sources:
       - name: orders
         description: "Shredder orders table."
         meta: {dagster: {deps: [shredder_orders_warehouse]}}
-      - name: reviews
-        description: "Shredder reviews table."
-        meta: {dagster: {deps: [shredder_reviews_warehouse]}}
+      - name: ships
+        description: "Shredder ships table."
+        meta: {dagster: {deps: [shredder_ships_warehouse]}}

@@ -36,6 +36,10 @@ from orpheus_engine.defs.loops.resources import LoopsResource, LoopsApiError
 
 # Loops API Configuration
 LOOPS_BASE_URL = "https://app.loops.so/api/trpc"
+# Successful full-audience exports currently take ~14-17 minutes; use a 40-minute
+# monotonic deadline instead of a fixed poll count so slow exports don't time out.
+LOOPS_EXPORT_TIMEOUT_SECONDS = 40 * 60
+LOOPS_EXPORT_POLL_INTERVAL_SECONDS = 3
 
 # Common headers for Loops API requests
 COMMON_HEADERS = {
@@ -171,13 +175,19 @@ def loops_raw_audience(context) -> pl.DataFrame:
     # URL encode the JSON payload for the 'input' query parameter
     status_params = {'input': json.dumps({'json': {'id': job_id}})}
     export_status = None
-    max_polls = 300 # Limit polling (300 polls * 3 seconds = 15 minutes)
     poll_count = 0
-    poll_interval_seconds = 3
+    poll_interval_seconds = LOOPS_EXPORT_POLL_INTERVAL_SECONDS
+    poll_started_at = time.monotonic()
+    deadline = poll_started_at + LOOPS_EXPORT_TIMEOUT_SECONDS
+    halfway = poll_started_at + (LOOPS_EXPORT_TIMEOUT_SECONDS / 2)
 
-    while export_status != "Complete" and poll_count < max_polls:
+    while export_status != "Complete" and time.monotonic() < deadline:
         poll_count += 1
-        log.info(f"Polling job status ({poll_count}/{max_polls})...")
+        elapsed_seconds = time.monotonic() - poll_started_at
+        log.info(
+            f"Polling job status (poll {poll_count}, {elapsed_seconds:.0f}s/{LOOPS_EXPORT_TIMEOUT_SECONDS}s)..."
+        )
+        response_status = None
         try:
             response_status = loops_session_request(
                 "GET",
@@ -193,23 +203,33 @@ def loops_raw_audience(context) -> pl.DataFrame:
             export_status = status_data.get('result', {}).get('data', {}).get('json', {}).get('status')
             log.info(f"Current status: {export_status}")
             if export_status != "Complete":
-                time.sleep(poll_interval_seconds)
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(poll_interval_seconds, remaining))
         except (requests.exceptions.RequestException, KeyError, json.JSONDecodeError) as e:
-             log.error(f"Failed to get Loops export job status on poll {poll_count}: {e}")
-             if 'response_status' in locals():
-                 log.error(f"Response status: {response_status.status_code}")
-                 log.error(f"Response text: {response_status.text[:500]}")
-             # Decide whether to retry or fail
-             if poll_count >= max_polls // 2: # If past half the attempts, fail
-                 raise RuntimeError(f"Failed to get Loops export job status: {e}") from e
-             else:
-                 log.warning("Continuing polling despite error...")
-                 time.sleep(poll_interval_seconds * 2) # Wait longer after error
+            log.error(f"Failed to get Loops export job status on poll {poll_count}: {e}")
+            if response_status is not None:
+                log.error(f"Response status: {response_status.status_code}")
+                log.error(f"Response text: {response_status.text[:500]}")
+            # Decide whether to retry or fail
+            if time.monotonic() >= halfway:
+                raise RuntimeError(f"Failed to get Loops export job status: {e}") from e
+            else:
+                log.warning("Continuing polling despite error...")
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(poll_interval_seconds * 2, remaining))
 
 
     if export_status != "Complete":
-        log.error(f"Loops export job {job_id} did not complete after {poll_count} polls ({poll_count * poll_interval_seconds} seconds). Last status: {export_status}")
-        raise RuntimeError(f"Loops export job {job_id} timed out.")
+        elapsed_seconds = time.monotonic() - poll_started_at
+        log.error(
+            f"Loops export job {job_id} did not complete after {elapsed_seconds:.0f}s "
+            f"({poll_count} polls, timeout {LOOPS_EXPORT_TIMEOUT_SECONDS}s). Last status: {export_status}"
+        )
+        raise RuntimeError(
+            f"Loops export job {job_id} timed out after {elapsed_seconds:.0f}s ({poll_count} polls)."
+        )
 
 
     # Step 3: Get the download URL

@@ -890,12 +890,17 @@ hcb_replication_config = {
                 "card_grant_id",
             ],  # Excludes invite_message free text
         },
+        # Upstream hackclub/hcb PR #16301 dropped `category` in favor of
+        # `transaction_category_slug` (#15936, backfilled via update_columns
+        # without bumping updated_at). A full refresh drops the stale
+        # column and backfills slugs cleanly on existing rows.
         "public.reimbursement_expenses": {
+            "mode": "full-refresh",
             "select": [
                 "id", "reimbursement_report_id", "approved_by_id", "memo",
                 "amount_cents", "description", "aasm_state", "approved_at",
                 "created_at", "updated_at", "expense_number", "deleted_at",
-                "type", "value", "category",
+                "type", "value", "transaction_category_slug",
             ],
         },
         "public.reimbursement_expense_payouts": None,

@@ -139,7 +139,9 @@ def test_breaker_not_masked_by_newer_unrelated_observation(monkeypatch):
         monkeypatch.setattr(
             sd,
             "_ensure_incremental_target_indexes",
-            lambda ctx, cfg, lock_timeout_ms=None: lock_timeouts.append(lock_timeout_ms),
+            lambda ctx, cfg, lock_timeout_ms=None, concurrently=True: lock_timeouts.append(
+                (lock_timeout_ms, concurrently)
+            ),
         )
         return dg.materialize(
             [sd.stardance_warehouse_mirror],
@@ -167,7 +169,7 @@ def test_breaker_not_masked_by_newer_unrelated_observation(monkeypatch):
     assert modes == ["full-refresh", "incremental"]
     # F2 & F4: incremental path drops invalid indexes and sets lock_timeout_ms
     assert drop_calls == ["stardance"]
-    assert lock_timeouts == [sd.STARDANCE_INDEX_LOCK_TIMEOUT_MS]
+    assert lock_timeouts == [(sd.STARDANCE_INDEX_LOCK_TIMEOUT_MS, True)]
 
 
 def test_ensure_target_indexes_sets_lock_timeout(monkeypatch):
@@ -223,3 +225,151 @@ def test_ensure_target_indexes_sets_lock_timeout(monkeypatch):
         lock_timeout_ms=30_000,
     )
     assert any(q == "SET lock_timeout = %s" and p == ("30000ms",) for q, p in executed)
+
+
+def test_full_refresh_builds_non_concurrent_indexes_after_sling(monkeypatch):
+    """Daily 03:00 full-refresh builds plain CREATE INDEX right after Sling completes."""
+    events: list[tuple] = []
+
+    class FakeSling(dg.ConfigurableResource):
+        def replicate(self, context, replication_config):
+            events.append(("sling", replication_config["defaults"]["mode"]))
+            return iter([])
+
+    class FakeDT(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 9, 3, 0, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(sd, "datetime", FakeDT)
+    monkeypatch.setattr(
+        sd,
+        "_drop_invalid_indexes",
+        lambda ctx, schema: events.append(("drop_invalid", schema)),
+    )
+    monkeypatch.setattr(
+        sd,
+        "_ensure_incremental_target_indexes",
+        lambda ctx, cfg, lock_timeout_ms=None, concurrently=True: events.append(
+            ("ensure_indexes", lock_timeout_ms, concurrently)
+        ),
+    )
+
+    with dg.instance_for_test() as inst:
+        res = dg.materialize(
+            [sd.stardance_warehouse_mirror],
+            instance=inst,
+            resources={"sling": FakeSling()},
+        )
+        assert res.success
+
+    assert events == [
+        ("sling", "full-refresh"),
+        ("ensure_indexes", sd.STARDANCE_INDEX_LOCK_TIMEOUT_MS, False),
+    ]
+
+
+def test_ensure_target_indexes_concurrently_flag_and_lock_timeout_warning(monkeypatch):
+    """_ensure_target_indexes supports plain CREATE INDEX and downgrades lock timeouts to warnings."""
+    import psycopg2
+    from orpheus_engine.defs.sling import _helpers
+
+    executed: list[str] = []
+    warnings: list[str] = []
+
+    class FakeLockTimeoutError(psycopg2.errors.LockNotAvailable):
+        pgcode = "55P03"
+
+    class FakeCursor:
+        def __init__(self, fail_first_create: bool):
+            self._fail_first_create = fail_first_create
+            self._create_calls = 0
+            self._last_query = ""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, query, params=None):
+            q = str(query)
+            self._last_query = q
+            executed.append(q)
+            if q.startswith("CREATE INDEX"):
+                self._create_calls += 1
+                if self._fail_first_create and self._create_calls == 1:
+                    raise FakeLockTimeoutError("canceling statement due to lock timeout")
+
+        def fetchone(self):
+            return ("stardance.versions",)
+
+        def fetchall(self):
+            return [("id",), ("created_at",)]
+
+    class FakeConn:
+        autocommit = False
+
+        def __init__(self, fail_first_create: bool):
+            self._fail_first_create = fail_first_create
+
+        def cursor(self):
+            return FakeCursor(self._fail_first_create)
+
+        def close(self):
+            pass
+
+    class FakeSQL:
+        @staticmethod
+        def SQL(tmpl):
+            class _Q:
+                def format(self, *a, **k):
+                    return tmpl
+
+                def join(self, items):
+                    return ", ".join(str(i) for i in items)
+            return _Q()
+
+        @staticmethod
+        def Identifier(*parts):
+            class _Id:
+                def as_string(self, conn):
+                    return ".".join(f'"{p}"' for p in parts)
+            return _Id()
+
+    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgresql://u:p@localhost/db")
+    monkeypatch.setattr(_helpers, "sql", FakeSQL)
+
+    ctx = dg.build_asset_context()
+    monkeypatch.setattr(ctx.log, "warning", lambda msg, *args: warnings.append(msg % args if args else msg))
+
+    # 1. concurrently=False emits plain CREATE INDEX without CONCURRENTLY
+    executed.clear()
+    monkeypatch.setattr(_helpers.psycopg2, "connect", lambda url: FakeConn(fail_first_create=False))
+    _helpers._ensure_target_indexes(
+        ctx,
+        [("stardance", "versions", ("id",))],
+        lock_timeout_ms=30_000,
+        concurrently=False,
+    )
+    create_stmts = [q for q in executed if q.startswith("CREATE INDEX")]
+    assert create_stmts == ["CREATE INDEX IF NOT EXISTS {} ON {}.{} ({})"]
+
+    # 2. LockNotAvailable (55P03) is downgraded to a warning and subsequent indexes still run
+    executed.clear()
+    warnings.clear()
+    monkeypatch.setattr(_helpers.psycopg2, "connect", lambda url: FakeConn(fail_first_create=True))
+    _helpers._ensure_target_indexes(
+        ctx,
+        [
+            ("stardance", "versions", ("id",)),
+            ("stardance", "versions", ("created_at",)),
+        ],
+        lock_timeout_ms=30_000,
+        concurrently=True,
+    )
+    create_stmts = [q for q in executed if q.startswith("CREATE INDEX")]
+    assert len(create_stmts) == 2
+    assert all("CONCURRENTLY" in q for q in create_stmts)
+    assert len(warnings) == 1
+    assert "lock timeout" in warnings[0].lower()

@@ -249,6 +249,19 @@ def stardance_warehouse_mirror(
     ):
         pass
 
+    if run_full_refresh:
+        # Build plain CREATE INDEX right after the daily full-refresh recreates
+        # the tables, rather than leaving incremental ticks to run
+        # CREATE INDEX CONCURRENTLY under a 30s lock timeout while BI/dbt
+        # readers are active.
+        context.log.info("Building Stardance incremental target indexes after daily full-refresh")
+        _ensure_incremental_target_indexes(
+            context,
+            stardance_replication_config,
+            lock_timeout_ms=STARDANCE_INDEX_LOCK_TIMEOUT_MS,
+            concurrently=False,
+        )
+
     context.log.info("Replication finished")
     metadata: dict[str, object] = {
         "replicated": True,

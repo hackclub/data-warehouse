@@ -476,8 +476,8 @@ airtable_config = AirtableServiceConfig(
                 "orders": AirtableTableConfig(
                     table_id="tbl4IhFpkcxosXlp2"
                 ),
-                "reviews": AirtableTableConfig(
-                    table_id="tbl7d6nSBEL0CFB57"
+                "ships": AirtableTableConfig(
+                    table_id="tblSxcqn3OOmfkpxr"
                 ),
             }
         ),
