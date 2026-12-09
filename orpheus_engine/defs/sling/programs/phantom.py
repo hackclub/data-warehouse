@@ -16,7 +16,7 @@ phantom_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "phantom.{stream_table}",
+        "object": "base_orchard_phantom.{stream_table}",
     },
 
     "streams": {

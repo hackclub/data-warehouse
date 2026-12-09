@@ -188,7 +188,7 @@ class AirtableCodeGenerator:
         table_list = ", ".join(py_str(self._table_name(k)) for k in tables)
         description = py_str(
             f"Loads {self.program} data into the "
-            f"warehouse.airtable_{self.program} schema."
+            f"warehouse.base_airtable_{self.program} schema."
         )
         return (
             f'{self.program}_assets = create_airtable_sync_assets(\n'
@@ -203,7 +203,8 @@ class AirtableCodeGenerator:
         title = " ".join(w.capitalize() for w in self.program.split("_"))
         source = {
             "name": source_name,
-            "schema": source_name,
+            # create_airtable_sync_assets writes base_airtable_<base_name>.
+            "schema": f"base_{source_name}",
             "tables": [
                 {
                     "name": self._table_name(key),

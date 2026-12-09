@@ -81,7 +81,7 @@ stasis_custom_hourly AS (
         NULLIF(BTRIM(proj."githubRepo"), '') AS code_url,
         SUM(ws."hoursClaimed")::numeric AS raw_hours_logged,
         'custom'::text AS logging_method,
-        ('stasis.work_session.hoursClaimed; sessions=' || COUNT(*)::text) AS source_detail
+        ('base_stasis.work_session.hoursClaimed; sessions=' || COUNT(*)::text) AS source_detail
     FROM {{ source('stasis', 'work_session') }} ws
     JOIN {{ source('stasis', 'project') }} proj ON proj.id = ws."projectId"
     JOIN {{ source('stasis', 'user') }} u ON u.id = proj."userId"
@@ -103,7 +103,7 @@ blueprint_custom_hourly AS (
         NULLIF(BTRIM(proj.repo_link), '') AS code_url,
         ROUND(SUM(je.duration_seconds)::numeric / 3600.0, 4) AS raw_hours_logged,
         'custom'::text AS logging_method,
-        ('blueprint.journal_entries; entries=' || COUNT(*)::text) AS source_detail
+        ('base_blueprint.journal_entries; entries=' || COUNT(*)::text) AS source_detail
     FROM {{ source('blueprint', 'journal_entries') }} je
     JOIN {{ source('blueprint', 'projects') }} proj ON proj.id = je.project_id
     JOIN {{ source('blueprint', 'users') }} u ON u.id = je.user_id
@@ -125,7 +125,7 @@ flavortown_custom_hourly AS (
         NULLIF(BTRIM(proj.repo_url), '') AS code_url,
         ROUND(SUM(pd.duration_seconds)::numeric / 3600.0, 4) AS raw_hours_logged,
         'custom'::text AS logging_method,
-        ('flavortown.post_devlogs; posts=' || COUNT(*)::text) AS source_detail
+        ('base_orchard_flavortown.post_devlogs; posts=' || COUNT(*)::text) AS source_detail
     FROM {{ source('flavortown', 'post_devlogs') }} pd
     JOIN {{ source('flavortown', 'posts') }} po
         ON po.postable_type = 'Post::Devlog' AND po.postable_id = pd.id
@@ -149,7 +149,7 @@ hack_club_the_game_custom_hourly AS (
         NULLIF(BTRIM(proj.repo_link), '') AS code_url,
         ROUND(SUM(pr.approved_seconds)::numeric / 3600.0, 4) AS raw_hours_logged,
         'custom'::text AS logging_method,
-        ('hack_club_the_game.project_reviews.approved_seconds; reviews=' || COUNT(*)::text) AS source_detail
+        ('base_hack_club_the_game.project_reviews.approved_seconds; reviews=' || COUNT(*)::text) AS source_detail
     FROM {{ source('hack_club_the_game', 'project_reviews') }} pr
     JOIN {{ source('hack_club_the_game', 'projects') }} proj ON proj.id = pr.project_id
     JOIN {{ source('hack_club_the_game', 'users') }} u ON u.id = proj.user_id

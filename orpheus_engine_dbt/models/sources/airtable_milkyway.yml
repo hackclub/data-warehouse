@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: airtable_milkyway
-    schema: airtable_milkyway
+    schema: base_airtable_milkyway
     tables:
       - name: projects
         description: "Milkyway projects; hackatime_projects is a comma-separated list of the user's Hackatime alias names, counting_from is the app's claim-start marker, hackatime_hours/total_hours are banked snapshot totals."

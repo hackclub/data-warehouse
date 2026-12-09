@@ -16,7 +16,7 @@ journey_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "journey.{stream_table}",
+        "object": "base_journey.{stream_table}",
     },
 
     "streams": {

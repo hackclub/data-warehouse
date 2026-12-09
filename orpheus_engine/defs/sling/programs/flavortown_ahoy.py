@@ -17,7 +17,7 @@ flavortown_ahoy_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "flavortown_ahoy.{stream_table}",
+        "object": "base_orchard_flavortown_ahoy.{stream_table}",
     },
 
     "streams": {

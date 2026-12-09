@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: crescent
-    schema: crescent
+    schema: base_orchard_crescent
     tables:
       - name: active_storage_attachments
         description: "Crescent active_storage_attachments table."

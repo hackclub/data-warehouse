@@ -32,7 +32,7 @@ TOTAL_SPEND_FORMULA = (
 SOURCE_ASSET = AssetKey(["hcb_ysws_true_spend_analytics", "ysws_spend_by_program"])
 SOURCE_SQL = """
 SELECT root_event_id, root_slug, member_ids, true_spend_dollars
-FROM public_hcb_ysws_true_spend_analytics.ysws_spend_by_program
+FROM marts_hcb_ysws_true_spend.ysws_spend_by_program
 WHERE is_ysws_program
 """
 
@@ -103,7 +103,7 @@ def ysws_programs_hcb_stats(context: AssetExecutionContext) -> Output[pl.DataFra
         "matched": updates[SPEND_FIELD].is_not_null().sum(),
         "missing_mapping": updates[SPEND_FIELD].is_null().sum(),
         "source_materialized_at": datetime.fromtimestamp(event.timestamp, timezone.utc).isoformat(),
-        "source": "public_hcb_ysws_true_spend_analytics.ysws_spend_by_program",
+        "source": "marts_hcb_ysws_true_spend.ysws_spend_by_program",
     })
 
 

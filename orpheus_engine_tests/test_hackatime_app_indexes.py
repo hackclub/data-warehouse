@@ -40,7 +40,7 @@ def test_app_index_specs_are_well_formed():
     specs = _hackatime_app_index_specs()
     assert specs
     for schema_name, table_name, columns in specs:
-        assert schema_name == "hackatime"
+        assert schema_name == "base_hackatime"
         assert _IDENT.match(table_name)
         assert columns
         assert all(_IDENT.match(column) for column in columns)

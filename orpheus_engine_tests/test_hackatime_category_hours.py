@@ -16,7 +16,7 @@ MODELS = ROOT / 'orpheus_engine_dbt/models/hackatime_analytics'
 
 def render(sql):
     sql = re.sub(r'{{\s*config\(.*?\)\s*}}', '', sql, flags=re.S)
-    return re.sub(r"{{\s*source\('hackatime_raw', 'heartbeats'\)\s*}}", 'hackatime.heartbeats', sql)
+    return re.sub(r"{{\s*source\('hackatime_raw', 'heartbeats'\)\s*}}", 'base_hackatime.heartbeats', sql)
 
 
 class CategoryHours(unittest.TestCase):
@@ -32,11 +32,11 @@ class CategoryHours(unittest.TestCase):
                                   capture_output=True).returncode == 0:
                     break
                 time.sleep(0.25)
-            cls.sql('''CREATE SCHEMA hackatime;
-                CREATE TABLE hackatime.heartbeats (
+            cls.sql('''CREATE SCHEMA base_hackatime;
+                CREATE TABLE base_hackatime.heartbeats (
                     id bigint, user_id bigint, time double precision, category text,
                     project text, language text, editor text, entity text);
-                CREATE TABLE hackatime.email_addresses (id bigint, user_id bigint, email text);
+                CREATE TABLE base_hackatime.email_addresses (id bigint, user_id bigint, email text);
             ''')
             # Each user is synthetic. Include category transitions, duplicate timestamps,
             # NULL grain keys, first/zero seconds, long gaps, midnight, and time units.
@@ -64,7 +64,7 @@ class CategoryHours(unittest.TestCase):
                 beat(10,t,'ai coding' if i % 2 == 0 else 'coding')
             def literal(v):
                 return 'NULL' if v is None else ("'"+v.replace("'","''")+"'" if isinstance(v,str) else str(v))
-            cls.sql('INSERT INTO hackatime.heartbeats VALUES '+','.join('('+','.join(map(literal,r))+')' for r in rows))
+            cls.sql('INSERT INTO base_hackatime.heartbeats VALUES '+','.join('('+','.join(map(literal,r))+')' for r in rows))
             for name in ['daily_activity','hourly_project_activity']:
                 for prefix, path in [('old',ROOT/'orpheus_engine_tests/fixtures/hackatime'),('new',MODELS)]:
                     cls.sql(f'CREATE TABLE {prefix}_{name} AS '+render((path/(name+'.sql')).read_text()))

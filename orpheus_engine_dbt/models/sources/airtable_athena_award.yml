@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: airtable_athena_award
-    schema: airtable_athena_award
+    schema: base_airtable_athena_award
     tables:
       - name: projects
         description: "Athena Award projects; project_name is the Hackatime alias picked in-app ('_select#' = untouched placeholder), hackatime_duration/approved_duration are banked snapshot totals."

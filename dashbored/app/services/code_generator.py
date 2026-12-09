@@ -23,7 +23,9 @@ class CodeGenerator:
         self.program = wizard_state.get("program_name", "")
         self.program_upper = self.program.upper()
         self.program_title = _to_title(self.program)
-        self.target_schema = opt(wizard_state, "target_schema", self.program)
+        # Warehouse naming (warehouse_catalog.json): base_<program>, or
+        # base_orchard_<program> for a database on Orchard (set it on the setup page).
+        self.target_schema = opt(wizard_state, "target_schema", f"base_{self.program}")
         self._names: dict[tuple[str, str], str] | None = None
 
     def generate(self) -> dict:

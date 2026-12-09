@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: flavortown
-    schema: flavortown
+    schema: base_orchard_flavortown
     tables:
       - name: users
         description: "Flavortown users."

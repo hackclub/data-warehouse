@@ -17,7 +17,7 @@ thirdspace_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "thirdspace.{stream_table}",
+        "object": "base_orchard_thirdspace.{stream_table}",
     },
 
     # All thirdspace tables are small (<2,000 rows each), so full-refresh

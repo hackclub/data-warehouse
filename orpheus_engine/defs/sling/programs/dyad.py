@@ -21,7 +21,7 @@ dyad_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "dyad.{stream_table}",
+        "object": "base_orchard_dyad.{stream_table}",
     },
 
     "streams": {

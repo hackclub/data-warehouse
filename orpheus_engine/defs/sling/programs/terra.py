@@ -17,7 +17,7 @@ terra_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "terra.{stream_table}",
+        "object": "base_orchard_terra.{stream_table}",
     },
 
     "streams": {

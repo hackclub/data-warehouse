@@ -23,7 +23,7 @@ embassy_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "embassy.{stream_table}",
+        "object": "base_orchard_embassy.{stream_table}",
     },
 
     "streams": {

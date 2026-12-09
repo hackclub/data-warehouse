@@ -753,7 +753,7 @@ def ysws_programs_sign_up_stats_candidates(
 
 
 def signup_analysis_sql(search_terms: List[str]) -> str:
-    """SQL counting each program's sign-ups in public_unified_analytics.
+    """SQL counting each program's sign-ups in marts_unified.
 
     - sign_ups: subscribed Hack Clubbers with a Loops event whose name contains
       the term (the same people the retired Loops-only hack_clubbers dbt model
@@ -776,7 +776,7 @@ def signup_analysis_sql(search_terms: List[str]) -> str:
     matched AS (
         SELECT DISTINCT st.search_term, e.email
         FROM search_terms st
-        JOIN public_unified_analytics.events e
+        JOIN marts_unified.events e
           ON e.source_system = 'loops'
          AND e.subscribed
          AND strpos(e.event, st.search_term) > 0
@@ -789,7 +789,7 @@ def signup_analysis_sql(search_terms: List[str]) -> str:
         ) AS sign_ups_new_to_hack_club
     FROM search_terms st
     LEFT JOIN matched m ON m.search_term = st.search_term
-    LEFT JOIN public_unified_analytics.hack_clubbers hc ON hc.email = m.email
+    LEFT JOIN marts_unified.hack_clubbers hc ON hc.email = m.email
     GROUP BY st.search_term
     ORDER BY st.search_term
     """
@@ -797,7 +797,7 @@ def signup_analysis_sql(search_terms: List[str]) -> str:
 
 def _get_signup_analysis_data(search_terms: List[str]) -> pl.DataFrame:
     """
-    Get sign-up analysis data from public_unified_analytics for the given search terms.
+    Get sign-up analysis data from marts_unified for the given search terms.
 
     Args:
         search_terms: List of program engagement prefixes to search for
@@ -1572,7 +1572,7 @@ def approved_projects_update_status(
 # Deliberately omit unified_analytics Dagster deps: those dbt models depend on
 # the refreshed unified_ysws_*_warehouse tables downstream of
 # unified_ysws_db_processing_done, so declaring them here creates a Dagster
-# asset-graph cycle. materialize_dbt_job refreshes public_unified_analytics on
+# asset-graph cycle. materialize_dbt_job refreshes marts_unified on
 # its own schedule, and this asset queries the latest materialized tables.
 @asset(
     group_name="unified_ysws_db_processing",
@@ -2190,7 +2190,7 @@ ysws_warehouse_refresh_assets = create_airtable_sync_assets(
     tables=UNIFIED_YSWS_TABLES,
     description="Loads refreshed YSWS data into warehouse after all processing is complete",
     source_suffix="_refresh",  # Use the refreshed Airtable sources
-    warehouse_dataset_name="airtable_unified_ysws_projects_db",  # Custom warehouse schema name
+    warehouse_dataset_name="base_airtable_unified_ysws_projects_db",  # Custom warehouse schema name
     source_base_name=UNIFIED_YSWS_BASE_NAME  # Source assets are in unified_ysws_projects_db base
 )
 

@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: fabricate
-    schema: fabricate
+    schema: base_orchard_fabricate
     tables:
       - name: active_storage_attachments
         description: "Fabricate active_storage_attachments table."

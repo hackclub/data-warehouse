@@ -19,7 +19,7 @@ out_to_c_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "out_to_c.{stream_table}",
+        "object": "base_orchard_out_to_c.{stream_table}",
     },
 
     "streams": {

@@ -15,7 +15,7 @@ offtrack_replication_config = {
     "target": "WAREHOUSE_DB",
     "defaults": {
         "mode": "full-refresh",
-        "object": "offtrack.{stream_table}",
+        "object": "base_offtrack.{stream_table}",
     },
     "streams": {
         "public.*": None,

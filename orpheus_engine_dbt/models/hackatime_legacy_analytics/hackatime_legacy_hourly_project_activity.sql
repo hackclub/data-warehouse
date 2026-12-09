@@ -80,7 +80,7 @@ emails AS (
     SELECT 
            id AS user_id,
            LOWER(email) AS hackatime_first_email
-    FROM hackatime_legacy.users
+    FROM base_hackatime_legacy.users
     WHERE email IS NOT NULL
 )
 

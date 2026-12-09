@@ -20,7 +20,7 @@ trmnt_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "trmnt.{stream_table}",
+        "object": "base_orchard_trmnt.{stream_table}",
     },
 
     "streams": {

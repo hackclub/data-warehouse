@@ -21,7 +21,7 @@ taiyaki_replication_config = {
     "target": "WAREHOUSE_DB",
     "defaults": {
         "mode": "full-refresh",
-        "object": "taiyaki.{stream_table}",
+        "object": "base_orchard_taiyaki.{stream_table}",
     },
     "streams": {
         "public.announcement_reads": None,

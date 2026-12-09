@@ -64,6 +64,8 @@ SYNC_ROLE = "hc_warehouse_dagster"
 SUPERUSER = "postgres"
 AGENT_ROLES = ("hc_warehouse_agent", "hc_warehouse_mcp")
 HIDDEN_OWNERS = {"ops": SYNC_ROLE, "private": SYNC_ROLE, "internal": SUPERUSER}
+# The hidden schemas Phase 1 created (Phase 2 adds ops_metabase_uploads by renaming).
+PHASE1_HIDDEN_SCHEMAS = ("internal", "ops", "private")
 EXTENSION_TO_INTERNAL = "pg_stat_statements"
 LOCK_TIMEOUT = "5s"
 ADMIN_PSQL = REPO_ROOT / "bin" / "warehouse-admin-psql"
@@ -114,7 +116,7 @@ def render_pre_deploy_sql() -> str:
         "  END IF;",
         "END $$;",
     ]
-    for schema in wc.HIDDEN_SCHEMAS:
+    for schema in PHASE1_HIDDEN_SCHEMAS:
         owner = _ident(HIDDEN_OWNERS[schema])
         lines += [
             f"CREATE SCHEMA IF NOT EXISTS {_ident(schema)} AUTHORIZATION {owner};",
@@ -124,7 +126,7 @@ def render_pre_deploy_sql() -> str:
             f"COMMENT ON SCHEMA {_ident(schema)} IS {_literal(by_name[schema].comment)};",
         ]
     roles = ", ".join(_literal(r) for r in AGENT_ROLES)
-    schemas = ", ".join(_literal(s) for s in wc.HIDDEN_SCHEMAS)
+    schemas = ", ".join(_literal(s) for s in PHASE1_HIDDEN_SCHEMAS)
     lines += [
         "DO $$ DECLARE r text; s text; BEGIN",
         f"  FOREACH r IN ARRAY ARRAY[{roles}] LOOP",
@@ -215,12 +217,12 @@ def render_drop_dead_sql() -> str:
 def render_comment_schemas_sql() -> str:
     lines = []
     for schema in wc.load_schemas():
-        if schema.dropped_in_phase1:
+        if schema.dropped_in_phase1 or schema.phase1_name is None:
             continue
         lines += [
             "DO $$ BEGIN",
-            f"  IF to_regnamespace({_literal(schema.name)}) IS NOT NULL THEN",
-            f"    COMMENT ON SCHEMA {_ident(schema.name)} IS {_literal(schema.comment)};",
+            f"  IF to_regnamespace({_literal(schema.phase1_name)}) IS NOT NULL THEN",
+            f"    COMMENT ON SCHEMA {_ident(schema.phase1_name)} IS {_literal(schema.comment)};",
             "  END IF;",
             "END $$;",
         ]
@@ -288,7 +290,7 @@ def check_before(cur) -> Report:
     """Preconditions: what Phase 1 expects to find before it starts."""
     report = Report([], [])
     report.ok(_one(cur, "SELECT to_regrole(%s) IS NOT NULL", (SYNC_ROLE,))[0], f"role {SYNC_ROLE} exists")
-    for schema in wc.HIDDEN_SCHEMAS:
+    for schema in PHASE1_HIDDEN_SCHEMAS:
         owner = _schema_owner(cur, schema)
         report.ok(owner in (None, HIDDEN_OWNERS[schema]), f"{schema} is absent or owned by {HIDDEN_OWNERS[schema]} (found {owner})")
     ext = _extension_schema(cur, EXTENSION_TO_INTERNAL)
@@ -304,7 +306,7 @@ def check_before(cur) -> Report:
 def check_pre_deploy(cur) -> Report:
     """After the pre-deploy step."""
     report = Report([], [])
-    for schema in wc.HIDDEN_SCHEMAS:
+    for schema in PHASE1_HIDDEN_SCHEMAS:
         owner = _schema_owner(cur, schema)
         report.ok(owner == HIDDEN_OWNERS[schema], f"{schema} exists, owned by {HIDDEN_OWNERS[schema]} (found {owner})")
         grants = _rows(
@@ -365,12 +367,14 @@ def check_catalog(cur, phase: str = "after") -> Report:
             "SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'",
         )
     }
-    schemas = wc.load_schemas()
+    # Phase 1 names (the catalog is keyed by Phase 2 names since the Phase 2
+    # cutover; scripts/schema_reorg_cutover.py check-catalog checks after it).
+    schemas = [s for s in wc.load_schemas() if s.phase1_name is not None]
     if phase == "before":
-        expected = {s.name for s in schemas if s.status != "new_phase1"}
+        expected = {s.phase1_name for s in schemas if s.status != "new_phase1"}
     else:
-        expected = {s.name for s in schemas if s.status != "drop_phase1"}
-    undeclared = sorted(live - {s.name for s in schemas})
+        expected = {s.phase1_name for s in schemas if s.status != "drop_phase1"}
+    undeclared = sorted(live - {s.phase1_name for s in schemas})
     missing = sorted(expected - live)
     report.ok(not undeclared, f"every live schema is in warehouse_catalog.json {undeclared or ''}".strip())
     report.ok(not missing, f"every catalog schema exists ({phase} Phase 1) {missing or ''}".strip())

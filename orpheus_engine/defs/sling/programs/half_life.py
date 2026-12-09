@@ -20,7 +20,7 @@ half_life_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "half_life.{stream_table}",
+        "object": "base_orchard_half_life.{stream_table}",
     },
 
     "streams": {

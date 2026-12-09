@@ -27,7 +27,7 @@ How this destination avoids it
    That job runs as one multi-statement query, so it is one implicit transaction:
    readers see the old rows until it commits and never an empty or half-loaded
    table. (With ``truncate-and-insert`` the TRUNCATE committed on its own, so a
-   killed load left a table empty or half full, e.g. ``loops.audience`` on
+   killed load left a table empty or half full, e.g. ``base_loops.audience`` on
    2026-11-11.)
 2. The replace uses ``DELETE FROM`` instead of ``TRUNCATE``. DELETE takes ROW
    EXCLUSIVE, which does not conflict with the ACCESS SHARE locks of readers, so
@@ -70,8 +70,8 @@ keeps the types it was created with while dlt's stored schema can move on.
 Airtable type detection works from a 100-row sample, so a column can be a
 timestamp in one load and text in the next. Many live tables therefore differ
 from dlt's schema: on 2026-12-02, 90 columns in 12 datasets did, for example
-``airtable_flavortown.projects.deleted_at`` (live timestamptz, schema text) and
-``loops.audience.unsubscribed`` (live boolean, schema bigint).
+``base_airtable_flavortown.projects.deleted_at`` (live timestamptz, schema text) and
+``base_loops.audience.unsubscribed`` (live boolean, schema bigint).
 
 ``truncate-and-insert`` never noticed: it inserted quoted literals straight into
 the live table, and Postgres converts a literal to the column's type. The
@@ -90,7 +90,7 @@ table, and the copy moves values between identical types.
 
 The copy also lists only columns that both tables have. A column that
 ``warehouse_secret_column_purge_job`` dropped from the live table (such as
-``airtable_milkyway.users__otp.value``) stays in dlt's schema and in staging,
+``base_airtable_milkyway.users__otp.value``) stays in dlt's schema and in staging,
 and naming it in the INSERT would fail the load. If a type still differs at copy
 time, the copy casts it explicitly through text, so a bad value fails the whole
 swap (the live rows stay as they were) instead of loading something else.

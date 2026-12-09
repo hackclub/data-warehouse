@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: highway_github
-    schema: highway_github
+    schema: base_highway_github
     description: >
       One-time gh-proxy backfill of commit history for Highway-submitted GitHub
       repos (Highway ended Oct 2025; its journals are JOURNAL.md files in the

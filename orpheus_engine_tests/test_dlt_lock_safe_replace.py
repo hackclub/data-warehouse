@@ -459,7 +459,7 @@ TS_TEXT = {"deleted_at": {"data_type": "text", "nullable": True}}
 
 
 def _make_text_schema_timestamptz_live(url, tmp_path, name):
-    """Like airtable_flavortown.projects.deleted_at: dlt schema text, live timestamptz."""
+    """Like base_airtable_flavortown.projects.deleted_at: dlt schema text, live timestamptz."""
     _load(url, tmp_path, [{"id": "rec1", "deleted_at": None}], name=name, columns=TS_TEXT)
     _alter_live(
         url,

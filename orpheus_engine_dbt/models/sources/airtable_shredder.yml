@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: airtable_shredder
-    schema: airtable_shredder
+    schema: base_airtable_shredder
     tables:
       - name: rsvp_emails
         description: "Shredder rsvp_emails table."

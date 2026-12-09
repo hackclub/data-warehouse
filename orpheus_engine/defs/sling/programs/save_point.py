@@ -23,7 +23,7 @@ save_point_replication_config = {
     "target": "WAREHOUSE_DB",
     "defaults": {
         "mode": "full-refresh",
-        "object": "save_point.{stream_table}"
+        "object": "base_orchard_save_point.{stream_table}"
     },
     "streams": {
         "public.active_storage_attachments": None,

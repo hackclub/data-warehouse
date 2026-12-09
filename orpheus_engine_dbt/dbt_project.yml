@@ -22,9 +22,9 @@ clean-targets:         # Directories removed by `dbt clean`
   - "logs"
 
 on-run-end:
-  - "GRANT USAGE ON SCHEMA public_summer_2026_analytics TO metabase, metabase_unified_analytics_reader"
-  - "GRANT USAGE ON SCHEMA public_stardance_analytics TO metabase, metabase_unified_analytics_reader, \"stardance-mcp\", \"stardance-sankey\""
-  - "GRANT USAGE ON SCHEMA public_hcb_ysws_true_spend_analytics TO \"zrl_2026-leadership-dashboard_crobat\""
+  - "GRANT USAGE ON SCHEMA marts_summer_2026 TO metabase, metabase_unified_analytics_reader"
+  - "GRANT USAGE ON SCHEMA marts_stardance TO metabase, metabase_unified_analytics_reader, \"stardance-mcp\", \"stardance-sankey\""
+  - "GRANT USAGE ON SCHEMA marts_hcb_ysws_true_spend TO \"zrl_2026-leadership-dashboard_crobat\""
 
 # Default settings for all models  
 models:

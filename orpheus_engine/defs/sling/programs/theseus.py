@@ -16,7 +16,7 @@ theseus_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "theseus.{stream_table}",
+        "object": "base_orchard_theseus.{stream_table}",
     },
 
     "streams": {

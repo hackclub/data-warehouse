@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: hackatime_raw
-    schema: hackatime
+    schema: base_hackatime
     tables:
       - name: heartbeats
         description: "Raw heartbeat data replicated from the Hackatime production database by Sling."

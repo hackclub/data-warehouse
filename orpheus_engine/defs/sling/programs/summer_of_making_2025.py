@@ -17,7 +17,7 @@ summer_of_making_2025_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "summer_of_making_2025.{stream_table}",
+        "object": "base_summer_of_making_2025.{stream_table}",
     },
 
     "streams": {

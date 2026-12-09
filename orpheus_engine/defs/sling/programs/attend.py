@@ -19,7 +19,7 @@ attend_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "attend.{stream_table}",
+        "object": "base_orchard_attend.{stream_table}",
     },
 
     "streams": {
@@ -64,7 +64,7 @@ attend_replication_config = {
                 # Attend removed its Luma integration columns.
                 # Dropped upstream: checked_in_at. Attend replaced the denormalized
                 # check-in timestamp with the scans model -- derive check-in from
-                # attend.scans joined to attend.scan_contexts where checks_in IS TRUE
+                # base_orchard_attend.scans joined to base_orchard_attend.scan_contexts where checks_in IS TRUE
                 # (both mirrored in full below).
                 # Not mirrored (deliberate, sensitive): um_status, um_verified_at,
                 # um_guardian_confirmed_at, um_review_requested_at, um_verified_by_id

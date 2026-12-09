@@ -22,7 +22,7 @@ mipmap_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "mipmap.{stream_table}",
+        "object": "base_orchard_mipmap.{stream_table}",
     },
 
     "streams": {

@@ -7,7 +7,7 @@ in its own schemas, including ones the syncs create later, and nothing else.
 
 Readers are listed in READERS. Today there is one:
 
-    hcb_growth  hcb_growth_reader, schemas hcb and public_hcb_analytics, for the
+    hcb_growth  hcb_growth_reader, schemas base_hcb and marts_hcb, for the
                 HCB growth app's HC_WAREHOUSE_URL
 
 Create it, or give it a new password (running this again does that). --env-file is
@@ -130,14 +130,14 @@ class SchemaReader:
 READERS = {
     "hcb_growth": SchemaReader(
         role="hcb_growth_reader",
-        # hcb: the raw mirror. public_hcb_analytics: the dbt models (ledger, orgs, ...).
-        schemas=("hcb", "public_hcb_analytics"),
+        # base_hcb: the raw mirror. marts_hcb: the dbt models (ledger, orgs, ...).
+        schemas=("base_hcb", "marts_hcb"),
         # The HCB growth app runs 6 warehouse assets, each with one connection, and
         # its analytics asset reconnects after a dropped one; 8 leaves room for overlap.
         connection_limit=8,
         url_env_var="HC_WAREHOUSE_URL",
-        probe_table="hcb.fees",
-        denied_tables=("loops.audience",),
+        probe_table="base_hcb.fees",
+        denied_tables=("base_loops.audience",),
     ),
 }
 

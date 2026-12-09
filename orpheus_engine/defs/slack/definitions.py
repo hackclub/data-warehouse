@@ -28,7 +28,7 @@ from .resources import SlackAnalyticsResource, SlackAnalyticsApiError, SlackRate
 
 # Schema definitions for table creation
 MEMBER_ANALYTICS_SCHEMA = """
-CREATE TABLE IF NOT EXISTS slack.member_analytics (
+CREATE TABLE IF NOT EXISTS base_slack.member_analytics (
     enterprise_id TEXT,
     team_id TEXT,
     date DATE NOT NULL,
@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS slack.member_analytics (
 """
 
 CHANNEL_ANALYTICS_SCHEMA = """
-CREATE TABLE IF NOT EXISTS slack.public_channel_analytics (
+CREATE TABLE IF NOT EXISTS base_slack.public_channel_analytics (
     enterprise_id TEXT,
     team_id TEXT,
     date DATE NOT NULL,
@@ -87,7 +87,7 @@ CREATE TABLE IF NOT EXISTS slack.public_channel_analytics (
 UNIX_TIMESTAMP_FIELDS = {"date_claimed", "date_created", "date_last_active"}
 
 CHANNEL_METADATA_SCHEMA = """
-CREATE TABLE IF NOT EXISTS slack.public_channel_metadata (
+CREATE TABLE IF NOT EXISTS base_slack.public_channel_metadata (
     channel_id TEXT PRIMARY KEY,
     name TEXT,
     topic TEXT,
@@ -99,7 +99,7 @@ CREATE TABLE IF NOT EXISTS slack.public_channel_metadata (
 CHANNEL_METADATA_COLUMNS = ["channel_id", "name", "topic", "description"]
 
 MEMBER_METADATA_SCHEMA = """
-CREATE TABLE IF NOT EXISTS slack.member_metadata (
+CREATE TABLE IF NOT EXISTS base_slack.member_metadata (
     user_id TEXT PRIMARY KEY,
     team_id TEXT,
     enterprise_id TEXT,
@@ -165,7 +165,7 @@ CHANNEL_ANALYTICS_COLUMNS = [
 ]
 
 AUDIT_LOGS_SCHEMA = """
-CREATE TABLE IF NOT EXISTS slack.audit_logs (
+CREATE TABLE IF NOT EXISTS base_slack.audit_logs (
     id TEXT PRIMARY KEY,
     date_create TIMESTAMP WITH TIME ZONE NOT NULL,
     action TEXT NOT NULL,
@@ -178,18 +178,18 @@ CREATE TABLE IF NOT EXISTS slack.audit_logs (
     fetched_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_audit_logs_date_create ON slack.audit_logs (date_create);
-CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON slack.audit_logs (action);
-CREATE INDEX IF NOT EXISTS idx_audit_logs_ip_address ON slack.audit_logs (ip_address);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_date_create ON base_slack.audit_logs (date_create);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON base_slack.audit_logs (action);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_ip_address ON base_slack.audit_logs (ip_address);
 """
 
 # Sync bookkeeping (the backfill_complete flag) lives in the hidden ops schema
 # (warehouse_catalog.json), not next to the Slack data. It used to be
-# slack._audit_logs_sync_state; ensure_audit_logs_sync_state_table moves it.
+# base_slack._audit_logs_sync_state; ensure_audit_logs_sync_state_table moves it.
 AUDIT_LOGS_SYNC_STATE_SCHEMA_NAME = "ops"
 AUDIT_LOGS_SYNC_STATE_TABLE_NAME = "slack_audit_logs_sync_state"
 AUDIT_LOGS_SYNC_STATE_TABLE = f"{AUDIT_LOGS_SYNC_STATE_SCHEMA_NAME}.{AUDIT_LOGS_SYNC_STATE_TABLE_NAME}"
-LEGACY_AUDIT_LOGS_SYNC_STATE_TABLE = "slack._audit_logs_sync_state"
+LEGACY_AUDIT_LOGS_SYNC_STATE_TABLE = "base_slack._audit_logs_sync_state"
 
 _AUDIT_LOGS_SYNC_STATE_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS {AUDIT_LOGS_SYNC_STATE_TABLE} (
@@ -201,7 +201,7 @@ CREATE TABLE IF NOT EXISTS {AUDIT_LOGS_SYNC_STATE_TABLE} (
 
 
 def ensure_audit_logs_sync_state_table(cur) -> bool:
-    """Create ops.slack_audit_logs_sync_state, moving the old slack._audit_logs_sync_state.
+    """Create ops.slack_audit_logs_sync_state, moving the old base_slack._audit_logs_sync_state.
 
     The old table moves with ALTER TABLE ... SET SCHEMA in the caller's
     transaction, so the backfill_complete flag (which saves a full history
@@ -251,9 +251,9 @@ def get_db_connection():
 
 
 def ensure_schema_exists(conn):
-    """Ensure the slack schema exists."""
+    """Ensure the base_slack schema exists."""
     with conn.cursor() as cur:
-        cur.execute("CREATE SCHEMA IF NOT EXISTS slack;")
+        cur.execute("CREATE SCHEMA IF NOT EXISTS base_slack;")
     conn.commit()
 
 
@@ -367,7 +367,7 @@ def copy_records_to_table(
 @asset(
     compute_kind="slack_api",
     group_name="slack",
-    description="Fetches public channel analytics from Slack and stores in slack.public_channel_analytics"
+    description="Fetches public channel analytics from Slack and stores in base_slack.public_channel_analytics"
 )
 def slack_public_channel_analytics(
     context: AssetExecutionContext,
@@ -390,8 +390,8 @@ def slack_public_channel_analytics(
             cur.execute(CHANNEL_ANALYTICS_SCHEMA)
         conn.commit()
         
-        max_date = get_max_date(conn, "slack.public_channel_analytics")
-        min_date = get_min_date(conn, "slack.public_channel_analytics")
+        max_date = get_max_date(conn, "base_slack.public_channel_analytics")
+        min_date = get_min_date(conn, "base_slack.public_channel_analytics")
         
         total_records = 0
         days_processed = 0
@@ -409,7 +409,7 @@ def slack_public_channel_analytics(
                     records = slack_analytics.get_channel_analytics(current_date)
                     copy_records_to_table(
                         conn,
-                        "slack.public_channel_analytics",
+                        "base_slack.public_channel_analytics",
                         records,
                         CHANNEL_ANALYTICS_COLUMNS,
                         current_date,
@@ -437,7 +437,7 @@ def slack_public_channel_analytics(
                     found_first_success = True
                     copy_records_to_table(
                         conn,
-                        "slack.public_channel_analytics",
+                        "base_slack.public_channel_analytics",
                         records,
                         CHANNEL_ANALYTICS_COLUMNS,
                         current_date,
@@ -467,7 +467,7 @@ def slack_public_channel_analytics(
             metadata={
                 "total_records": MetadataValue.int(total_records),
                 "days_processed": MetadataValue.int(days_processed),
-                "table": MetadataValue.text("slack.public_channel_analytics"),
+                "table": MetadataValue.text("base_slack.public_channel_analytics"),
             }
         )
     finally:
@@ -477,7 +477,7 @@ def slack_public_channel_analytics(
 @asset(
     compute_kind="slack_api",
     group_name="slack",
-    description="Fetches member analytics from Slack and stores in slack.member_analytics"
+    description="Fetches member analytics from Slack and stores in base_slack.member_analytics"
 )
 def slack_member_analytics(
     context: AssetExecutionContext,
@@ -502,8 +502,8 @@ def slack_member_analytics(
             cur.execute(MEMBER_ANALYTICS_SCHEMA)
         conn.commit()
         
-        max_date = get_max_date(conn, "slack.member_analytics")
-        min_date = get_min_date(conn, "slack.member_analytics")
+        max_date = get_max_date(conn, "base_slack.member_analytics")
+        min_date = get_min_date(conn, "base_slack.member_analytics")
         
         total_records = 0
         days_processed = 0
@@ -521,7 +521,7 @@ def slack_member_analytics(
                     records = slack_analytics.get_member_analytics(current_date)
                     copy_records_to_table(
                         conn,
-                        "slack.member_analytics",
+                        "base_slack.member_analytics",
                         records,
                         MEMBER_ANALYTICS_COLUMNS,
                         current_date,
@@ -550,7 +550,7 @@ def slack_member_analytics(
                     found_first_success = True
                     copy_records_to_table(
                         conn,
-                        "slack.member_analytics",
+                        "base_slack.member_analytics",
                         records,
                         MEMBER_ANALYTICS_COLUMNS,
                         current_date,
@@ -581,7 +581,7 @@ def slack_member_analytics(
             metadata={
                 "total_records": MetadataValue.int(total_records),
                 "days_processed": MetadataValue.int(days_processed),
-                "table": MetadataValue.text("slack.member_analytics"),
+                "table": MetadataValue.text("base_slack.member_analytics"),
             }
         )
     finally:
@@ -591,7 +591,7 @@ def slack_member_analytics(
 @asset(
     compute_kind="slack_api",
     group_name="slack",
-    description="Fetches channel metadata (names, topics, descriptions) from Slack and upserts to slack.public_channel_metadata"
+    description="Fetches channel metadata (names, topics, descriptions) from Slack and upserts to base_slack.public_channel_metadata"
 )
 def slack_public_channel_metadata(
     context: AssetExecutionContext,
@@ -626,7 +626,7 @@ def slack_public_channel_metadata(
                 value=None,
                 metadata={
                     "total_channels": MetadataValue.int(0),
-                    "table": MetadataValue.text("slack.public_channel_metadata"),
+                    "table": MetadataValue.text("base_slack.public_channel_metadata"),
                 }
             )
         
@@ -653,7 +653,7 @@ def slack_public_channel_metadata(
             # Upsert from staging to main table
             log.info("Upserting to main table...")
             cur.execute("""
-                INSERT INTO slack.public_channel_metadata (channel_id, name, topic, description, updated_at)
+                INSERT INTO base_slack.public_channel_metadata (channel_id, name, topic, description, updated_at)
                 SELECT channel_id, name, topic, description, NOW()
                 FROM channel_metadata_staging
                 ON CONFLICT (channel_id) DO UPDATE SET
@@ -671,7 +671,7 @@ def slack_public_channel_metadata(
             value=None,
             metadata={
                 "total_channels": MetadataValue.int(len(records)),
-                "table": MetadataValue.text("slack.public_channel_metadata"),
+                "table": MetadataValue.text("base_slack.public_channel_metadata"),
             }
         )
     finally:
@@ -770,7 +770,7 @@ def _upsert_user_batch(conn, records: List[Dict[str, Any]], log):
         
         # Upsert from staging (NOT touching profile_fields)
         cur.execute("""
-            INSERT INTO slack.member_metadata (
+            INSERT INTO base_slack.member_metadata (
                 user_id, team_id, enterprise_id, name, real_name, display_name, first_name, last_name,
                 email, title, phone, tz, tz_label, tz_offset,
                 is_admin, is_owner, is_primary_owner, is_restricted, is_ultra_restricted,
@@ -828,7 +828,7 @@ def _upsert_user_batch(conn, records: List[Dict[str, Any]], log):
 @asset(
     compute_kind="slack_api",
     group_name="slack",
-    description="Fetches member metadata from Slack and upserts to slack.member_metadata (excludes profile_fields)"
+    description="Fetches member metadata from Slack and upserts to base_slack.member_metadata (excludes profile_fields)"
 )
 def slack_member_metadata(
     context: AssetExecutionContext,
@@ -895,7 +895,7 @@ def slack_member_metadata(
         value=None,
         metadata={
             "total_members": MetadataValue.int(total_users),
-            "table": MetadataValue.text("slack.member_metadata"),
+            "table": MetadataValue.text("base_slack.member_metadata"),
         }
     )
 
@@ -911,7 +911,7 @@ def slack_member_metadata_enrichment(
     slack_analytics: SlackAnalyticsResource,
 ) -> Output[None]:
     """
-    Enriches slack.member_metadata with custom profile fields.
+    Enriches base_slack.member_metadata with custom profile fields.
     
     Iterates through all users and calls users.profile.get to fetch their
     custom profile fields, updating each row immediately (interruptable).
@@ -931,7 +931,7 @@ def slack_member_metadata_enrichment(
     # Step 2: Get all user IDs
     conn = get_db_connection()
     with conn.cursor() as cur:
-        cur.execute("SELECT user_id FROM slack.member_metadata WHERE deleted = false OR deleted IS NULL")
+        cur.execute("SELECT user_id FROM base_slack.member_metadata WHERE deleted = false OR deleted IS NULL")
         user_ids = [row[0] for row in cur.fetchall()]
     conn.close()
     
@@ -960,7 +960,7 @@ def slack_member_metadata_enrichment(
                     try:
                         with conn.cursor() as cur:
                             cur.execute(
-                                "UPDATE slack.member_metadata SET profile_fields = %s WHERE user_id = %s",
+                                "UPDATE base_slack.member_metadata SET profile_fields = %s WHERE user_id = %s",
                                 (json.dumps(labeled_fields), user_id)
                             )
                         conn.commit()
@@ -996,7 +996,7 @@ def slack_member_metadata_enrichment(
             "total_users": MetadataValue.int(len(user_ids)),
             "enriched_count": MetadataValue.int(enriched_count),
             "error_count": MetadataValue.int(error_count),
-            "table": MetadataValue.text("slack.member_metadata"),
+            "table": MetadataValue.text("base_slack.member_metadata"),
         }
     )
 
@@ -1057,7 +1057,7 @@ def _upsert_audit_logs_batch(conn, entries: List[Dict[str, Any]], log) -> int:
         )
 
         cur.execute("""
-            INSERT INTO slack.audit_logs (id, date_create, action, ip_address, actor, entity, context, details, app, fetched_at)
+            INSERT INTO base_slack.audit_logs (id, date_create, action, ip_address, actor, entity, context, details, app, fetched_at)
             SELECT id, date_create, action, ip_address, actor, entity, context, details, app, NOW()
             FROM audit_logs_staging
             ON CONFLICT (id) DO NOTHING
@@ -1098,7 +1098,7 @@ def _get_high_water(conn) -> Optional[int]:
     """Get the max date_create as a Unix timestamp, or None if table is empty."""
     with conn.cursor() as cur:
         try:
-            cur.execute("SELECT EXTRACT(EPOCH FROM MAX(date_create))::bigint FROM slack.audit_logs")
+            cur.execute("SELECT EXTRACT(EPOCH FROM MAX(date_create))::bigint FROM base_slack.audit_logs")
             row = cur.fetchone()
             return row[0] if row and row[0] else None
         except psycopg2.errors.UndefinedTable:
@@ -1109,7 +1109,7 @@ def _get_high_water(conn) -> Optional[int]:
 @asset(
     compute_kind="slack_api",
     group_name="slack",
-    description="Fetches Slack Audit Logs (Enterprise Grid) and stores in slack.audit_logs with incremental sync"
+    description="Fetches Slack Audit Logs (Enterprise Grid) and stores in base_slack.audit_logs with incremental sync"
 )
 def slack_audit_logs(
     context: AssetExecutionContext,
@@ -1177,7 +1177,7 @@ def slack_audit_logs(
                 "total_fetched": MetadataValue.int(total_fetched),
                 "total_inserted": MetadataValue.int(total_inserted),
                 "pages": MetadataValue.int(pages),
-                "table": MetadataValue.text("slack.audit_logs"),
+                "table": MetadataValue.text("base_slack.audit_logs"),
             }
         )
     finally:

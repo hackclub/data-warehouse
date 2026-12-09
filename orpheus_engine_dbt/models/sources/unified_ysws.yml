@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: unified_ysws
-    schema: airtable_unified_ysws_projects_db
+    schema: base_airtable_unified_ysws_projects_db
     tables:
       - name: ysws_programs
         description: "YSWS program registry from Airtable; hcb column links programs to HCB org URLs."

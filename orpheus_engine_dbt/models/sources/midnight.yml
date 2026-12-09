@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: midnight
-    schema: midnight
+    schema: base_orchard_midnight
     tables:
       - name: users
         description: "Midnight users with email, Slack ID, Hackatime linkage, and fraud flags."

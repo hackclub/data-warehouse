@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: airtable_wrangler
-    schema: airtable_wrangler
+    schema: base_airtable_wrangler
     tables:
       - name: ysws_project_submission
         description: "Wrangler ysws_project_submission table."

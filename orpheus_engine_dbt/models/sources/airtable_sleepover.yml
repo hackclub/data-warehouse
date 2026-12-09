@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: airtable_sleepover
-    schema: airtable_sleepover
+    schema: base_airtable_sleepover
     tables:
       - name: projects
         description: "Sleepover projects with hackatime_name (JSON array or plain text)."

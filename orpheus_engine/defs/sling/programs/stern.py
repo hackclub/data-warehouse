@@ -24,7 +24,7 @@ stern_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "stern.{stream_table}",
+        "object": "base_orchard_stern.{stream_table}",
     },
 
     "streams": {

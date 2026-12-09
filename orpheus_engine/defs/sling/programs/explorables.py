@@ -16,7 +16,7 @@ explorables_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "explorables.{stream_table}",
+        "object": "base_orchard_explorables.{stream_table}",
     },
 
     "streams": {

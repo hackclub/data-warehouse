@@ -1,14 +1,16 @@
 """Per-asset and per-schema warehouse freshness tables and live SQL views.
 
-Materializes ``warehouse_metadata.asset_sync_status`` from Dagster's latest
+Materializes ``ops.asset_sync_status`` (hidden) from Dagster's latest
 successful ``ASSET_MATERIALIZATION`` timestamps (plus the newest
 ``_fivetran_synced`` stamp of each live Fivetran schema and explicit untracked
-entries for unmanaged warehouse schemas) and exposes two live SQL views:
+entries for unmanaged warehouse schemas) and exposes two live SQL views in
+``marts_ops`` (``security_invoker``, so a reader needs read access to the table,
+as the agents' and query tool's logins have through ``pg_read_all_data``):
 
-- ``warehouse_metadata.asset_freshness``: one row per tracked asset (or
+- ``marts_ops.asset_freshness``: one row per tracked asset (or
   untracked schema), evaluating ``age_hours``, ``is_stale``, and ``status``
   against ``NOW()`` at query time.
-- ``warehouse_metadata.mirror_freshness``: one row per warehouse schema using
+- ``marts_ops.mirror_freshness``: one row per warehouse schema using
   a worst-of rollup across all assets writing to that schema, so a schema with
   even one stale or never-synced asset is flagged ``is_stale = TRUE``.
 
@@ -31,8 +33,11 @@ import psycopg2
 
 from orpheus_engine.defs.sling import programs as sling_programs_pkg
 
-FRESHNESS_SCHEMA = "warehouse_metadata"
-FRESHNESS_TABLE = f"{FRESHNESS_SCHEMA}.asset_sync_status"
+# The table is sync bookkeeping (hidden ops schema); the views agents query are
+# the marts_ops interface (warehouse_catalog.json).
+FRESHNESS_TABLE_SCHEMA = "ops"
+FRESHNESS_SCHEMA = "marts_ops"
+FRESHNESS_TABLE = f"{FRESHNESS_TABLE_SCHEMA}.asset_sync_status"
 ASSET_FRESHNESS_VIEW = f"{FRESHNESS_SCHEMA}.asset_freshness"
 FRESHNESS_VIEW = f"{FRESHNESS_SCHEMA}.mirror_freshness"
 
@@ -44,7 +49,7 @@ FRESHNESS_VIEW = f"{FRESHNESS_SCHEMA}.mirror_freshness"
 # The HCB mirror is stale after 30 minutes: two missed 15-minute ticks. Its age
 # is measured from its last successful materialization (fetch_latest_materializations),
 # never from schedule ticks, so skipped or failed runs let it age. It covers the
-# raw `hcb` schema only; the dbt models built on it keep their own rows and cadence.
+# raw `base_hcb` schema only; the dbt models built on it keep their own rows and cadence.
 _SCHEDULED_JOB_CADENCES: tuple[tuple[str, int, int], ...] = (
     ("hcb_mirror_15min_schedule", 15, 30),
     ("frequent_15min_schedule", 15, 60),
@@ -67,49 +72,49 @@ _DAILY_TOLERANCE_STALE_MINUTES = 1440
 _DAILY_TOLERANCE_PREFIXES: tuple[str, ...] = ("quickbooks_",)
 
 _CORE_SLING_MIRRORS: tuple[tuple[str, str], ...] = (
-    ("hackatime", "hackatime_warehouse_mirror"),
-    ("hcer_public_github_data", "hcer_public_github_data_warehouse_mirror"),
-    ("hcb", "hcb_warehouse_mirror"),
-    ("auth", "auth_warehouse_mirror"),
+    ("base_hackatime", "hackatime_warehouse_mirror"),
+    ("base_hcer_public_github_data", "hcer_public_github_data_warehouse_mirror"),
+    ("base_hcb", "hcb_warehouse_mirror"),
+    ("base_auth", "auth_warehouse_mirror"),
 )
 
 # Map Dagster asset group names to target warehouse schemas for multi-asset groups.
 _GROUP_TO_SCHEMA: dict[str, tuple[str, str]] = {
-    "dlt_airtable_unified_ysws": ("airtable_unified_ysws_projects_db", "dlt"),
-    "agh_fulfillment_zenventory": ("agh_fulfillment_zenventory", "api"),
-    "airtable_raw_all_bases": ("airtable_raw_all_bases", "api"),
-    "fillout": ("fillout", "api"),
-    "quickbooks": ("quickbooks", "api"),
-    "zoom": ("zoom", "api"),
+    "dlt_airtable_unified_ysws": ("base_airtable_unified_ysws_projects_db", "dlt"),
+    "agh_fulfillment_zenventory": ("base_zenventory", "api"),
+    "airtable_raw_all_bases": ("base_airtable_raw_all_bases", "api"),
+    "fillout": ("base_fillout", "api"),
+    "quickbooks": ("base_quickbooks", "api"),
+    "zoom": ("base_zoom", "api"),
 }
 
 # Individual non-Sling, non-group-mapped warehouse-writing assets -> (schema, sync_type).
 _EXPLICIT_ASSET_TO_SCHEMA: dict[str, tuple[str, str]] = {
-    "airtable_audit_log_events": ("airtable_audit_logs", "api"),
-    "airtable_enterprise_users": ("airtable_users", "api"),
-    "loops_audience": ("loops", "dlt"),
-    "loops_audience_mailing_lists_to_warehouse": ("loops", "api"),
-    "loops_campaigns_to_warehouse": ("loops", "api"),
-    "loops_campaign_contents_to_warehouse": ("loops", "api"),
-    "loops_campaign_email_contents": ("loops", "api"),
-    "loops_campaign_metrics_to_warehouse": ("loops", "api"),
-    "loops_campaign_publishable_content_to_warehouse": ("loops", "api"),
-    "loops_mailing_lists_to_warehouse": ("loops", "api"),
-    "slack_audit_logs": ("slack", "api"),
-    "slack_member_metadata": ("slack", "api"),
-    "slack_public_channel_analytics": ("slack", "api"),
-    "slack_public_channel_metadata": ("slack", "api"),
+    "airtable_audit_log_events": ("base_airtable_audit_logs", "api"),
+    "airtable_enterprise_users": ("base_airtable_users", "api"),
+    "loops_audience": ("base_loops", "dlt"),
+    "loops_audience_mailing_lists_to_warehouse": ("base_loops", "api"),
+    "loops_campaigns_to_warehouse": ("base_loops", "api"),
+    "loops_campaign_contents_to_warehouse": ("base_loops", "api"),
+    "loops_campaign_email_contents": ("base_loops", "api"),
+    "loops_campaign_metrics_to_warehouse": ("base_loops", "api"),
+    "loops_campaign_publishable_content_to_warehouse": ("base_loops", "api"),
+    "loops_mailing_lists_to_warehouse": ("base_loops", "api"),
+    "slack_audit_logs": ("base_slack", "api"),
+    "slack_member_metadata": ("base_slack", "api"),
+    "slack_public_channel_analytics": ("base_slack", "api"),
+    "slack_public_channel_metadata": ("base_slack", "api"),
 }
 
 # Explicit reasons for warehouse schemas not managed by a scheduled Dagster sync.
 _KNOWN_UNTRACKED_REASONS: dict[str, str] = {
-    "canvas": "Ended program (2026-10-22; mirror disabled in Dagster)",
-    "fallout": "Ended program (2026-07-07; mirror disabled in Dagster)",
-    "highway_github": "Manual-only one-time backfill (Highway ended Oct 2025; excluded from scheduled jobs)",
-    "metabase_user_uploads": "Metabase user-uploaded tables (not synced by Dagster)",
-    "moonshot": "Historical/legacy schema (not synced by Dagster)",
+    "base_orchard_canvas": "Ended program (2026-10-22; mirror disabled in Dagster)",
+    "base_fallout": "Ended program (2026-07-07; mirror disabled in Dagster)",
+    "base_highway_github": "Manual-only one-time backfill (Highway ended Oct 2025; excluded from scheduled jobs)",
+    "ops_metabase_uploads": "Hidden schema: Metabase user-uploaded tables (not synced by Dagster)",
+    "base_moonshot": "Historical/legacy schema (not synced by Dagster)",
     "public": "Postgres default schema: shared extension functions (not a mirror)",
-    "warehouse_metadata": "Internal warehouse freshness metadata schema",
+    "marts_ops": "Warehouse freshness views (asset_freshness, mirror_freshness)",
     "ops": "Hidden internal schema: dlt staging tables and sync bookkeeping (not data)",
     "private": "Hidden internal schema: sync credentials (not data)",
     "internal": "Hidden internal schema: Postgres extensions (not data)",
@@ -181,7 +186,11 @@ def _extract_target_schema(replication_config: Mapping[str, Any] | None, fallbac
 
 
 def _discover_dbt_model_assets() -> list[tuple[str, str]]:
-    """Return (public_<dir>, '<dir>/<model>') pairs from orpheus_engine_dbt/models/."""
+    """Return (marts_<dir>, '<dir>/<model>') pairs from orpheus_engine_dbt/models/.
+
+    The schema follows orpheus_engine_dbt/macros/generate_schema_name.sql:
+    marts_<dir> without its "_analytics" suffix.
+    """
     models_root = Path(__file__).resolve().parents[3] / "orpheus_engine_dbt" / "models"
     if not models_root.is_dir():
         return []
@@ -189,7 +198,7 @@ def _discover_dbt_model_assets() -> list[tuple[str, str]]:
     for subdir in sorted(models_root.iterdir()):
         if not subdir.is_dir() or subdir.name in ("sources", "__pycache__"):
             continue
-        schema_name = f"public_{subdir.name}"
+        schema_name = f"marts_{subdir.name.removesuffix('_analytics')}"
         for sql_file in sorted(subdir.glob("*.sql")):
             pairs.append((schema_name, f"{subdir.name}/{sql_file.stem}"))
     return pairs
@@ -291,10 +300,11 @@ def build_asset_specs(defs: dg.Definitions | None = None) -> list[AssetFreshness
                 schema_name, sync_type = _GROUP_TO_SCHEMA[group]
                 entries[(schema_name, key_str)] = sync_type
             elif group.startswith("dlt_airtable_"):
-                schema_name = group[len("dlt_"):]  # e.g. dlt_airtable_campfire -> airtable_campfire
+                # e.g. dlt_airtable_campfire -> base_airtable_campfire
+                schema_name = "base_" + group[len("dlt_"):]
                 entries[(schema_name, key_str)] = "dlt"
 
-    # 3. dbt mart models (public_<dir> schemas).
+    # 3. dbt mart models (marts_<dir> schemas).
     for schema_name, key_str in _discover_dbt_model_assets():
         entries[(schema_name, key_str)] = "dbt"
 
@@ -317,6 +327,7 @@ def build_asset_specs(defs: dg.Definitions | None = None) -> list[AssetFreshness
 
 
 FRESHNESS_DDL_STATEMENTS: tuple[str, ...] = (
+    f"CREATE SCHEMA IF NOT EXISTS {FRESHNESS_TABLE_SCHEMA}",
     f"CREATE SCHEMA IF NOT EXISTS {FRESHNESS_SCHEMA}",
     f"""
     CREATE TABLE IF NOT EXISTS {FRESHNESS_TABLE} (
@@ -339,7 +350,7 @@ FRESHNESS_DDL_STATEMENTS: tuple[str, ...] = (
 # not on every 15-minute run: each rebuild takes an ACCESS EXCLUSIVE lock.
 FRESHNESS_VIEW_DDL_STATEMENTS: tuple[str, ...] = (
     f"""
-    CREATE VIEW {ASSET_FRESHNESS_VIEW} AS
+    CREATE VIEW {ASSET_FRESHNESS_VIEW} WITH (security_invoker = true) AS
     SELECT
         schema_name,
         asset_key,
@@ -378,7 +389,7 @@ FRESHNESS_VIEW_DDL_STATEMENTS: tuple[str, ...] = (
         asset_key
     """,
     f"""
-    CREATE VIEW {FRESHNESS_VIEW} AS
+    CREATE VIEW {FRESHNESS_VIEW} WITH (security_invoker = true) AS
     WITH ranked AS (
         SELECT
             af.*,
@@ -769,7 +780,7 @@ def write_mirror_freshness(
     compute_kind="postgres",
 )
 def warehouse_mirror_freshness(context: AssetExecutionContext) -> Nothing:
-    """Refresh warehouse_metadata.asset_sync_status, asset_freshness, and mirror_freshness."""
+    """Refresh marts_ops.asset_sync_status, asset_freshness, and mirror_freshness."""
     warehouse_url = os.getenv("WAREHOUSE_COOLIFY_URL")
     if not warehouse_url:
         raise ValueError("WAREHOUSE_COOLIFY_URL is required to update mirror freshness")

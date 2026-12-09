@@ -9,12 +9,12 @@ final-submission totals only.
 
 This asset:
   1. Reads the distinct GitHub repos from Highway project submissions already
-     mirrored in airtable_raw_all_bases.records (base appuDQSHCdCHyOrxw,
+     mirrored in base_airtable_raw_all_bases.records (base appuDQSHCdCHyOrxw,
      table tbl9QnZ320NTGJHJj).
   2. Fetches each repo's default-branch commit history via gh-proxy
      (same methodology as the unified_ysws_db stars fetcher), bounded to the
      program era (2025-03-01 .. 2026-01-01).
-  3. Upserts into the `highway_github` schema:
+  3. Upserts into the `base_highway_github` schema:
        - repos:   one row per repo with scrape status (ok/not_found/empty/error)
        - commits: one row per (repo, sha) with author timestamp/identity
 
@@ -41,7 +41,7 @@ from dagster import (
     asset,
 )
 
-SCHEMA_NAME = "highway_github"
+SCHEMA_NAME = "base_highway_github"
 
 HIGHWAY_BASE_ID = "appuDQSHCdCHyOrxw"
 HIGHWAY_PROJECTS_TABLE_ID = "tbl9QnZ320NTGJHJj"
@@ -119,13 +119,13 @@ def parse_repo_key(github_url: str) -> Optional[Tuple[str, str]]:
 
 def load_highway_repos(conn) -> List[Tuple[str, str]]:
     """Distinct (owner, repo) from Highway project submissions in the
-    airtable_raw_all_bases mirror. All statuses included — inclusion rules
+    base_airtable_raw_all_bases mirror. All statuses included — inclusion rules
     (for example excluding purged submissions) belong to the dbt layer."""
     with conn.cursor() as cur:
         cur.execute(
             """
             SELECT DISTINCT fields->>'Github_Url'
-            FROM airtable_raw_all_bases.records
+            FROM base_airtable_raw_all_bases.records
             WHERE base_id = %s AND table_id = %s
               AND COALESCE(fields->>'Github_Url', '') <> ''
             """,
@@ -309,7 +309,7 @@ def upsert_results(conn, results: List[Dict], run_ts: datetime) -> Tuple[int, in
     group_name="highway_github",
     description=(
         "One-time backfill of commit history for Highway-submitted GitHub repos "
-        "via gh-proxy, into the highway_github schema (repos + commits). "
+        "via gh-proxy, into the base_highway_github schema (repos + commits). "
         "Highway ended Oct 2025 — run manually, not on the schedule."
     ),
 )

@@ -17,7 +17,7 @@ stasis_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "stasis.{stream_table}",
+        "object": "base_stasis.{stream_table}",
     },
 
     "streams": {

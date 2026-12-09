@@ -163,7 +163,7 @@ FREQUENT_SELECTION = (
     # Hack Club Videos DB (source + warehouse mirrors)
     dg.AssetSelection.groups("airtable_hack_club_videos_db") |
     dg.AssetSelection.groups("dlt_airtable_hack_club_videos_db") |
-    # Per-mirror freshness view (warehouse_metadata.mirror_freshness)
+    # Per-mirror freshness view (marts_ops.mirror_freshness)
     dg.AssetSelection.assets("warehouse_mirror_freshness")
 )
 
@@ -220,7 +220,7 @@ AIRTABLE_RAW_ALL_BASES_SELECTION = dg.AssetSelection.assets("airtable_raw_all_ba
 # every model from rebuilding: in late November 2026 the step ran in only a
 # handful of all-assets runs over ten days. In their own job the models rebuild from whatever
 # the mirrors last loaded. A failing mirror stays visible: its own step still
-# fails in the all-assets run, and warehouse_metadata.mirror_freshness marks it
+# fails in the all-assets run, and marts_ops.mirror_freshness marks it
 # stale.
 DBT_SELECTION = (
     dg.AssetSelection.kind("dbt")
@@ -232,7 +232,7 @@ DBT_SELECTION = (
 # reset so quota exhaustion cannot fail the 6-hourly materialize_all_assets_job.
 ZOOM_SELECTION = dg.AssetSelection.groups("zoom")
 
-# The HCB Postgres mirror (Sling, schema `hcb`) on its own 15-minute job.
+# The HCB Postgres mirror (Sling, schema `base_hcb`) on its own 15-minute job.
 # Every HCB stream is an incremental upsert on (id, updated_at), so a run only
 # reads what changed since the last one (about 100 s a run inside the 6-hourly
 # all-assets job in December 2026). Only the raw mirror moves: the dbt models

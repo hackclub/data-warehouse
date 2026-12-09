@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: airtable_juice
-    schema: airtable_juice_appfnfjafslg23jlt
+    schema: base_airtable_juice
     tables:
       - name: juice_stretches
         description: "Juice live work 'stretches': start_time/end_time, time_worked_seconds (pauses excluded), email_from_signups_, slack_id, is_canceled."

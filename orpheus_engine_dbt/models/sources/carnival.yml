@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: carnival
-    schema: carnival
+    schema: base_carnival
     quoting:
       identifier: true
     tables:

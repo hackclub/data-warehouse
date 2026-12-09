@@ -51,8 +51,8 @@ INVENTORY_QUERY = """
             i.description,
             i.unit_cost,
             COALESCE(SUM(inv.in_stock), 0) AS in_stock
-        FROM agh_fulfillment_zenventory.items i
-        LEFT JOIN agh_fulfillment_zenventory.inventory inv ON i.id = inv.item_id
+        FROM base_zenventory.items i
+        LEFT JOIN base_zenventory.inventory inv ON i.id = inv.item_id
         WHERE i.sku IS NOT NULL AND i.sku != ''
         GROUP BY i.id, i.sku, i.description, i.unit_cost
     ),
@@ -68,7 +68,7 @@ INVENTORY_QUERY = """
                     - COALESCE((item->>'pickedQuantity')::numeric, 0),
                 0
             ))::int AS committed_qty
-        FROM agh_fulfillment_zenventory.customer_orders co,
+        FROM base_zenventory.customer_orders co,
              jsonb_array_elements(co.items) AS item
         WHERE co.completed = false
           AND co.cancelled = false
@@ -89,7 +89,7 @@ INBOUND_QUERY = """
     SELECT
         po_item->>'sku' AS sku,
         SUM((po_item->>'quantity')::int) AS inbound
-    FROM agh_fulfillment_zenventory.purchase_orders po,
+    FROM base_zenventory.purchase_orders po,
          jsonb_array_elements(po.items) AS po_item
     WHERE po.completed = false AND po.deleted = false
     GROUP BY po_item->>'sku'
@@ -110,7 +110,7 @@ UNIT_COST_QUERY = """
             po_item->>'sku' AS sku,
             (po_item->>'quantity')::numeric AS quantity,
             (po_item->>'unitCost')::numeric AS unit_cost
-        FROM agh_fulfillment_zenventory.purchase_orders po,
+        FROM base_zenventory.purchase_orders po,
              jsonb_array_elements(po.items) AS po_item
         WHERE po.deleted = false
           AND po_item->>'sku' IS NOT NULL
@@ -132,7 +132,7 @@ SHIPMENT_STATS_QUERY = """
         SELECT
             co.order_number,
             item->>'sku' AS sku
-        FROM agh_fulfillment_zenventory.customer_orders co,
+        FROM base_zenventory.customer_orders co,
              jsonb_array_elements(co.items) AS item
         WHERE co.completed = true
     ),
@@ -142,8 +142,8 @@ SHIPMENT_STATS_QUERY = """
             s.country,
             s.shipping_handling,
             lc.labor_cost
-        FROM agh_fulfillment_zenventory.shipments s
-        LEFT JOIN agh_fulfillment_zenventory.labor_costs lc
+        FROM base_zenventory.shipments s
+        LEFT JOIN base_zenventory.labor_costs lc
             ON s.order_number = lc.order_number
         WHERE s.shipping_handling IS NOT NULL
     )

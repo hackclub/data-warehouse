@@ -17,7 +17,7 @@ siege_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "siege.{stream_table}",
+        "object": "base_siege.{stream_table}",
     },
 
     "streams": {

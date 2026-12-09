@@ -11,6 +11,7 @@ Everything runs on a throwaway loopback server with fake data.
 from __future__ import annotations
 
 import importlib
+import pkgutil
 import shutil
 import socket
 import subprocess
@@ -39,21 +40,34 @@ from scripts.provision_warehouse_reader import _scram_sha256_verifier
 
 # Schemas whose Sling config lives in sling/assets.py rather than programs/<schema>.py.
 _CORE_CONFIGS = {
-    "hackatime": "hackatime_replication_config",
-    "hcer_public_github_data": "hcer_public_github_data_replication_config",
-    "hcb": "hcb_replication_config",
+    "base_hackatime": "hackatime_replication_config",
+    "base_hcer_public_github_data": "hcer_public_github_data_replication_config",
+    "base_hcb": "hcb_replication_config",
 }
 
 # dlt loads an Airtable list field into a child table <table>__<field>(value).
-_DLT_CHILD_TABLES = {("airtable_milkyway", "users__otp", "value"): ("users", "otp")}
+_DLT_CHILD_TABLES = {("base_airtable_milkyway", "users__otp", "value"): ("users", "otp")}
+
+
+def _program_module_for(schema: str):
+    """The Sling program module whose replication writes `schema`."""
+    from orpheus_engine.defs.sling import programs
+
+    for info in pkgutil.iter_modules(programs.__path__):
+        module = importlib.import_module(f"orpheus_engine.defs.sling.programs.{info.name}")
+        config = getattr(module, f"{info.name}_replication_config", None) or {}
+        target = (config.get("defaults") or {}).get("object", "")
+        if target.split(".", 1)[0] == schema:
+            return module, info.name
+    raise AssertionError(f"no Sling program writes {schema}")
 
 
 def _sling_config(schema: str):
     if schema in _CORE_CONFIGS:
         return getattr(sling_assets, _CORE_CONFIGS[schema])
-    module = importlib.import_module(f"orpheus_engine.defs.sling.programs.{schema}")
+    module, name = _program_module_for(schema)
     assert not getattr(module, "__disabled__", False), f"{schema} mirror is disabled"
-    return getattr(module, f"{schema}_replication_config")
+    return getattr(module, f"{name}_replication_config")
 
 
 def _stream_excludes(stream_options, column: str) -> bool:
@@ -89,13 +103,13 @@ def test_inventory_entries_are_unique_and_well_formed():
 def test_the_contract_columns_are_in_the_inventory():
     names = {c.qualified for c in SECRET_COLUMNS}
     for required in (
-        "hackatime.api_keys.token",
-        "hackatime.oauth_access_tokens.token",
-        "hackatime.oauth_access_tokens.refresh_token",
-        "hackatime.oauth_access_grants.token",
-        "hackatime.sign_in_tokens.token",
-        "hackatime.admin_api_keys.token",
-        "hcer_public_github_data.access_tokens.access_token",
+        "base_hackatime.api_keys.token",
+        "base_hackatime.oauth_access_tokens.token",
+        "base_hackatime.oauth_access_tokens.refresh_token",
+        "base_hackatime.oauth_access_grants.token",
+        "base_hackatime.sign_in_tokens.token",
+        "base_hackatime.admin_api_keys.token",
+        "base_hcer_public_github_data.access_tokens.access_token",
         "private.quickbooks_oauth.refresh_token",
     ):
         assert required in names, required
@@ -131,7 +145,7 @@ def test_sling_config_excludes_inventory_column(column):
     ids=lambda c: c.qualified,
 )
 def test_dlt_airtable_drops_inventory_column(column):
-    base = column.schema.removeprefix("airtable_")
+    base = column.schema.removeprefix("base_airtable_")
     table, field = _DLT_CHILD_TABLES.get(
         (column.schema, column.table, column.column), (column.table, column.column)
     )
@@ -194,7 +208,7 @@ def test_backfill_config_upserts_by_id_without_secret_columns():
     assert stream["mode"] == "incremental"
     assert stream["primary_key"] == ["id"]
     assert "update_key" not in stream  # merge every returned row, ignore the watermark
-    assert stream["object"] == "hackatime.users"
+    assert stream["object"] == "base_hackatime.users"
     assert stream["sql"] == (
         'select "id", "username", "updated_at" from public."users" where "id" in (1003, 12)'
     )
@@ -283,29 +297,29 @@ def _columns(cur, schema, table):
 def synced(server):
     """Tables as the syncs leave them today, owned by the sync login."""
     with closing(server.connect(SYNC_ROLE)) as conn, conn.cursor() as cur:
-        cur.execute("CREATE SCHEMA hackatime")
+        cur.execute("CREATE SCHEMA base_hackatime")
         cur.execute(
-            "CREATE TABLE hackatime.api_keys (id int PRIMARY KEY, user_id int, name text, "
+            "CREATE TABLE base_hackatime.api_keys (id int PRIMARY KEY, user_id int, name text, "
             "token text, created_at timestamp)"
         )
-        cur.execute("CREATE INDEX ON hackatime.api_keys (token)")
-        cur.execute("INSERT INTO hackatime.api_keys VALUES (1, 1, 'editor', 'fake-key', now())")
+        cur.execute("CREATE INDEX ON base_hackatime.api_keys (token)")
+        cur.execute("INSERT INTO base_hackatime.api_keys VALUES (1, 1, 'editor', 'fake-key', now())")
         cur.execute(
-            "CREATE TABLE hackatime.users (id int PRIMARY KEY, username text, "
+            "CREATE TABLE base_hackatime.users (id int PRIMARY KEY, username text, "
             "github_access_token text, hca_access_token text, slack_access_token text, "
             "updated_at timestamp)"
         )
-        cur.execute("INSERT INTO hackatime.users VALUES (1, 'a', 'fake-gh', 'fake-hca', 'fake-slack', now())")
-        cur.execute("CREATE SCHEMA hcer_public_github_data")
+        cur.execute("INSERT INTO base_hackatime.users VALUES (1, 'a', 'fake-gh', 'fake-hca', 'fake-slack', now())")
+        cur.execute("CREATE SCHEMA base_hcer_public_github_data")
         cur.execute(
-            "CREATE TABLE hcer_public_github_data.access_tokens (id int, username text, access_token text)"
+            "CREATE TABLE base_hcer_public_github_data.access_tokens (id int, username text, access_token text)"
         )
-        cur.execute("INSERT INTO hcer_public_github_data.access_tokens VALUES (1, 'a', 'fake-ghu')")
+        cur.execute("INSERT INTO base_hcer_public_github_data.access_tokens VALUES (1, 'a', 'fake-ghu')")
         # A view on a secret column: the purge must not drop it out from under the view.
-        cur.execute("CREATE SCHEMA fabricate")
-        cur.execute("CREATE TABLE fabricate.users (id int, session_token text, slack_user_token text)")
-        cur.execute("CREATE VIEW fabricate.user_tokens AS SELECT id, session_token FROM fabricate.users")
-        cur.execute("CREATE SCHEMA quickbooks")
+        cur.execute("CREATE SCHEMA base_orchard_fabricate")
+        cur.execute("CREATE TABLE base_orchard_fabricate.users (id int, session_token text, slack_user_token text)")
+        cur.execute("CREATE VIEW base_orchard_fabricate.user_tokens AS SELECT id, session_token FROM base_orchard_fabricate.users")
+        cur.execute("CREATE SCHEMA base_quickbooks")
         cur.execute("CREATE SCHEMA private")
         from orpheus_engine.defs.quickbooks_online.definitions import TOKEN_DDL
 
@@ -317,7 +331,7 @@ def synced(server):
 def test_query_tool_login_reads_tokens_before_the_purge(synced):
     # The finding: pg_read_all_data reads every mirrored credential.
     with closing(synced.connect(provision.MCP_ROLE)) as conn, conn.cursor() as cur:
-        cur.execute("SELECT count(token) FROM hackatime.api_keys")
+        cur.execute("SELECT count(token) FROM base_hackatime.api_keys")
         assert cur.fetchone()[0] == 1
         cur.execute("SELECT count(refresh_token) FROM private.quickbooks_oauth")
         assert cur.fetchone()[0] == 1
@@ -336,28 +350,28 @@ def test_purge_drops_copies_hides_quickbooks_and_spares_views(synced):
     with closing(synced.connect(SYNC_ROLE)) as conn:
         report = purge(conn, log=lambda _: None)
         with conn.cursor() as cur:
-            assert _columns(cur, "hackatime", "api_keys") == ["id", "user_id", "name", "created_at"]
-            assert _columns(cur, "hackatime", "users") == ["id", "username", "updated_at"]
-            assert _columns(cur, "hcer_public_github_data", "access_tokens") == ["id", "username"]
+            assert _columns(cur, "base_hackatime", "api_keys") == ["id", "user_id", "name", "created_at"]
+            assert _columns(cur, "base_hackatime", "users") == ["id", "username", "updated_at"]
+            assert _columns(cur, "base_hcer_public_github_data", "access_tokens") == ["id", "username"]
             # slack_user_token has no view on it, session_token does.
-            assert _columns(cur, "fabricate", "users") == ["id", "session_token"]
+            assert _columns(cur, "base_orchard_fabricate", "users") == ["id", "session_token"]
             # The owner, the sync login, still reads and writes the token.
             cur.execute("SELECT count(refresh_token) FROM private.quickbooks_oauth")
             assert cur.fetchone()[0] == 1
             cur.execute("UPDATE private.quickbooks_oauth SET refresh_token = 'fake-rotated'")
             assert cur.rowcount == 1
-    assert "hackatime.api_keys.token" in report.dropped
-    assert "hcer_public_github_data.access_tokens.access_token" in report.dropped
+    assert "base_hackatime.api_keys.token" in report.dropped
+    assert "base_hcer_public_github_data.access_tokens.access_token" in report.dropped
     assert report.row_security_enabled == ["private.quickbooks_oauth"]
     assert len(report.failures) == 1
-    assert "fabricate.users.session_token" in report.failures[0]
-    assert "fabricate.user_tokens" in report.failures[0]
+    assert "base_orchard_fabricate.users.session_token" in report.failures[0]
+    assert "base_orchard_fabricate.user_tokens" in report.failures[0]
 
     for role in (provision.MCP_ROLE, provision.AGENT_ROLE):
         with closing(synced.connect(role)) as conn, conn.cursor() as cur:
             cur.execute("SELECT count(*), count(refresh_token) FROM private.quickbooks_oauth")
             assert cur.fetchone() == (0, 0)
-            cur.execute("SELECT count(*) FROM hackatime.users")
+            cur.execute("SELECT count(*) FROM base_hackatime.users")
             assert cur.fetchone()[0] == 1  # the rest of the data is still readable
 
     # Idempotent: a second run changes nothing and reports the same view problem.
@@ -371,7 +385,7 @@ def test_quickbooks_table_setup_turns_row_security_on(server):
     from orpheus_engine.defs.quickbooks_online import definitions as qbo
 
     with closing(server.connect(SYNC_ROLE)) as conn, conn.cursor() as cur:
-        cur.execute("DROP SCHEMA IF EXISTS quickbooks CASCADE")
+        cur.execute("DROP SCHEMA IF EXISTS base_quickbooks CASCADE")
         cur.execute("DROP SCHEMA IF EXISTS private CASCADE")
     conn = server.connect(SYNC_ROLE)
     conn.autocommit = False
@@ -412,16 +426,16 @@ def test_reconciliation_finds_a_row_below_the_watermark(server):
             "(1, 'a', '2026-11-20'), (2, 'b', '2026-11-26'), (3, 'c', '2026-10-07'), (4, 'd', '2026-11-27')"
         )
     with closing(server.connect("postgres")) as conn, conn.cursor() as cur:
-        cur.execute("CREATE SCHEMA IF NOT EXISTS hackatime")
-        cur.execute("CREATE TABLE hackatime.users_reconcile (id int, username text, updated_at timestamp)")
+        cur.execute("CREATE SCHEMA IF NOT EXISTS base_hackatime")
+        cur.execute("CREATE TABLE base_hackatime.users_reconcile (id int, username text, updated_at timestamp)")
         # The warehouse copy as an updated_at cursor leaves it: id 3's updated_at is
         # below the max the warehouse already holds, so the next incremental run
         # (updated_at > max) never selects it.
         cur.execute(
-            "INSERT INTO hackatime.users_reconcile VALUES "
+            "INSERT INTO base_hackatime.users_reconcile VALUES "
             "(1, 'a', '2026-11-20'), (2, 'b', '2026-11-26'), (4, 'd', '2026-11-27')"
         )
-        cur.execute("SELECT max(updated_at) FROM hackatime.users_reconcile")
+        cur.execute("SELECT max(updated_at) FROM base_hackatime.users_reconcile")
         watermark = cur.fetchone()[0]
     with closing(server.connect("postgres", "hackatime_source")) as conn, conn.cursor() as cur:
         cur.execute("SELECT id FROM public.users WHERE updated_at > %s", (watermark,))
@@ -429,7 +443,7 @@ def test_reconciliation_finds_a_row_below_the_watermark(server):
 
     missing = sling_assets._missing_ids(
         sling_assets._fetch_ids(source, "public", "users", "id"),
-        sling_assets._fetch_ids(warehouse, "hackatime", "users_reconcile", "id"),
+        sling_assets._fetch_ids(warehouse, "base_hackatime", "users_reconcile", "id"),
     )
     assert missing == [3]
     assert sling_assets._fetch_source_columns(source, "users") == ["id", "username", "updated_at"]
@@ -439,16 +453,16 @@ def test_verify_script_reports_what_the_query_tool_login_can_read(server):
     from scripts import verify_secret_columns
 
     with closing(server.connect(SYNC_ROLE)) as conn, conn.cursor() as cur:
-        # The view kept fabricate.users.session_token in place (see the purge test).
-        cur.execute("INSERT INTO fabricate.users VALUES (1, 'fake-session')")
+        # The view kept base_orchard_fabricate.users.session_token in place (see the purge test).
+        cur.execute("INSERT INTO base_orchard_fabricate.users VALUES (1, 'fake-session')")
     with closing(server.connect(provision.MCP_ROLE)) as conn:
         login, results, failures = verify_secret_columns.check(conn)
     assert login == provision.MCP_ROLE
     by_name = dict(results)
-    assert by_name["hackatime.api_keys.token"] == "absent"
+    assert by_name["base_hackatime.api_keys.token"] == "absent"
     assert by_name["private.quickbooks_oauth.refresh_token"] == "0 non-null readable"
     assert failures == [
-        f"fabricate.users.session_token: 1 non-null values readable as {provision.MCP_ROLE}"
+        f"base_orchard_fabricate.users.session_token: 1 non-null values readable as {provision.MCP_ROLE}"
     ]
     assert len(results) == len(SECRET_COLUMNS)
     assert "fake-" not in repr(results) + repr(failures)  # names and counts only
@@ -459,7 +473,7 @@ def test_purge_skips_and_reports_tables_another_login_owns(server):
     and the rendered admin SQL drops it when run as an owner (here the superuser)."""
     from orpheus_engine.defs.secret_columns.purge import not_owned_columns, render_admin_drop_sql
 
-    schema = "airtable_arcade__summer_24__app4kcwulfb02bv8q"
+    schema = "base_airtable_arcade"
     with closing(server.connect("postgres")) as conn, conn.cursor() as cur:
         cur.execute("CREATE ROLE fake_fivetran NOLOGIN")
         cur.execute(f"CREATE SCHEMA {schema} AUTHORIZATION fake_fivetran")

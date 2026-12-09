@@ -25,7 +25,7 @@ canvas_replication_config = {
     "target": "WAREHOUSE_DB",
     "defaults": {
         "mode": "full-refresh",
-        "object": "canvas.{stream_table}"
+        "object": "base_orchard_canvas.{stream_table}"
     },
     "streams": {
         "public.admin_actions": None,

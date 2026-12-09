@@ -17,7 +17,7 @@ hackatime_legacy_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "hackatime_legacy.{stream_table}",
+        "object": "base_hackatime_legacy.{stream_table}",
     },
 
     "streams": {

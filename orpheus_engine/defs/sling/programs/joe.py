@@ -17,7 +17,7 @@ joe_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "fraud_joe.{stream_table}",
+        "object": "base_fraud_joe.{stream_table}",
     },
 
     "streams": {

@@ -22,7 +22,7 @@ fallen_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "fallen.{stream_table}",
+        "object": "base_orchard_fallen.{stream_table}",
     },
 
     "streams": {

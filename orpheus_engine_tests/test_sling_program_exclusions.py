@@ -3,6 +3,8 @@ import re
 
 import pytest
 
+from orpheus_engine import warehouse_catalog as wc
+
 PROGRAMS = [
     "haven", "haven_booking", "atlantis", "pixl", "cubed", "mipmap", "contd",
     "coral", "grandma", "stern", "out_to_c", "scraps", "trmnt", "three_am",
@@ -556,7 +558,12 @@ def test_streams_are_listed_explicitly(program):
     assert config["target"] == "WAREHOUSE_DB"
     assert config["defaults"]["mode"] == "full-refresh"
     assert config["streams"]
-    assert config["defaults"]["object"] == f"{program}.{{stream_table}}"
+    # warehouse_catalog.json: base_orchard_<program> on Orchard, base_<program> elsewhere.
+    schema = config["defaults"]["object"].split(".", 1)[0]
+    assert schema in (f"base_orchard_{program}", f"base_{program}")
+    # A disabled mirror that never wrote its schema (canvas) is not in the catalog.
+    assert wc.phase2_name_map().get(program, schema) == schema
+    assert config["defaults"]["object"] == f"{schema}.{{stream_table}}"
     for stream, options in config["streams"].items():
         assert (options or {}).get("mode", "full-refresh") == "full-refresh"
         assert "*" not in stream

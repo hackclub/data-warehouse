@@ -7,7 +7,7 @@
     Videos DB Payments
 
     One row per record in the "Payments" table of the "Hack Club Videos DB"
-    Airtable base (applLfTvXaKUzBU0i), read from the airtable_raw_all_bases
+    Airtable base (applLfTvXaKUzBU0i), read from the base_airtable_raw_all_bases
     mirror. These are marketing payments to video authors that predate the
     dedicated marketing HCB org and were paid out of assorted places (HQ
     disbursements, card grants, checks, salary, ...).
@@ -67,7 +67,7 @@ marketing_tree AS (
 -- their short codes) plus the GRANT-<id> pseudo-codes the hcb_analytics
 -- ledger synthesizes for card grants. MATERIALIZED so the per-payment
 -- lateral lookups below scan this small set instead of re-scanning
--- hcb.hcb_codes for every payment row.
+-- base_hcb.hcb_codes for every payment row.
 marketing_org_codes AS MATERIALIZED (
     SELECT hc.hcb_code, hc.short_code
     FROM {{ source('hcb', 'hcb_codes') }} hc

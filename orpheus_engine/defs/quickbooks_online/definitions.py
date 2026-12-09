@@ -1,9 +1,9 @@
 """
 QuickBooks Online Sync
 
-Syncs the QuickBooks Online company (realm QBO_REALM_ID) into the `quickbooks`
-PostgreSQL schema as raw JSONB -- one table per entity type (quickbooks.invoices,
-quickbooks.bills, ...). Each row holds the complete API object in `payload` plus
+Syncs the QuickBooks Online company (realm QBO_REALM_ID) into the `base_quickbooks`
+PostgreSQL schema as raw JSONB -- one table per entity type (base_quickbooks.invoices,
+base_quickbooks.bills, ...). Each row holds the complete API object in `payload` plus
 a few hoisted columns (txn_date, doc_number, name, total_amt, timestamps) for
 convenient querying; dbt models can dig into the JSONB for the rest.
 
@@ -17,7 +17,7 @@ no policy, so only its owner (this sync's login) sees the row; pg_read_all_data
 logins such as the agents' and warehouse-mcp's see none (the private ops
 runbook). Access tokens last ~1h; a 401 mid-run triggers one re-refresh.
 
-The table used to be quickbooks._qbo_oauth. ensure_schema_and_tables moves it
+The table used to be base_quickbooks._qbo_oauth. ensure_schema_and_tables moves it
 (ALTER TABLE ... SET SCHEMA, so the stored token moves with it) the first time
 this code runs, and until then the old table is still read as a fallback, so
 the move needs no manual step and no deploy ordering.
@@ -64,12 +64,12 @@ from orpheus_engine.defs.secret_columns.purge import ensure_row_security
 logger = logging.getLogger(__name__)
 
 
-SCHEMA_NAME = "quickbooks"
+SCHEMA_NAME = "base_quickbooks"
 # The rotating refresh token: credentials go in the hidden private schema.
 TOKEN_SCHEMA = "private"
 TOKEN_TABLE = "quickbooks_oauth"
 # Where the token lived before the schema reorg (moved on first run).
-LEGACY_TOKEN_SCHEMA = "quickbooks"
+LEGACY_TOKEN_SCHEMA = "base_quickbooks"
 LEGACY_TOKEN_TABLE = "_qbo_oauth"
 TOKEN_URL = "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer"
 DEFAULT_API_BASE = "https://quickbooks.api.intuit.com"
@@ -160,7 +160,7 @@ def get_api_base() -> str:
 
 
 def move_legacy_token_table(cur) -> bool:
-    """Move quickbooks._qbo_oauth to private.quickbooks_oauth, keeping its row.
+    """Move base_quickbooks._qbo_oauth to private.quickbooks_oauth, keeping its row.
 
     Only when the old table exists and the new one does not; returns True if it
     moved. SET SCHEMA keeps the row, its row-level security and its owner, and
@@ -229,7 +229,7 @@ def stored_refresh_tokens(conn, client_id: str) -> List[Tuple[str, str]]:
     """Stored refresh tokens for client_id, newest first.
 
     Reads private.quickbooks_oauth and, while it still exists, the old
-    quickbooks._qbo_oauth (for example if an older deploy re-created it after
+    base_quickbooks._qbo_oauth (for example if an older deploy re-created it after
     the move), so a rotated token is never left behind in either table.
     """
     found: List[Tuple[Any, str, str]] = []
@@ -518,7 +518,7 @@ def sync_entity(entity: str, table: str, realm_id: str, limiter, tokens,
     group_name="quickbooks",
     compute_kind="quickbooks",
     description=(
-        "Syncs all QuickBooks Online entities into the `quickbooks` schema as "
+        "Syncs all QuickBooks Online entities into the `base_quickbooks` schema as "
         "raw JSONB (full refresh with per-entity staleness deletion)."
     ),
 )
@@ -526,7 +526,7 @@ def quickbooks_online_sync(context: AssetExecutionContext) -> Output[None]:
     """
     1. Refreshes the OAuth access token (persisting the rotated refresh token)
     2. Pages through every entity in ENTITIES via the /query endpoint,
-       upserting each page into its quickbooks.<table>, stamped with run_ts
+       upserting each page into its base_quickbooks.<table>, stamped with run_ts
     3. Per fully-synced entity, deletes rows with _synced_at < run_ts
        (objects deleted in QuickBooks disappear here too)
     """

@@ -377,7 +377,7 @@ class DauPreviewService:
                     SELECT
                         (h.activity_time AT TIME ZONE 'America/New_York')::date AS day,
                         COUNT(DISTINCT h.hackatime_first_email) AS dau
-                    FROM public_hackatime_analytics.hourly_project_activity h
+                    FROM marts_hackatime.hourly_project_activity h
                     JOIN unnest(%s::text[], %s::timestamptz[]) AS claims(alias, start_ts)
                         ON LOWER(h.project_name) = claims.alias
                         AND h.activity_time >= claims.start_ts

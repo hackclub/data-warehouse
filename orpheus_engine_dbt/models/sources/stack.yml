@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: stack
-    schema: stack
+    schema: base_stack
     tables:
       - name: users
         description: "Stack users with email and hackatime linkage."

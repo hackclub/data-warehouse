@@ -1,16 +1,19 @@
 """warehouse_catalog.json declares every warehouse schema, consistently.
 
-Checks the catalog's own rules (layers, Phase 2 naming, hidden schemas) and its
-completeness against the code: every Sling mirror, dlt dataset, dbt schema and
-schema the Dagster code creates must be declared, and the hidden-schema list
-must match warehouse-mcp and DuckLake. A live database is checked by
-``scripts/phase1_schema_prep.py --check-catalog``.
+Checks the catalog's own rules (layers, Phase 2 naming, the previous_name ->
+name mapping, hidden schemas) and its completeness against the code: every
+Sling mirror, dlt dataset, dbt schema and schema the Dagster code creates must
+be declared under its Phase 2 name, and the hidden-schema list must match
+warehouse-mcp and DuckLake. A live database is checked by
+``scripts/schema_reorg_cutover.py check-catalog``.
 """
 
 from __future__ import annotations
 
+import io
 import json
 import re
+import tokenize
 from pathlib import Path
 
 import pytest
@@ -34,7 +37,7 @@ _IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 
 
 def test_document_shape():
-    assert DOCUMENT["version"] == 1
+    assert DOCUMENT["version"] == 2
     assert set(DOCUMENT["layers"]) == set(wc.LAYERS)
     assert set(DOCUMENT["access"]) == set(wc.ACCESS_VALUES)
     assert set(DOCUMENT["sources"]) == set(wc.SOURCES)
@@ -62,42 +65,44 @@ def test_entry_values_are_valid(schema):
     else:
         assert schema.source_host is None, schema.name
     if schema.source == "dbt":
-        assert schema.dbt_schema and schema.name == f"public_{schema.dbt_schema}"
+        assert schema.dbt_schema
+        old = schema.name if schema.dropped_in_phase1 else schema.previous_name
+        assert old == f"public_{schema.dbt_schema}"
+    if schema.previous_name is not None:
+        assert _IDENT_RE.match(schema.previous_name), schema.previous_name
+        assert schema.previous_name != schema.name, schema.name
+    if schema.phase2_owner is not None:
+        assert schema.source == "fivetran" and schema.status == "frozen", schema.name
 
 
-def test_names_are_unique():
+def test_names_are_unique_valid_identifiers():
     names = [s.name for s in SCHEMAS]
     assert len(names) == len(set(names))
+    for name in names:
+        assert len(name.encode()) <= wc.MAX_IDENTIFIER_BYTES, name
 
 
-def test_phase2_names_are_unique_valid_identifiers():
-    targets = [s.phase2_name for s in SCHEMAS if s.phase2_name is not None]
-    assert len(targets) == len(set(targets)), "two schemas share a Phase 2 name"
-    for target in targets:
-        assert _IDENT_RE.match(target), target
-        assert len(target.encode()) <= wc.MAX_IDENTIFIER_BYTES, target
-
-
-def test_no_phase2_name_is_another_schemas_current_name():
-    """A rename can never land on a schema that still exists under that name."""
-    current = {s.name for s in SCHEMAS}
+def test_previous_names_are_unique_and_never_a_current_name():
+    """Each old name maps to one schema, and no rename lands on a name in use before Phase 2."""
+    previous = [s.previous_name for s in SCHEMAS if s.previous_name]
+    assert len(previous) == len(set(previous))
+    phase1_names = {s.phase1_name for s in SCHEMAS if s.phase1_name}
     for schema in SCHEMAS:
         if schema.renamed_in_phase2:
-            assert schema.phase2_name not in current, (schema.name, schema.phase2_name)
+            assert schema.name not in phase1_names, (schema.previous_name, schema.name)
 
 
 @pytest.mark.parametrize("schema", SCHEMAS, ids=lambda s: s.name)
 def test_phase2_naming_rules(schema):
     exceptions = DOCUMENT["phase2_exceptions"]
     hidden = set(DOCUMENT["hidden_schemas"])
-    target = schema.phase2_name
-    if schema.status == "drop_phase1":
-        assert target is None
+    target = schema.name
+    if schema.status in ("drop_phase1", "drop_phase2"):
+        assert schema.previous_name is None
         assert schema.discoverable is False
         return
-    assert target is not None, schema.name
     if schema.layer in ("ops", "private", "internal"):
-        assert target == schema.name and target in hidden
+        assert target in hidden
     elif target in exceptions:
         assert schema.phase2_note or target in ("public", "marts_ops"), schema.name
     else:
@@ -107,26 +112,74 @@ def test_phase2_naming_rules(schema):
         if schema.layer == "marts":
             assert target.startswith("marts_"), schema.name
     if schema.source == "sling" and schema.layer == "base":
-        expected = (
-            f"base_orchard_{schema.name}" if schema.source_host == "orchard" else f"base_{schema.name}"
-        )
+        old = schema.previous_name
+        expected = f"base_orchard_{old}" if schema.source_host == "orchard" else f"base_{old}"
         assert target == expected, schema.name
     if target.startswith("base_orchard_"):
         assert schema.source == "sling" and schema.source_host == "orchard"
-    if schema.source == "dlt" and schema.name.startswith("airtable_"):
-        assert target == f"base_{schema.name}"
+    if schema.source == "dlt" and schema.previous_name.startswith("airtable_"):
+        assert target == f"base_{schema.previous_name}"
     if schema.source == "dbt":
         assert target == f"marts_{schema.dbt_schema.removesuffix('_analytics')}"
 
 
-def test_only_finance_2026_is_a_fivetran_exception():
+def test_phase2_exceptions():
     exceptions = DOCUMENT["phase2_exceptions"]
-    assert set(exceptions) == {"finance_2026", "public", "marts_ops"}
+    assert set(exceptions) == {
+        "finance_2026", "public", "airtable_unified_ysws_projects_db_app3a5kjwyqxmlogh",
+    }
     finance = BY_NAME["finance_2026"]
-    assert (finance.source, finance.status, finance.phase2_name) == ("fivetran", "live", "finance_2026")
+    assert (finance.source, finance.status, finance.previous_name) == ("fivetran", "live", None)
     assert "Fivetran" in finance.phase2_note
     live_fivetran = [s.name for s in SCHEMAS if s.source == "fivetran" and s.status == "live"]
     assert live_fivetran == ["finance_2026"]
+    # The old Fivetran copy of the Unified YSWS base keeps its name until the
+    # Metabase follow-up repoints its cards, then is dropped.
+    legacy = BY_NAME["airtable_unified_ysws_projects_db_app3a5kjwyqxmlogh"]
+    assert legacy.previous_name is None and legacy.phase2_owner is None
+    assert "Metabase" in legacy.phase2_note
+
+
+def test_named_phase2_targets():
+    """The names the task and its follow-ups rely on."""
+    renames = wc.phase2_name_map()
+    assert renames["agh_fulfillment_zenventory"] == "base_zenventory"
+    assert renames["google_sheets_influencer_payments_ledger"] == "base_influencer_payments_sheets"
+    assert renames["metabase_user_uploads"] == "ops_metabase_uploads"
+    assert renames["airtable_arcade__summer_24__app4kcwulfb02bv8q"] == "base_airtable_arcade"
+    assert (
+        renames["airtable_analytics___program_engagements_appcgb6lccmzwkjzg"]
+        == "base_airtable_program_engagements"
+    )
+    assert renames["club_shop"] == "base_orchard_club_shop"  # Orchard host in production
+    assert "warehouse_metadata" not in renames  # split, then dropped
+    assert dict(wc.phase2_owner_transfers()) == {
+        name: "hc_warehouse_dagster"
+        for name in (
+            "base_airtable_arcade", "base_airtable_counterspell", "base_airtable_high_seas",
+            "base_airtable_juice", "base_airtable_program_engagements", "base_airtable_scrapyard",
+        )
+    }
+    marts = sorted(s.name for s in SCHEMAS if s.layer == "marts" and s.exists_after_phase2)
+    assert len(marts) == 13 and "marts_ops" in marts
+
+
+def test_phase2_steps_split_warehouse_metadata_and_empty_public():
+    steps = wc.phase2_steps()
+    assert BY_NAME["warehouse_metadata"].status == "drop_phase2"
+    assert BY_NAME["marts_ops"].status == "new_phase2" and BY_NAME["marts_ops"].discoverable
+    assert {m["from"]: m["to"] for m in steps["relation_moves"]} == {
+        "warehouse_metadata.asset_sync_status": "ops",
+        "warehouse_metadata.asset_freshness": "marts_ops",
+        "warehouse_metadata.mirror_freshness": "marts_ops",
+    }
+    assert steps["security_invoker_views"] == ["marts_ops.asset_freshness", "marts_ops.mirror_freshness"]
+    assert steps["drop_views"] == ["public.fd_cases", "public.gdpr_requests", "public.infra_tickets"]
+    from orpheus_engine.defs.freshness import definitions as freshness
+
+    assert freshness.FRESHNESS_TABLE == "ops.asset_sync_status"
+    assert freshness.FRESHNESS_VIEW == "marts_ops.mirror_freshness"
+    assert freshness.ASSET_FRESHNESS_VIEW == "marts_ops.asset_freshness"
 
 
 # --- Hidden schemas -------------------------------------------------------------
@@ -134,11 +187,11 @@ def test_only_finance_2026_is_a_fivetran_exception():
 
 def test_hidden_schemas_are_hidden():
     hidden = DOCUMENT["hidden_schemas"]
-    assert hidden == ["internal", "ops", "private"]
+    assert hidden == ["internal", "ops", "ops_metabase_uploads", "private"]
     assert wc.HIDDEN_SCHEMAS == tuple(hidden)
     for name in hidden:
         schema = BY_NAME[name]
-        assert schema.layer == name
+        assert schema.layer == name.split("_")[0]
         assert schema.discoverable is False
         assert schema.access in ("hidden", "owner_only")
     assert BY_NAME["private"].access == "owner_only"
@@ -202,7 +255,8 @@ def test_every_sling_target_is_declared():
         entry = BY_NAME[schema]
         assert entry.source == "sling", schema
         assert entry.status == ("live" if enabled else "frozen"), schema
-    declared = {s.name for s in SCHEMAS if s.source == "sling" and s.status != "drop_phase1"}
+        assert schema.startswith("base_"), schema
+    declared = {s.name for s in SCHEMAS if s.source == "sling" and s.exists_after_phase2}
     assert declared <= set(targets), declared - set(targets)
 
 
@@ -224,10 +278,14 @@ def test_orchard_and_external_counts():
     orchard = sorted(s.name for s in live_sling if s.source_host == "orchard")
     external = sorted(s.name for s in live_sling if s.source_host == "external")
     assert len(orchard) == 44
-    assert {"ari", "attend", "club_starter_grant", "fallen", "flavortown", "flavortown_ahoy",
-            "haggle", "haven", "haven_booking", "theseus"} <= set(orchard)
-    assert {"hcb", "hackatime", "auth", "stardance", "stardance_ahoy", "blueprint", "forge",
-            "siege", "summer_of_making_2025"} <= set(external)
+    assert {f"base_orchard_{n}" for n in (
+        "ari", "attend", "club_shop", "club_starter_grant", "crescent", "fallen", "flavortown",
+        "flavortown_ahoy", "haggle", "haven", "haven_booking", "terra", "theseus", "thirdspace",
+    )} <= set(orchard)
+    assert {f"base_{n}" for n in (
+        "hcb", "hackatime", "hackatime_legacy", "auth", "stardance", "stardance_ahoy", "blueprint",
+        "forge", "fraud_joe", "siege", "summer_of_making_2025",
+    )} <= set(external)
     assert len(external) == 21
 
 
@@ -239,7 +297,7 @@ def _dlt_datasets() -> set[str]:
             body = call.group(1)
             override = re.search(r'warehouse_dataset_name="([a-z0-9_]+)"', body)
             base = re.search(r'base_name="([a-z0-9_]+)"', body)
-            datasets.add(override.group(1) if override else f"airtable_{base.group(1)}")
+            datasets.add(override.group(1) if override else f"base_airtable_{base.group(1)}")
         datasets.update(re.findall(r'dataset_name\s*=\s*"([a-z0-9_]+)"', text))
     return datasets
 
@@ -249,10 +307,10 @@ def test_every_dlt_dataset_is_declared_and_its_old_staging_schema_is_dropped():
     assert len(datasets) == 20, sorted(datasets)
     for dataset in datasets:
         assert BY_NAME[dataset].source == "dlt" and BY_NAME[dataset].status == "live", dataset
-        staging = BY_NAME[f"{dataset}_staging"]
+        staging = BY_NAME[f"{BY_NAME[dataset].previous_name}_staging"]
         assert staging.status == "drop_phase1" and staging.layer == "ops", dataset
     dropped_staging = {s.name for s in SCHEMAS if s.name.endswith("_staging")}
-    assert dropped_staging == {f"{d}_staging" for d in datasets}
+    assert dropped_staging == {f"{BY_NAME[d].previous_name}_staging" for d in datasets}
 
 
 def _dbt_schemas() -> set[str]:
@@ -266,8 +324,9 @@ def test_every_dbt_schema_is_declared():
     dbt_schemas = _dbt_schemas()
     assert dbt_schemas
     for schema in dbt_schemas:
-        entry = BY_NAME.get(f"public_{schema}")
-        assert entry is not None, f"dbt builds public_{schema}; declare it"
+        target = f"marts_{schema.removesuffix('_analytics')}"  # macros/generate_schema_name.sql
+        entry = BY_NAME.get(target)
+        assert entry is not None, f"dbt builds {target}; declare it"
         assert entry.source == "dbt" and entry.status == "live" and entry.dbt_schema == schema
     live = {s.dbt_schema for s in SCHEMAS if s.source == "dbt" and s.status == "live"}
     assert live == dbt_schemas, live ^ dbt_schemas
@@ -284,10 +343,10 @@ def test_every_schema_the_code_creates_is_declared():
         text = path.read_text()
         for name in constant.findall(text) + literal.findall(text):
             found.setdefault(name, path.relative_to(REPO_ROOT))
-    assert {"quickbooks", "private", "ops", "warehouse_metadata", "loops", "slack"} <= set(found)
+    assert {"base_quickbooks", "private", "ops", "marts_ops", "base_loops", "base_slack"} <= set(found)
     for name, path in found.items():
         assert name in BY_NAME, f"{path} uses schema {name!r}; declare it in warehouse_catalog.json"
-        assert BY_NAME[name].status != "drop_phase1", f"{path} still uses dropped schema {name!r}"
+        assert BY_NAME[name].exists_after_phase2, f"{path} still uses dropped schema {name!r}"
 
 
 def test_phase1_moves_point_at_hidden_schemas():
@@ -315,10 +374,60 @@ def test_phase1_drops():
 
 def test_phase2_renames_are_complete():
     renames = dict(wc.phase2_renames())
+    assert len(renames) == 119
     assert renames["hcb"] == "base_hcb"
     assert renames["flavortown"] == "base_orchard_flavortown"
     assert renames["public_unified_analytics"] == "marts_unified"
-    assert renames["warehouse_metadata"] == "marts_ops"
-    for kept in ("finance_2026", "public", "ops", "private", "internal"):
+    for kept in ("finance_2026", "public", "ops", "private", "internal", "warehouse_metadata",
+                 "airtable_unified_ysws_projects_db_app3a5kjwyqxmlogh"):
         assert kept not in renames
     assert not set(renames) & set(wc.phase1_dropped_schemas())
+    # Every schema that exists before Phase 2 is renamed, kept or split: none is lost.
+    before = {s.phase1_name for s in SCHEMAS if s.status not in ("drop_phase1", "new_phase2")}
+    kept = {s.name for s in SCHEMAS if s.exists_after_phase2 and s.previous_name is None
+            and s.status != "new_phase2"}
+    assert before == set(renames) | kept | {"warehouse_metadata"}
+
+
+def _python_strings_and_comments(text: str) -> list[tuple[int, str]]:
+    kinds = {tokenize.STRING, tokenize.COMMENT}
+    if hasattr(tokenize, "FSTRING_MIDDLE"):
+        kinds.add(tokenize.FSTRING_MIDDLE)
+    return [
+        (tok.start[0], tok.string)
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline)
+        if tok.type in kinds
+    ]
+
+
+def test_no_code_uses_a_previous_name():
+    """Schema-qualified old names (old.table) are gone from the code, SQL and dbt sources."""
+    old = sorted(set(wc.phase2_name_map()) | {"warehouse_metadata"}, key=len, reverse=True)
+    qualified = re.compile(r'(?<![A-Za-z0-9_./@:-])(' + "|".join(old) + r')\.(?=[a-z_{"])(?!hackclub\.|com\b|so\b|us\b|py\b)')
+    allowed = {
+        # The cutover and Phase 1 scripts name the old schemas on purpose.
+        "scripts/schema_reorg_cutover.py", "scripts/phase1_schema_prep.py",
+    }
+    offenders = []
+    roots = [REPO_ROOT / "orpheus_engine", REPO_ROOT / "orpheus_engine_dbt" / "models",
+             REPO_ROOT / "warehouse-mcp", REPO_ROOT / "scripts"]
+    for root in roots:
+        for path in root.rglob("*"):
+            if path.suffix not in (".py", ".sql", ".yml") or {"dbt_packages", ".venv", "node_modules", "target"} & set(path.parts):
+                continue
+            rel = str(path.relative_to(REPO_ROOT))
+            if rel in allowed:
+                continue
+            text = path.read_text()
+            # In Python only strings and comments hold SQL and table names;
+            # zoom.fetch_users or auth.store are variables.
+            chunks = _python_strings_and_comments(text) if path.suffix == ".py" else [(1, text)]
+            for start, chunk in chunks:
+                for offset, line in enumerate(chunk.splitlines()):
+                    if qualified.search(line):
+                        offenders.append(f"{rel}:{start + offset}: {line.strip()[:100]}")
+    for path in (REPO_ROOT / "orpheus_engine_dbt" / "models" / "sources").glob("*.yml"):
+        for match in re.finditer(r"^\s*schema:\s*(\S+)", path.read_text(), re.M):
+            if match.group(1) in old:
+                offenders.append(f"{path.name}: schema {match.group(1)}")
+    assert offenders == []

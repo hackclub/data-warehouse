@@ -82,14 +82,14 @@ def inventory_by_sku(pg_conn):
     with pg_conn.cursor() as cur:
         cur.execute(
             """
-            CREATE SCHEMA agh_fulfillment_zenventory;
-            CREATE TABLE agh_fulfillment_zenventory.items (
+            CREATE SCHEMA base_zenventory;
+            CREATE TABLE base_zenventory.items (
                 id BIGINT PRIMARY KEY, sku TEXT, description TEXT, unit_cost DOUBLE PRECISION
             );
-            CREATE TABLE agh_fulfillment_zenventory.inventory (
+            CREATE TABLE base_zenventory.inventory (
                 item_id BIGINT, lot_number TEXT, in_stock INTEGER
             );
-            CREATE TABLE agh_fulfillment_zenventory.customer_orders (
+            CREATE TABLE base_zenventory.customer_orders (
                 id BIGINT PRIMARY KEY, order_placed BOOLEAN, completed BOOLEAN,
                 cancelled BOOLEAN, items JSONB
             );
@@ -104,11 +104,11 @@ def inventory_by_sku(pg_conn):
             (6, "TEST-NO-PICKED-KEY"),
         ]
         cur.executemany(
-            "INSERT INTO agh_fulfillment_zenventory.items VALUES (%s, %s, 'test item', 1.0)",
+            "INSERT INTO base_zenventory.items VALUES (%s, %s, 'test item', 1.0)",
             items,
         )
         cur.executemany(
-            "INSERT INTO agh_fulfillment_zenventory.inventory VALUES (%s, %s, %s)",
+            "INSERT INTO base_zenventory.inventory VALUES (%s, %s, %s)",
             [
                 (1, "", 78),
                 (2, "A", 3),
@@ -132,7 +132,7 @@ def inventory_by_sku(pg_conn):
             (106, True, False, False, [_line("TEST-NO-PICKED-KEY", 2)]),
         ]
         cur.executemany(
-            "INSERT INTO agh_fulfillment_zenventory.customer_orders VALUES (%s, %s, %s, %s, %s)",
+            "INSERT INTO base_zenventory.customer_orders VALUES (%s, %s, %s, %s, %s)",
             [(i, p, c, x, json.dumps(lines)) for i, p, c, x, lines in orders],
         )
         cur.execute(INVENTORY_QUERY)

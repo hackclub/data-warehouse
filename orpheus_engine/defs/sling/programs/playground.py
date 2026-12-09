@@ -16,7 +16,7 @@ playground_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "playground.{stream_table}",
+        "object": "base_orchard_playground.{stream_table}",
     },
 
     "streams": {

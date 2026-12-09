@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: airtable_mipmap
-    schema: airtable_mipmap
+    schema: base_airtable_mipmap
     tables:
       - name: project
         description: "Mipmap project table."

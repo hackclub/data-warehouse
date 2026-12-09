@@ -11,7 +11,7 @@ import dagster as dg
 from orpheus_engine.defs.shared.airtable_enterprise import AirtableEnterpriseResource
 
 
-SCHEMA_NAME = "airtable_users"
+SCHEMA_NAME = "base_airtable_users"
 
 
 def _get_db_connection():

@@ -10,6 +10,7 @@ Welcome to the Hack Club Data Warehouse. This is a Dagster project, which we dev
 - Main code: `orpheus_engine/` (assets, resources, definitions)
 - Tests: `orpheus_engine_tests/`
 - Config: `pyproject.toml` (not setup.py)
+- **Warehouse schemas**: `warehouse_catalog.json` declares every schema (`name`, and `previous_name` before the Phase 2 rename). Raw data goes in `base_<source>`, `base_orchard_<program>` (program databases on Orchard) or `base_airtable_<base>`; dbt models build in `marts_<schema>` (`orpheus_engine_dbt/macros/generate_schema_name.sql`); `ops`, `ops_metabase_uploads`, `private` and `internal` are hidden. A new mirror or dataset needs its catalog entry (`orpheus_engine_tests/test_warehouse_catalog.py` checks).
 - **Deployment**: `docker_deploy/` directory contains Docker deployment configs
   - `docker_deploy/Dockerfile` - production Docker setup
   - `docker_deploy/dagster.yaml` - Dagster instance config for production (NOT project root)

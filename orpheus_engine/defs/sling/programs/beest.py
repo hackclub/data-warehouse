@@ -15,7 +15,7 @@ beest_replication_config = {
     "target": "WAREHOUSE_DB",
     "defaults": {
         "mode": "full-refresh",
-        "object": "beest.{stream_table}",
+        "object": "base_beest.{stream_table}",
     },
     "streams": {
         "public.*": None,

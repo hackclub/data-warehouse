@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: playground
-    schema: playground
+    schema: base_orchard_playground
     tables:
       - name: audit_events
         description: "Playground audit_events table."

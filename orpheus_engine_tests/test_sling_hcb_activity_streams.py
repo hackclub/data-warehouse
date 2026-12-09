@@ -90,7 +90,7 @@ def test_stream_is_incremental_on_updated_at_and_id(stream):
     assert options["mode"] == "incremental"
     assert options["primary_key"] == ["id"]
     assert options["update_key"] == "updated_at"
-    assert options["object"] == "hcb.{stream_table}"
+    assert options["object"] == "base_hcb.{stream_table}"
 
 
 @pytest.mark.parametrize("stream", STREAMS)
@@ -119,8 +119,8 @@ def test_statement_timeout_reaches_sling_in_the_connection_env():
 @pytest.mark.parametrize("table", ["activities", "comments"])
 def test_mirror_indexes_the_new_streams_id_and_watermark(table):
     specs = set(_replication_index_specs(hcb_replication_config))
-    assert ("hcb", table, ("id",)) in specs
-    assert ("hcb", table, ("updated_at",)) in specs
+    assert ("base_hcb", table, ("id",)) in specs
+    assert ("base_hcb", table, ("updated_at",)) in specs
 
 
 # --- End to end through Sling ---
@@ -233,9 +233,9 @@ def cluster(tmp_path_factory):
                     f"GRANT SELECT ({', '.join(columns)}) ON public.{table} TO {COLUMN_GRANT_ROLE}"
                 )
         with closing(connect("warehouse")) as conn, conn.cursor() as cur:
-            cur.execute(f"CREATE SCHEMA hcb AUTHORIZATION {SYNC_ROLE}")
+            cur.execute(f"CREATE SCHEMA base_hcb AUTHORIZATION {SYNC_ROLE}")
             # The reader's other schema, made by dbt in production.
-            cur.execute(f"CREATE SCHEMA public_hcb_analytics AUTHORIZATION {SYNC_ROLE}")
+            cur.execute(f"CREATE SCHEMA marts_hcb AUTHORIZATION {SYNC_ROLE}")
             reader = schema_reader.READERS["hcb_growth"]
             cur.execute(f"CREATE ROLE {reader.role} LOGIN NOINHERIT")
             cur.execute(schema_reader.render_grants_sql(reader))
@@ -272,7 +272,7 @@ def _run_sling(
 def _columns(cur, table: str) -> list[str]:
     cur.execute(
         "SELECT column_name FROM information_schema.columns "
-        "WHERE table_schema = 'hcb' AND table_name = %s ORDER BY ordinal_position",
+        "WHERE table_schema = 'base_hcb' AND table_name = %s ORDER BY ordinal_position",
         (table,),
     )
     return [r[0] for r in cur.fetchall()]
@@ -295,9 +295,9 @@ def test_first_load_finishes_with_the_connection_override(cluster, first_load):
     _, done = first_load
     assert done.returncode == 0, (done.stdout + done.stderr)[-2000:]
     with closing(cluster["connect"]("warehouse")) as conn, conn.cursor() as cur:
-        cur.execute("SELECT count(*) FROM hcb.activities")
+        cur.execute("SELECT count(*) FROM base_hcb.activities")
         assert cur.fetchone()[0] == ACTIVITY_ROWS
-        cur.execute("SELECT count(*), count(*) FILTER (WHERE admin_only) FROM hcb.comments")
+        cur.execute("SELECT count(*), count(*) FILTER (WHERE admin_only) FROM base_hcb.comments")
         assert cur.fetchone() == (1000, 333)
 
 
@@ -315,19 +315,19 @@ def test_second_run_copies_only_changed_rows(cluster, first_load):
     run = _run_sling(cluster, with_override=True)
     assert run.returncode == 0, (run.stdout + run.stderr)[-2000:]
     output = run.stdout + run.stderr
-    assert 'inserted 4 rows into "hcb"."activities"' in output
-    assert 'inserted 1 rows into "hcb"."comments"' in output
+    assert 'inserted 4 rows into "base_hcb"."activities"' in output
+    assert 'inserted 1 rows into "base_hcb"."comments"' in output
     with closing(cluster["connect"]("warehouse")) as conn, conn.cursor() as cur:
-        cur.execute("SELECT count(*), count(*) FILTER (WHERE key = 'fake.changed') FROM hcb.activities")
+        cur.execute("SELECT count(*), count(*) FILTER (WHERE key = 'fake.changed') FROM base_hcb.activities")
         assert cur.fetchone() == (ACTIVITY_ROWS + 1, 3)
-        cur.execute("SELECT admin_only FROM hcb.comments WHERE id = 1")
+        cur.execute("SELECT admin_only FROM base_hcb.comments WHERE id = 1")
         assert cur.fetchone() == (True,)
 
 
 def test_hcb_growth_reader_can_read_the_tables_sling_created(cluster, first_load):
     role = schema_reader.READERS["hcb_growth"].role
     with closing(cluster["connect"]("warehouse")) as conn, conn.cursor() as cur:
-        for table in ("hcb.activities", "hcb.comments"):
+        for table in ("base_hcb.activities", "base_hcb.comments"):
             cur.execute("SELECT has_table_privilege(%s, %s, 'SELECT')", (role, table))
             assert cur.fetchone() == (True,), table
 

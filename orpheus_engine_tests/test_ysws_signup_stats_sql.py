@@ -24,14 +24,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 @pytest.fixture
 def unified(pg_url):
     with closing(_connect(pg_url)) as conn, conn.cursor() as cur:
-        cur.execute("DROP SCHEMA IF EXISTS public_unified_analytics CASCADE")
-        cur.execute("CREATE SCHEMA public_unified_analytics")
+        cur.execute("DROP SCHEMA IF EXISTS marts_unified CASCADE")
+        cur.execute("CREATE SCHEMA marts_unified")
         cur.execute(
-            "CREATE TABLE public_unified_analytics.events (event_date timestamptz, email text, "
+            "CREATE TABLE marts_unified.events (event_date timestamptz, email text, "
             "event text, event_type text, source_system text, subscribed boolean)"
         )
         cur.execute(
-            "CREATE TABLE public_unified_analytics.hack_clubbers (email text, first_meaningful_event text)"
+            "CREATE TABLE marts_unified.hack_clubbers (email text, first_meaningful_event text)"
         )
         events = [
             # a: new through Stardance, later did Blueprint
@@ -47,7 +47,7 @@ def unified(pg_url):
         ]
         for email, event, source, subscribed in events:
             cur.execute(
-                "INSERT INTO public_unified_analytics.events VALUES (now(), %s, %s, 'loops', %s, %s)",
+                "INSERT INTO marts_unified.events VALUES (now(), %s, %s, 'loops', %s, %s)",
                 (email, event, source, subscribed),
             )
         for email, first in (
@@ -56,7 +56,7 @@ def unified(pg_url):
             ("c@example.com", "stardanceSignUpAt"),
             ("d@example.com", "stardanceSignUpAt"),
         ):
-            cur.execute("INSERT INTO public_unified_analytics.hack_clubbers VALUES (%s, %s)", (email, first))
+            cur.execute("INSERT INTO marts_unified.hack_clubbers VALUES (%s, %s)", (email, first))
     return pg_url
 
 

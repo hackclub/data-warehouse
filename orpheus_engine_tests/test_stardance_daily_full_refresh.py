@@ -168,7 +168,7 @@ def test_breaker_not_masked_by_newer_unrelated_observation(monkeypatch):
 
     assert modes == ["full-refresh", "incremental"]
     # F2 & F4: incremental path drops invalid indexes and sets lock_timeout_ms
-    assert drop_calls == ["stardance"]
+    assert drop_calls == ["base_stardance"]
     assert lock_timeouts == [(sd.STARDANCE_INDEX_LOCK_TIMEOUT_MS, True)]
 
 
@@ -221,7 +221,7 @@ def test_ensure_target_indexes_sets_lock_timeout(monkeypatch):
     ctx = dg.build_asset_context()
     _helpers._ensure_target_indexes(
         ctx,
-        [("stardance", "versions", ("id",))],
+        [("base_stardance", "versions", ("id",))],
         lock_timeout_ms=30_000,
     )
     assert any(q == "SET lock_timeout = %s" and p == ("30000ms",) for q, p in executed)
@@ -302,7 +302,7 @@ def test_ensure_target_indexes_concurrently_flag_and_lock_timeout_warning(monkey
                     raise FakeLockTimeoutError("canceling statement due to lock timeout")
 
         def fetchone(self):
-            return ("stardance.versions",)
+            return ("base_stardance.versions",)
 
         def fetchall(self):
             return [("id",), ("created_at",)]
@@ -348,7 +348,7 @@ def test_ensure_target_indexes_concurrently_flag_and_lock_timeout_warning(monkey
     monkeypatch.setattr(_helpers.psycopg2, "connect", lambda url: FakeConn(fail_first_create=False))
     _helpers._ensure_target_indexes(
         ctx,
-        [("stardance", "versions", ("id",))],
+        [("base_stardance", "versions", ("id",))],
         lock_timeout_ms=30_000,
         concurrently=False,
     )
@@ -362,8 +362,8 @@ def test_ensure_target_indexes_concurrently_flag_and_lock_timeout_warning(monkey
     _helpers._ensure_target_indexes(
         ctx,
         [
-            ("stardance", "versions", ("id",)),
-            ("stardance", "versions", ("created_at",)),
+            ("base_stardance", "versions", ("id",)),
+            ("base_stardance", "versions", ("created_at",)),
         ],
         lock_timeout_ms=30_000,
         concurrently=True,

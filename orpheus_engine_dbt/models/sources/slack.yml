@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: slack
-    schema: slack
+    schema: base_slack
     tables:
       - name: member_analytics_csv
         description: "Slack member analytics data from CSV export."

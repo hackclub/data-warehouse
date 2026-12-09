@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: hcb
-    schema: hcb
+    schema: base_hcb
     tables:
       # Users & Activity
       - name: users

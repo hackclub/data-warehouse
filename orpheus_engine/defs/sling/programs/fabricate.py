@@ -16,7 +16,7 @@ fabricate_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "fabricate.{stream_table}",
+        "object": "base_orchard_fabricate.{stream_table}",
     },
 
     "streams": {

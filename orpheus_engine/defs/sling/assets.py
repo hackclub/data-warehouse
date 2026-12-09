@@ -131,7 +131,7 @@ hcb_db_connection = SlingConnectionResource(
     ssh_tunnel=EnvVar("HCB_SSH_TUNNEL"),
     ssh_private_key=_get_hcb_ssh_private_key(),
     # HCB's replication role has a 30s statement_timeout. Sling reads each stream
-    # in one SELECT, so a first load of a large table (hcb.activities has
+    # in one SELECT, so a first load of a large table (base_hcb.activities has
     # millions of rows) is cancelled at 30s and never finishes. This session
     # setting (milliseconds) raises the limit for the mirror's own reads only,
     # and keeps a cap so a stuck query still ends. Sling's chunked reads would
@@ -275,7 +275,7 @@ _HACKATIME_FULL_REFRESH_STREAMS = [
 
 # Hackatime's application indexes (hackclub/hackatime db/schema.rb @ 0af027e),
 # mirrored onto the warehouse copy so ad-hoc queries (hackatime-mcp, analytics)
-# get the same access paths as production - hackatime.heartbeats is tens of
+# get the same access paths as production - base_hackatime.heartbeats is tens of
 # millions of rows and unusable without them. Deliberate differences from
 # production, because the warehouse is an eventually-consistent mirror queried
 # with arbitrary SQL:
@@ -463,7 +463,7 @@ _HACKATIME_APP_INDEXES: dict[str, list[tuple[str, ...]]] = {
 def _hackatime_app_index_specs() -> list[tuple[str, str, tuple[str, ...]]]:
     """Target index specs for Hackatime's mirrored application indexes."""
     return [
-        ("hackatime", table_name, columns)
+        ("base_hackatime", table_name, columns)
         for table_name, specs in _HACKATIME_APP_INDEXES.items()
         for columns in specs
     ]
@@ -482,7 +482,7 @@ def _hackatime_stream(table_name: str, stream: dict[str, Any]) -> dict[str, Any]
     """Leave the inventory's credential columns (API keys, OAuth and sign-in
     tokens, GitHub/Slack/Auth tokens on users) out of the copy. See
     orpheus_engine/defs/secret_columns/inventory.py."""
-    excluded = excluded_columns("hackatime", table_name)
+    excluded = excluded_columns("base_hackatime", table_name)
     if excluded:
         stream = {**stream, "select": [f"-{column}" for column in excluded]}
     return stream
@@ -521,7 +521,7 @@ hackatime_replication_config = {
     "target": "WAREHOUSE_DB",
 
     "defaults": {
-        "object": "hackatime.{stream_table}",
+        "object": "base_hackatime.{stream_table}",
     },
 
     "streams": _hackatime_streams(),
@@ -554,16 +554,16 @@ def _quote_column(name: str) -> str:
 def _hackatime_backfill_config(
     table_name: str, key: str, ids: list[int], source_columns: list[str]
 ) -> dict[str, Any]:
-    """A one-stream Sling config that upserts the given ids into hackatime.<table>.
+    """A one-stream Sling config that upserts the given ids into base_hackatime.<table>.
 
     Incremental with a primary key and no update key makes Sling merge every row
     the query returns. The explicit column list leaves out the inventory's
     credential columns, as the main stream's `-col` list does.
     """
-    excluded = set(excluded_columns("hackatime", table_name))
+    excluded = set(excluded_columns("base_hackatime", table_name))
     columns = [c for c in source_columns if c not in excluded]
     if key not in columns:
-        raise ValueError(f"hackatime.{table_name}: key {key} is not a source column")
+        raise ValueError(f"base_hackatime.{table_name}: key {key} is not a source column")
     id_list = ", ".join(str(int(i)) for i in ids)
     return {
         "source": "HACKATIME_DB",
@@ -577,7 +577,7 @@ def _hackatime_backfill_config(
                 ),
                 "mode": "incremental",
                 "primary_key": [key],
-                "object": f"hackatime.{table_name}",
+                "object": f"base_hackatime.{table_name}",
             },
         },
     }
@@ -633,7 +633,7 @@ def _reconcile_hackatime_missing_ids(context: dg.AssetExecutionContext, sling: S
     for table_name, key in _HACKATIME_RECONCILED_STREAMS.items():
         missing = _missing_ids(
             _fetch_ids(source_url, "public", table_name, key),
-            _fetch_ids(warehouse_url, "hackatime", table_name, key),
+            _fetch_ids(warehouse_url, "base_hackatime", table_name, key),
         )
         metadata[f"reconcile_{table_name}_missing"] = len(missing)
         if not missing:
@@ -641,10 +641,10 @@ def _reconcile_hackatime_missing_ids(context: dg.AssetExecutionContext, sling: S
         batch = missing[:_HACKATIME_RECONCILE_MAX_IDS]
         if len(missing) > len(batch):
             context.log.warning(
-                f"hackatime.{table_name}: {len(missing)} ids missing; backfilling the "
+                f"base_hackatime.{table_name}: {len(missing)} ids missing; backfilling the "
                 f"first {len(batch)} this run"
             )
-        context.log.info(f"hackatime.{table_name}: backfilling {len(batch)} missing id(s)")
+        context.log.info(f"base_hackatime.{table_name}: backfilling {len(batch)} missing id(s)")
         config = _hackatime_backfill_config(
             table_name, key, batch, _fetch_source_columns(source_url, table_name)
         )
@@ -661,7 +661,7 @@ hcer_public_github_data_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "hcer_public_github_data.{stream_table}",
+        "object": "base_hcer_public_github_data.{stream_table}",
     },
 
     "streams": {
@@ -681,7 +681,7 @@ hcer_public_github_data_replication_config = {
 # organizer_position_deletion_requests, g_suite_accounts, fee_reimbursements,
 # lost_receipt_statements, admin_ledger_audits, admin_ledger_audit_tasks,
 # payroll_invoices, payroll_positions, w9s, tax_forms), but it can read
-# `versions`, so `hcb.admin_workflow_versions` copies the versions of these
+# `versions`, so `base_hcb.admin_workflow_versions` copies the versions of these
 # models only. If HCB grants one of those tables later, add it as its own
 # stream with an allowlisted `select`, as check_deposits below.
 #
@@ -770,7 +770,7 @@ hcb_replication_config = {
         "mode": "incremental",
         "primary_key": ["id"],
         "update_key": "updated_at",
-        "object": "hcb.{stream_table}",
+        "object": "base_hcb.{stream_table}",
     },
 
     "streams": {
@@ -872,7 +872,7 @@ hcb_replication_config = {
             "sql": HCB_ADMIN_WORKFLOW_VERSIONS_SQL,
             "primary_key": ["id"],
             "update_key": "id",
-            "object": "hcb.admin_workflow_versions",
+            "object": "base_hcb.admin_workflow_versions",
         },
 
         # --- Reimbursements ---
@@ -955,22 +955,22 @@ auth_replication_config = {
 
     "streams": {
         "public.activities": {
-            "object": "auth.activities",
+            "object": "base_auth.activities",
             "select": ["id", "owner_id", "owner_type", "key", "trackable_type", "trackable_id", "parameters", "created_at", "updated_at"],
             "update_key": "updated_at",
         },
         "public.identities": {
-            "object": "auth.identities",
+            "object": "base_auth.identities",
             "select": ["id", "primary_email", "updated_at"],
             "update_key": "updated_at",
         },
         "public.oauth_access_tokens": {
-            "object": "auth.oauth_access_tokens",
+            "object": "base_auth.oauth_access_tokens",
             "select": ["id", "application_id", "resource_owner_id", "created_at"],
             "update_key": "created_at",
         },
         "public.oauth_applications": {
-            "object": "auth.oauth_applications",
+            "object": "base_auth.oauth_applications",
             "select": ["id", "name", "trust_level", "updated_at"],
             "update_key": "updated_at",
         },
@@ -1031,7 +1031,7 @@ def hackatime_warehouse_app_indexes(
     index creation never blocks the Sling sync. If this asset fails or times
     out, heartbeats keep flowing — queries are just slower until indexes land.
     """
-    _drop_invalid_indexes(context, "hackatime")
+    _drop_invalid_indexes(context, "base_hackatime")
     _ensure_target_indexes(context, _hackatime_app_index_specs())
 
 
@@ -1072,10 +1072,10 @@ def hcb_warehouse_mirror(
     context: dg.AssetExecutionContext,
     sling: SlingResource,
 ) -> Nothing:
-    """Replicates HCB's tables (hcb_replication_config) → warehouse schema `hcb` via SSH tunnel.
+    """Replicates HCB's tables (hcb_replication_config) → warehouse schema `base_hcb` via SSH tunnel.
 
     Runs every 15 minutes in its own job (orpheus_engine/schedules.py). The
-    advisory lock makes sure only one copy writes the `hcb` tables at a time,
+    advisory lock makes sure only one copy writes the `base_hcb` tables at a time,
     whatever started it.
     """
     with _exclusive_warehouse_sync(HCB_MIRROR_LOCK_NAME):

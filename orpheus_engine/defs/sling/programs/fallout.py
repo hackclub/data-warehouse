@@ -21,7 +21,7 @@ fallout_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "fallout.{stream_table}",
+        "object": "base_fallout.{stream_table}",
     },
 
     "streams": {

@@ -15,7 +15,7 @@ stack_replication_config = {
     "target": "WAREHOUSE_DB",
     "defaults": {
         "mode": "full-refresh",
-        "object": "stack.{stream_table}",
+        "object": "base_stack.{stream_table}",
     },
     "streams": {
         "public.*": None,

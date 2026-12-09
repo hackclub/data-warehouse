@@ -95,7 +95,7 @@ def test_schema_readers_cannot_be_given_a_hidden_schema():
         with pytest.raises(ValueError, match="hidden internal schemas"):
             schema_reader.SchemaReader(
                 role="r", schemas=("hcb", schema), connection_limit=1,
-                url_env_var="X", probe_table="hcb.fees", denied_tables=(),
+                url_env_var="X", probe_table="base_hcb.fees", denied_tables=(),
             )
     for reader in schema_reader.READERS.values():
         assert not set(reader.schemas) & set(HIDDEN_SCHEMAS)

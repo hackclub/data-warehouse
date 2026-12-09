@@ -16,7 +16,7 @@ shrink_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "shrink.{stream_table}",
+        "object": "base_orchard_shrink.{stream_table}",
     },
 
     "streams": {

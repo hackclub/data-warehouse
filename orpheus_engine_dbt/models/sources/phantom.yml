@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: phantom
-    schema: phantom
+    schema: base_orchard_phantom
     tables:
       - name: audit_events
         description: "Phantom audit_events table."

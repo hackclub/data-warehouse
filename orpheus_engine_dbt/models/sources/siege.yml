@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: siege
-    schema: siege
+    schema: base_siege
     tables:
       - name: users
         description: "Siege users with email, slack_id, and status (incl. 'banned')."

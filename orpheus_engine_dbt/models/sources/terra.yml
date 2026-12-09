@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: terra
-    schema: terra
+    schema: base_orchard_terra
     tables:
       - name: users
         description: "Terra users table (id, deleted_at only)."

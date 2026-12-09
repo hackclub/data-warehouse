@@ -17,7 +17,7 @@ construct_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "construct.{stream_table}",
+        "object": "base_construct.{stream_table}",
     },
 
     "streams": {

@@ -20,7 +20,7 @@ contd_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "contd.{stream_table}",
+        "object": "base_orchard_contd.{stream_table}",
     },
 
     "streams": {

@@ -24,7 +24,7 @@ forge_replication_config = {
     "target": "WAREHOUSE_DB",
     "defaults": {
         "mode": "full-refresh",
-        "object": "forge.{stream_table}",
+        "object": "base_forge.{stream_table}",
     },
     "streams": {
         "public.active_storage_attachments": None,

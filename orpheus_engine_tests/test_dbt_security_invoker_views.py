@@ -181,4 +181,4 @@ def test_real_project_parses_and_compiles_with_the_macro(tmp_path, pg_url):
     assert "macro.orpheus_engine_dbt_project.postgres__create_view_as" in manifest
     journey = next(target.rglob("stardance_analytics/journey_user_stages.sql")).read_text()
     assert "public_loops_analytics" not in journey
-    assert '"public_unified_analytics"."events"' in journey
+    assert '"marts_unified"."events"' in journey

@@ -39,29 +39,29 @@ from orpheus_engine_tests.test_dlt_lock_safe_replace import (  # noqa: F401 - py
     pg_url,
 )
 
-# Dataset names the warehouse syncs into today (orpheus_engine/defs/dlt/assets.py
+# Dataset names the warehouse syncs into (orpheus_engine/defs/dlt/assets.py; Phase 2 names)
 # and the Airtable bases in production on 2026-12-09).
 PRODUCTION_DATASETS = [
-    "airtable_athena_award",
-    "airtable_campfire",
-    "airtable_campfire_flagship",
-    "airtable_daydream",
-    "airtable_daydream_ops",
-    "airtable_flavortown",
-    "airtable_genesis",
-    "airtable_hack_club_videos_db",
-    "airtable_highway",
-    "airtable_milkyway",
-    "airtable_mipmap",
-    "airtable_neighborhood",
-    "airtable_shipwrecked",
-    "airtable_shredder",
-    "airtable_slack_nps",
-    "airtable_sleepover",
-    "airtable_snowglobe",
-    "airtable_unified_ysws_projects_db",
-    "airtable_wrangler",
-    "loops",
+    "base_airtable_athena_award",
+    "base_airtable_campfire",
+    "base_airtable_campfire_flagship",
+    "base_airtable_daydream",
+    "base_airtable_daydream_ops",
+    "base_airtable_flavortown",
+    "base_airtable_genesis",
+    "base_airtable_hack_club_videos_db",
+    "base_airtable_highway",
+    "base_airtable_milkyway",
+    "base_airtable_mipmap",
+    "base_airtable_neighborhood",
+    "base_airtable_shipwrecked",
+    "base_airtable_shredder",
+    "base_airtable_slack_nps",
+    "base_airtable_sleepover",
+    "base_airtable_snowglobe",
+    "base_airtable_unified_ysws_projects_db",
+    "base_airtable_wrangler",
+    "base_loops",
 ]
 SHARED_TABLE_NAMES = ["projects", "users", "rsvps", "_dlt_version", "projects__tags"]
 
@@ -70,10 +70,10 @@ SHARED_TABLE_NAMES = ["projects", "users", "rsvps", "_dlt_version", "projects__t
 
 
 def test_short_names_are_readable():
-    assert staging_table_identifier("airtable_flavortown", "projects") == (
-        "dlt_stg__airtable_flavortown__projects"
+    assert staging_table_identifier("base_airtable_flavortown", "projects") == (
+        "dlt_stg__base_airtable_flavortown__projects"
     )
-    assert staging_table_identifier("loops", "_dlt_version") == "dlt_stg__loops___dlt_version"
+    assert staging_table_identifier("base_loops", "_dlt_version") == "dlt_stg__base_loops___dlt_version"
 
 
 def _random_table_name(rng: random.Random) -> str:
@@ -96,12 +96,12 @@ def test_every_name_fits_postgres_identifier_limit():
 
 def test_names_are_deterministic():
     long_table = "approved_projects__" + "very_long_nested_child_table_name_" * 3
-    first = staging_table_identifier("airtable_unified_ysws_projects_db", long_table)
+    first = staging_table_identifier("base_airtable_unified_ysws_projects_db", long_table)
     for _ in range(5):
-        assert staging_table_identifier("airtable_unified_ysws_projects_db", long_table) == first
+        assert staging_table_identifier("base_airtable_unified_ysws_projects_db", long_table) == first
     # Pinned so a code change cannot silently rename every staging table.
     assert first == (
-        "dlt_stg__airtable_unified_ysws_projects_db__approv_"
+        "dlt_stg__base_airtable_unified_ysws_projects_db__a_"
         + first[-12:]
     )
     assert len(first) == MAX_IDENTIFIER_LENGTH
@@ -117,7 +117,7 @@ def test_bases_sharing_table_names_never_share_a_staging_table():
 
 
 def test_long_names_that_share_a_prefix_stay_distinct():
-    base = "airtable_unified_ysws_projects_db"
+    base = "base_airtable_unified_ysws_projects_db"
     tables = [f"approved_projects__{'x' * 40}_{i}" for i in range(500)]
     physical = [staging_table_identifier(base, t) for t in tables]
     assert all(len(p) == MAX_IDENTIFIER_LENGTH for p in physical)
@@ -156,7 +156,7 @@ def test_many_random_pairs_have_unique_names():
 
 @pytest.mark.parametrize(
     "bad",
-    ["", "Airtable", "airtable__base", "_airtable", "airtable_", "airtable-base", "a b",
+    ["", "Airtable", "base_airtable__base", "_airtable", "airtable_", "airtable-base", "a b",
      "x" * (MAX_LIVE_DATASET_NAME_LENGTH + 1)],
 )
 def test_ambiguous_or_too_long_dataset_names_are_refused(bad):
@@ -184,20 +184,20 @@ def test_every_production_dataset_is_valid_and_keeps_its_prefix():
 
 def test_sql_client_maps_only_staging_names(monkeypatch):
     destination = LockSafePostgres(credentials="postgresql://u:p@127.0.0.1:1/db")
-    schema = dlt.Schema("airtable_flavortown")
+    schema = dlt.Schema("base_airtable_flavortown")
     config = destination.configuration(destination.spec(), accept_partial=True)
-    config.dataset_name = "airtable_flavortown"
+    config.dataset_name = "base_airtable_flavortown"
     client = lock_safe_postgres.LockSafePostgresClient(schema, config, destination.capabilities())
     sql = client.sql_client
-    assert sql.make_qualified_table_name("projects").endswith('"airtable_flavortown"."projects"')
+    assert sql.make_qualified_table_name("projects").endswith('"base_airtable_flavortown"."projects"')
     with sql.with_staging_dataset():
         assert sql.make_qualified_table_name("projects").endswith(
-            '"ops"."dlt_stg__airtable_flavortown__projects"'
+            '"ops"."dlt_stg__base_airtable_flavortown__projects"'
         )
         assert sql.fully_qualified_dataset_name().endswith('"ops"')
     live, staging = sql.get_qualified_table_names("users")
-    assert live.endswith('"airtable_flavortown"."users"')
-    assert staging.endswith('"ops"."dlt_stg__airtable_flavortown__users"')
+    assert live.endswith('"base_airtable_flavortown"."users"')
+    assert staging.endswith('"ops"."dlt_stg__base_airtable_flavortown__users"')
 
 
 # --- Local Postgres ---------------------------------------------------------------
@@ -234,8 +234,8 @@ def _ops_tables(cur):
 def test_concurrent_bases_with_the_same_table_names(pg_url, tmp_path):
     """Two Airtable bases with "projects" and "users" tables load at the same time."""
     bases = {
-        "airtable_base_one": [{"id": f"one{i}", "name": f"one {i}", "tags": ["a"]} for i in range(50)],
-        "airtable_base_two": [{"id": f"two{i}", "name": f"two {i}", "tags": ["b", "c"]} for i in range(70)],
+        "base_airtable_base_one": [{"id": f"one{i}", "name": f"one {i}", "tags": ["a"]} for i in range(50)],
+        "base_airtable_base_two": [{"id": f"two{i}", "name": f"two {i}", "tags": ["b", "c"]} for i in range(70)],
     }
     errors: list[BaseException] = []
 
@@ -278,7 +278,7 @@ def test_concurrent_bases_with_the_same_table_names(pg_url, tmp_path):
 
 
 def test_long_table_name_loads_through_a_hashed_staging_table(pg_url, tmp_path):
-    dataset = "airtable_unified_ysws_projects_db"
+    dataset = "base_airtable_unified_ysws_projects_db"
     table = "approved_projects_with_an_extremely_long_descriptive_table_name"
     assert len(f"dlt_stg__{dataset}__{table}") > 63
     rows = [{"id": "rec1", "name": "one"}, {"id": "rec2", "name": "two"}]
@@ -293,7 +293,7 @@ def test_long_table_name_loads_through_a_hashed_staging_table(pg_url, tmp_path):
 
 def test_failed_post_swap_truncate_does_not_fail_the_load(pg_url, tmp_path, monkeypatch):
     """A reader holding the staging table makes the TRUNCATE time out; the load still succeeds."""
-    dataset, table = "airtable_truncate_blocked", "projects"
+    dataset, table = "base_airtable_truncate_blocked", "projects"
     _load_into(pg_url, tmp_path, dataset, table, [{"id": "rec1"}])
     monkeypatch.setattr(lock_safe_postgres, "SYNC_LOCK_TIMEOUT_MS", 500)
     physical = staging_table_identifier(dataset, table)
@@ -334,7 +334,7 @@ def test_failed_post_swap_truncate_does_not_fail_the_load(pg_url, tmp_path, monk
 
 
 def test_staging_drop_dataset_drops_only_that_datasets_tables(pg_url, tmp_path):
-    keep, drop = "airtable_keep_me", "airtable_drop_me"
+    keep, drop = "base_airtable_keep_me", "base_airtable_drop_me"
     _load_into(pg_url, tmp_path, keep, "projects", [{"id": "k"}])
     pipeline = _load_into(pg_url, tmp_path, drop, "projects", [{"id": "d"}])
     with pipeline.destination_client() as client:
@@ -350,7 +350,7 @@ def test_staging_drop_dataset_drops_only_that_datasets_tables(pg_url, tmp_path):
 
 
 def test_create_dataset_tolerates_existing_ops(pg_url, tmp_path):
-    pipeline = _load_into(pg_url, tmp_path, "airtable_create_twice", "projects", [{"id": "a"}])
+    pipeline = _load_into(pg_url, tmp_path, "base_airtable_create_twice", "projects", [{"id": "a"}])
     with pipeline.destination_client() as client:
         with client.sql_client.with_staging_dataset():
             assert client.sql_client.has_dataset()

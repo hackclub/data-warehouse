@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: airtable_raw_all_bases
-    schema: airtable_raw_all_bases
+    schema: base_airtable_raw_all_bases
     tables:
       - name: records
         description: "Raw Airtable records from all bases (base_id, table_id, record_id, fields JSONB)."

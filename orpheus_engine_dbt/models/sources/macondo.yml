@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: macondo
-    schema: macondo
+    schema: base_orchard_macondo
     tables:
       - name: users
         description: "Macondo users with email."

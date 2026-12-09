@@ -31,10 +31,10 @@ RECALC_ASSET_KEY: List[str] = ["hcb_ysws_true_spend_analytics", "ysws_spend_ledg
 # watermark: anything changed in HCB after this is not here yet.
 HCB_WATERMARK_SQL = """
 SELECT MAX(updated_at) AS updated_at FROM (
-    SELECT MAX(updated_at) AS updated_at FROM hcb.canonical_transactions
-    UNION ALL SELECT MAX(updated_at) FROM hcb.events
-    UNION ALL SELECT MAX(updated_at) FROM hcb.disbursements
-    UNION ALL SELECT MAX(updated_at) FROM hcb.card_grants
+    SELECT MAX(updated_at) AS updated_at FROM base_hcb.canonical_transactions
+    UNION ALL SELECT MAX(updated_at) FROM base_hcb.events
+    UNION ALL SELECT MAX(updated_at) FROM base_hcb.disbursements
+    UNION ALL SELECT MAX(updated_at) FROM base_hcb.card_grants
 ) w
 """
 

@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: auth
-    schema: auth
+    schema: base_auth
     tables:
       - name: activities
         description: "Auth activity log (logins, profile updates, etc.). Minimal columns only."

@@ -37,8 +37,8 @@
 --   and devlog journals. Ships are intentionally not counted as DAU.
 --   highway (hardware, Summer 2025) kept journals as JOURNAL.md files in each
 --   submitted GitHub repo, so daily activity = commit days on the submitted
---   repos (highway_github scrape + the program's Airtable submissions in
---   airtable_raw_all_bases). DAU only — commits carry no durations, so highway
+--   repos (base_highway_github scrape + the program's Airtable submissions in
+--   base_airtable_raw_all_bases). DAU only — commits carry no durations, so highway
 --   has no hours series.
 --
 -- PROGRAM STATUS:

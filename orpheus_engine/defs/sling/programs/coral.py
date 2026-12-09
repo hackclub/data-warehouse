@@ -22,7 +22,7 @@ coral_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "coral.{stream_table}",
+        "object": "base_orchard_coral.{stream_table}",
     },
 
     "streams": {

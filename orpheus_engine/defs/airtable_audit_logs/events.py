@@ -12,7 +12,7 @@ import dagster as dg
 from orpheus_engine.defs.shared.airtable_enterprise import AirtableEnterpriseResource
 
 
-SCHEMA_NAME = "airtable_audit_logs"
+SCHEMA_NAME = "base_airtable_audit_logs"
 OVERLAP = timedelta(minutes=30)
 BATCH_SIZE = 1000
 

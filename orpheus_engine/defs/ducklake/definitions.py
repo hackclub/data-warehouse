@@ -36,10 +36,12 @@ EXCLUDED_SCHEMAS = frozenset({
     "pg_toast",
     "pg_temp_1",
     "pg_toast_temp_1",
-    # Hidden internal schemas (warehouse_catalog.json): dlt staging copies and
-    # sync state (ops), credentials (private), extensions (internal). None of
-    # them is warehouse data, and private must never leave the warehouse.
+    # Hidden schemas (warehouse_catalog.json): dlt staging copies and sync
+    # state (ops), Metabase users' uploads (ops_metabase_uploads), credentials
+    # (private), extensions (internal). None of them is warehouse data, and
+    # private must never leave the warehouse.
     "ops",
+    "ops_metabase_uploads",
     "private",
     "internal",
 })
@@ -49,13 +51,13 @@ EXCLUDED_TABLES = frozenset({
     # Frozen APM telemetry from the 2025 event; the Sling streams are disabled
     # so the data no longer changes — skip the ~100M-row hash scans and
     # metadata COPYs they would otherwise cost every run.
-    "summer_of_making_2025.active_insights_jobs",
-    "summer_of_making_2025.active_insights_requests",
+    "base_summer_of_making_2025.active_insights_jobs",
+    "base_summer_of_making_2025.active_insights_requests",
     # OAuth refresh token for the QuickBooks Online sync — secret material
     # that must never be mirrored out of the warehouse. It now lives in the
     # excluded private schema; the old name stays listed until the sync has
     # moved it there.
-    "quickbooks._qbo_oauth",
+    "base_quickbooks._qbo_oauth",
     "private.quickbooks_oauth",
 })
 

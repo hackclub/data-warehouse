@@ -62,7 +62,7 @@ emails AS (
     SELECT DISTINCT ON (user_id)
            user_id,
            LOWER(email) AS email
-    FROM   hackatime.email_addresses
+    FROM   base_hackatime.email_addresses
     ORDER  BY user_id, id                -- earliest id wins
 )
 

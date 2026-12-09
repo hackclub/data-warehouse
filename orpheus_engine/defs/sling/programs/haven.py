@@ -20,7 +20,7 @@ haven_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "haven.{stream_table}",
+        "object": "base_orchard_haven.{stream_table}",
     },
 
     "streams": {

@@ -54,17 +54,17 @@ def test_every_active_sling_mirror_and_multi_asset_schemas_are_tracked():
     assert not (sling_mirror_keys - tracked_keys)
 
     # Multi-asset schemas must include both fast and slow assets.
-    assert "campfire_event_warehouse" in by_schema["airtable_campfire"]
-    assert "campfire_participants_warehouse" in by_schema["airtable_campfire"]
-    assert "loops_audience" in by_schema["loops"]
-    assert "loops_campaign_email_contents" in by_schema["loops"]
-    assert "loops_campaign_contents_to_warehouse" in by_schema["loops"]
+    assert "campfire_event_warehouse" in by_schema["base_airtable_campfire"]
+    assert "campfire_participants_warehouse" in by_schema["base_airtable_campfire"]
+    assert "loops_audience" in by_schema["base_loops"]
+    assert "loops_campaign_email_contents" in by_schema["base_loops"]
+    assert "loops_campaign_contents_to_warehouse" in by_schema["base_loops"]
 
     # dbt mart schemas are covered too.
-    assert "public_unified_analytics" in by_schema
-    assert "unified_analytics/events" in by_schema["public_unified_analytics"]
-    # joe_warehouse_mirror writes to schema fraud_joe
-    assert "joe_warehouse_mirror" in by_schema["fraud_joe"]
+    assert "marts_unified" in by_schema
+    assert "unified_analytics/events" in by_schema["marts_unified"]
+    # joe_warehouse_mirror writes to schema base_fraud_joe
+    assert "joe_warehouse_mirror" in by_schema["base_fraud_joe"]
 
 
 def test_derived_cadence_matches_actual_dagster_job_selection():
@@ -151,12 +151,12 @@ def test_raw_hcb_mirror_is_15_minutes_and_stale_after_30_apart_from_its_dbt_mode
     )
 
     specs = build_asset_specs(defs_mod.defs)
-    raw = [s for s in specs if s.schema_name == "hcb"]
+    raw = [s for s in specs if s.schema_name == "base_hcb"]
     assert [(s.asset_key, s.sync_type, s.expected_cadence_minutes, s.stale_after_minutes) for s in raw] == [
         ("hcb_warehouse_mirror", "sling", 15, 30)
     ]
     hcb_dbt = {s.schema_name for s in specs if s.asset_key.startswith("hcb_") and s.sync_type == "dbt"}
-    assert hcb_dbt == {"public_hcb_analytics", "public_hcb_ysws_true_spend_analytics"}
+    assert hcb_dbt == {"marts_hcb", "marts_hcb_ysws_true_spend"}
 
 
 def test_hcb_freshness_counts_successful_materializations_only():
@@ -222,9 +222,9 @@ def test_fetch_latest_materializations_returns_none_for_unsynced_assets():
 
 def test_hcb_schema_is_stale_after_30_minutes_while_its_dbt_schema_is_judged_alone(server):
     now = datetime.now(timezone.utc)
-    hcb = AssetFreshnessSpec("hcb", "hcb_warehouse_mirror", "sling", "hcb_mirror_15min_schedule", 15, 30)
+    hcb = AssetFreshnessSpec("base_hcb", "hcb_warehouse_mirror", "sling", "hcb_mirror_15min_schedule", 15, 30)
     ledger = AssetFreshnessSpec(
-        "public_hcb_analytics", "hcb_analytics/ledger", "dbt", "dbt_6h_schedule", 360, 720
+        "marts_hcb", "hcb_analytics/ledger", "dbt", "dbt_6h_schedule", 360, 720
     )
 
     def statuses(mirror_age: timedelta) -> dict[str, str]:
@@ -238,25 +238,25 @@ def test_hcb_schema_is_stale_after_30_minutes_while_its_dbt_schema_is_judged_alo
             with conn.cursor() as cur:
                 cur.execute(
                     f"SELECT schema_name, status FROM {FRESHNESS_VIEW} "
-                    "WHERE schema_name IN ('hcb', 'public_hcb_analytics')"
+                    "WHERE schema_name IN ('base_hcb', 'marts_hcb')"
                 )
                 return dict(cur.fetchall())
 
-    assert statuses(timedelta(minutes=25)) == {"hcb": "fresh", "public_hcb_analytics": "fresh"}
-    assert statuses(timedelta(minutes=31)) == {"hcb": "stale", "public_hcb_analytics": "fresh"}
+    assert statuses(timedelta(minutes=25)) == {"base_hcb": "fresh", "marts_hcb": "fresh"}
+    assert statuses(timedelta(minutes=31)) == {"base_hcb": "stale", "marts_hcb": "fresh"}
 
 
 def test_worst_of_rollup_untracked_discovery_and_reader_access(server):
     now = datetime.now(timezone.utc)
     specs = [
         # Mixed-cadence schema: fast asset fresh, slow asset stale -> schema MUST be stale
-        AssetFreshnessSpec("airtable_campfire", "campfire_event_warehouse", "dlt", "frequent_15min_schedule", 15, 60),
-        AssetFreshnessSpec("airtable_campfire", "campfire_participants_warehouse", "dlt", "materialize_all_assets", 360, 720),
+        AssetFreshnessSpec("base_airtable_campfire", "campfire_event_warehouse", "dlt", "frequent_15min_schedule", 15, 60),
+        AssetFreshnessSpec("base_airtable_campfire", "campfire_participants_warehouse", "dlt", "materialize_all_assets", 360, 720),
         # Loops: audience fresh, campaign_email_contents stale -> schema MUST be stale
-        AssetFreshnessSpec("loops", "loops_audience", "dlt", "materialize_all_assets", 360, 720),
-        AssetFreshnessSpec("loops", "loops_campaign_email_contents", "api", "materialize_all_assets", 360, 720),
+        AssetFreshnessSpec("base_loops", "loops_audience", "dlt", "materialize_all_assets", 360, 720),
+        AssetFreshnessSpec("base_loops", "loops_campaign_email_contents", "api", "materialize_all_assets", 360, 720),
         # Healthy schema
-        AssetFreshnessSpec("stardance", "stardance_warehouse_mirror", "sling", "frequent_15min_schedule", 15, 60),
+        AssetFreshnessSpec("base_stardance", "stardance_warehouse_mirror", "sling", "frequent_15min_schedule", 15, 60),
         # Never synced schema
         AssetFreshnessSpec("canvas", "canvas_warehouse_mirror", "sling", "materialize_all_assets", 360, 720),
     ]
@@ -291,15 +291,15 @@ def test_worst_of_rollup_untracked_discovery_and_reader_access(server):
                 )
                 rollup = {row[0]: row[1:] for row in cur.fetchall()}
 
-                cur.execute(f"SELECT count(*) FROM {ASSET_FRESHNESS_VIEW} WHERE schema_name = 'airtable_campfire'")
+                cur.execute(f"SELECT count(*) FROM {ASSET_FRESHNESS_VIEW} WHERE schema_name = 'base_airtable_campfire'")
                 campfire_asset_rows = cur.fetchone()[0]
         finally:
             conn.close()
 
         assert campfire_asset_rows == 2
-        assert rollup["airtable_campfire"][:5] == ("stale", True, 2, 1, "campfire_participants_warehouse")
-        assert rollup["loops"][:5] == ("stale", True, 2, 1, "loops_campaign_email_contents")
-        assert rollup["stardance"][:4] == ("fresh", False, 1, 0)
+        assert rollup["base_airtable_campfire"][:5] == ("stale", True, 2, 1, "campfire_participants_warehouse")
+        assert rollup["base_loops"][:5] == ("stale", True, 2, 1, "loops_campaign_email_contents")
+        assert rollup["base_stardance"][:4] == ("fresh", False, 1, 0)
         assert rollup["canvas"][:4] == ("never_synced", True, 1, 1)
         assert rollup["legacy_unmanaged"][0] == "untracked"
         assert rollup["legacy_unmanaged"][1] is None
@@ -335,11 +335,11 @@ def test_views_are_rebuilt_only_when_their_ddl_changes(server):
     """A routine run must not take an ACCESS EXCLUSIVE lock on the views."""
     from orpheus_engine.defs.freshness.definitions import _ensure_freshness_views
 
-    spec = AssetFreshnessSpec("stardance", "stardance_warehouse_mirror", "sling", "frequent_15min_schedule", 15, 60)
+    spec = AssetFreshnessSpec("base_stardance", "stardance_warehouse_mirror", "sling", "frequent_15min_schedule", 15, 60)
     now = datetime.now(timezone.utc)
     with server.admin() as conn:
         with conn.cursor() as cur:
-            cur.execute("DROP SCHEMA IF EXISTS warehouse_metadata CASCADE")
+            cur.execute("DROP SCHEMA IF EXISTS marts_ops CASCADE")
         write_mirror_freshness(conn, [spec], {spec.asset_key: now}, recorded_at=now)
         with conn.cursor() as cur:
             assert _ensure_freshness_views(cur) is False
@@ -349,10 +349,10 @@ def test_views_are_rebuilt_only_when_their_ddl_changes(server):
             assert _ensure_freshness_views(cur) is False
             cur.execute(
                 "SELECT column_name FROM information_schema.columns "
-                "WHERE table_schema = 'warehouse_metadata' AND table_name = 'mirror_freshness'"
+                "WHERE table_schema = 'marts_ops' AND table_name = 'mirror_freshness'"
             )
             columns = {row[0] for row in cur.fetchall()}
-            cur.execute(f"SELECT status FROM {FRESHNESS_VIEW} WHERE schema_name = 'stardance'")
+            cur.execute(f"SELECT status FROM {FRESHNESS_VIEW} WHERE schema_name = 'base_stardance'")
             assert cur.fetchone()[0] == "fresh"
     assert "worst_asset_key" in columns
     assert "asset_key" not in columns
@@ -362,11 +362,11 @@ def test_views_explain_themselves_to_sql_readers(server):
     """Agents read freshness through SQL only, so the views carry their own docs."""
     from orpheus_engine.defs.freshness import definitions as fresh
 
-    spec = AssetFreshnessSpec("stardance", "stardance_warehouse_mirror", "sling", "frequent_15min_schedule", 15, 60)
+    spec = AssetFreshnessSpec("base_stardance", "stardance_warehouse_mirror", "sling", "frequent_15min_schedule", 15, 60)
     now = datetime.now(timezone.utc)
     with server.admin() as conn:
         with conn.cursor() as cur:
-            cur.execute("DROP SCHEMA IF EXISTS warehouse_metadata CASCADE")
+            cur.execute("DROP SCHEMA IF EXISTS marts_ops CASCADE")
         write_mirror_freshness(conn, [spec], {spec.asset_key: now}, recorded_at=now)
 
     for role_url in (server.agent_url(), server.mcp_url()):
@@ -436,8 +436,8 @@ def test_live_fivetran_freshness_reads_fivetran_synced_not_the_dead_log(server):
                 cur.execute(f"CREATE TABLE IF NOT EXISTS finance_2026.{table} (_row bigint, _fivetran_synced timestamptz)")
                 cur.execute(f"INSERT INTO finance_2026.{table} VALUES (1, %s)", (synced,))
             # A paused snapshot with the same column, and a stale log that must be ignored.
-            cur.execute("CREATE SCHEMA IF NOT EXISTS facebook_pages")
-            cur.execute("CREATE TABLE IF NOT EXISTS facebook_pages.page (id int, _fivetran_synced timestamptz)")
+            cur.execute("CREATE SCHEMA IF NOT EXISTS base_facebook_pages")
+            cur.execute("CREATE TABLE IF NOT EXISTS base_facebook_pages.page (id int, _fivetran_synced timestamptz)")
             cur.execute("CREATE SCHEMA IF NOT EXISTS _fivetran_log")
             cur.execute("CREATE TABLE IF NOT EXISTS _fivetran_log.connection (connection_id text, connection_name text, paused bool)")
             cur.execute("CREATE TABLE IF NOT EXISTS _fivetran_log.log (connection_id text, time_stamp timestamptz, message_event text)")
@@ -448,8 +448,8 @@ def test_live_fivetran_freshness_reads_fivetran_synced_not_the_dead_log(server):
     finance = by_schema["finance_2026"]
     assert (finance.sync_type, finance.tracking_status, finance.asset_key) == ("fivetran", "tracked", "fivetran/finance_2026")
     assert times["fivetran/finance_2026"] == newest
-    assert by_schema["facebook_pages"].tracking_status == "untracked"
-    assert "Legacy Fivetran snapshot" in by_schema["facebook_pages"].untracked_reason
+    assert by_schema["base_facebook_pages"].tracking_status == "untracked"
+    assert "Legacy Fivetran snapshot" in by_schema["base_facebook_pages"].untracked_reason
     # The dead log schema is just another untracked schema, not a Fivetran source.
     assert by_schema["_fivetran_log"].sync_type == "untracked"
     assert "fivetran/_fivetran_log" not in times

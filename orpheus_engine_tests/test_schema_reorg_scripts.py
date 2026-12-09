@@ -165,8 +165,9 @@ def test_check_deploy_reports_the_moves_and_each_dataset(warehouse, monkeypatch)
 
 def test_check_catalog_compares_live_schemas(warehouse, monkeypatch):
     fake = (
-        wc.CatalogSchema("airtable_genesis", "base_airtable_genesis", "base", "x", "dlt", "live", True, "agents", "c"),
-        wc.CatalogSchema("review", None, "base", "x", "sling", "drop_phase1", False, "agents", "c", source_host="external"),
+        wc.CatalogSchema("base_airtable_genesis", "base", "x", "dlt", "live", True, "agents", "c",
+                         previous_name="airtable_genesis"),
+        wc.CatalogSchema("review", "base", "x", "sling", "drop_phase1", False, "agents", "c", source_host="external"),
     )
     monkeypatch.setattr(wc, "load_schemas", lambda path=None: fake)
     with warehouse.agent() as conn, conn.cursor() as cur:
@@ -192,53 +193,247 @@ def test_cli_never_sends_without_execute(monkeypatch, capsys):
 
 # --- Phase 2 cutover -------------------------------------------------------------
 
+FIVETRAN = "fivetran"
+SYNC = "hc_warehouse_dagster"
+EXPLORER = "phase2-test-explorer"
+LEGACY_FIVETRAN = "airtable_unified_ysws_projects_db_app3a5kjwyqxmlogh"
+
+
+def _phase1_schemas():
+    """Every schema production has before Phase 2 (Phase 1 names), from the catalog."""
+    return sorted(
+        s.phase1_name for s in wc.load_schemas() if s.status not in ("drop_phase1", "new_phase2")
+    )
+
 
 @pytest.fixture
 def full_warehouse(server):
-    """Every schema the catalog renames, with one table and a grant each."""
+    """Production before Phase 2: every catalog schema, shaped like the real ones that matter."""
     renames = wc.phase2_renames()
-    statements = []
+    transfers = {
+        old for old, new in renames if new in dict(wc.phase2_owner_transfers())
+    }
+    managed = [s for s in _phase1_schemas() if s not in ("public", "ops", "private", "internal")]
+    statements = [
+        "DO $$ BEGIN",
+        f"  IF to_regrole('{FIVETRAN}') IS NULL THEN CREATE ROLE {FIVETRAN}; END IF;",
+        f"  IF to_regrole('{SYNC}') IS NULL THEN CREATE ROLE {SYNC}; END IF;",
+        f"  IF to_regrole('{EXPLORER}') IS NULL THEN CREATE ROLE \"{EXPLORER}\"; END IF;",
+        "  IF to_regrole('metabase') IS NULL THEN CREATE ROLE metabase; END IF;",
+        "END $$;",
+        f"GRANT CREATE ON DATABASE warehouse TO {SYNC};",
+        "DROP VIEW IF EXISTS public.fd_cases, public.gdpr_requests, public.infra_tickets;",
+        "DROP SCHEMA IF EXISTS marts_ops CASCADE;",
+    ]
     for old, new in renames:
+        statements.append(f'DROP SCHEMA IF EXISTS "{new}" CASCADE;')
+    for name in managed + ["ops", "private", "internal"]:
+        statements.append(f'DROP SCHEMA IF EXISTS "{name}" CASCADE;')
+    # Schemas other tests in this module left behind.
+    statements += [
+        "DO $$ DECLARE s text; BEGIN",
+        "  FOR s IN SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_'",
+        "           AND nspname NOT IN ('information_schema', 'public') LOOP",
+        "    EXECUTE format('DROP SCHEMA %I CASCADE', s);",
+        "  END LOOP;",
+        "END $$;",
+    ]
+    for name in ["ops", "private", "internal"] + managed:
+        owner = FIVETRAN if name in transfers or name in ("finance_2026", LEGACY_FIVETRAN) else SYNC
         statements += [
-            f'DROP SCHEMA IF EXISTS "{old}" CASCADE;',
-            f'DROP SCHEMA IF EXISTS "{new}" CASCADE;',
-            f'CREATE SCHEMA "{old}";',
-            f'CREATE TABLE "{old}".t (id int);',
-            f'GRANT USAGE ON SCHEMA "{old}" TO "{AGENT.role}";',
+            f'CREATE SCHEMA "{name}" AUTHORIZATION {owner};',
+            f'GRANT USAGE ON SCHEMA "{name}" TO "{AGENT.role}";',
         ]
+        if name != "warehouse_metadata":  # holds only the freshness table and views
+            statements += [
+                f'CREATE TABLE "{name}".t (id int, email text);',
+                f'ALTER TABLE "{name}".t OWNER TO {owner};',
+            ]
+    statements += [
+        # Fivetran's paused Airtable snapshots: a grant and a second table it owns.
+        'CREATE TABLE "airtable_arcade__summer_24__app4kcwulfb02bv8q".users (auth_token text);',
+        'ALTER TABLE "airtable_arcade__summer_24__app4kcwulfb02bv8q".users OWNER TO fivetran;',
+        'GRANT USAGE ON SCHEMA "airtable_arcade__summer_24__app4kcwulfb02bv8q" TO metabase;',
+        # Column-level grants travel with the table.
+        'GRANT SELECT (id) ON agh_fulfillment_zenventory.t TO metabase;',
+        # warehouse_metadata: the freshness table and its two views.
+        "CREATE TABLE warehouse_metadata.asset_sync_status (schema_name text, asset_key text);",
+        "CREATE VIEW warehouse_metadata.asset_freshness AS SELECT * FROM warehouse_metadata.asset_sync_status;",
+        "CREATE VIEW warehouse_metadata.mirror_freshness AS SELECT schema_name FROM warehouse_metadata.asset_freshness;",
+        f"ALTER TABLE warehouse_metadata.asset_sync_status OWNER TO {SYNC};",
+        f"ALTER VIEW warehouse_metadata.asset_freshness OWNER TO {SYNC};",
+        f"ALTER VIEW warehouse_metadata.mirror_freshness OWNER TO {SYNC};",
+        # The stale public views.
+        "CREATE VIEW public.fd_cases AS SELECT 1 AS record_id;",
+        "CREATE VIEW public.gdpr_requests AS SELECT 2 AS record_id;",
+        "CREATE VIEW public.infra_tickets AS SELECT 3 AS record_id;",
+        # A dashboard role whose search path names a renamed schema.
+        f'ALTER ROLE "{EXPLORER}" SET search_path = airtable_unified_ysws_projects_db, public;',
+        # A function whose body names its own schema.
+        "CREATE TABLE slack.member_analytics_csv (user_id text);",
+        "CREATE FUNCTION slack.dedupe_member_analytics_csv() RETURNS bigint LANGUAGE sql "
+        "AS $f$ SELECT count(*) FROM slack.member_analytics_csv $f$;",
+        # An old dlt staging table (empty after its load) named after the old dataset.
+        'CREATE TABLE ops."dlt_stg__airtable_genesis__projects" (id int);',
+        'CREATE TABLE ops."dlt_stg__base_airtable_genesis__projects" (id int);',
+    ]
     _exec(server, "\n".join(statements))
     yield server
     _exec(server, "\n".join(
-        f'DROP SCHEMA IF EXISTS "{old}" CASCADE; DROP SCHEMA IF EXISTS "{new}" CASCADE;'
-        for old, new in renames
+        [f'DROP SCHEMA IF EXISTS "{n}" CASCADE;' for n in managed + ["ops", "private", "internal"]]
+        + [f'DROP SCHEMA IF EXISTS "{new}" CASCADE;' for _, new in renames]
+        + ["DROP SCHEMA IF EXISTS marts_ops CASCADE;",
+           "DROP VIEW IF EXISTS public.fd_cases, public.gdpr_requests, public.infra_tickets;",
+           f'ALTER ROLE "{EXPLORER}" RESET search_path;']
     ))
 
 
-def test_full_cutover_renames_everything_keeps_grants_and_rolls_back(full_warehouse, tmp_path):
-    renames = cutover.select_renames()
-    assert len(renames) == len(wc.phase2_renames()) > 100
+def _search_path(server, role):
+    rows = _fetch(
+        server,
+        "SELECT c FROM pg_db_role_setting s, unnest(s.setconfig) c "
+        "WHERE s.setrole = to_regrole(%s) AND c LIKE 'search_path=%%'",
+        (role,),
+    )
+    return rows[0][0] if rows else None
+
+
+def test_check_catalog_before_and_after(full_warehouse):
     with full_warehouse.agent() as conn, conn.cursor() as cur:
-        before = cutover.snapshot_acls(cur, [o for o, _ in renames])
+        assert cutover.check_catalog(cur, "before") == []
+        assert cutover.check_catalog(cur, "after") != []
+    _exec(full_warehouse, cutover.render_cutover_sql(cutover.select_renames()))
+    with full_warehouse.agent() as conn, conn.cursor() as cur:
+        assert cutover.check_catalog(cur, "after") == []
+        assert cutover.check_catalog(cur, "before") != []
+
+
+def test_full_cutover_does_every_step_keeps_grants_and_rolls_back(full_warehouse):
+    renames = cutover.select_renames()
+    assert len(renames) == len(wc.phase2_renames()) == 119
+    with full_warehouse.agent() as conn, conn.cursor() as cur:
+        before = cutover.take_snapshot(cur)
+    assert set(before["_dropped_views"]) == {"public.fd_cases", "public.gdpr_requests", "public.infra_tickets"}
+
     _exec(full_warehouse, cutover.render_cutover_sql(renames))
+
     with full_warehouse.agent() as conn, conn.cursor() as cur:
         assert cutover.verify(cur, renames, before) == []
+        assert cutover.verify_extras(cur) == []
+    # The paused Fivetran snapshots and every table in them belong to the sync login now.
+    assert _fetch(
+        full_warehouse,
+        "SELECT pg_get_userbyid(nspowner), (SELECT array_agg(DISTINCT pg_get_userbyid(relowner)) "
+        "FROM pg_class WHERE relnamespace = n.oid AND relkind = 'r') FROM pg_namespace n "
+        "WHERE nspname = 'base_airtable_arcade'",
+    ) == [(SYNC, [SYNC])]
+    # finance_2026 and the kept Fivetran copy are untouched.
+    assert _fetch(
+        full_warehouse,
+        "SELECT nspname, pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname IN (%s, %s) ORDER BY 1",
+        (LEGACY_FIVETRAN, "finance_2026"),
+    ) == [(LEGACY_FIVETRAN, FIVETRAN), ("finance_2026", FIVETRAN)]
+    # Grants and column grants moved with the schemas.
+    assert _fetch(
+        full_warehouse,
+        "SELECT has_column_privilege('metabase', 'base_zenventory.t', 'id', 'SELECT'), "
+        "has_schema_privilege('metabase', 'base_airtable_arcade', 'USAGE')",
+    ) == [(True, True)]
+    # warehouse_metadata split into ops (table) and marts_ops (security_invoker views).
+    assert _fetch(full_warehouse, "SELECT to_regnamespace('warehouse_metadata') IS NULL") == [(True,)]
+    assert _fetch(
+        full_warehouse,
+        "SELECT c.oid::regclass::text, c.reloptions FROM pg_class c "
+        "WHERE c.oid::regclass::text IN ('ops.asset_sync_status', 'marts_ops.asset_freshness', "
+        "'marts_ops.mirror_freshness') ORDER BY 1",
+    ) == [
+        ("marts_ops.asset_freshness", ["security_invoker=true"]),
+        ("marts_ops.mirror_freshness", ["security_invoker=true"]),
+        ("ops.asset_sync_status", None),
+    ]
+    assert _fetch(full_warehouse, "SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'marts_ops'") == [(SYNC,)]
+    # public holds no tables or views; the hidden Metabase uploads schema exists.
+    assert _fetch(
+        full_warehouse,
+        "SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r','v')",
+    ) == [(0,)]
+    assert _fetch(full_warehouse, "SELECT to_regnamespace('ops_metabase_uploads') IS NOT NULL") == [(True,)]
+    # The dashboard role's search path and the function body follow the renames.
+    assert _search_path(full_warehouse, EXPLORER) == (
+        "search_path=base_airtable_unified_ysws_projects_db, public"
+    )
+    assert _fetch(full_warehouse, "SELECT base_slack.dedupe_member_analytics_csv()") == [(0,)]
+    # Comments come from the catalog.
+    assert _fetch(full_warehouse, "SELECT obj_description('base_hcb'::regnamespace, 'pg_namespace')")[0][0] == (
+        wc.schemas_by_name()["base_hcb"].comment
+    )
+
     # Running it again is refused as a whole: the sources are gone.
     with pytest.raises(psycopg2.errors.RaiseException, match="cutover refused"):
         _exec(full_warehouse, cutover.render_cutover_sql(renames))
-    rollback = cutover.select_renames(rollback=True)
-    _exec(full_warehouse, cutover.render_cutover_sql(rollback))
+
+    _exec(full_warehouse, cutover.render_rollback_sql(before))
     with full_warehouse.agent() as conn, conn.cursor() as cur:
-        assert cutover.verify(cur, renames, before) != []
-        assert cutover.snapshot_acls(cur, [o for o, _ in renames]) == before
+        assert cutover.check_catalog(cur, "before") == []
+        after_rollback = cutover.take_snapshot(cur)
+    assert after_rollback == before
+    assert _search_path(full_warehouse, EXPLORER) == "search_path=airtable_unified_ysws_projects_db, public"
+    assert _fetch(full_warehouse, "SELECT slack.dedupe_member_analytics_csv()") == [(0,)]
+    assert _fetch(
+        full_warehouse,
+        "SELECT pg_get_userbyid(relowner) FROM pg_class "
+        "WHERE oid = 'airtable_arcade__summer_24__app4kcwulfb02bv8q.users'::regclass",
+    ) == [(FIVETRAN,)]
 
 
 def test_cutover_is_all_or_nothing(full_warehouse):
-    renames = cutover.select_renames(["hcb", "stardance"])
     _exec(full_warehouse, 'CREATE SCHEMA "base_stardance"')
     with pytest.raises(psycopg2.errors.RaiseException, match="existing targets \\[base_stardance\\]"):
-        _exec(full_warehouse, cutover.render_cutover_sql(renames))
+        _exec(full_warehouse, cutover.render_cutover_sql(cutover.select_renames()))
+    assert _fetch(
+        full_warehouse,
+        "SELECT to_regnamespace('hcb') IS NOT NULL, to_regnamespace('marts_ops') IS NULL, "
+        "to_regclass('public.fd_cases') IS NOT NULL",
+    ) == [(True, True, True)]
+
+
+def test_cutover_refuses_when_marts_ops_exists(full_warehouse):
+    _exec(full_warehouse, "CREATE SCHEMA marts_ops")
+    with pytest.raises(psycopg2.errors.RaiseException, match="marts_ops already exists"):
+        _exec(full_warehouse, cutover.render_cutover_sql(cutover.select_renames()))
     assert _fetch(full_warehouse, "SELECT to_regnamespace('hcb') IS NOT NULL") == [(True,)]
-    _exec(full_warehouse, 'DROP SCHEMA "base_stardance"')
+
+
+def test_only_renames_just_those_schemas(full_warehouse):
+    renames = cutover.select_renames(["hcb", "stardance"])
+    sql = cutover.render_cutover_sql(renames)
+    assert "warehouse_metadata" not in sql and "OWNER TO" not in sql
+    _exec(full_warehouse, sql)
+    assert _fetch(
+        full_warehouse,
+        "SELECT to_regnamespace('base_hcb') IS NOT NULL, to_regnamespace('loops') IS NOT NULL, "
+        "to_regnamespace('warehouse_metadata') IS NOT NULL",
+    ) == [(True, True, True)]
+    _exec(full_warehouse, cutover.render_rollback_sql(only=["hcb", "stardance"]))
+    assert _fetch(full_warehouse, "SELECT to_regnamespace('hcb') IS NOT NULL") == [(True,)]
+
+
+def test_drop_old_dlt_staging_keeps_the_new_tables(full_warehouse):
+    _exec(full_warehouse, cutover.render_cutover_sql(cutover.select_renames()))
+    for _ in range(2):  # idempotent
+        _exec(full_warehouse, cutover.render_drop_old_dlt_staging_sql())
+    assert _fetch(
+        full_warehouse,
+        "SELECT relname FROM pg_class WHERE relnamespace = 'ops'::regnamespace AND relname LIKE 'dlt_stg%' ORDER BY 1",
+    ) == [("dlt_stg__base_airtable_genesis__projects",)]
+
+
+def test_drop_legacy_unified_ysws_is_restrict(full_warehouse):
+    with pytest.raises(psycopg2.errors.DependentObjectsStillExist):
+        _exec(full_warehouse, cutover.render_drop_legacy_unified_ysws_sql())
+    _exec(full_warehouse, f'DROP TABLE "{LEGACY_FIVETRAN}".t')
+    _exec(full_warehouse, cutover.render_drop_legacy_unified_ysws_sql())
+    assert _fetch(full_warehouse, f"SELECT to_regnamespace('{LEGACY_FIVETRAN}') IS NULL") == [(True,)]
 
 
 def test_regrant_sql_restores_grants_on_the_new_names(full_warehouse):
@@ -249,7 +444,6 @@ def test_regrant_sql_restores_grants_on_the_new_names(full_warehouse):
     assert 'GRANT USAGE ON SCHEMA "base_hcb" TO PUBLIC;' in sql
     _exec(full_warehouse, cutover.render_cutover_sql(renames))
     _exec(full_warehouse, sql)
-    _exec(full_warehouse, cutover.render_cutover_sql(cutover.select_renames(["hcb"], rollback=True)))
 
 
 def test_cutover_refuses_bad_input():
@@ -265,14 +459,28 @@ def test_cutover_refuses_bad_input():
 
 def test_cutover_cli_dry_run(monkeypatch, capsys, tmp_path):
     calls = []
-    monkeypatch.setattr(cutover.subprocess, "run", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(
+        cutover.subprocess, "run",
+        lambda *a, **k: calls.append(a) or type("R", (), {"returncode": 0})(),
+    )
     assert cutover.main(["run", "--reason", "phase 2", "--only", "hcb"]) == 0
     out = capsys.readouterr().out
     assert 'ALTER SCHEMA "hcb" RENAME TO "base_hcb";' in out and "dry run" in out
     assert calls == []
+    assert cutover.main(["sql"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("RENAME TO") == 119
+    assert 'CREATE SCHEMA "marts_ops" AUTHORIZATION "hc_warehouse_dagster";' in out
+    assert 'ALTER SCHEMA "base_airtable_arcade" OWNER TO "hc_warehouse_dagster";' in out
+    assert 'DROP VIEW IF EXISTS "public"."fd_cases" RESTRICT;' in out
     assert cutover.main(["sql", "--rollback", "--only", "hcb"]) == 0
     assert 'ALTER SCHEMA "base_hcb" RENAME TO "hcb";' in capsys.readouterr().out
+    assert cutover.main(["sql", "--step", "drop-old-dlt-staging"]) == 0
+    assert "dlt_stg__airtable_genesis__" in capsys.readouterr().out
     snapshot = tmp_path / "s.json"
     snapshot.write_text(json.dumps({"hcb": {"owner": "x", "grants": ["metabase:USAGE"], "relations": 1}}))
     assert cutover.main(["regrant", "--only", "hcb", "--snapshot", str(snapshot)]) == 0
     assert 'GRANT USAGE ON SCHEMA "base_hcb" TO "metabase";' in capsys.readouterr().out
+    assert cutover.main(["run", "--reason", "phase 2", "--only", "hcb", "--execute"]) == 0
+    (command,) = calls
+    assert command[0][1].endswith("bin/warehouse-admin-psql") and command[0][2:4] == ["--reason", "phase 2"]

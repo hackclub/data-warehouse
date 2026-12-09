@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: thirdspace
-    schema: thirdspace
+    schema: base_orchard_thirdspace
     tables:
       - name: addresses
         description: "Thirdspace addresses (city/state/country only, no street)."

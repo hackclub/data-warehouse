@@ -24,7 +24,7 @@ macondo_replication_config = {
     "target": "WAREHOUSE_DB",
     "defaults": {
         "mode": "full-refresh",
-        "object": "macondo.{stream_table}",
+        "object": "base_orchard_macondo.{stream_table}",
     },
     "streams": {
         "public.analytics_pageviews": None,

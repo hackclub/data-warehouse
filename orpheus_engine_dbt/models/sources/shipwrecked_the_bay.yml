@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: shipwrecked_the_bay
-    schema: shipwrecked_the_bay
+    schema: base_shipwrecked_the_bay
     quoting:
       identifier: true
     tables:

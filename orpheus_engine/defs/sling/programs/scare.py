@@ -21,7 +21,7 @@ scare_replication_config = {
     "target": "WAREHOUSE_DB",
     "defaults": {
         "mode": "full-refresh",
-        "object": "scare.{stream_table}"
+        "object": "base_orchard_scare.{stream_table}"
     },
     "streams": {
         "public.Account": {

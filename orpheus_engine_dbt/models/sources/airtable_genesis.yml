@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: airtable_genesis
-    schema: airtable_genesis
+    schema: base_airtable_genesis
     tables:
       - name: projects_in_progress
         description: "Genesis projects_in_progress table."

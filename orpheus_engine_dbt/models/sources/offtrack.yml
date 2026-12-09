@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: offtrack
-    schema: offtrack
+    schema: base_offtrack
     tables:
       - name: users
         description: "Off-Track users with email and hackatime linkage."

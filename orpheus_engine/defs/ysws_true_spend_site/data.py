@@ -6,7 +6,7 @@ YSWS budget pot spent. They are the same dollars seen at different moments --
 a program funding a budget is not the program's spend, it is the budget's
 funding -- so the two are never added together.
 
-Everything here reads the dbt models in `public_hcb_ysws_true_spend_analytics`
+Everything here reads the dbt models in `marts_hcb_ysws_true_spend`
 (see orpheus_engine_dbt/models/hcb_ysws_true_spend_analytics/) plus the HCB
 ledger, and returns plain Python dicts. No Dagster imports, so the site can be
 generated locally with `python -m orpheus_engine.defs.ysws_true_spend_site`.
@@ -24,8 +24,8 @@ from typing import Any, Dict, List, Optional
 
 from .freshness import Freshness, hcb_data_through
 
-SPEND_SCHEMA = "public_hcb_ysws_true_spend_analytics"
-HCB_SCHEMA = "public_hcb_analytics"
+SPEND_SCHEMA = "marts_hcb_ysws_true_spend"
+HCB_SCHEMA = "marts_hcb"
 
 # One row per program (canonical root HCB org), straight from the dbt rollup.
 PROGRAMS_SQL = f"""

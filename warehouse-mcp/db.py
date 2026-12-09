@@ -40,13 +40,14 @@ RETRY_BACKOFF_SECONDS = 0.25
 # fast with a clear error instead of hanging an interactive request.
 POOL_ACQUIRE_TIMEOUT_SECONDS = 10.0
 
-# Hidden internal schemas (warehouse_catalog.json, "discoverable": false):
-# dlt staging copies and sync bookkeeping (ops), credentials (private) and
-# Postgres extensions (internal). They are not data to query, so the catalog
-# tools neither list nor describe them. The database is the real guard: the
-# login's schema grants are revoked and private's tables have row-level
-# security with no policy (pg_read_all_data still implies USAGE and SELECT).
-HIDDEN_SCHEMAS = frozenset({"ops", "private", "internal"})
+# Hidden schemas (warehouse_catalog.json, "discoverable": false): dlt staging
+# copies and sync bookkeeping (ops), Metabase users' uploaded files
+# (ops_metabase_uploads), credentials (private) and Postgres extensions
+# (internal). They are not data to query, so the catalog tools neither list nor
+# describe them. The database is the real guard: the login's schema grants are
+# revoked and private's tables have row-level security with no policy
+# (pg_read_all_data still implies USAGE and SELECT).
+HIDDEN_SCHEMAS = frozenset({"ops", "ops_metabase_uploads", "private", "internal"})
 
 
 def is_hidden_schema(schema_name: str) -> bool:
@@ -792,7 +793,7 @@ class Database:
             return f"Schema '{schema_name}' not found or has no tables."
 
         # Get all tables and views in schema, with their comments. Views are
-        # listed too: some (warehouse_metadata.mirror_freshness) are the main
+        # listed too: some (marts_ops.mirror_freshness) are the main
         # way to read a schema, and their comments say how to read them.
         tables_sql = """
             SELECT t.table_name,

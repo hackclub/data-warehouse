@@ -23,7 +23,7 @@ pixl_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "pixl.{stream_table}",
+        "object": "base_orchard_pixl.{stream_table}",
     },
 
     "streams": {

@@ -34,7 +34,7 @@ horizons_replication_config = {
     # submission_audit_logs, is ~600k rows and copies in under a minute.
     "defaults": {
         "mode": "full-refresh",
-        "object": "horizons.{stream_table}",
+        "object": "base_orchard_horizons.{stream_table}",
     },
 
     # All 26 tables are listed explicitly; live credentials are excluded.

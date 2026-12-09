@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: airtable_high_seas
-    schema: airtable_high_seas___ysws_apptenfycuiyfgcr6
+    schema: base_airtable_high_seas
     tables:
       - name: people
         description: "High Seas participants (record_id, normalized email, slack_id, disciplinary status)."

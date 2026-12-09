@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: hack_club_the_game
-    schema: hack_club_the_game
+    schema: base_hack_club_the_game
     tables:
       - name: users
         description: "The Game user accounts with hackatime_id linkage."

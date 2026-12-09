@@ -360,7 +360,7 @@ stardance_custom_hourly AS (
         NULLIF(BTRIM(proj.repo_url), '') AS code_url,
         ROUND(SUM(pd.duration_seconds)::numeric / 3600.0, 4) AS raw_hours_logged,
         'custom'::text AS logging_method,
-        ('stardance.post_devlogs; posts=' || COUNT(*)::text) AS source_detail
+        ('base_stardance.post_devlogs; posts=' || COUNT(*)::text) AS source_detail
     FROM {{ source('stardance', 'post_devlogs') }} pd
     JOIN {{ source('stardance', 'posts') }} po
         ON po.postable_type = 'Post::Devlog' AND po.postable_id = pd.id
@@ -384,7 +384,7 @@ flavortown_custom_hourly AS (
         NULLIF(BTRIM(proj.repo_url), '') AS code_url,
         ROUND(SUM(pd.duration_seconds)::numeric / 3600.0, 4) AS raw_hours_logged,
         'custom'::text AS logging_method,
-        ('flavortown.post_devlogs; posts=' || COUNT(*)::text) AS source_detail
+        ('base_orchard_flavortown.post_devlogs; posts=' || COUNT(*)::text) AS source_detail
     FROM {{ source('flavortown', 'post_devlogs') }} pd
     JOIN {{ source('flavortown', 'posts') }} po
         ON po.postable_type = 'Post::Devlog' AND po.postable_id = pd.id
@@ -409,7 +409,7 @@ stack_custom_hourly AS (
         NULL::text AS code_url,
         SUM(je.hours_worked)::numeric AS raw_hours_logged,
         'custom'::text AS logging_method,
-        ('stack.journal_entries.hours_worked; entries=' || COUNT(*)::text) AS source_detail
+        ('base_stack.journal_entries.hours_worked; entries=' || COUNT(*)::text) AS source_detail
     FROM {{ source('stack', 'journal_entries') }} je
     JOIN {{ source('stack', 'users') }} u ON u.id = je.user_id
     WHERE je.hours_worked > 0 AND je.time_done IS NOT NULL
@@ -431,7 +431,7 @@ offtrack_custom_hourly AS (
         NULL::text AS code_url,
         SUM(je.hours_worked)::numeric AS raw_hours_logged,
         'custom'::text AS logging_method,
-        ('offtrack.journal_entries.hours_worked; entries=' || COUNT(*)::text) AS source_detail
+        ('base_offtrack.journal_entries.hours_worked; entries=' || COUNT(*)::text) AS source_detail
     FROM {{ source('offtrack', 'journal_entries') }} je
     JOIN {{ source('offtrack', 'users') }} u ON u.id = je.user_id
     WHERE je.hours_worked > 0 AND je.time_done IS NOT NULL
@@ -453,7 +453,7 @@ stasis_custom_hourly AS (
         NULLIF(BTRIM(proj."githubRepo"), '') AS code_url,
         SUM(ws."hoursClaimed")::numeric AS raw_hours_logged,
         'custom'::text AS logging_method,
-        ('stasis.work_session.hoursClaimed; sessions=' || COUNT(*)::text) AS source_detail
+        ('base_stasis.work_session.hoursClaimed; sessions=' || COUNT(*)::text) AS source_detail
     FROM {{ source('stasis', 'work_session') }} ws
     JOIN {{ source('stasis', 'project') }} proj ON proj.id = ws."projectId"
     JOIN {{ source('stasis', 'user') }} u ON u.id = proj."userId"
@@ -516,7 +516,7 @@ blueprint_custom_hourly AS (
         code_url,
         ROUND((entry_hours * LEAST(day_total_hours, 24) / day_total_hours)::numeric, 4) AS raw_hours_logged,
         'custom'::text AS logging_method,
-        ('blueprint.journal_entries.duration_seconds (capped 24h/entry + 24h/user-day); entries=' || entry_count::text) AS source_detail
+        ('base_blueprint.journal_entries.duration_seconds (capped 24h/entry + 24h/user-day); entries=' || entry_count::text) AS source_detail
     FROM (
         SELECT *,
             SUM(entry_hours) OVER (
@@ -646,7 +646,7 @@ construct_custom_hourly AS (
         code_url,
         ROUND((entry_hours * LEAST(day_total_hours, 24) / day_total_hours)::numeric, 4) AS raw_hours_logged,
         'custom'::text AS logging_method,
-        ('construct.devlog.timeSpent minutes (trust=blue; capped 24h/entry + 24h/user-day); entries=' || entry_count::text) AS source_detail
+        ('base_construct.devlog.timeSpent minutes (trust=blue; capped 24h/entry + 24h/user-day); entries=' || entry_count::text) AS source_detail
     FROM (
         SELECT *,
             SUM(entry_hours) OVER (
@@ -657,7 +657,7 @@ construct_custom_hourly AS (
 ),
 
 -- Shiba's app-backed Airtable base is currently available only through the
--- generic airtable_raw_all_bases mirror (base appg245A41MWc6Rej, synced
+-- generic base_airtable_raw_all_bases mirror (base appg245A41MWc6Rej, synced
 -- 2026-06-12). It contains both creator posts and logged-in player telemetry.
 --
 -- Creator posts are the credited-hour source: 4,582 valid post rows / 266
@@ -1306,7 +1306,7 @@ siege_ht_claims AS (
 ),
 
 -- Athena Award has no app database — its app reads/writes the Airtable base
--- directly, so the airtable_athena_award mirror IS the program db.
+-- directly, so the base_airtable_athena_award mirror IS the program db.
 -- projects.project_name is the Hackatime alias the user picked in-app from
 -- their own Hackatime projects; '_select#' is the untouched dropdown
 -- placeholder (2,390 rows), and 'other ysws project' marks projects imported
@@ -1315,7 +1315,7 @@ siege_ht_claims AS (
 -- are banked snapshot totals, NOT counted as time (SoM double-count
 -- rationale) — Hackatime is the only time source.
 --
--- Identity: slack_id -> hackatime.users.slack_uid -> hackatime user id ->
+-- Identity: slack_id -> base_hackatime.users.slack_uid -> hackatime user id ->
 -- first email (reuses ht_user_email). Measured 2026-06: slack matches
 -- 93.7% of duration-bearing claim pairs vs 90.2% by normalized email, and
 -- email adds zero pairs beyond slack, so slack is the sole join; the residual
@@ -1367,7 +1367,7 @@ athena_award_ht_claims AS (
 ),
 
 -- Milkyway has no app database — like athena_award, the app reads/writes its
--- Airtable base directly, so the airtable_milkyway dlt mirror is the program
+-- Airtable base directly, so the base_airtable_milkyway dlt mirror is the program
 -- db. projects.hackatime_projects is the alias linkage the user set in-app: a
 -- comma-separated list of the user's own Hackatime project names (973 of
 -- 2,939 projects have one; 220 list several). claim_start_ts is
@@ -1404,7 +1404,7 @@ milkyway_ht_claims AS (
       AND NOT COALESCE(u.is_banned, false)
 ),
 
--- Neighborhood 2025 is Airtable-backed. airtable_neighborhood.hackatime_projects
+-- Neighborhood 2025 is Airtable-backed. base_airtable_neighborhood.hackatime_projects
 -- is an explicit alias table linked to a neighbor (1,359/1,368 rows have a
 -- neighbor, 1,208 have a GitHub URL), not a full per-user Hackatime mirror.
 -- Hackatime is the only daily time source; total_time_hours on the Airtable
@@ -1440,7 +1440,7 @@ neighborhood_ht_claims AS (
 -- (hackatime_pulled_at is set on every devlog), and project.hackatime_total_seconds
 -- / hours_spent_seconds are banked snapshot totals — counting any of them next to
 -- the Hackatime claims would double count (SoM rationale). Identity is the user's
--- normalized email (carnival.user.email; hackatime_user_id is set on only 83/570
+-- normalized email (base_carnival.user.email; hackatime_user_id is set on only 83/570
 -- users, so email is the join key).
 --
 -- claim_start_ts is the program launch (2025-12-01), NOT the linkage row's
@@ -1724,7 +1724,7 @@ half_life_custom_hourly AS (
         user_email, project_name, code_url,
         ROUND(SUM(hours)::numeric, 4) AS raw_hours_logged,
         'hardware_build'::text AS logging_method,
-        'half_life.' || STRING_AGG(DISTINCT event_source, '+')
+        'base_orchard_half_life.' || STRING_AGG(DISTINCT event_source, '+')
             || '; entries=' || COUNT(*)::text AS source_detail
     FROM half_life_activity_events
     WHERE activity_ts >= TIMESTAMPTZ '2026-09-14 00:00:00 America/New_York'
@@ -1777,7 +1777,7 @@ half_life_active_day AS (
         'none'::text AS overlap_type,
         NULL::text[] AS overlapping_programs,
         NULL::text AS hackatime_alias,
-        'half_life.work_session; app active day (>=15 min that day)'::text AS source_detail,
+        'base_orchard_half_life.work_session; app active day (>=15 min that day)'::text AS source_detail,
         NULL::timestamptz AS claim_started_at
     FROM (
         SELECT user_email, program_day,
@@ -2108,7 +2108,7 @@ club_shop_activity AS (
         'none'::text AS overlap_type,
         NULL::text[] AS overlapping_programs,
         NULL::text AS hackatime_alias,
-        'club_shop.user_activity_days (DAU only, no durations)'::text AS source_detail,
+        'base_orchard_club_shop.user_activity_days (DAU only, no durations)'::text AS source_detail,
         NULL::timestamptz AS claim_started_at
     FROM {{ source('club_shop', 'user_activity_days') }} a
     JOIN {{ source('club_shop', 'users') }} u ON u."id" = a."user_id"
@@ -2129,7 +2129,7 @@ fabricate_custom_hourly AS (
         NULL::text AS code_url,
         ROUND(SUM((COALESCE(a."approved_seconds", a."seconds_spent") / 3600.0))::numeric, 4) AS raw_hours_logged,
         'custom'::text AS logging_method,
-        ('fabricate.journal_entries.seconds_spent; entries=' || COUNT(*)::text) AS source_detail
+        ('base_orchard_fabricate.journal_entries.seconds_spent; entries=' || COUNT(*)::text) AS source_detail
     FROM {{ source('fabricate', 'journal_entries') }} a
     JOIN {{ source('fabricate', 'users') }} u ON u."id" = a."user_id"
     WHERE COALESCE(a."approved_seconds", a."seconds_spent") > 0
@@ -2350,7 +2350,7 @@ macondo_activity AS (
         'none'::text AS overlap_type,
         NULL::text[] AS overlapping_programs,
         NULL::text AS hackatime_alias,
-        'macondo.daily_project_activity; hackatime+journal seconds spread across 24h'::text AS source_detail,
+        'base_orchard_macondo.daily_project_activity; hackatime+journal seconds spread across 24h'::text AS source_detail,
         NULL::timestamptz AS claim_started_at
     FROM macondo_daily md
     CROSS JOIN hours_of_day h
@@ -2397,7 +2397,7 @@ horizons_post_activity AS (
         'none'::text AS overlap_type,
         NULL::text[] AS overlapping_programs,
         NULL::text AS hackatime_alias,
-        'horizons.user_daily_activity; qualified seconds spread across 24h'::text AS source_detail,
+        'base_orchard_horizons.user_daily_activity; qualified seconds spread across 24h'::text AS source_detail,
         NULL::timestamptz AS claim_started_at
     FROM horizons_daily hd
     CROSS JOIN hours_of_day h
@@ -2460,7 +2460,7 @@ fallout_activity_log AS (
         'none'::text AS overlap_type,
         NULL::text[] AS overlapping_programs,
         NULL::text AS hackatime_alias,
-        'fallout.build_timelapses+journals'::text AS source_detail,
+        'base_fallout.build_timelapses+journals'::text AS source_detail,
         NULL::timestamptz AS claim_started_at
     FROM fallout_events
     WHERE (activity_hour AT TIME ZONE 'UTC')::date >= DATE '2026-03-01'
@@ -2556,7 +2556,7 @@ shrink_activity AS (
         'none'::text AS overlap_type,
         NULL::text[] AS overlapping_programs,
         NULL::text AS hackatime_alias,
-        'shrink.hackatime_days; detected SHRINK project seconds spread across 24h'::text AS source_detail,
+        'base_orchard_shrink.hackatime_days; detected SHRINK project seconds spread across 24h'::text AS source_detail,
         NULL::timestamptz AS claim_started_at
     FROM shrink_daily sd
     CROSS JOIN hours_of_day h

@@ -22,7 +22,7 @@ haggle_replication_config = {
     "target": "WAREHOUSE_DB",
     "defaults": {
         "mode": "full-refresh",
-        "object": "haggle.{stream_table}",
+        "object": "base_orchard_haggle.{stream_table}",
     },
     "streams": {
         "public.competitions_ship": {
@@ -52,7 +52,7 @@ def haggle_warehouse_mirror(
     """Replicates the Haggle DB → warehouse in a single shot.
 
     When HAGGLE_K8S_URL is unset, yields no Output (so no ASSET_MATERIALIZATION
-    is logged and warehouse_metadata.mirror_freshness continues reporting
+    is logged and marts_ops.mirror_freshness continues reporting
     never_synced) and records an AssetObservation instead of failing the job.
     """
     if not os.getenv("HAGGLE_K8S_URL"):

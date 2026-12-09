@@ -20,7 +20,7 @@ scraps_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "scraps.{stream_table}",
+        "object": "base_orchard_scraps.{stream_table}",
     },
 
     "streams": {

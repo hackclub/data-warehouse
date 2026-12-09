@@ -27,7 +27,7 @@ class FakeCursor:
         sql_upper = " ".join(sql.split()).upper()
         if sql_upper.startswith("CREATE TABLE"):
             self.events.append(("create",))
-        elif sql_upper.startswith("UPDATE LOOPS.CAMPAIGNS"):
+        elif sql_upper.startswith("UPDATE BASE_LOOPS.CAMPAIGNS"):
             if self.fail_on == "update":
                 raise RuntimeError("warehouse write failed")
             self.events.append(("stamp", params[0]))

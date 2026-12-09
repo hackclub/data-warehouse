@@ -6,7 +6,7 @@
 /*
     YSWS spend org tree — every HCB org belonging to each program: the org the
     Unified YSWS DB links to, plus every descendant of it through HCB's real
-    sub-organization relationship (hcb.events.parent_id), recursively.
+    sub-organization relationship (base_hcb.events.parent_id), recursively.
 
     See ysws_spend_programs for the mapping contract. This model adds no
     matching rules of its own. Descent stops only where it must:

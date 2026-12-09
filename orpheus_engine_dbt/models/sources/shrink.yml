@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: shrink
-    schema: shrink
+    schema: base_orchard_shrink
     tables:
       - name: users
         description: "SHRINK users with Hack Club Auth email."

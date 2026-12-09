@@ -18,7 +18,7 @@ midnight_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "midnight.{stream_table}",
+        "object": "base_orchard_midnight.{stream_table}",
     },
 
     "streams": {

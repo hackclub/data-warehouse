@@ -1,27 +1,32 @@
 """The warehouse schema catalog (``warehouse_catalog.json`` at the repo root).
 
-One entry per warehouse schema: its layer, the name it gets in the Phase 2
-schema reorganization, whether agents discover it, who may read it, and what it
-holds. ``orpheus_engine_tests/test_warehouse_catalog.py`` checks it against the
-code (every Sling, dlt, dbt and code-created schema is declared);
-``scripts/phase1_schema_prep.py --check-catalog`` checks it against a live
-database; ``scripts/schema_reorg_cutover.py`` renames schemas to ``phase2_name``.
+One entry per warehouse schema under its name from Phase 2 on (``name``): its
+layer, its name before the Phase 2 schema reorganization (``previous_name``,
+absent when it kept its name), whether agents discover it, who may read it, and
+what it holds. ``(previous_name, name)`` is the single old-to-new mapping that
+the cutover, Metabase and other follow-ups read.
+``orpheus_engine_tests/test_warehouse_catalog.py`` checks it against the code
+(every Sling, dlt, dbt and code-created schema is declared);
+``scripts/schema_reorg_cutover.py`` renames each ``previous_name`` to ``name``
+and checks a live database against the catalog (``check-catalog``).
 
 Layers
 ------
 ``base``      faithful source data (Sling mirrors, dlt and Dagster syncs, Fivetran)
-``marts``     modelled, stable interfaces (dbt models, warehouse_metadata)
-``ops``       sync machinery: dlt staging tables, sync state. Hidden.
+``marts``     modelled, stable interfaces (dbt models, marts_ops)
+``ops``       operational, not analysis data: sync machinery (``ops``) and
+              Metabase uploads (``ops_metabase_uploads``). Hidden.
 ``private``   credentials a sync needs, behind row-level security. Hidden.
 ``internal``  implementation-only objects such as extensions. Hidden.
 ``system``    Postgres's own ``public`` schema. Hidden.
 
-Phase 2 names
--------------
+Names
+-----
 ``base_orchard_<name>`` for Sling mirrors of Orchard-hosted program databases,
 ``base_airtable_<base>`` for Airtable data, ``base_<name>`` for other sources,
-``marts_<name>`` for modelled schemas (``marts_ops`` for warehouse_metadata),
-``ops`` / ``private`` / ``internal`` as they are, and the exceptions in
+``marts_<name>`` for modelled schemas (dbt writes ``marts_<schema>`` through
+``orpheus_engine_dbt/macros/generate_schema_name.sql``; ``marts_ops`` holds the
+freshness views), the hidden schemas as they are, and the exceptions in
 ``phase2_exceptions`` (``finance_2026``: Fivetran cannot rename a live
 destination schema).
 """
@@ -41,14 +46,13 @@ HIDDEN_LAYERS = ("ops", "private", "internal", "system")
 ACCESS_VALUES = ("agents", "hidden", "owner_only")
 SOURCES = ("sling", "dlt", "dagster", "dbt", "fivetran", "metabase", "postgres", "legacy")
 SOURCE_HOSTS = ("orchard", "external")
-STATUSES = ("live", "frozen", "new_phase1", "drop_phase1")
+STATUSES = ("live", "frozen", "new_phase1", "drop_phase1", "new_phase2", "drop_phase2")
 MAX_IDENTIFIER_BYTES = 63
 
 
 @dataclass(frozen=True)
 class CatalogSchema:
     name: str
-    phase2_name: Optional[str]
     layer: str
     domain: str
     source: str
@@ -56,9 +60,11 @@ class CatalogSchema:
     discoverable: bool
     access: str
     comment: str
+    previous_name: Optional[str] = None
     source_host: Optional[str] = None
     dbt_schema: Optional[str] = None
     phase2_note: Optional[str] = None
+    phase2_owner: Optional[str] = None
 
     @property
     def dropped_in_phase1(self) -> bool:
@@ -66,7 +72,18 @@ class CatalogSchema:
 
     @property
     def renamed_in_phase2(self) -> bool:
-        return self.phase2_name is not None and self.phase2_name != self.name
+        return self.previous_name is not None and self.previous_name != self.name
+
+    @property
+    def phase1_name(self) -> Optional[str]:
+        """Its name before the Phase 2 cutover (None if the cutover creates it)."""
+        if self.status == "new_phase2":
+            return None
+        return self.previous_name or self.name
+
+    @property
+    def exists_after_phase2(self) -> bool:
+        return self.status not in ("drop_phase1", "drop_phase2")
 
 
 @lru_cache(maxsize=1)
@@ -84,7 +101,7 @@ def schemas_by_name(path: Path = CATALOG_PATH) -> dict[str, CatalogSchema]:
 
 
 def hidden_schemas(path: Path = CATALOG_PATH) -> tuple[str, ...]:
-    """The hidden internal schemas (ops, private, internal)."""
+    """The hidden schemas (internal, ops, ops_metabase_uploads, private)."""
     return tuple(load_catalog_document(path)["hidden_schemas"])
 
 
@@ -93,12 +110,29 @@ def phase1_dropped_schemas(path: Path = CATALOG_PATH) -> tuple[str, ...]:
 
 
 def phase2_renames(path: Path = CATALOG_PATH) -> tuple[tuple[str, str], ...]:
-    """(current name, Phase 2 name) for every schema Phase 2 renames, sorted by current name."""
+    """(previous name, name) for every schema Phase 2 renames, sorted by previous name."""
     return tuple(
-        (s.name, s.phase2_name)  # type: ignore[misc]
-        for s in sorted(load_schemas(path), key=lambda s: s.name)
-        if s.renamed_in_phase2 and not s.dropped_in_phase1
+        sorted(
+            (s.previous_name, s.name)  # type: ignore[misc]
+            for s in load_schemas(path)
+            if s.renamed_in_phase2
+        )
     )
+
+
+def phase2_name_map(path: Path = CATALOG_PATH) -> dict[str, str]:
+    """Previous name -> name, for every renamed schema."""
+    return dict(phase2_renames(path))
+
+
+def phase2_owner_transfers(path: Path = CATALOG_PATH) -> tuple[tuple[str, str], ...]:
+    """(name, new owner) for every schema the cutover gives to another owner."""
+    return tuple(sorted((s.name, s.phase2_owner) for s in load_schemas(path) if s.phase2_owner))
+
+
+def phase2_steps(path: Path = CATALOG_PATH) -> dict:
+    """The cutover's steps besides renames (relation moves, view options, drops)."""
+    return load_catalog_document(path)["phase2"]
 
 
 HIDDEN_SCHEMAS: tuple[str, ...] = hidden_schemas()

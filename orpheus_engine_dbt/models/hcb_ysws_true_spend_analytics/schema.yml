@@ -6,7 +6,7 @@ models:
       YSWS spend program registry: one row per canonical program root HCB org.
       Roots come from Airtable ysws_programs HCB links plus exceptional manual
       entries. Nested Airtable roots roll up to their highest registered HCB
-      ancestor through hcb.events.parent_id.
+      ancestor through base_hcb.events.parent_id.
     columns:
       - name: root_event_id
         tests: [unique, not_null]
@@ -15,7 +15,7 @@ models:
 
   - name: ysws_spend_org_tree
     description: >
-      Every HCB org in each program's tree, discovered via hcb.events.parent_id
+      Every HCB org in each program's tree, discovered via base_hcb.events.parent_id
       recursive descent. Descent stops at other canonical program roots and at
       personal author/reviewer pots. Grain: (root_event_id, event_id).
     columns:
@@ -238,7 +238,7 @@ models:
   - name: marketing_videos_db_payments
     description: >
       One row per record in the "Payments" table of the "Hack Club Videos DB"
-      Airtable base (via airtable_raw_all_bases): historical marketing
+      Airtable base (via base_airtable_raw_all_bases): historical marketing
       payments to video authors that predate the ysws-marketing org. Each
       payment carries its match status against the marketing HCB tree;
       unmatched payments become synthetic BACKFILL- rows in ysws_spend_ledger.

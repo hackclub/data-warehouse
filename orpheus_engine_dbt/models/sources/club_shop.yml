@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: club_shop
-    schema: club_shop
+    schema: base_orchard_club_shop
     tables:
       - name: airtable_sync_state
         description: "Club Shop airtable_sync_state table."

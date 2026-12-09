@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: airtable_neighborhood
-    schema: airtable_neighborhood
+    schema: base_airtable_neighborhood
     tables:
       - name: hackatime_projects
         description: "Neighborhood Airtable Hackatime project alias rows, linked to neighbors."

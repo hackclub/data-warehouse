@@ -168,7 +168,7 @@ source_updates AS (
         SELECT MAX(updated_at)::timestamptz FROM {{ source('hack_club_the_game', 'hackatime_projects') }}
     ) s
 
-    -- Highway ended Oct 2025; highway_github is a one-time commit backfill, so
+    -- Highway ended Oct 2025; base_highway_github is a one-time commit backfill, so
     -- _synced_at is the scrape time and will read stale forever — expected for
     -- an ended program (the data is complete, not fresh).
     UNION ALL

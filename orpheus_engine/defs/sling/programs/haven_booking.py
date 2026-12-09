@@ -19,7 +19,7 @@ haven_booking_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "haven_booking.{stream_table}",
+        "object": "base_orchard_haven_booking.{stream_table}",
     },
 
     "streams": {

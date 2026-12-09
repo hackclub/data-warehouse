@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: wrong_tool
-    schema: wrong_tool
+    schema: base_orchard_wrong_tool
     tables:
       - name: active_storage_attachments
         description: "Wrong Tool active_storage_attachments table."

@@ -2,7 +2,7 @@
 
 Config tests: check_deposits and invoices copy an allowlist of columns (no check
 images, no free text, no payer card or bank details). The PaperTrail stream
-(public.versions -> hcb.admin_workflow_versions) copies only the admin-workflow
+(public.versions -> base_hcb.admin_workflow_versions) copies only the admin-workflow
 models, never `object` or the raw `object_changes`, and cuts `object_changes` down
 to an allowlist of attribute names on the source.
 
@@ -145,7 +145,7 @@ def test_table_stream_is_incremental_on_updated_at(stream):
     assert options["mode"] == "incremental"
     assert options["primary_key"] == ["id"]
     assert options["update_key"] == "updated_at"
-    assert options["object"] == "hcb.{stream_table}"
+    assert options["object"] == "base_hcb.{stream_table}"
     assert not options.get("disabled")
 
 
@@ -158,7 +158,7 @@ def test_versions_stream_is_an_append_only_sql_stream():
     assert options["mode"] == "incremental"
     assert options["primary_key"] == ["id"]
     assert options["update_key"] == "id"
-    assert options["object"] == "hcb.admin_workflow_versions"
+    assert options["object"] == "base_hcb.admin_workflow_versions"
     assert "select" not in options
     assert not options.get("disabled")
 
@@ -201,9 +201,9 @@ def test_approval_attempt_fields_are_kept():
 def test_mirror_indexes_the_new_streams():
     specs = set(_replication_index_specs(hcb_replication_config))
     for table in ("check_deposits", "invoices"):
-        assert ("hcb", table, ("id",)) in specs
-        assert ("hcb", table, ("updated_at",)) in specs
-    assert ("hcb", "admin_workflow_versions", ("id",)) in specs
+        assert ("base_hcb", table, ("id",)) in specs
+        assert ("base_hcb", table, ("updated_at",)) in specs
+    assert ("base_hcb", "admin_workflow_versions", ("id",)) in specs
 
 
 # --- End to end through Sling ---
@@ -361,8 +361,8 @@ def cluster(tmp_path_factory):
                 )
             cur.execute(f"GRANT SELECT ON ALL TABLES IN SCHEMA public TO {SOURCE_ROLE}")
         with closing(connect("warehouse")) as conn, conn.cursor() as cur:
-            cur.execute(f"CREATE SCHEMA hcb AUTHORIZATION {SYNC_ROLE}")
-            cur.execute(f"CREATE SCHEMA public_hcb_analytics AUTHORIZATION {SYNC_ROLE}")
+            cur.execute(f"CREATE SCHEMA base_hcb AUTHORIZATION {SYNC_ROLE}")
+            cur.execute(f"CREATE SCHEMA marts_hcb AUTHORIZATION {SYNC_ROLE}")
             reader = schema_reader.READERS["hcb_growth"]
             cur.execute(f"CREATE ROLE {reader.role} LOGIN NOINHERIT")
             cur.execute(schema_reader.render_grants_sql(reader))
@@ -392,7 +392,7 @@ def _run_sling(cluster) -> subprocess.CompletedProcess:
 def _columns(cur, table: str) -> list[str]:
     cur.execute(
         "SELECT column_name FROM information_schema.columns "
-        "WHERE table_schema = 'hcb' AND table_name = %s ORDER BY ordinal_position",
+        "WHERE table_schema = 'base_hcb' AND table_name = %s ORDER BY ordinal_position",
         (table,),
     )
     return [r[0] for r in cur.fetchall()]
@@ -411,26 +411,26 @@ def test_only_the_allowlisted_columns_land(cluster, first_load):
         assert _columns(cur, "invoices") == INVOICE_COLUMNS
         assert _columns(cur, "admin_workflow_versions") == VERSION_COLUMNS
         cur.execute(
-            "SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = 'hcb' "
+            "SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = 'base_hcb' "
             "AND table_name = 'admin_workflow_versions' AND column_name IN ('changes', 'changed_fields', 'id')"
         )
         assert dict(cur.fetchall()) == {"id": "bigint", "changed_fields": "text", "changes": "jsonb"}
-        cur.execute("SELECT count(*) FROM hcb.check_deposits")
+        cur.execute("SELECT count(*) FROM base_hcb.check_deposits")
         assert cur.fetchone() == (20,)
-        cur.execute("SELECT count(*) FROM hcb.invoices")
+        cur.execute("SELECT count(*) FROM base_hcb.invoices")
         assert cur.fetchone() == (15,)
 
 
 def test_no_planted_value_reaches_the_warehouse(cluster, first_load):
     with closing(cluster["connect"]("warehouse")) as conn, conn.cursor() as cur:
         for table in ("check_deposits", "invoices", "admin_workflow_versions"):
-            cur.execute(f"SELECT count(*) FROM hcb.{table} t WHERE t::text LIKE %s", (f"%{PLANTED}%",))
+            cur.execute(f"SELECT count(*) FROM base_hcb.{table} t WHERE t::text LIKE %s", (f"%{PLANTED}%",))
             assert cur.fetchone() == (0,), table
 
 
 def test_versions_keep_only_admin_models(cluster, first_load):
     with closing(cluster["connect"]("warehouse")) as conn, conn.cursor() as cur:
-        cur.execute("SELECT item_type FROM hcb.admin_workflow_versions ORDER BY id")
+        cur.execute("SELECT item_type FROM base_hcb.admin_workflow_versions ORDER BY id")
         types = [r[0] for r in cur.fetchall()]
     assert "Ledger::Item" not in types
     assert len(types) == len(_versions_rows()) - 1
@@ -438,7 +438,7 @@ def test_versions_keep_only_admin_models(cluster, first_load):
 
 def test_versions_changes_hold_only_allowlisted_keys(cluster, first_load):
     with closing(cluster["connect"]("warehouse")) as conn, conn.cursor() as cur:
-        cur.execute("SELECT item_type, changed_fields, changes::jsonb FROM hcb.admin_workflow_versions ORDER BY id")
+        cur.execute("SELECT item_type, changed_fields, changes::jsonb FROM base_hcb.admin_workflow_versions ORDER BY id")
         rows = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
     for _, changes in rows.values():
         assert set(changes or {}) <= set(HCB_VERSION_CHANGE_KEYS)
@@ -474,17 +474,17 @@ def test_second_run_appends_only_new_versions(cluster, first_load):
     run = _run_sling(cluster)
     output = run.stdout + run.stderr
     assert run.returncode == 0, output[-3000:]
-    assert 'inserted 1 rows into "hcb"."admin_workflow_versions"' in output
+    assert 'inserted 1 rows into "base_hcb"."admin_workflow_versions"' in output
     with closing(cluster["connect"]("warehouse")) as conn, conn.cursor() as cur:
-        cur.execute("SELECT count(*) FROM hcb.admin_workflow_versions")
+        cur.execute("SELECT count(*) FROM base_hcb.admin_workflow_versions")
         assert cur.fetchone() == (len(_versions_rows()),)
-        cur.execute("SELECT changes::jsonb FROM hcb.admin_workflow_versions WHERE item_type = 'Disbursement'")
+        cur.execute("SELECT changes::jsonb FROM base_hcb.admin_workflow_versions WHERE item_type = 'Disbursement'")
         assert cur.fetchone() == ({"aasm_state": ["reviewing", "pending"], "fulfilled_by_id": [None, 7]},)
 
 
 def test_hcb_growth_reader_can_read_the_new_tables(cluster, first_load):
     role = schema_reader.READERS["hcb_growth"].role
     with closing(cluster["connect"]("warehouse")) as conn, conn.cursor() as cur:
-        for table in ("hcb.check_deposits", "hcb.invoices", "hcb.admin_workflow_versions"):
+        for table in ("base_hcb.check_deposits", "base_hcb.invoices", "base_hcb.admin_workflow_versions"):
             cur.execute("SELECT has_table_privilege(%s, %s, 'SELECT')", (role, table))
             assert cur.fetchone() == (True,), table

@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: half_life
-    schema: half_life
+    schema: base_orchard_half_life
     quoting:
       identifier: true
     tables:

@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: loops
-    schema: loops
+    schema: base_loops
     tables:
       - name: audience
         description: "Loops audience data loaded into warehouse via DLT"

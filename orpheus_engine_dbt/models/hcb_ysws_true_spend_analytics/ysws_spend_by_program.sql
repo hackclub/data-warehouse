@@ -27,7 +27,7 @@
     ysws_spend_programs.member_ids, so the match survives program renames;
     NULL where the program has no approved projects (yet), has no Airtable
     record (manual roots), or is tracked app-natively (e.g. Stardance hours
-    live in stardance.projects).
+    live in base_stardance.projects).
 */
 
 WITH spend AS (

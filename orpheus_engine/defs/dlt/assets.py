@@ -301,7 +301,7 @@ def create_airtable_sync_assets(
         tables: List of table names to sync (e.g., ['neighbors', 'projects'])
         description: Optional custom description for the assets
         source_suffix: Optional suffix for source asset names (e.g., '_refresh')
-        warehouse_dataset_name: Override for warehouse dataset name (default: f"airtable_{base_name}")
+        warehouse_dataset_name: Override for warehouse dataset name (default: f"base_airtable_{base_name}")
         source_base_name: Override for the source base name in input dependencies (default: base_name)
     """
     assets_list = []  # Renamed from 'assets' to avoid potential module name conflict
@@ -317,7 +317,7 @@ def create_airtable_sync_assets(
                 name=f"{base_name}_{specific_table_name}_warehouse",
                 compute_kind="dlt",
                 group_name=f"dlt_airtable_{base_name}",
-                description=description or f"Loads {base_name}.{specific_table_name} data into the warehouse.airtable_{base_name} schema.",
+                description=description or f"Loads {base_name}.{specific_table_name} data into the warehouse.base_airtable_{base_name} schema.",
                 ins={
                     f"{specific_table_name}{source_suffix}": AssetIn(key_prefix=["airtable", actual_source_base_name])
                 }
@@ -325,7 +325,7 @@ def create_airtable_sync_assets(
             def sync_asset(context: AssetExecutionContext, **kwargs):
                 # Use specific_table_name that was captured by the factory function closure
                 pipeline_name_base = f"{base_name}_to_warehouse" 
-                dataset_name = warehouse_dataset_name if warehouse_dataset_name else f"airtable_{base_name}"
+                dataset_name = warehouse_dataset_name if warehouse_dataset_name else f"base_airtable_{base_name}"
                 table_name_warehouse = specific_table_name
 
                 # Get the input DataFrame (use the suffixed key)
@@ -703,7 +703,7 @@ athena_award_assets = create_airtable_sync_assets(
 slack_nps_assets = create_airtable_sync_assets(
     base_name="slack_nps",
     tables=["nps"],
-    description="Loads slack_nps.nps data into the warehouse.airtable_slack_nps schema."
+    description="Loads slack_nps.nps data into the warehouse.base_airtable_slack_nps schema."
 )
 
 campfire_assets = create_airtable_sync_assets(
@@ -718,26 +718,26 @@ campfire_assets = create_airtable_sync_assets(
         "theme", "campfire_workshops", "campfire_busan", "cf_busan_scan_in", "nps",
         "t_shirt_shipping", "t_shirts_delayed_packages", "blr_submissions", "blr_voting"
     ],
-    description="Loads campfire data into the warehouse.airtable_campfire schema.",
+    description="Loads campfire data into the warehouse.base_airtable_campfire schema.",
     drop_columns=AIRTABLE_SECRET_DROP_COLUMNS["campfire"],
 )
 
 campfire_flagship_assets = create_airtable_sync_assets(
     base_name="campfire_flagship",
     tables=["rsvps", "hour_estimation", "cool_game_hour_reduction"],
-    description="Loads campfire_flagship data into the warehouse.airtable_campfire_flagship schema."
+    description="Loads campfire_flagship data into the warehouse.base_airtable_campfire_flagship schema."
 )
 
 flavortown_assets = create_airtable_sync_assets(
     base_name="flavortown",
     tables=["users", "rsvps", "projects", "ship_events", "devlogs"],
-    description="Loads Flavortown data into the warehouse.airtable_flavortown schema."
+    description="Loads Flavortown data into the warehouse.base_airtable_flavortown schema."
 )
 
 milkyway_assets = create_airtable_sync_assets(
     base_name="milkyway",
     tables=["users", "projects", "devlogs", "artlog"],
-    description="Loads Milkyway data into the warehouse.airtable_milkyway schema.",
+    description="Loads Milkyway data into the warehouse.base_airtable_milkyway schema.",
     drop_columns=AIRTABLE_SECRET_DROP_COLUMNS["milkyway"],
 )
 
@@ -749,13 +749,13 @@ sleepover_assets = create_airtable_sync_assets(
         "prize_suggestion", "calendar_events", "show_and_tells",
         "travel_grant_applications"
     ],
-    description="Loads sleepover data into the warehouse.airtable_sleepover schema."
+    description="Loads sleepover data into the warehouse.base_airtable_sleepover schema."
 )
 
 hack_club_videos_db_assets = create_airtable_sync_assets(
     base_name="hack_club_videos_db",
     tables=["attributed_authors", "channels", "payments", "videos"],
-    description="Loads hack_club_videos_db data into the warehouse.airtable_hack_club_videos_db schema."
+    description="Loads hack_club_videos_db data into the warehouse.base_airtable_hack_club_videos_db schema."
 )
 
 # Daydream game-jam series: two Airtable bases (no app DB). Project hours are
@@ -769,44 +769,44 @@ daydream_assets = create_airtable_sync_assets(
         "patch_names",
         "ysws_config",
     ],
-    description="Loads daydream data into the warehouse.airtable_daydream schema."
+    description="Loads daydream data into the warehouse.base_airtable_daydream schema."
 )
 
 daydream_ops_assets = create_airtable_sync_assets(
     base_name="daydream_ops",
     tables=["all_attendees_ever", "projects", "confirmed_events"],
-    description="Loads daydream_ops data into the warehouse.airtable_daydream_ops schema."
+    description="Loads daydream_ops data into the warehouse.base_airtable_daydream_ops schema."
 )
 
 snowglobe_assets = create_airtable_sync_assets(
     base_name="snowglobe",
     tables=["projects", "activity", "orders", "posts", "users"],
-    description="Loads snowglobe data into the warehouse.airtable_snowglobe schema.",
+    description="Loads snowglobe data into the warehouse.base_airtable_snowglobe schema.",
     drop_columns=AIRTABLE_SECRET_DROP_COLUMNS["snowglobe"],
 )
 
 wrangler_assets = create_airtable_sync_assets(
     base_name="wrangler",
     tables=["ysws_project_submission", "shop_queue", "currency", "ysws_config"],
-    description="Loads wrangler data into the warehouse.airtable_wrangler schema."
+    description="Loads wrangler data into the warehouse.base_airtable_wrangler schema."
 )
 
 genesis_assets = create_airtable_sync_assets(
     base_name="genesis",
     tables=["projects_in_progress"],
-    description="Loads genesis data into the warehouse.airtable_genesis schema."
+    description="Loads genesis data into the warehouse.base_airtable_genesis schema."
 )
 
 mipmap_assets = create_airtable_sync_assets(
     base_name="mipmap",
     tables=["project"],
-    description="Loads mipmap data into the warehouse.airtable_mipmap schema."
+    description="Loads mipmap data into the warehouse.base_airtable_mipmap schema."
 )
 
 shredder_assets = create_airtable_sync_assets(
     base_name="shredder",
     tables=["rsvp_emails", "projects", "shop", "orders", "ships"],
-    description="Loads shredder data into the warehouse.airtable_shredder schema."
+    description="Loads shredder data into the warehouse.base_airtable_shredder schema."
 )
 
 # --- DLT Asset: Loads Data into Warehouse using DLT ---
@@ -823,7 +823,7 @@ def loops_audience(
     into the data warehouse (Postgres) using dlt.
     """
     pipeline_name = "loops_to_warehouse"
-    dataset_name = "loops" # This will typically be the schema name in Postgres
+    dataset_name = "base_loops"  # the Postgres schema
     table_name = "audience" # This will be the table name within the schema
 
     context.log.info(f"Starting DLT pipeline '{pipeline_name}' to load data.")

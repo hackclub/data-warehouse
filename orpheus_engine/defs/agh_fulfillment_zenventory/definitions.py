@@ -25,7 +25,7 @@ from dagster import (
 from .resources import ZenventoryResource
 
 
-SCHEMA_NAME = "agh_fulfillment_zenventory"
+SCHEMA_NAME = "base_zenventory"
 
 # Table name constants
 TABLE_ITEMS = "items"
@@ -45,7 +45,7 @@ def get_db_connection() -> "psycopg2.extensions.connection":
 
 
 def ensure_schema_exists(conn) -> None:
-    """Ensure the agh_fulfillment_zenventory schema exists."""
+    """Ensure the base_zenventory schema exists."""
     with conn.cursor() as cur:
         cur.execute(
             sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(SCHEMA_NAME))
@@ -824,7 +824,7 @@ def upsert_records(
 @asset(
     compute_kind="zenventory_api",
     group_name="agh_fulfillment_zenventory",
-    description="Syncs items (products/SKUs) from Zenventory to agh_fulfillment_zenventory.items"
+    description="Syncs items (products/SKUs) from Zenventory to base_zenventory.items"
 )
 def agh_fulfillment_zenventory_items(
     context: AssetExecutionContext,
@@ -890,7 +890,7 @@ def agh_fulfillment_zenventory_items(
 @asset(
     compute_kind="zenventory_api",
     group_name="agh_fulfillment_zenventory",
-    description="Syncs inventory levels from Zenventory to agh_fulfillment_zenventory.inventory"
+    description="Syncs inventory levels from Zenventory to base_zenventory.inventory"
 )
 def agh_fulfillment_zenventory_inventory(
     context: AssetExecutionContext,
@@ -938,7 +938,7 @@ def agh_fulfillment_zenventory_inventory(
 @asset(
     compute_kind="zenventory_api",
     group_name="agh_fulfillment_zenventory",
-    description="Syncs customer orders from Zenventory to agh_fulfillment_zenventory.customer_orders"
+    description="Syncs customer orders from Zenventory to base_zenventory.customer_orders"
 )
 def agh_fulfillment_zenventory_customer_orders(
     context: AssetExecutionContext,
@@ -1112,7 +1112,7 @@ def agh_fulfillment_zenventory_customer_orders(
 @asset(
     compute_kind="zenventory_api",
     group_name="agh_fulfillment_zenventory",
-    description="Syncs purchase orders from Zenventory to agh_fulfillment_zenventory.purchase_orders"
+    description="Syncs purchase orders from Zenventory to base_zenventory.purchase_orders"
 )
 def agh_fulfillment_zenventory_purchase_orders(
     context: AssetExecutionContext,
@@ -1174,7 +1174,7 @@ def get_max_shipped_date(conn) -> Optional[str]:
 @asset(
     compute_kind="zenventory_api",
     group_name="agh_fulfillment_zenventory",
-    description="Syncs shipment report from Zenventory to agh_fulfillment_zenventory.shipments"
+    description="Syncs shipment report from Zenventory to base_zenventory.shipments"
 )
 def agh_fulfillment_zenventory_shipments(
     context: AssetExecutionContext,

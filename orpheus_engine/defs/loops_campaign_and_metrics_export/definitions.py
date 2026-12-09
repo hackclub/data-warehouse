@@ -344,7 +344,7 @@ def _http_get_html(
     return resp.text
 
 
-# A campaign deleted in Loops stays in loops.campaigns. Signed in, its /compose
+# A campaign deleted in Loops stays in base_loops.campaigns. Signed in, its /compose
 # page answers 307 to the bare app root "/" (seen 2026-12-01 for every failing
 # id; none of them was on the team's campaign list, while live Draft and Sent
 # campaigns answered 200). Signed out, Loops answers 307 to
@@ -708,17 +708,17 @@ def loops_campaigns_to_warehouse(
     if not conn_string:
         raise ValueError("Environment variable WAREHOUSE_COOLIFY_URL is not set")
     
-    log.info(f"Upserting {loops_campaign_names_and_ids.height} campaigns to loops.campaigns table")
+    log.info(f"Upserting {loops_campaign_names_and_ids.height} campaigns to base_loops.campaigns table")
     
     try:
         with psycopg2.connect(conn_string) as conn:
             with conn.cursor() as cursor:
                 # Ensure schema exists
-                cursor.execute("CREATE SCHEMA IF NOT EXISTS loops")
+                cursor.execute("CREATE SCHEMA IF NOT EXISTS base_loops")
                 
                 # Create table if it doesn't exist (only with basic fields)
                 cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS loops.campaigns (
+                    CREATE TABLE IF NOT EXISTS base_loops.campaigns (
                         id TEXT PRIMARY KEY,
                         name TEXT,
                         emoji TEXT,
@@ -734,9 +734,9 @@ def loops_campaigns_to_warehouse(
                         IF NOT EXISTS (
                             SELECT 1 FROM pg_constraint 
                             WHERE conname = 'campaigns_pkey' 
-                            AND conrelid = 'loops.campaigns'::regclass
+                            AND conrelid = 'base_loops.campaigns'::regclass
                         ) THEN 
-                            ALTER TABLE loops.campaigns 
+                            ALTER TABLE base_loops.campaigns 
                             ADD PRIMARY KEY (id);
                         END IF;
                     END $$;
@@ -749,23 +749,23 @@ def loops_campaigns_to_warehouse(
                         -- Check if last_enriched_at column exists
                         IF EXISTS (
                             SELECT 1 FROM information_schema.columns 
-                            WHERE table_schema = 'loops' 
+                            WHERE table_schema = 'base_loops' 
                             AND table_name = 'campaigns' 
                             AND column_name = 'last_enriched_at'
                         ) THEN 
                             -- Rename last_enriched_at to content_last_fetched_at
-                            ALTER TABLE loops.campaigns 
+                            ALTER TABLE base_loops.campaigns 
                             RENAME COLUMN last_enriched_at TO content_last_fetched_at;
                         END IF;
                         
                         -- Add metrics_last_fetched_at column if it doesn't exist
                         IF NOT EXISTS (
                             SELECT 1 FROM information_schema.columns 
-                            WHERE table_schema = 'loops' 
+                            WHERE table_schema = 'base_loops' 
                             AND table_name = 'campaigns' 
                             AND column_name = 'metrics_last_fetched_at'
                         ) THEN 
-                            ALTER TABLE loops.campaigns 
+                            ALTER TABLE base_loops.campaigns 
                             ADD COLUMN metrics_last_fetched_at TIMESTAMP WITH TIME ZONE;
                         END IF;
                     END $$;
@@ -783,7 +783,7 @@ def loops_campaigns_to_warehouse(
                 execute_values(
                     cursor,
                     """
-                    INSERT INTO loops.campaigns (id, name, emoji)
+                    INSERT INTO base_loops.campaigns (id, name, emoji)
                     VALUES %s
                     ON CONFLICT (id) DO UPDATE SET
                         name = EXCLUDED.name,
@@ -828,17 +828,17 @@ def loops_mailing_lists_to_warehouse(
     if not conn_string:
         raise ValueError("Environment variable WAREHOUSE_COOLIFY_URL is not set")
     
-    log.info(f"Upserting {loops_mailing_lists.height} mailing lists to loops.mailing_lists table")
+    log.info(f"Upserting {loops_mailing_lists.height} mailing lists to base_loops.mailing_lists table")
     
     try:
         with psycopg2.connect(conn_string) as conn:
             with conn.cursor() as cursor:
                 # Ensure schema exists
-                cursor.execute("CREATE SCHEMA IF NOT EXISTS loops")
+                cursor.execute("CREATE SCHEMA IF NOT EXISTS base_loops")
                 
                 # Create table if it doesn't exist
                 cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS loops.mailing_lists (
+                    CREATE TABLE IF NOT EXISTS base_loops.mailing_lists (
                         id TEXT PRIMARY KEY,
                         friendly_name TEXT,
                         description TEXT,
@@ -870,7 +870,7 @@ def loops_mailing_lists_to_warehouse(
                 execute_values(
                     cursor,
                     """
-                    INSERT INTO loops.mailing_lists (
+                    INSERT INTO base_loops.mailing_lists (
                         id, friendly_name, description, is_public, 
                         color_scheme, deletion_status, campaigns_json, last_updated_at
                     )
@@ -931,7 +931,7 @@ def loops_campaigns_needing_content_fetch(
     # Build query with time-based content enrichment logic
     query = """
         SELECT id, name, emoji
-        FROM loops.campaigns
+        FROM base_loops.campaigns
         WHERE 
             -- Never enriched
             content_last_fetched_at IS NULL
@@ -1023,11 +1023,11 @@ def loops_campaigns_needing_metrics_fetch(
     query = """
         WITH recipient_counts AS (
             SELECT campaign_id, COUNT(*) AS recipients
-            FROM loops.campaign_metrics
+            FROM base_loops.campaign_metrics
             GROUP BY campaign_id
         )
         SELECT c.id, c.name, c.emoji
-        FROM loops.campaigns c
+        FROM base_loops.campaigns c
         LEFT JOIN recipient_counts rc ON rc.campaign_id = c.id
         WHERE 
             -- Only process sent campaigns
@@ -1123,11 +1123,11 @@ def loops_campaigns_needing_publishable_content_analysis(
                     BEGIN 
                         IF NOT EXISTS (
                             SELECT 1 FROM information_schema.columns 
-                            WHERE table_schema = 'loops' 
+                            WHERE table_schema = 'base_loops' 
                             AND table_name = 'campaigns' 
                             AND column_name = 'ai_publishable_processed_at'
                         ) THEN 
-                            ALTER TABLE loops.campaigns 
+                            ALTER TABLE base_loops.campaigns 
                             ADD COLUMN ai_publishable_processed_at TIMESTAMP WITH TIME ZONE;
                         END IF;
                     END $$;
@@ -1138,7 +1138,7 @@ def loops_campaigns_needing_publishable_content_analysis(
             # Build query for campaigns needing AI analysis
             query = """
                 SELECT id, name, emoji, subject, email_html, sent_at
-                FROM loops.campaigns
+                FROM base_loops.campaigns
                 WHERE 
                     status ILIKE 'sent'
                     AND email_html IS NOT NULL
@@ -1163,7 +1163,7 @@ def loops_campaigns_needing_publishable_content_analysis(
                 COUNT(CASE WHEN email_html IS NOT NULL AND email_html != '' THEN 1 END) as campaigns_with_html,
                 COUNT(CASE WHEN status ILIKE 'sent' AND email_html IS NOT NULL AND email_html != '' THEN 1 END) as sent_with_html,
                 COUNT(CASE WHEN status ILIKE 'sent' AND email_html IS NOT NULL AND email_html != '' AND ai_publishable_processed_at IS NULL THEN 1 END) as needing_analysis
-            FROM loops.campaigns
+            FROM base_loops.campaigns
         """
         
         debug_df = pl.read_database(debug_query, connection=conn)
@@ -1174,7 +1174,7 @@ def loops_campaigns_needing_publishable_content_analysis(
         # Debug: Show sample status values
         sample_query = """
             SELECT DISTINCT status, COUNT(*) as count
-            FROM loops.campaigns 
+            FROM base_loops.campaigns 
             GROUP BY status 
             ORDER BY count DESC
         """
@@ -1186,7 +1186,7 @@ def loops_campaigns_needing_publishable_content_analysis(
             SELECT id, name, status, 
                    CASE WHEN email_html IS NOT NULL THEN 'has_html' ELSE 'no_html' END as html_status,
                    CASE WHEN ai_publishable_processed_at IS NOT NULL THEN 'processed' ELSE 'not_processed' END as ai_status
-            FROM loops.campaigns 
+            FROM base_loops.campaigns 
             WHERE email_html IS NOT NULL AND email_html != ''
             ORDER BY sent_at DESC
             LIMIT 5
@@ -1456,14 +1456,14 @@ def loops_campaign_email_contents(
 @asset(
     compute_kind="sql",
     group_name="loops_campaign_and_metrics_export",
-    description="Updates loops.campaigns table with enriched content and sets content_last_fetched_at timestamp."
+    description="Updates base_loops.campaigns table with enriched content and sets content_last_fetched_at timestamp."
 )
 def loops_campaign_contents_to_warehouse(
     context: AssetExecutionContext,
     loops_campaign_email_contents: pl.DataFrame
 ) -> Output[None]:
     """
-    Upserts enriched campaign content to loops.campaigns table.
+    Upserts enriched campaign content to base_loops.campaigns table.
     Updates all enrichment fields and sets content_last_fetched_at = NOW().
     """
     log = context.log
@@ -1485,7 +1485,7 @@ def loops_campaign_contents_to_warehouse(
         raise ValueError("Environment variable WAREHOUSE_COOLIFY_URL is not set")
     
     enrichment_timestamp = datetime.now()
-    log.info(f"Upserting {loops_campaign_email_contents.height} enriched campaigns to loops.campaigns table")
+    log.info(f"Upserting {loops_campaign_email_contents.height} enriched campaigns to base_loops.campaigns table")
     
     try:
         with psycopg2.connect(conn_string) as conn:
@@ -1519,11 +1519,11 @@ def loops_campaign_contents_to_warehouse(
                         BEGIN 
                             IF NOT EXISTS (
                                 SELECT 1 FROM information_schema.columns 
-                                WHERE table_schema = 'loops' 
+                                WHERE table_schema = 'base_loops' 
                                 AND table_name = 'campaigns' 
                                 AND column_name = '{col_name}'
                             ) THEN 
-                                ALTER TABLE loops.campaigns 
+                                ALTER TABLE base_loops.campaigns 
                                 ADD COLUMN {col_name} {col_type};
                             END IF;
                         END $$;
@@ -1566,7 +1566,7 @@ def loops_campaign_contents_to_warehouse(
                 execute_values(
                     cursor,
                     """
-                    INSERT INTO loops.campaigns (
+                    INSERT INTO base_loops.campaigns (
                         id, name, emoji, status, email_message_id, subject,
                         from_name, from_email, reply_to_email, email_content_json,
                         email_html, email_markdown, created_at, sent_at, sent_count,
@@ -1935,14 +1935,14 @@ If a spacer sits **between two KEEP blocks** that originally had a single separa
 @asset(
     compute_kind="sql",
     group_name="loops_campaign_and_metrics_export",
-    description="Updates loops.campaigns table with AI publishable content analysis results."
+    description="Updates base_loops.campaigns table with AI publishable content analysis results."
 )
 def loops_campaign_publishable_content_to_warehouse(
     context: AssetExecutionContext,
     loops_campaign_publishable_content: pl.DataFrame
 ) -> Output[None]:
     """
-    Upserts AI analysis results to loops.campaigns table.
+    Upserts AI analysis results to base_loops.campaigns table.
     Updates AI fields and sets ai_publishable_processed_at = NOW().
     """
     log = context.log
@@ -1964,7 +1964,7 @@ def loops_campaign_publishable_content_to_warehouse(
         raise ValueError("Environment variable WAREHOUSE_COOLIFY_URL is not set")
     
     processing_timestamp = datetime.now()
-    log.info(f"Upserting {loops_campaign_publishable_content.height} AI analysis results to loops.campaigns table")
+    log.info(f"Upserting {loops_campaign_publishable_content.height} AI analysis results to base_loops.campaigns table")
     
     try:
         with psycopg2.connect(conn_string) as conn:
@@ -1985,11 +1985,11 @@ def loops_campaign_publishable_content_to_warehouse(
                         BEGIN 
                             IF NOT EXISTS (
                                 SELECT 1 FROM information_schema.columns 
-                                WHERE table_schema = 'loops' 
+                                WHERE table_schema = 'base_loops' 
                                 AND table_name = 'campaigns' 
                                 AND column_name = '{col_name}'
                             ) THEN 
-                                ALTER TABLE loops.campaigns 
+                                ALTER TABLE base_loops.campaigns 
                                 ADD COLUMN {col_name} {col_type};
                             END IF;
                         END $$;
@@ -2100,7 +2100,7 @@ def loops_campaign_publishable_content_to_warehouse(
                         execute_values(
                             cursor,
                             """
-                            INSERT INTO loops.campaigns (
+                            INSERT INTO base_loops.campaigns (
                                 id, ai_publishable_response_json, ai_publishable,
                                 ai_publishable_slug, ai_publishable_content_markdown, ai_publishable_content_html,
                                 ai_publishable_processed_at
@@ -2212,9 +2212,9 @@ CAMPAIGN_METRICS_SUMMARY_SCHEMA = {
 
 
 def _ensure_campaign_metrics_table(cursor) -> None:
-    """Create loops.campaign_metrics if it doesn't exist."""
+    """Create base_loops.campaign_metrics if it doesn't exist."""
     cursor.execute("""
-        CREATE TABLE IF NOT EXISTS loops.campaign_metrics (
+        CREATE TABLE IF NOT EXISTS base_loops.campaign_metrics (
             campaign_id TEXT NOT NULL,
             email TEXT NOT NULL,
             delivered_at TIMESTAMP WITH TIME ZONE,
@@ -2250,7 +2250,7 @@ def _persist_campaign_metrics(
                 execute_values(
                     cursor,
                     """
-                    INSERT INTO loops.campaign_metrics (
+                    INSERT INTO base_loops.campaign_metrics (
                         campaign_id, email, delivered_at, unsubscribed_date,
                         opens, clicks, complaint,
                         soft_bounce, hard_bounce, created_at
@@ -2284,7 +2284,7 @@ def _persist_campaign_metrics(
                     page_size=1000,
                 )
             cursor.execute("""
-                UPDATE loops.campaigns
+                UPDATE base_loops.campaigns
                 SET metrics_last_fetched_at = NOW()
                 WHERE id = %s
             """, (campaign_id,))
@@ -2437,7 +2437,7 @@ def loops_campaign_recipient_metrics(
 ) -> pl.DataFrame:
     """
     Fetches recipient-level metrics for each due campaign. After each campaign's
-    fetch completes, its rows are upserted into loops.campaign_metrics and its
+    fetch completes, its rows are upserted into base_loops.campaign_metrics and its
     metrics_last_fetched_at is stamped, in one commit. A run that is stopped
     partway keeps every campaign it finished.
 
@@ -2572,7 +2572,7 @@ def loops_audience_mailing_lists_to_warehouse(
     context: AssetExecutionContext
 ) -> Output[None]:
     """
-    Creates loops.audience_mailing_lists table by unpivoting mailing list columns.
+    Creates base_loops.audience_mailing_lists table by unpivoting mailing list columns.
     Extracts mailing list memberships from audience table and creates normalized join table.
     """
     log = context.log
@@ -2598,11 +2598,11 @@ def loops_audience_mailing_lists_to_warehouse(
         ) as conn:
             with conn.cursor() as cursor:
                 # Ensure schema exists
-                cursor.execute("CREATE SCHEMA IF NOT EXISTS loops")
+                cursor.execute("CREATE SCHEMA IF NOT EXISTS base_loops")
                 
                 # Create table if it doesn't exist
                 cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS loops.audience_mailing_lists (
+                    CREATE TABLE IF NOT EXISTS base_loops.audience_mailing_lists (
                         email TEXT NOT NULL,
                         mailing_list_id TEXT NOT NULL,
                         PRIMARY KEY (email, mailing_list_id)
@@ -2612,7 +2612,7 @@ def loops_audience_mailing_lists_to_warehouse(
                 # Get all mailing lists from the mailing_lists table
                 cursor.execute("""
                     SELECT id, friendly_name 
-                    FROM loops.mailing_lists 
+                    FROM base_loops.mailing_lists 
                     WHERE deletion_status != 'deleted' OR deletion_status IS NULL
                     ORDER BY id
                 """)
@@ -2620,7 +2620,7 @@ def loops_audience_mailing_lists_to_warehouse(
                 mailing_lists = cursor.fetchall()
                 
                 if not mailing_lists:
-                    log.warning("No mailing lists found in loops.mailing_lists table")
+                    log.warning("No mailing lists found in base_loops.mailing_lists table")
                     return Output(
                         value=None,
                         metadata={
@@ -2635,7 +2635,7 @@ def loops_audience_mailing_lists_to_warehouse(
                 cursor.execute("""
                     SELECT column_name 
                     FROM information_schema.columns 
-                    WHERE table_schema = 'loops' 
+                    WHERE table_schema = 'base_loops' 
                     AND table_name = 'audience' 
                     AND column_name LIKE 'loops_mailing_list_%'
                     ORDER BY column_name
@@ -2681,7 +2681,7 @@ def loops_audience_mailing_lists_to_warehouse(
                 # queues every later reader, until the COPYs below commit. DELETE
                 # takes ROW EXCLUSIVE, so readers keep seeing the old rows until
                 # this transaction commits.
-                cursor.execute("DELETE FROM loops.audience_mailing_lists")
+                cursor.execute("DELETE FROM base_loops.audience_mailing_lists")
                 log.info(f"Deleted {cursor.rowcount} old audience_mailing_lists rows")
                 
                 # Process each mailing list column
@@ -2694,7 +2694,7 @@ def loops_audience_mailing_lists_to_warehouse(
                     # Query audience data for this mailing list
                     query = f"""
                         SELECT email 
-                        FROM loops.audience 
+                        FROM base_loops.audience 
                         WHERE {col_name} = true 
                         AND email IS NOT NULL 
                         AND email != ''
@@ -2722,7 +2722,7 @@ def loops_audience_mailing_lists_to_warehouse(
                         try:
                             with open(temp_file, 'r') as f:
                                 cursor.copy_expert(
-                                    "COPY loops.audience_mailing_lists (email, mailing_list_id) FROM STDIN WITH CSV",
+                                    "COPY base_loops.audience_mailing_lists (email, mailing_list_id) FROM STDIN WITH CSV",
                                     f
                                 )
                             

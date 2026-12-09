@@ -16,7 +16,7 @@ crescent_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "crescent.{stream_table}",
+        "object": "base_orchard_crescent.{stream_table}",
     },
 
     "streams": {

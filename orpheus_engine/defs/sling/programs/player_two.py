@@ -21,7 +21,7 @@ player_two_replication_config = {
     "target": "WAREHOUSE_DB",
     "defaults": {
         "mode": "full-refresh",
-        "object": "player_two.{stream_table}",
+        "object": "base_orchard_player_two.{stream_table}",
     },
     "streams": {
         "public.activity_days": None,

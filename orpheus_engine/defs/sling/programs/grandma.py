@@ -21,7 +21,7 @@ grandma_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "grandma.{stream_table}",
+        "object": "base_orchard_grandma.{stream_table}",
     },
 
     "streams": {

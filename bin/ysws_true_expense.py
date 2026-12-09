@@ -41,7 +41,7 @@ CHILD-ORG TREES
 Many programs route real spend through child HCB orgs (ysws-siege-framework-grants,
 stardance-hardware, horizons-* houses, daydream/campfire city orgs). A single-org
 view calls those transfers X and understates spend. This tool consolidates the
-org TREE using HCB's actual sub-organization relationship (hcb.events.parent_id),
+org TREE using HCB's actual sub-organization relationship (base_hcb.events.parent_id),
 descended recursively — naming-independent, so it also catches sub-orgs that
 don't share the parent's slug prefix (blueprint has 46, scrapyard 93).
 Parent->child transfers are netted out (category I, neither expense nor
@@ -215,9 +215,9 @@ def list_programs():
     return query(f"""
         SELECT p.name AS program_name, {SLUG_EXPR} AS slug, e.id AS event_id,
                o.total_outflow_cents, p.weighted_total, p.budget_per_hour
-        FROM airtable_unified_ysws_projects_db.ysws_programs p
-        JOIN hcb.events e ON e.slug = {SLUG_EXPR}
-        JOIN public_hcb_analytics.orgs o ON o.event_id = e.id
+        FROM base_airtable_unified_ysws_projects_db.ysws_programs p
+        JOIN base_hcb.events e ON e.slug = {SLUG_EXPR}
+        JOIN marts_hcb.orgs o ON o.event_id = e.id
         WHERE p.hcb ~ '^https://hcb\\.hackclub\\.com/'
     """)
 
@@ -236,7 +236,7 @@ def resolve_slug(token, programs):
     hcb = query(f"""
         SELECT e.slug, e.name AS program_name, e.id AS event_id, o.total_outflow_cents,
                NULL::text AS weighted_total, NULL::text AS budget_per_hour
-        FROM hcb.events e JOIN public_hcb_analytics.orgs o ON o.event_id=e.id
+        FROM base_hcb.events e JOIN marts_hcb.orgs o ON o.event_id=e.id
         WHERE lower(e.slug)={sql_str(t)}
     """)
     if hcb:
@@ -260,8 +260,8 @@ def weighted_hours(program_name, hours_name, weighted_total_hint):
     rows = query(f"""
         SELECT COALESCE(SUM(ap.ysws_weighted_project_contribution::numeric),0)*10 AS wh,
                COUNT(*) AS n
-        FROM airtable_unified_ysws_projects_db.approved_projects ap
-        JOIN airtable_unified_ysws_projects_db.approved_projects__ysws_name yn
+        FROM base_airtable_unified_ysws_projects_db.approved_projects ap
+        JOIN base_airtable_unified_ysws_projects_db.approved_projects__ysws_name yn
           ON yn._dlt_parent_id = ap._dlt_id
         WHERE yn.value = {sql_str(name)}
     """)
@@ -348,7 +348,7 @@ def classify(row, own_slug, tree_slugs, net_by_slug):
 def discover_tree(root, includes, children_mode, excludes=()):
     """Build the org tree: root + --include-orgs + HCB sub-organizations.
 
-    Children come from the DB's actual sub-org relationship (hcb.events.parent_id),
+    Children come from the DB's actual sub-org relationship (base_hcb.events.parent_id),
     descended recursively. Personal author/reviewer pots (is_personal_pot, e.g.
     ysws-resolution-<name>) never join and are not descended into — transfers
     into them must stay category B. Slug-prefix lookalikes that are NOT sub-orgs
@@ -366,13 +366,13 @@ def discover_tree(root, includes, children_mode, excludes=()):
     root_ids_csv = ",".join(str(i) for i in members)
     desc = query(f"""
         WITH RECURSIVE tree AS (
-          SELECT e.id, e.slug, e.name, e.parent_id FROM hcb.events e
+          SELECT e.id, e.slug, e.name, e.parent_id FROM base_hcb.events e
           WHERE e.id IN ({root_ids_csv})
           UNION
-          SELECT e.id, e.slug, e.name, e.parent_id FROM hcb.events e
+          SELECT e.id, e.slug, e.name, e.parent_id FROM base_hcb.events e
           JOIN tree t ON e.parent_id = t.id)
         SELECT t.id AS event_id, t.slug, t.name, t.parent_id, o.total_outflow_cents
-        FROM tree t LEFT JOIN public_hcb_analytics.orgs o ON o.event_id = t.id
+        FROM tree t LEFT JOIN marts_hcb.orgs o ON o.event_id = t.id
     """)
     by_parent = {}
     for d in desc:
@@ -401,7 +401,7 @@ def discover_tree(root, includes, children_mode, excludes=()):
     # Diagnostic: slug-prefix lookalikes that are not sub-orgs in HCB.
     lookalikes = query(f"""
         SELECT e.id AS event_id, e.slug, e.name, o.total_outflow_cents
-        FROM hcb.events e JOIN public_hcb_analytics.orgs o ON o.event_id = e.id
+        FROM base_hcb.events e JOIN marts_hcb.orgs o ON o.event_id = e.id
         WHERE e.slug LIKE {sql_str(root["slug"] + "-")} || '%'
     """)
     lookalikes = [c for c in lookalikes if int(c["event_id"]) not in members
@@ -434,18 +434,18 @@ def analyze(prog, program_name, includes, hours_name, children_mode="auto", excl
     net_rows = query(f"""
         WITH fl AS (
           SELECT d.event_id AS other_id, SUM(d.amount) AS out_cents, 0 AS in_cents
-          FROM hcb.disbursements d
+          FROM base_hcb.disbursements d
           WHERE d.aasm_state='deposited' AND d.source_event_id IN ({ids_csv})
             AND d.event_id NOT IN ({ids_csv})
           GROUP BY 1
           UNION ALL
           SELECT d.source_event_id, 0, SUM(d.amount)
-          FROM hcb.disbursements d
+          FROM base_hcb.disbursements d
           WHERE d.aasm_state='deposited' AND d.event_id IN ({ids_csv})
             AND d.source_event_id NOT IN ({ids_csv})
           GROUP BY 1)
         SELECT ev.slug AS other_slug, SUM(fl.out_cents) AS out_cents, SUM(fl.in_cents) AS in_cents
-        FROM fl LEFT JOIN hcb.events ev ON ev.id = fl.other_id
+        FROM fl LEFT JOIN base_hcb.events ev ON ev.id = fl.other_id
         GROUP BY 1
     """)
     net_by_slug = {r["other_slug"]: (f(r["out_cents"]) / 100.0, f(r["in_cents"]) / 100.0)
@@ -455,7 +455,7 @@ def analyze(prog, program_name, includes, hours_name, children_mode="auto", excl
         SELECT org_id, transaction_date, transaction_type, amount_dollars, display_memo,
                dest_org_slug, dest_org_name, disbursement_name,
                is_internal_transfer, transaction_source_type
-        FROM public_hcb_analytics.ledger
+        FROM marts_hcb.ledger
         WHERE org_id IN ({ids_csv}) AND flow_direction='outflow' AND subledger_id IS NULL
           AND transaction_source_type <> 'CardGrant'
         ORDER BY transaction_date, amount_dollars
@@ -474,7 +474,7 @@ def analyze(prog, program_name, includes, hours_name, children_mode="auto", excl
                COALESCE(SUM(card_grants_total_cents),0) AS cg_total,
                COALESCE(SUM(card_grants_active_cents),0) AS cg_active,
                COALESCE(SUM(total_outflow_cents),0) AS outflow
-        FROM public_hcb_analytics.orgs WHERE event_id IN ({ids_csv})
+        FROM marts_hcb.orgs WHERE event_id IN ({ids_csv})
     """)[0]
 
     cat_totals = {c: 0.0 for c in CATEGORIES}
@@ -602,7 +602,7 @@ def main():
                          "Outpost). Transfers to them classify as X / inter-org.")
     ap.add_argument("--children", choices=["auto", "all", "none"], default="auto",
                     help="child-org discovery: 'auto' descends HCB's real sub-org "
-                         "tree (hcb.events.parent_id, default); 'all' additionally "
+                         "tree (base_hcb.events.parent_id, default); 'all' additionally "
                          "joins slug-prefix lookalikes that aren't linked sub-orgs; "
                          "'none' = single-org view.")
     ap.add_argument("--hours-name", help="ysws_name to match in approved_projects "

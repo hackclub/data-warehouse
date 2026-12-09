@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: construct
-    schema: construct
+    schema: base_construct
     quoting:
       identifier: true
     tables:

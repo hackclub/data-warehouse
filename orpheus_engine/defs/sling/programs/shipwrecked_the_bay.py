@@ -16,7 +16,7 @@ shipwrecked_the_bay_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "shipwrecked_the_bay.{stream_table}",
+        "object": "base_shipwrecked_the_bay.{stream_table}",
     },
 
     "streams": {

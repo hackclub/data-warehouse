@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: horizons
-    schema: horizons
+    schema: base_orchard_horizons
     tables:
       - name: users
         description: "Horizons users with hackatime_account linkage."

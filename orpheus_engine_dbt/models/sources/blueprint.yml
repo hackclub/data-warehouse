@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: blueprint
-    schema: blueprint
+    schema: base_blueprint
     tables:
       - name: users
         description: "Blueprint users."

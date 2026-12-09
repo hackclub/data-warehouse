@@ -43,8 +43,8 @@ ACTIVITY_START_DATE = "2026-03-01"
 _SQL = f"""
 WITH programs_with_activity AS (
   SELECT DISTINCT y.value AS program_id
-  FROM airtable_unified_ysws_projects_db.approved_projects__ysws y
-  JOIN airtable_unified_ysws_projects_db.approved_projects p
+  FROM base_airtable_unified_ysws_projects_db.approved_projects__ysws y
+  JOIN base_airtable_unified_ysws_projects_db.approved_projects p
     ON p._dlt_id = y._dlt_parent_id
   WHERE p.approved_at >= '{ACTIVITY_START_DATE}'
 ),
@@ -71,7 +71,7 @@ program_base AS (
         WHERE part <> ''
       )
     END AS acronym_prefix
-  FROM airtable_unified_ysws_projects_db.ysws_programs yp
+  FROM base_airtable_unified_ysws_projects_db.ysws_programs yp
   JOIN programs_with_activity pwa ON pwa.program_id = yp.id
 ),
 program_prefixes AS (
@@ -108,7 +108,7 @@ loops_events AS (
     END AS normalized_email,
     LOWER(event) AS event_name,
     event_date
-  FROM public_unified_analytics.events
+  FROM marts_unified.events
   WHERE email IS NOT NULL
     AND source_system = 'loops'
 ),
@@ -145,8 +145,8 @@ recent_project_rows AS (
       ELSE SPLIT_PART(LOWER(BTRIM(ap.email_trimmed_lowercased)), '+', 1)
     END AS normalized_email,
     COALESCE(ap.hours_spent, 0) AS hours_spent
-  FROM airtable_unified_ysws_projects_db.approved_projects ap
-  JOIN airtable_unified_ysws_projects_db.approved_projects__ysws y
+  FROM base_airtable_unified_ysws_projects_db.approved_projects ap
+  JOIN base_airtable_unified_ysws_projects_db.approved_projects__ysws y
     ON y._dlt_parent_id = ap._dlt_id
   WHERE ap.approved_at >= '{ACTIVITY_START_DATE}'
 ),
@@ -170,7 +170,7 @@ program_totals AS (
 ),
 all_programs AS (
   SELECT id AS program_id
-  FROM airtable_unified_ysws_projects_db.ysws_programs
+  FROM base_airtable_unified_ysws_projects_db.ysws_programs
 )
 SELECT
   ap.program_id,

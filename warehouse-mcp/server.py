@@ -148,9 +148,9 @@ async def _emit_audit_log(
 # text goes in the server instructions, the query tool description and the
 # list_schemas reply, because some clients drop server instructions.
 FRESHNESS_HINT = (
-    "Before trusting recent data, query warehouse_metadata.mirror_freshness "
+    "Before trusting recent data, query marts_ops.mirror_freshness "
     "(one row per schema: status, last_synced_at, age_hours, is_stale) or "
-    "warehouse_metadata.asset_freshness (one row per asset). It shows sync "
+    "marts_ops.asset_freshness (one row per asset). It shows sync "
     "time only: incremental mirrors may keep rows deleted at the source."
 )
 
@@ -298,12 +298,15 @@ async def list_tools() -> list[Tool]:
             name="list_schemas",
             description=(
                 "List all available schemas in the data warehouse.\n\n"
+                "Schemas are named by layer: base_<source> (raw source data), "
+                "base_orchard_<program> (Orchard program databases), base_airtable_<base> "
+                "(Airtable), marts_<subject> (modelled tables; prefer these).\n\n"
                 "Key schemas:\n"
-                "- warehouse_metadata: Sync freshness (mirror_freshness per schema, asset_freshness per asset)\n"
-                "- airtable_unified_ysws_projects_db: Shipped projects and NPS on programs\n"
-                "- public_unified_analytics: User histories and events on users\n"
-                "- loops.audience: User profile fields (geocoded country, etc.)\n"
-                "- public_hackatime_analytics: Coding activity (preferred over hackatime schema)"
+                "- marts_ops: Sync freshness (mirror_freshness per schema, asset_freshness per asset)\n"
+                "- base_airtable_unified_ysws_projects_db: Shipped projects and NPS on programs\n"
+                "- marts_unified: User histories and events on users\n"
+                "- base_loops.audience: User profile fields (geocoded country, etc.)\n"
+                "- marts_hackatime: Coding activity (preferred over base_hackatime)"
             ),
             inputSchema={
                 "type": "object",

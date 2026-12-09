@@ -2,7 +2,7 @@
 Airtable Raw All Bases Sync
 
 Discovers all Airtable bases accessible by the API token and syncs their
-complete contents into the `airtable_raw_all_bases` PostgreSQL schema.
+complete contents into the `base_airtable_raw_all_bases` PostgreSQL schema.
 
 Two tables:
   - bases: One row per BASE with full schema as JSONB
@@ -46,7 +46,7 @@ from dagster import (
 )
 
 
-SCHEMA_NAME = "airtable_raw_all_bases"
+SCHEMA_NAME = "base_airtable_raw_all_bases"
 FLUSH_THRESHOLD = 10_000
 CONCURRENT_BASES = 2
 TABLE_FETCH_DELAY = 0.25
@@ -752,7 +752,7 @@ def records_with_left_out_keys(
 @asset(
     compute_kind="airtable_api",
     group_name="airtable_raw_all_bases",
-    description="Syncs all Airtable bases, tables, fields, and records into airtable_raw_all_bases schema (bases + records tables)",
+    description="Syncs all Airtable bases, tables, fields, and records into base_airtable_raw_all_bases schema (bases + records tables)",
 )
 def airtable_raw_all_bases_sync(
     context: AssetExecutionContext,

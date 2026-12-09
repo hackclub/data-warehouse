@@ -25,7 +25,7 @@ stardance_replication_config = {
         "mode": "incremental",
         "primary_key": ["id"],
         "update_key": "updated_at",
-        "object": "stardance.{stream_table}",
+        "object": "base_stardance.{stream_table}",
     },
 
     "streams": {
@@ -155,7 +155,7 @@ def _stardance_full_refresh_config() -> dict:
         "target": stardance_replication_config["target"],
         "defaults": {
             "mode": "full-refresh",
-            "object": "stardance.{stream_table}",
+            "object": "base_stardance.{stream_table}",
         },
         "streams": streams,
     }
@@ -235,7 +235,7 @@ def stardance_warehouse_mirror(
         config = _stardance_full_refresh_config()
     else:
         context.log.info("Starting Stardance → warehouse incremental Sling replication")
-        _drop_invalid_indexes(context, "stardance")
+        _drop_invalid_indexes(context, "base_stardance")
         _ensure_incremental_target_indexes(
             context,
             stardance_replication_config,

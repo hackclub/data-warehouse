@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: stardance
-    schema: stardance
+    schema: base_stardance
     tables:
       - name: users
         description: "Stardance users (summer 2026 program)."

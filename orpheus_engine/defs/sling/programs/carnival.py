@@ -17,7 +17,7 @@ carnival_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "carnival.{stream_table}",
+        "object": "base_carnival.{stream_table}",
     },
 
     "streams": {

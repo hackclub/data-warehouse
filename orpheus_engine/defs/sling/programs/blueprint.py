@@ -17,7 +17,7 @@ blueprint_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "blueprint.{stream_table}",
+        "object": "base_blueprint.{stream_table}",
     },
 
     "streams": {

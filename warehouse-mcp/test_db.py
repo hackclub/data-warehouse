@@ -276,7 +276,7 @@ def test_execute_query_with_user_info_blocks_comment_escape_injection(server, mo
 
 
 def test_freshness_is_found_and_read_through_sql_alone(server, monkeypatch):
-    """No freshness tool: list_schemas shows warehouse_metadata and query reads the views."""
+    """No freshness tool: list_schemas shows marts_ops and query reads the views."""
     from datetime import datetime, timedelta, timezone
 
     from orpheus_engine.defs.freshness.definitions import AssetFreshnessSpec, write_mirror_freshness
@@ -297,16 +297,17 @@ def test_freshness_is_found_and_read_through_sql_alone(server, monkeypatch):
     async def use(database):
         schemas = await database.list_schemas()
         rows, _ = await database.execute_query(
-            "SELECT schema_name, status, is_stale FROM warehouse_metadata.mirror_freshness "
+            "SELECT schema_name, status, is_stale FROM marts_ops.mirror_freshness "
             "WHERE schema_name IN ('stardance', 'hcb') ORDER BY schema_name"
         )
         doc, _ = await database.execute_query(
-            "SELECT obj_description('warehouse_metadata.mirror_freshness'::regclass, 'pg_class') AS doc"
+            "SELECT obj_description('marts_ops.mirror_freshness'::regclass, 'pg_class') AS doc"
         )
         return schemas, rows, doc[0]["doc"]
 
     schemas, rows, doc = _on_database(server.mcp_url(), monkeypatch, use)
-    assert "warehouse_metadata" in schemas
+    assert "marts_ops" in schemas
+    assert "ops" not in schemas  # the freshness table's hidden schema
     assert rows == [
         {"schema_name": "hcb", "status": "stale", "is_stale": True},
         {"schema_name": "stardance", "status": "fresh", "is_stale": False},
@@ -330,12 +331,14 @@ def test_describe_schema_shows_the_freshness_views_and_their_comments(server, mo
         write_mirror_freshness(conn, [spec], {"stardance_warehouse_mirror": now}, recorded_at=now)
 
     async def use(database):
-        return await database.describe_schema("warehouse_metadata")
+        return await database.describe_schema("marts_ops")
 
     described = _on_database(server.mcp_url(), monkeypatch, use)
-    assert "## warehouse_metadata.mirror_freshness (view)" in described
-    assert "## warehouse_metadata.asset_freshness (view)" in described
-    assert f"## {FRESHNESS_TABLE}\n" in described
+    assert "## marts_ops.mirror_freshness (view)" in described
+    assert "## marts_ops.asset_freshness (view)" in described
+    # The table behind the views is in the hidden ops schema.
+    assert FRESHNESS_TABLE == "ops.asset_sync_status"
+    assert f"## {FRESHNESS_TABLE}" not in described
     assert "deleted at the source" in described
     assert "\n- status: " in described, "column comments must sit next to their column"
 

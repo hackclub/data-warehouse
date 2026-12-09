@@ -20,7 +20,7 @@ cubed_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "cubed.{stream_table}",
+        "object": "base_orchard_cubed.{stream_table}",
     },
 
     "streams": {

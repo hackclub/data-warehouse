@@ -22,7 +22,7 @@ jame_gam_replication_config = {
     "target": "WAREHOUSE_DB",
     "defaults": {
         "mode": "full-refresh",
-        "object": "jame_gam.{stream_table}"
+        "object": "base_orchard_jame_gam.{stream_table}"
     },
     "streams": {
         "ariw.cdnScreenshots": None,

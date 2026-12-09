@@ -25,9 +25,9 @@
 -- funnel Sankey: a user appears once for every stage they reached, so the
 -- diagram / funnel is just an aggregation of this table.
 --
--- Population: stardance.materialized_all_signups -- one row per distinct email
+-- Population: base_stardance.materialized_all_signups -- one row per distinct email
 -- ever entered into stardance.hackclub.com (RSVPs + users; fraud/banned already
--- excluded). Emails are LEFT JOINed to a deduped stardance.users row, so
+-- excluded). Emails are LEFT JOINed to a deduped base_stardance.users row, so
 -- user_id is NULL only at stage 1 for RSVP-only emails that never became a user.
 --
 -- How to use it:
@@ -38,7 +38,7 @@
 --                                     split a stage's population on the branch
 --                                     flags below (known_email / verified_during
 --                                     / already_verified) -- see notes per stage.
---   * Detailed / drill-down         : JOIN user_id -> stardance.users (or any
+--   * Detailed / drill-down         : JOIN user_id -> base_stardance.users (or any
 --                                     user-keyed table), or JOIN email across
 --                                     systems. Filter to a single stage first to
 --                                     avoid fan-out (a user has many stage rows).

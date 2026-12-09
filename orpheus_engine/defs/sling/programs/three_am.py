@@ -21,7 +21,7 @@ three_am_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "three_am.{stream_table}",
+        "object": "base_orchard_three_am.{stream_table}",
     },
 
     "streams": {

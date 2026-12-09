@@ -16,7 +16,7 @@ club_shop_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "club_shop.{stream_table}",
+        "object": "base_orchard_club_shop.{stream_table}",
     },
 
     "streams": {

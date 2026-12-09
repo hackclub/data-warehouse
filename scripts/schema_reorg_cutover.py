@@ -1,30 +1,52 @@
 #!/usr/bin/env python3
 """Phase 2 of the warehouse schema reorganization: rename schemas in place.
 
-Renames every schema to its ``phase2_name`` in warehouse_catalog.json with
-``ALTER SCHEMA ... RENAME TO``. A rename moves no data and keeps every table,
-view, grant and default privilege (they belong to the schema's OID, not its
-name), and queries already running keep their resolved tables. It breaks every
-query, dbt model, Sling target, dashboard and app that names the old schema, so
-Phase 2 ships with the code changes that use the new names and a Metabase
-update. This script only handles the database side.
+Renames every schema from its ``previous_name`` to its ``name`` in
+warehouse_catalog.json with ``ALTER SCHEMA ... RENAME TO``. A rename moves no
+data and keeps every table, view, grant, column grant and default privilege
+(they belong to the schema's OID, not its name), and queries already running
+keep their resolved tables. It breaks every query, dbt model, Sling target,
+dashboard and app that names the old schema, so Phase 2 ships with the code
+changes that use the new names. There are no compatibility views.
 
-All renames run in one transaction under a short lock timeout: they all happen
-or none do. Without --execute nothing is sent.
+The full cutover (no --only) also does, in the same transaction, the catalog's
+``phase2`` steps:
 
-    # 1. Before: save each schema's grants (read-only, as the agents' login)
-    PYTHONPATH=. .venv/bin/python scripts/schema_reorg_cutover.py snapshot \\
-        --env-file <.env> --out <scratch>/acl-before.json
+- gives the paused Fivetran schemas with a ``phase2_owner`` (and every relation
+  in them that ``fivetran`` owns) to ``hc_warehouse_dagster``;
+- creates ``marts_ops``, moves ``warehouse_metadata.asset_sync_status`` to
+  ``ops`` and the two freshness views to ``marts_ops`` (``security_invoker``),
+  then drops the empty ``warehouse_metadata``;
+- drops the stale views ``public.fd_cases``, ``public.gdpr_requests`` and
+  ``public.infra_tickets``;
+- rewrites every role ``search_path`` setting that names a renamed schema;
+- rewrites SQL and PL/pgSQL function bodies that name a renamed schema
+  (``slack.dedupe_member_analytics_csv``, now ``base_slack``);
+- comments every schema from the catalog.
+
+Everything runs in one transaction under a short lock timeout: it all happens
+or none of it does. Without --execute nothing is sent. Stop Dagster first: a
+sync still running against an old name would recreate it.
+
+    # 1. Before: check the catalog and save each schema's grants (read-only)
+    PYTHONPATH=. .venv/bin/python scripts/schema_reorg_cutover.py check-catalog \\
+        --env-file <.env> --phase before
+    ... snapshot --env-file <.env> --out <scratch>/acl-before.json
     # 2. The SQL (dry run), then send it through bin/warehouse-admin-psql
-    ... sql [--only hcb stardance ...]
-    ... run --reason "phase 2 schema cutover" [--only ...] [--execute]
-    # 3. After: check names and grants (read-only)
-    ... verify --env-file <.env> --snapshot <scratch>/acl-before.json [--only ...]
-    # Rollback: the reverse renames
-    ... sql --rollback [--only ...]
+    ... sql
+    ... run --reason "phase 2 schema cutover" [--execute]
+    # 3. After: check names, owners, grants and the extra steps (read-only)
+    ... verify --env-file <.env> --snapshot <scratch>/acl-before.json
+    ... check-catalog --env-file <.env> --phase after
+    # 4. After the first dlt loads under the new names: drop the old, empty
+    #    ops staging tables (named after the old dataset names)
+    ... run --step drop-old-dlt-staging --reason "..." [--execute]
+    # Rollback: the reverse (takes the snapshot to recreate the dropped views)
+    ... sql --rollback [--snapshot <scratch>/acl-before.json]
 
-``regrant`` renders GRANT USAGE statements from a snapshot onto the new names. A
-rename keeps grants, so this is only for repairing drift that verify reports.
+``--only`` renames just the given schemas (previous names) and skips the extra
+steps. ``regrant`` renders GRANT USAGE statements from a snapshot onto the new
+names: a rename keeps grants, so this only repairs drift that verify reports.
 """
 
 from __future__ import annotations
@@ -41,9 +63,15 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from orpheus_engine import warehouse_catalog as wc  # noqa: E402
+from orpheus_engine.defs.dlt.lock_safe_postgres import staging_table_prefix  # noqa: E402
 
 LOCK_TIMEOUT = "5s"
 ADMIN_PSQL = REPO_ROOT / "bin" / "warehouse-admin-psql"
+SYNC_ROLE = "hc_warehouse_dagster"
+OLD_METADATA_SCHEMA = "warehouse_metadata"
+MARTS_OPS = "marts_ops"
+LEGACY_UNIFIED_YSWS = "airtable_unified_ysws_projects_db_app3a5kjwyqxmlogh"
+STEPS = ("cutover", "drop-old-dlt-staging", "drop-legacy-unified-ysws")
 
 
 def _ident(name: str) -> str:
@@ -53,11 +81,18 @@ def _ident(name: str) -> str:
 
 
 def _literal(value: str) -> str:
+    if "\x00" in value:
+        raise ValueError("bad literal")
     return "'" + value.replace("'", "''") + "'"
 
 
+def _qualified(dotted: str) -> str:
+    schema, name = dotted.split(".", 1)
+    return f"{_ident(schema)}.{_ident(name)}"
+
+
 def select_renames(only: Sequence[str] | None = None, rollback: bool = False) -> list[tuple[str, str]]:
-    """(from, to) pairs; --only takes current (Phase 1) schema names."""
+    """(from, to) pairs; --only takes previous (Phase 1) schema names."""
     renames = list(wc.phase2_renames())
     if only:
         known = {old for old, _ in renames}
@@ -70,22 +105,27 @@ def select_renames(only: Sequence[str] | None = None, rollback: bool = False) ->
     return renames
 
 
-def render_cutover_sql(renames: Sequence[tuple[str, str]]) -> str:
-    """One transaction: check every source exists and no target does, then rename."""
+def _check_renames(renames: Sequence[tuple[str, str]]) -> None:
     if not renames:
         raise ValueError("nothing to rename")
     sources = [old for old, _ in renames]
     targets = [new for _, new in renames]
     if len(set(targets)) != len(targets) or set(sources) & set(targets):
         raise ValueError("renames must have distinct targets that are not also sources")
-    pairs = ", ".join(f"({_literal(o)}, {_literal(n)})" for o, n in renames)
+
+
+def _pairs(renames: Sequence[tuple[str, str]]) -> str:
+    return ", ".join(f"({_literal(o)}, {_literal(n)})" for o, n in renames)
+
+
+def _rename_lines(renames: Sequence[tuple[str, str]]) -> list[str]:
+    """Refuse unless every source exists and no target does, then rename."""
+    _check_renames(renames)
     lines = [
-        "BEGIN;",
-        f"SET LOCAL lock_timeout = {_literal(LOCK_TIMEOUT)};",
         "DO $$ DECLARE missing text; taken text; BEGIN",
         "  SELECT string_agg(o, ', ') FILTER (WHERE to_regnamespace(o) IS NULL),",
         "         string_agg(n, ', ') FILTER (WHERE to_regnamespace(n) IS NOT NULL)",
-        f"    INTO missing, taken FROM (VALUES {pairs}) v(o, n);",
+        f"    INTO missing, taken FROM (VALUES {_pairs(renames)}) v(o, n);",
         "  IF missing IS NOT NULL OR taken IS NOT NULL THEN",
         "    RAISE EXCEPTION 'cutover refused: missing sources [%], existing targets [%]',",
         "      coalesce(missing, ''), coalesce(taken, '');",
@@ -93,12 +133,215 @@ def render_cutover_sql(renames: Sequence[tuple[str, str]]) -> str:
         "END $$;",
     ]
     lines += [f"ALTER SCHEMA {_ident(old)} RENAME TO {_ident(new)};" for old, new in renames]
+    return lines
+
+
+def _owner_lines(transfers: Sequence[tuple[str, str]], from_owner: str) -> list[str]:
+    """Give each schema, and every relation in it that from_owner owns, to its new owner."""
+    lines = []
+    for schema, owner in transfers:
+        lines += [
+            f"ALTER SCHEMA {_ident(schema)} OWNER TO {_ident(owner)};",
+            "DO $$ DECLARE r record; BEGIN",
+            "  FOR r IN SELECT c.relname, c.relkind FROM pg_class c",
+            f"           WHERE c.relnamespace = {_literal(schema)}::regnamespace",
+            f"             AND c.relowner = {_literal(from_owner)}::regrole",
+            "             AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')",
+            "  LOOP",
+            "    EXECUTE format('ALTER %s %I.%I OWNER TO %I',",
+            "      CASE r.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW'",
+            "        WHEN 'f' THEN 'FOREIGN TABLE' WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END,",
+            f"      {_literal(schema)}, r.relname, {_literal(owner)});",
+            "  END LOOP;",
+            "END $$;",
+        ]
+    return lines
+
+
+def _search_path_lines(renames: Sequence[tuple[str, str]]) -> list[str]:
+    """Rewrite every ALTER ROLE ... SET search_path that names a renamed schema."""
+    return [
+        "DO $$ DECLARE r record; part text; parts text[]; mapped text; changed boolean; BEGIN",
+        "  FOR r IN",
+        "    SELECT s.setrole, s.setdatabase, substr(c, length('search_path=') + 1) AS value",
+        "    FROM pg_db_role_setting s, unnest(s.setconfig) c",
+        "    WHERE c LIKE 'search_path=%'",
+        "  LOOP",
+        "    parts := '{}'; changed := false;",
+        "    FOREACH part IN ARRAY string_to_array(r.value, ',') LOOP",
+        "      part := btrim(part);",
+        f"      SELECT n INTO mapped FROM (VALUES {_pairs(renames)}) v(o, n) WHERE o = btrim(part, '\"');",
+        "      IF mapped IS NOT NULL THEN",
+        "        parts := parts || quote_ident(mapped); changed := true;",
+        "      ELSE",
+        "        parts := parts || part;",
+        "      END IF;",
+        "    END LOOP;",
+        "    IF changed THEN",
+        "      EXECUTE format('ALTER ROLE %s %s SET search_path = %s',",
+        "        CASE WHEN r.setrole = 0 THEN 'ALL' ELSE r.setrole::regrole::text END,",
+        "        CASE WHEN r.setdatabase = 0 THEN '' ELSE",
+        "          'IN DATABASE ' || quote_ident((SELECT datname FROM pg_database WHERE oid = r.setdatabase)) END,",
+        "        array_to_string(parts, ', '));",
+        "    END IF;",
+        "  END LOOP;",
+        "END $$;",
+    ]
+
+
+def _function_lines(renames: Sequence[tuple[str, str]]) -> list[str]:
+    """Re-create user functions whose body names a renamed schema (schema-qualified)."""
+    return [
+        "DO $$ DECLARE f record; def text; pair record; BEGIN",
+        "  FOR f IN",
+        "    SELECT p.oid FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace",
+        "    WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'",
+        "      AND p.prokind IN ('f', 'p')",
+        "      AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass",
+        "                      AND d.objid = p.oid AND d.deptype = 'e')",
+        "  LOOP",
+        "    def := pg_get_functiondef(f.oid);",
+        f"    FOR pair IN SELECT o, n FROM (VALUES {_pairs(renames)}) v(o, n) LOOP",
+        "      def := regexp_replace(def, '(^|[^A-Za-z0-9_\".])' || pair.o || '\\.', '\\1' || pair.n || '.', 'g');",
+        "    END LOOP;",
+        "    IF def <> pg_get_functiondef(f.oid) THEN",
+        "      EXECUTE def;",
+        "    END IF;",
+        "  END LOOP;",
+        "END $$;",
+    ]
+
+
+def _split_metadata_lines(steps: dict) -> list[str]:
+    lines = [
+        "DO $$ BEGIN",
+        f"  IF to_regnamespace({_literal(MARTS_OPS)}) IS NOT NULL THEN",
+        f"    RAISE EXCEPTION 'cutover refused: {MARTS_OPS} already exists';",
+        "  END IF;",
+        "END $$;",
+        f"CREATE SCHEMA {_ident(MARTS_OPS)} AUTHORIZATION {_ident(SYNC_ROLE)};",
+    ]
+    for move in steps["relation_moves"]:
+        source = move["from"]
+        kind = "VIEW" if source.split(".", 1)[1] in {
+            v.split(".", 1)[1] for v in steps["security_invoker_views"]
+        } else "TABLE"
+        lines.append(f"ALTER {kind} {_qualified(source)} SET SCHEMA {_ident(move['to'])};")
+    for view in steps["security_invoker_views"]:
+        lines.append(f"ALTER VIEW {_qualified(view)} SET (security_invoker = true);")
+    lines.append(f"DROP SCHEMA {_ident(OLD_METADATA_SCHEMA)} RESTRICT;")
+    return lines
+
+
+def _comment_lines() -> list[str]:
+    return [
+        f"COMMENT ON SCHEMA {_ident(s.name)} IS {_literal(s.comment)};"
+        for s in wc.load_schemas()
+        if s.exists_after_phase2
+    ]
+
+
+def _comment_guarded(lines: list[str]) -> list[str]:
+    """Comment only schemas that exist (a frozen schema may be gone in a test database)."""
+    out = []
+    for line in lines:
+        schema = line.split(" IS ", 1)[0].removeprefix("COMMENT ON SCHEMA ")
+        name = schema[1:-1].replace('""', '"')
+        out += [
+            f"DO $$ BEGIN IF to_regnamespace({_literal(name)}) IS NOT NULL THEN",
+            f"  {line}",
+            "END IF; END $$;",
+        ]
+    return out
+
+
+def render_cutover_sql(renames: Sequence[tuple[str, str]], extras: bool | None = None) -> str:
+    """One transaction: renames, then (for the full catalog) the phase2 steps."""
+    _check_renames(renames)
+    if extras is None:
+        extras = sorted(renames) == sorted(wc.phase2_renames())
+    lines = ["BEGIN;", f"SET LOCAL lock_timeout = {_literal(LOCK_TIMEOUT)};"]
+    lines += _rename_lines(renames)
+    if extras:
+        steps = wc.phase2_steps()
+        lines += _owner_lines(wc.phase2_owner_transfers(), steps["previous_owner"])
+        lines += _split_metadata_lines(steps)
+        lines += [f"DROP VIEW IF EXISTS {_qualified(v)} RESTRICT;" for v in steps["drop_views"]]
+        lines += _search_path_lines(renames)
+        lines += _function_lines(renames)
+        lines += _comment_guarded(_comment_lines())
     lines.append("COMMIT;")
     return "\n".join(lines) + "\n"
 
 
+def render_rollback_sql(snapshot: dict | None = None, only: Sequence[str] | None = None) -> str:
+    """The reverse of render_cutover_sql. The dropped public views come back only from a snapshot."""
+    renames = select_renames(only)
+    back = [(new, old) for old, new in renames]
+    lines = ["BEGIN;", f"SET LOCAL lock_timeout = {_literal(LOCK_TIMEOUT)};"]
+    if not only:
+        steps = wc.phase2_steps()
+        lines.append(f"CREATE SCHEMA {_ident(OLD_METADATA_SCHEMA)} AUTHORIZATION {_ident(SYNC_ROLE)};")
+        for view in steps["security_invoker_views"]:
+            lines.append(f"ALTER VIEW {_qualified(view)} RESET (security_invoker);")
+        for move in reversed(steps["relation_moves"]):
+            name = move["from"].split(".", 1)[1]
+            kind = "VIEW" if f"{move['to']}.{name}" in steps["security_invoker_views"] else "TABLE"
+            lines.append(
+                f"ALTER {kind} {_ident(move['to'])}.{_ident(name)} SET SCHEMA {_ident(OLD_METADATA_SCHEMA)};"
+            )
+        lines.append(f"DROP SCHEMA {_ident(MARTS_OPS)} RESTRICT;")
+        previous_owner = steps["previous_owner"]
+        for schema, owner in wc.phase2_owner_transfers():
+            lines += _owner_lines([(schema, previous_owner)], owner)
+    lines += _rename_lines(back)
+    if not only:
+        lines += _search_path_lines(back)
+        lines += _function_lines(back)
+        for view, definition in sorted((snapshot or {}).get("_dropped_views", {}).items()):
+            lines.append(f"CREATE VIEW {_qualified(view)} AS {definition.rstrip().rstrip(';')};")
+    lines.append("COMMIT;")
+    return "\n".join(lines) + "\n"
+
+
+def render_drop_old_dlt_staging_sql() -> str:
+    """Drop ops staging tables named after an old dlt dataset name (empty after each load)."""
+    prefixes = sorted(
+        staging_table_prefix(s.previous_name)
+        for s in wc.load_schemas()
+        if s.source == "dlt" and s.renamed_in_phase2
+    )
+    array = ", ".join(_literal(p) for p in prefixes)
+    return "\n".join([
+        "BEGIN;",
+        f"SET LOCAL lock_timeout = {_literal(LOCK_TIMEOUT)};",
+        "DO $$ DECLARE r record; BEGIN",
+        "  FOR r IN SELECT c.relname FROM pg_class c",
+        "           WHERE c.relnamespace = 'ops'::regnamespace AND c.relkind IN ('r', 'p')",
+        f"             AND EXISTS (SELECT 1 FROM unnest(ARRAY[{array}]) p WHERE starts_with(c.relname, p))",
+        "  LOOP",
+        "    EXECUTE format('DROP TABLE ops.%I', r.relname);",
+        "  END LOOP;",
+        "END $$;",
+        "COMMIT;",
+    ]) + "\n"
+
+
+def render_drop_legacy_unified_ysws_sql() -> str:
+    """For the Metabase follow-up, once no card reads the old Fivetran copy."""
+    return "\n".join([
+        "BEGIN;",
+        f"SET LOCAL lock_timeout = {_literal(LOCK_TIMEOUT)};",
+        f"DROP SCHEMA IF EXISTS {_ident(LEGACY_UNIFIED_YSWS)} RESTRICT;",
+        "COMMIT;",
+    ]) + "\n"
+
+
+# --- Read-only checks ----------------------------------------------------------------
+
+
 def snapshot_acls(cur, schemas: Sequence[str]) -> dict[str, dict]:
-    """Owner and grants per schema, plus how many tables it holds, keyed by schema name."""
+    """Owner, grants, column grants and relation count per schema, keyed by schema name."""
     cur.execute(
         """
         SELECT n.nspname, pg_get_userbyid(n.nspowner),
@@ -106,20 +349,39 @@ def snapshot_acls(cur, schemas: Sequence[str]) -> dict[str, dict]:
                               CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END,
                               a.privilege_type))
                          FROM aclexplode(n.nspacl) a WHERE a.grantee <> n.nspowner), '{}'),
-               (SELECT count(*) FROM pg_class c WHERE c.relnamespace = n.oid AND c.relkind IN ('r','p','v','m','f'))
+               (SELECT count(*) FROM pg_class c WHERE c.relnamespace = n.oid AND c.relkind IN ('r','p','v','m','f')),
+               (SELECT count(*) FROM pg_attribute att JOIN pg_class c ON c.oid = att.attrelid
+                 WHERE c.relnamespace = n.oid AND att.attacl IS NOT NULL)
         FROM pg_namespace n WHERE n.nspname = ANY(%s)
         """,
         (list(schemas),),
     )
     return {
-        name: {"owner": owner, "grants": sorted(grants), "relations": int(count)}
-        for name, owner, grants, count in cur.fetchall()
+        name: {"owner": owner, "grants": sorted(grants), "relations": int(count), "column_grants": int(cols)}
+        for name, owner, grants, count, cols in cur.fetchall()
     }
+
+
+def snapshot_dropped_views(cur) -> dict[str, str]:
+    views = wc.phase2_steps()["drop_views"]
+    cur.execute(
+        "SELECT v, pg_get_viewdef(to_regclass(v)) FROM unnest(%s::text[]) v WHERE to_regclass(v) IS NOT NULL",
+        (list(views),),
+    )
+    return dict(cur.fetchall())
+
+
+def take_snapshot(cur) -> dict:
+    renames = select_renames()
+    data = snapshot_acls(cur, [old for old, _ in renames])
+    data["_dropped_views"] = snapshot_dropped_views(cur)
+    return data
 
 
 def verify(cur, renames: Sequence[tuple[str, str]], before: dict[str, dict] | None) -> list[str]:
     """Failures after a cutover: names, owners, grants and relation counts carried over."""
     failures = []
+    transfers = dict(wc.phase2_owner_transfers())
     after = snapshot_acls(cur, [n for _, n in renames] + [o for o, _ in renames])
     for old, new in renames:
         if old in after:
@@ -131,10 +393,94 @@ def verify(cur, renames: Sequence[tuple[str, str]], before: dict[str, dict] | No
             if old not in before:
                 failures.append(f"{old} is not in the snapshot")
                 continue
-            for key in ("owner", "grants", "relations"):
-                if before[old][key] != after[new][key]:
-                    failures.append(f"{new} {key} changed: {before[old][key]} -> {after[new][key]}")
+            for key in ("owner", "grants", "relations", "column_grants"):
+                if key not in before[old]:
+                    continue
+                expected = before[old][key]
+                if key == "owner" and new in transfers:
+                    expected = transfers[new]
+                if expected != after[new][key]:
+                    failures.append(f"{new} {key} changed: {expected} -> {after[new][key]}")
     return failures
+
+
+def verify_extras(cur) -> list[str]:
+    """Failures in the full cutover's extra steps."""
+    failures = []
+    steps = wc.phase2_steps()
+    previous_owner = steps["previous_owner"]
+    for schema, owner in wc.phase2_owner_transfers():
+        cur.execute(
+            "SELECT pg_get_userbyid(n.nspowner), (SELECT count(*) FROM pg_class c WHERE c.relnamespace = n.oid"
+            " AND c.relowner = to_regrole(%s)) FROM pg_namespace n WHERE n.nspname = %s",
+            (previous_owner, schema),
+        )
+        row = cur.fetchone()
+        if row is None:
+            failures.append(f"{schema} does not exist")
+        elif row[0] != owner or row[1]:
+            failures.append(f"{schema} owner {row[0]}, {row[1]} relations still owned by {previous_owner}")
+    if _exists(cur, OLD_METADATA_SCHEMA):
+        failures.append(f"{OLD_METADATA_SCHEMA} still exists")
+    for move in steps["relation_moves"]:
+        name = move["from"].split(".", 1)[1]
+        if not _relation(cur, f"{move['to']}.{name}"):
+            failures.append(f"{move['to']}.{name} does not exist")
+    for view in steps["security_invoker_views"]:
+        cur.execute("SELECT reloptions FROM pg_class WHERE oid = to_regclass(%s)", (view,))
+        row = cur.fetchone()
+        if not row or "security_invoker=true" not in (row[0] or []):
+            failures.append(f"{view} is not security_invoker")
+    for view in steps["drop_views"]:
+        if _relation(cur, view):
+            failures.append(f"{view} still exists")
+    cur.execute(
+        "SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r','p','v','m','f')"
+    )
+    if cur.fetchone()[0]:
+        failures.append("public still holds tables or views")
+    old_names = sorted(o for o, _ in wc.phase2_renames())
+    cur.execute(
+        "SELECT s.setrole::regrole::text, c FROM pg_db_role_setting s, unnest(s.setconfig) c"
+        " WHERE c LIKE 'search_path=%%'"
+    )
+    for role, setting in cur.fetchall():
+        parts = [p.strip().strip('"') for p in setting.split("=", 1)[1].split(",")]
+        stale = sorted(set(parts) & set(old_names))
+        if stale:
+            failures.append(f"role {role} search_path still names {stale}")
+    return failures
+
+
+def check_catalog(cur, phase: str = "after") -> list[str]:
+    """Live schemas against warehouse_catalog.json, before or after the cutover."""
+    cur.execute("SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'")
+    live = {r[0] for r in cur.fetchall()}
+    schemas = wc.load_schemas()
+    if phase == "before":
+        expected = {
+            s.phase1_name for s in schemas if s.status not in ("drop_phase1", "new_phase2")
+        }
+    else:
+        expected = {s.name for s in schemas if s.exists_after_phase2}
+    failures = []
+    undeclared = sorted(live - expected)
+    missing = sorted(expected - live)
+    if undeclared:
+        failures.append(f"live schemas not in warehouse_catalog.json ({phase} Phase 2): {undeclared}")
+    if missing:
+        failures.append(f"catalog schemas missing ({phase} Phase 2): {missing}")
+    return failures
+
+
+def _exists(cur, schema: str) -> bool:
+    cur.execute("SELECT to_regnamespace(%s) IS NOT NULL", (schema,))
+    return bool(cur.fetchone()[0])
+
+
+def _relation(cur, name: str) -> bool:
+    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (name,))
+    return bool(cur.fetchone()[0])
 
 
 def render_regrant_sql(renames: Sequence[tuple[str, str]], before: dict[str, dict]) -> str:
@@ -163,55 +509,81 @@ def _connect_readonly(env_file: Path):
     return conn
 
 
+def _render_step(step: str, only, rollback: bool, snapshot: dict | None) -> str:
+    if step == "drop-old-dlt-staging":
+        return render_drop_old_dlt_staging_sql()
+    if step == "drop-legacy-unified-ysws":
+        return render_drop_legacy_unified_ysws_sql()
+    if rollback:
+        return render_rollback_sql(snapshot, only)
+    return render_cutover_sql(select_renames(only))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("sql", "run", "verify", "snapshot", "regrant"):
+    for name in ("sql", "run", "verify", "snapshot", "regrant", "check-catalog"):
         p = sub.add_parser(name)
-        p.add_argument("--only", nargs="+", help="current (Phase 1) schema names")
+        if name != "check-catalog":
+            p.add_argument("--only", nargs="+", help="previous (Phase 1) schema names; skips the extra steps")
         if name in ("sql", "run"):
-            p.add_argument("--rollback", action="store_true", help="the reverse renames")
+            p.add_argument("--step", choices=STEPS, default="cutover")
+            p.add_argument("--rollback", action="store_true", help="the reverse of the cutover")
+            p.add_argument("--snapshot", type=Path, help="rollback: recreate the dropped views from it")
         if name == "run":
             p.add_argument("--reason", required=True)
             p.add_argument("--execute", action="store_true", help="really send it (default: dry run)")
-        if name in ("verify", "snapshot"):
+        if name in ("verify", "snapshot", "check-catalog"):
             p.add_argument("--env-file", type=Path, required=True)
         if name == "snapshot":
             p.add_argument("--out", type=Path, required=True)
-        if name in ("verify", "regrant"):
-            p.add_argument("--snapshot", type=Path, required=(name == "regrant"))
+        if name == "verify":
+            p.add_argument("--snapshot", type=Path)
+        if name == "regrant":
+            p.add_argument("--snapshot", type=Path, required=True)
+        if name == "check-catalog":
+            p.add_argument("--phase", choices=("before", "after"), default="after")
     args = parser.parse_args(argv)
 
-    rollback = getattr(args, "rollback", False)
-    renames = select_renames(args.only, rollback=rollback)
-    if args.command == "sql":
-        sys.stdout.write(render_cutover_sql(renames))
-        return 0
-    if args.command == "run":
-        sql = render_cutover_sql(renames)
+    only = getattr(args, "only", None)
+    snapshot_path = getattr(args, "snapshot", None)
+    if args.command in ("sql", "run"):
+        snapshot = json.loads(snapshot_path.read_text()) if snapshot_path else None
+        sql = _render_step(args.step, only, args.rollback, snapshot)
+        if args.command == "sql":
+            sys.stdout.write(sql)
+            return 0
         if not args.execute:
             sys.stdout.write(sql)
-            print(f"-- dry run: would send {len(renames)} renames with {ADMIN_PSQL.name} --reason {args.reason!r}")
+            print(f"-- dry run: would send {args.step} with {ADMIN_PSQL.name} --reason {args.reason!r}")
             return 0
         return subprocess.run([sys.executable, str(ADMIN_PSQL), "--reason", args.reason, "-c", sql]).returncode
     if args.command == "regrant":
-        sys.stdout.write(render_regrant_sql(renames, json.loads(args.snapshot.read_text())))
+        sys.stdout.write(render_regrant_sql(select_renames(only), json.loads(args.snapshot.read_text())))
         return 0
     conn = _connect_readonly(args.env_file)
     try:
         with conn.cursor() as cur:
             if args.command == "snapshot":
-                data = snapshot_acls(cur, [old for old, _ in renames])
+                data = take_snapshot(cur) if not only else snapshot_acls(cur, only)
                 args.out.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
-                print(f"saved {len(data)} schemas to {args.out}")
+                print(f"saved {len([k for k in data if not k.startswith('_')])} schemas to {args.out}")
                 return 0
-            before = json.loads(args.snapshot.read_text()) if args.snapshot else None
-            failures = verify(cur, renames, before)
+            if args.command == "check-catalog":
+                failures = check_catalog(cur, args.phase)
+                checked = "catalog"
+            else:
+                renames = select_renames(only)
+                before = json.loads(snapshot_path.read_text()) if snapshot_path else None
+                failures = verify(cur, renames, before)
+                if not only:
+                    failures += verify_extras(cur)
+                checked = f"{len(renames)} renames"
     finally:
         conn.close()
     for failure in failures:
         print(f"FAIL  {failure}")
-    print(f"{len(renames)} renames checked, {len(failures)} failures")
+    print(f"{checked} checked, {len(failures)} failures")
     return 1 if failures else 0
 
 

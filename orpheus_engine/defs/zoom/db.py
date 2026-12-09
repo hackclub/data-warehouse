@@ -8,7 +8,7 @@ from psycopg2 import sql
 from psycopg2.extras import execute_values
 
 
-SCHEMA_NAME = "zoom"
+SCHEMA_NAME = "base_zoom"
 
 
 def get_db_connection():

@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: moonshot
-    schema: moonshot
+    schema: base_moonshot
     quoting:
       identifier: true
     tables:

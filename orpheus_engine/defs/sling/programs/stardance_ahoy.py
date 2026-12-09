@@ -17,7 +17,7 @@ stardance_ahoy_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "stardance_ahoy.{stream_table}",
+        "object": "base_stardance_ahoy.{stream_table}",
     },
 
     "streams": {

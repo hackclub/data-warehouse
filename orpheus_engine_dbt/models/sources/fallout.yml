@@ -2,7 +2,7 @@ version: 2
 
 sources:
   - name: fallout
-    schema: fallout
+    schema: base_fallout
     tables:
       - name: users
         description: "Fallout users (hardware program, Shenzhen)."

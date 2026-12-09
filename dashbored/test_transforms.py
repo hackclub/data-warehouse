@@ -369,7 +369,7 @@ def test_sources_yml_fragment_parses(generated):
     assert parsed["version"] == 2
     entry = parsed["sources"][0]
     assert entry["name"] == PROGRAM
-    assert entry["schema"] == PROGRAM
+    assert entry["schema"] == f"base_{PROGRAM}"
     assert [t["name"] for t in entry["tables"]] == ["users", "projects", "devlogs"]
     assert entry["tables"][0]["meta"]["dagster"]["deps"] == ["test_program_warehouse_mirror"]
 
@@ -758,7 +758,7 @@ def test_two_airtable_fields_cannot_share_a_generated_ids_constant():
 
 
 def test_hackatime_username_ht_claims():
-    """A user column containing Hackatime usernames joins through hackatime.users."""
+    """A user column containing Hackatime usernames joins through base_hackatime.users."""
     state = airtable_state(
         program="genesis",
         selected_tables=["Projects in Progress"],

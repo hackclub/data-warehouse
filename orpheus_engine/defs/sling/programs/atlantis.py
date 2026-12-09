@@ -20,7 +20,7 @@ atlantis_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "atlantis.{stream_table}",
+        "object": "base_orchard_atlantis.{stream_table}",
     },
 
     "streams": {

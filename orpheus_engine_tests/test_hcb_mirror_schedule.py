@@ -387,7 +387,7 @@ def sling_cluster(cluster):
             "FROM generate_series(1, 500) g) s"
         )
     with closing(cluster["connect"]("warehouse")) as conn, conn.cursor() as cur:
-        cur.execute("CREATE SCHEMA hcb")
+        cur.execute("CREATE SCHEMA base_hcb")
     return {**cluster, "sling": sling_bin}
 
 
@@ -421,7 +421,7 @@ def _source(c, sql: str, params=()):
 
 
 def _counts(c):
-    return _target(c, "SELECT count(*), count(DISTINCT id) FROM hcb.organizer_positions")[0]
+    return _target(c, "SELECT count(*), count(DISTINCT id) FROM base_hcb.organizer_positions")[0]
 
 
 @pytest.fixture(scope="module")
@@ -444,14 +444,14 @@ class TestIncrementalWatermark:
                    "VALUES (1001, 5, '2026-06-01 00:00:01', '2026-06-01 00:00:01')")
         output = _run_sling(c)
         # Only the changed rows are read; nothing is truncated or reloaded.
-        assert 'inserted 3 rows into "hcb"."organizer_positions"' in output
+        assert 'inserted 3 rows into "base_hcb"."organizer_positions"' in output
         assert _counts(c) == (501, 501)
-        assert _target(c, "SELECT id FROM hcb.organizer_positions WHERE event_id = 99 ORDER BY id") == [(1,), (2,)]
+        assert _target(c, "SELECT id FROM base_hcb.organizer_positions WHERE event_id = 99 ORDER BY id") == [(1,), (2,)]
 
     def test_rerun_without_changes_reads_nothing_and_duplicates_nothing(self, first_load):
         c = first_load
         output = _run_sling(c)
-        assert 'inserted 0 rows into "hcb"."organizer_positions"' in output
+        assert 'inserted 0 rows into "base_hcb"."organizer_positions"' in output
         assert _counts(c) == (501, 501)
 
     def test_rows_tied_in_one_run_are_all_copied_once(self, first_load):
@@ -459,7 +459,7 @@ class TestIncrementalWatermark:
         _source(c, "INSERT INTO public.organizer_positions (user_id, event_id, created_at, updated_at) "
                    "SELECT 1100 + g, 1, '2026-06-15 12:00:00', '2026-06-15 12:00:00' FROM generate_series(1, 5) g")
         output = _run_sling(c)
-        assert 'inserted 5 rows into "hcb"."organizer_positions"' in output
+        assert 'inserted 5 rows into "base_hcb"."organizer_positions"' in output
         assert _counts(c) == (506, 506)
 
     def test_row_tied_with_the_watermark_committed_after_a_run_is_missed(self, first_load):
@@ -473,12 +473,12 @@ class TestIncrementalWatermark:
         that copies another row's updated_at; rare, but not impossible.
         """
         c = first_load
-        (watermark,) = _target(c, "SELECT max(updated_at) FROM hcb.organizer_positions")[0]
+        (watermark,) = _target(c, "SELECT max(updated_at) FROM base_hcb.organizer_positions")[0]
         _source(c, "INSERT INTO public.organizer_positions (user_id, event_id, created_at, updated_at) "
                    "VALUES (1002, 6, %s, %s)", (watermark, watermark))
         output = _run_sling(c)
-        assert 'inserted 0 rows into "hcb"."organizer_positions"' in output
-        assert _target(c, "SELECT count(*) FROM hcb.organizer_positions WHERE user_id = 1002") == [(0,)]
+        assert 'inserted 0 rows into "base_hcb"."organizer_positions"' in output
+        assert _target(c, "SELECT count(*) FROM base_hcb.organizer_positions WHERE user_id = 1002") == [(0,)]
         assert _counts(c) == (506, 506)
 
     def test_late_commit_below_the_watermark_is_missed(self, first_load):
@@ -511,6 +511,6 @@ class TestIncrementalWatermark:
             late.close()
         _run_sling(c)
         _run_sling(c)
-        copied = {row[0] for row in _target(c, "SELECT user_id FROM hcb.organizer_positions WHERE user_id >= 2001")}
+        copied = {row[0] for row in _target(c, "SELECT user_id FROM base_hcb.organizer_positions WHERE user_id >= 2001")}
         assert copied == {2002}, "the late-committed row is not mirrored (known gap)"
         assert _counts(c)[0] == _counts(c)[1]

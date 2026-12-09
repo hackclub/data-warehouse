@@ -2,7 +2,7 @@
 Fillout Sync
 
 Discovers every form accessible by the Fillout API key and syncs all forms and
-their submissions into the `fillout` PostgreSQL schema as raw JSONB.
+their submissions into the `base_fillout` PostgreSQL schema as raw JSONB.
 
 Two tables:
   - forms: One row per FORM with its question catalog and other metadata as JSONB
@@ -49,7 +49,7 @@ from dagster import (
 )
 
 
-SCHEMA_NAME = "fillout"
+SCHEMA_NAME = "base_fillout"
 DEFAULT_BASE_URL = "https://api.fillout.com/v1/api"
 SUBMISSIONS_PAGE_SIZE = 150  # Fillout max
 # Fillout limits every API key to 5 req/s account-wide. Stay just under it.
@@ -196,7 +196,7 @@ def _dedupe_by_pk(rows: List[Tuple], key_len: int) -> List[Tuple]:
 
 
 def _submission_row(form_id: str, sub: Dict[str, Any]) -> Tuple:
-    """Build a fillout.submissions row tuple (sans _synced_at) from a raw
+    """Build a base_fillout.submissions row tuple (sans _synced_at) from a raw
     submission object. Timestamps stay as ISO strings; Postgres casts them."""
     return (
         form_id,
@@ -411,7 +411,7 @@ def delete_stale_rows(conn, run_ts: datetime) -> Tuple[int, int]:
     group_name="fillout",
     compute_kind="fillout",
     description=(
-        "Syncs all Fillout forms and their submissions into the `fillout` schema "
+        "Syncs all Fillout forms and their submissions into the `base_fillout` schema "
         "as raw JSONB (full refresh with staleness deletion)."
     ),
 )
@@ -420,7 +420,7 @@ def fillout_sync(context: AssetExecutionContext) -> Output[None]:
     1. Lists every form via GET /forms
     2. For each form, fetches metadata and paginates all submissions
        (all requests funneled through a shared <5 req/s rate limiter)
-    3. Upserts into fillout.forms and fillout.submissions, stamped with run_ts
+    3. Upserts into base_fillout.forms and base_fillout.submissions, stamped with run_ts
     4. Deletes any rows with _synced_at < run_ts (forms/submissions gone from Fillout)
     """
     log = context.log

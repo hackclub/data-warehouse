@@ -16,7 +16,7 @@ wrong_tool_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "wrong_tool.{stream_table}",
+        "object": "base_orchard_wrong_tool.{stream_table}",
     },
 
     "streams": {

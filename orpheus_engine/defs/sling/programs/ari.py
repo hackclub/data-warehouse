@@ -27,7 +27,7 @@ ari_replication_config = {
     "target": "WAREHOUSE_DB",
     "defaults": {
         "mode": "full-refresh",
-        "object": "ari.{stream_table}"
+        "object": "base_orchard_ari.{stream_table}"
     },
     "streams": {
         "ariw.cdnScreenshots": None,

@@ -16,7 +16,7 @@ hack_club_the_game_replication_config = {
 
     "defaults": {
         "mode": "full-refresh",
-        "object": "hack_club_the_game.{stream_table}",
+        "object": "base_hack_club_the_game.{stream_table}",
     },
 
     "streams": {

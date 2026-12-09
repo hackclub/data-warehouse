@@ -655,13 +655,13 @@ def test_live_loopback_postgres_end_to_end_provision_verify_and_counts(
         )
         wh_admin.autocommit = True
         with wh_admin.cursor() as cur:
-            cur.execute('CREATE SCHEMA "fallen"')
+            cur.execute('CREATE SCHEMA "base_orchard_fallen"')
             for table_key, cols in catalog.items():
                 if table_key in unmirrored_tables:
                     continue
                 _, t_name = table_key.split(".", 1)
                 col_defs = ", ".join(f"{_quote_ident(c)} text" for c in cols)
-                q_tbl = f'"fallen".{_quote_ident(t_name)}'
+                q_tbl = f'"base_orchard_fallen".{_quote_ident(t_name)}'
                 cur.execute(f"CREATE TABLE {q_tbl} ({col_defs})")
                 col_names = ", ".join(_quote_ident(c) for c in cols)
                 placeholders = ", ".join(["'row1'"] * len(cols))

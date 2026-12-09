@@ -20,7 +20,7 @@ club_starter_grant_replication_config = {
     "target": "WAREHOUSE_DB",
     "defaults": {
         "mode": "full-refresh",
-        "object": "club_starter_grant.{stream_table}"
+        "object": "base_orchard_club_starter_grant.{stream_table}"
     },
     "streams": {
         "public.admin_invites": None,

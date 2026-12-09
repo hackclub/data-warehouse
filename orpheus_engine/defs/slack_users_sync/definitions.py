@@ -1,7 +1,7 @@
 """
 Slack Users Sync Asset
 
-Syncs Slack user metadata from the PostgreSQL warehouse (slack.member_metadata)
+Syncs Slack user metadata from the PostgreSQL warehouse (base_slack.member_metadata)
 to Airtable. Runs after the slack_member_metadata asset completes.
 
 Uses a smart diff approach:
@@ -378,22 +378,22 @@ def sync_slack_users_to_airtable(
                            to_timestamp(NULLIF(csv.account_created_text, ''), 'Mon DD, YYYY'),
                            to_timestamp(NULLIF(csv.claimed_date_text, ''), 'Mon DD, YYYY')
                        ) as first_seen_at
-                FROM slack.member_metadata m
+                FROM base_slack.member_metadata m
                 LEFT JOIN (
                     SELECT DISTINCT ON (user_id) user_id, date_claimed, is_active
-                    FROM slack.member_analytics
+                    FROM base_slack.member_analytics
                     ORDER BY user_id, date DESC
                 ) a ON m.user_id = a.user_id
                 LEFT JOIN (
                     SELECT user_id, MIN(date) as min_analytics_date
-                    FROM slack.member_analytics
+                    FROM base_slack.member_analytics
                     GROUP BY user_id
                 ) a_min ON m.user_id = a_min.user_id
                 LEFT JOIN (
                     SELECT DISTINCT ON ("User ID") "User ID",
                            "Account created (UTC)" as account_created_text,
                            "Claimed Date (UTC)" as claimed_date_text
-                    FROM slack.member_analytics_csv
+                    FROM base_slack.member_analytics_csv
                     ORDER BY "User ID"
                 ) csv ON m.user_id = csv."User ID"
                 WHERE m.deleted = false OR m.deleted IS NULL

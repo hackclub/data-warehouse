@@ -21,7 +21,7 @@ expedition_replication_config = {
     "target": "WAREHOUSE_DB",
     "defaults": {
         "mode": "full-refresh",
-        "object": "expedition.{stream_table}",
+        "object": "base_orchard_expedition.{stream_table}",
     },
     "streams": {
         "public.admin_actions": None,
