@@ -162,6 +162,16 @@ ysws AS (
     WHERE n.value = 'Stardance'
 ),
 
+-- first day each subscribed Hack Clubber shows up in Loops (unified events
+-- layer; it starts at 2024-01-01, so an email seen only before 2024 is not
+-- counted as known)
+loops_known AS (
+    SELECT email, MIN(event_date)::date AS sign_up_at
+    FROM {{ ref('events') }}
+    WHERE source_system = 'loops' AND subscribed
+    GROUP BY email
+),
+
 flags AS (
     SELECT
         s.email,
@@ -190,7 +200,7 @@ flags AS (
         (y.email IS NOT NULL)                                                  AS in_ysws_db
     FROM {{ source('stardance', 'materialized_all_signups') }} s
     LEFT JOIN u1 u              ON LOWER(u.email) = LOWER(s.email)
-    LEFT JOIN {{ ref('hack_clubbers') }} l ON LOWER(l.email) = LOWER(s.email)
+    LEFT JOIN loops_known l     ON l.email = LOWER(s.email)
     LEFT JOIN idents i          ON i.user_id  = u.id
     LEFT JOIN hb                ON hb.user_id = u.id
     LEFT JOIN proj p            ON p.user_id  = u.id
