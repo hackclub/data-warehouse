@@ -91,7 +91,7 @@ def _qualified(dotted: str) -> str:
     return f"{_ident(schema)}.{_ident(name)}"
 
 
-def select_renames(only: Sequence[str] | None = None, rollback: bool = False) -> list[tuple[str, str]]:
+def select_renames(only: Sequence[str] | None = None) -> list[tuple[str, str]]:
     """(from, to) pairs; --only takes previous (Phase 1) schema names."""
     renames = list(wc.phase2_renames())
     if only:
@@ -100,8 +100,6 @@ def select_renames(only: Sequence[str] | None = None, rollback: bool = False) ->
         if unknown:
             raise ValueError(f"no Phase 2 rename for: {unknown}")
         renames = [(old, new) for old, new in renames if old in only]
-    if rollback:
-        renames = [(new, old) for old, new in renames]
     return renames
 
 
@@ -234,25 +232,17 @@ def _split_metadata_lines(steps: dict) -> list[str]:
 
 
 def _comment_lines() -> list[str]:
-    return [
-        f"COMMENT ON SCHEMA {_ident(s.name)} IS {_literal(s.comment)};"
-        for s in wc.load_schemas()
-        if s.exists_after_phase2
-    ]
-
-
-def _comment_guarded(lines: list[str]) -> list[str]:
-    """Comment only schemas that exist (a frozen schema may be gone in a test database)."""
-    out = []
-    for line in lines:
-        schema = line.split(" IS ", 1)[0].removeprefix("COMMENT ON SCHEMA ")
-        name = schema[1:-1].replace('""', '"')
-        out += [
-            f"DO $$ BEGIN IF to_regnamespace({_literal(name)}) IS NOT NULL THEN",
-            f"  {line}",
+    """Comment every catalog schema that exists (a frozen one may be gone in a test database)."""
+    lines = []
+    for s in wc.load_schemas():
+        if not s.exists_after_phase2:
+            continue
+        lines += [
+            f"DO $$ BEGIN IF to_regnamespace({_literal(s.name)}) IS NOT NULL THEN",
+            f"  COMMENT ON SCHEMA {_ident(s.name)} IS {_literal(s.comment)};",
             "END IF; END $$;",
         ]
-    return out
+    return lines
 
 
 def render_cutover_sql(renames: Sequence[tuple[str, str]], extras: bool | None = None) -> str:
@@ -269,7 +259,7 @@ def render_cutover_sql(renames: Sequence[tuple[str, str]], extras: bool | None =
         lines += [f"DROP VIEW IF EXISTS {_qualified(v)} RESTRICT;" for v in steps["drop_views"]]
         lines += _search_path_lines(renames)
         lines += _function_lines(renames)
-        lines += _comment_guarded(_comment_lines())
+        lines += _comment_lines()
     lines.append("COMMIT;")
     return "\n".join(lines) + "\n"
 

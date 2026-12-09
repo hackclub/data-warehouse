@@ -780,7 +780,7 @@ def write_mirror_freshness(
     compute_kind="postgres",
 )
 def warehouse_mirror_freshness(context: AssetExecutionContext) -> Nothing:
-    """Refresh marts_ops.asset_sync_status, asset_freshness, and mirror_freshness."""
+    """Refresh ops.asset_sync_status and the marts_ops freshness views."""
     warehouse_url = os.getenv("WAREHOUSE_COOLIFY_URL")
     if not warehouse_url:
         raise ValueError("WAREHOUSE_COOLIFY_URL is required to update mirror freshness")
