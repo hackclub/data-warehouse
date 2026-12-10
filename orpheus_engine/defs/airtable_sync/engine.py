@@ -860,17 +860,9 @@ def handle_field_rename(
                 )
                 raw_rows_updated = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
 
-        # Also update ops.airtable_catalog_fields if present
-        cur.execute("SELECT to_regclass('ops.airtable_catalog_fields') IS NOT NULL")
-        if cur.fetchone()[0]:
-            cur.execute(
-                """
-                UPDATE ops.airtable_catalog_fields
-                SET field_name = %s
-                WHERE base_id = %s AND table_id = %s AND field_id = %s
-                """,
-                (new_name, base_id, table_id, field_id),
-            )
+        # Do NOT mutate ops.airtable_catalog_fields here: the catalog sync owns
+        # ops.airtable_catalog_* and needs to observe the rename to record a
+        # field_renamed event and roll over the SCD2 history interval.
 
         if is_conn:
             conn_or_cur.commit()

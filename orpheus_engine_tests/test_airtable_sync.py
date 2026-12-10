@@ -2575,3 +2575,75 @@ def test_sync_and_hot_sensor_catalog_queries_against_real_catalog_schema(ephemer
     assert _q(conn, "SELECT COUNT(*) FROM ops.airtable_sync_record_presence WHERE base_id = %s", (bid_ok,)) == [(0,)]
     assert _q(conn, "SELECT last_cursor_ts, row_count FROM ops.airtable_sync_state WHERE base_id = %s", (bid_ok,)) == [(None, 0)]
     conn.close()
+
+
+def test_data_sync_field_rename_preserves_catalog_history_and_events(ephemeral_pg):  # noqa: F811
+    """Renaming a field during data sync must NOT overwrite ops.airtable_catalog_fields before catalog sync runs."""
+    from orpheus_engine.defs.airtable_sync import run_sync_cycle, sync_airtable_catalog
+
+    dsn = _wh(ephemeral_pg, "at_rename_preserves_catalog")
+    conn = psycopg2.connect(dsn)
+    t1 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 12, 10, 12, 5, 0, tzinfo=timezone.utc)
+    bid = "appCatRenBase001"
+    tid = "tblCatRenTbl0001"
+
+    class _CatalogAndDataClient(FakeDualWriteClient):
+        def list_bases(self):
+            return list(self.bases)
+
+        def get_base_schema(self, base_id: str) -> dict[str, Any]:
+            return {"tables": list(self.tables_by_base.get(base_id, []))}
+
+    client = _CatalogAndDataClient(
+        bases=[{"id": bid, "name": "Catalog Rename Base", "permissionLevel": "read"}],
+        tables_by_base={
+            bid: [
+                {
+                    "id": tid,
+                    "name": "Items",
+                    "fields": [{"id": "fldRen1", "name": "Old Label", "type": "singleLineText"}],
+                }
+            ]
+        },
+        pages_by_table={(bid, tid): [({"records": [{"id": "rec1", "fields": {"fldRen1": "val1"}}]}, t1)]},
+    )
+
+    # 1) Initial catalog sync + initial data sync
+    c1 = sync_airtable_catalog(client, conn, full=True)
+    assert c1.status == "ok"
+    r1 = run_sync_cycle(client, conn, mode="incremental")
+    assert r1.status == "ok"
+
+    # 2) Rename field in Airtable; data sync runs BEFORE catalog sync
+    client.tables_by_base[bid] = [
+        {
+            "id": tid,
+            "name": "Items",
+            "fields": [{"id": "fldRen1", "name": "New Label", "type": "singleLineText"}],
+        }
+    ]
+    client.pages_by_table[(bid, tid)] = [({"records": []}, t2)]
+    r2 = run_sync_cycle(client, conn, mode="incremental")
+    assert r2.status == "ok"
+    # Typed column & raw JSONB key are renamed, while catalog still sees old name until catalog sync runs
+    assert _q(conn, "SELECT new_label FROM base_airtable_catalog_rename_base.items") == [("val1",)]
+    assert _q(conn, "SELECT fields FROM base_airtable_raw_all_bases.records WHERE base_id = %s", (bid,)) == [({"New Label": "val1"},)]
+    assert _q(conn, "SELECT field_name FROM ops.airtable_catalog_fields WHERE base_id = %s AND field_id = 'fldRen1'", (bid,)) == [("Old Label",)]
+
+    # 3) Next catalog sync observes the rename, emits field_renamed event, and rolls over SCD2 history
+    c2 = sync_airtable_catalog(client, conn, full=True)
+    assert c2.status == "ok"
+    events = _q(
+        conn,
+        "SELECT event_type FROM ops.airtable_catalog_events WHERE base_id = %s AND field_id = 'fldRen1' ORDER BY event_id",
+        (bid,),
+    )
+    assert ("field_renamed",) in events
+    history_rows = _q(
+        conn,
+        "SELECT field_name, valid_to IS NULL FROM ops.airtable_catalog_history WHERE base_id = %s AND field_id = 'fldRen1' ORDER BY valid_from",
+        (bid,),
+    )
+    assert history_rows == [("Old Label", False), ("New Label", True)]
+    conn.close()
