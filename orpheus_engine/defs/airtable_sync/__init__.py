@@ -39,6 +39,7 @@ from .client import (
 )
 from .config import AirtableSyncSettings, parse_hot_base_ids
 from .engine import (
+    MISSING_OBJECTS_TABLE,
     RECORD_PRESENCE_TABLE,
     SYNC_STATE_TABLE,
     BaseSyncResult,
@@ -102,6 +103,7 @@ from .schema_history import (
 
 __all__ = [
     "APPROVALS_TABLE",
+    "MISSING_OBJECTS_TABLE",
     "RECORD_PRESENCE_TABLE",
     "SYNC_STATE_TABLE",
     "STATUS_DRIFT_PAUSED",

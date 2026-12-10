@@ -1523,3 +1523,120 @@ def test_run_cycle_scopes_to_approved_and_handles_exclude_db_cleanup(ephemeral_p
     finally:
         src.close()
         wh.close()
+
+
+def test_orchard_sync_preserves_ducklake_row_hash_columns_without_rebuild(ephemeral_pg):  # noqa: F811
+    """Real Postgres 18: DuckLake's _row_hash and _row_hash_at columns must NOT trigger table rebuilds."""
+    port = ephemeral_pg["port"]
+    pw = ephemeral_pg["password"]
+    admin = psycopg2.connect(ephemeral_pg["admin_dsn"])
+    admin.autocommit = True
+    try:
+        with admin.cursor() as cur:
+            cur.execute("CREATE DATABASE orch_rowhash_src")
+            cur.execute("CREATE DATABASE orch_rowhash_wh")
+    finally:
+        admin.close()
+
+    src_dsn = f"postgresql://postgres:{pw}@127.0.0.1:{port}/orch_rowhash_src"
+    wh_dsn = f"postgresql://postgres:{pw}@127.0.0.1:{port}/orch_rowhash_wh"
+    enc_key = generate_encryption_key()
+    settings = SyncSettings(warehouse_url=wh_dsn, encryption_key=enc_key, source_sslmode="disable")
+    src = psycopg2.connect(src_dsn)
+    wh = psycopg2.connect(wh_dsn)
+    try:
+        ensure_orchard_sync_schema(wh)
+        with src.cursor() as cur:
+            cur.execute("CREATE TABLE public.items (id INT PRIMARY KEY, name TEXT NOT NULL)")
+            cur.execute("INSERT INTO public.items VALUES (1, 'alpha'), (2, 'beta')")
+        src.commit()
+
+        target = OrchardSyncTarget(
+            database_id="db-rowhash-1",
+            project_id="proj-rowhash-1",
+            project_slug="rowhash",
+            db_name="orch_rowhash_src",
+            target_schema="base_orchard_rowhash",
+            internal_host="127.0.0.1",
+            port=port,
+            reader_user="postgres",
+            password=pw,
+        )
+        upsert_sync_target(wh, target, enc_key)
+        cols = introspect_database_columns(src)
+        apply_database_catalog_snapshot(
+            wh,
+            CatalogDatabaseInfo(
+                database_id=target.database_id,
+                project_id=target.project_id,
+                project_slug=target.project_slug,
+                db_name=target.db_name,
+                target_schema=target.target_schema,
+            ),
+            cols,
+        )
+        apply_approval_spec(
+            wh,
+            {
+                "schema_version": 1,
+                "database_id": target.database_id,
+                "target_schema": target.target_schema,
+                "ops_run_ref": "runs/rowhash-test",
+                "approved_by": "test-reviewer",
+                "db_action": "include",
+                "db_rationale": "Approve items",
+                "tables": {
+                    "public.items": {
+                        "table_action": "include",
+                        "table_schema_fingerprint": compute_table_schema_fingerprint(cols),
+                        "rationale": "Approve items",
+                        "columns": {c.column_name: {"action": "include"} for c in cols},
+                    }
+                },
+            },
+        )
+
+        t0 = datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc)
+        rep1 = sync_target(target, settings, now=t0)
+        assert rep1.status == "ok"
+
+        # Simulate warehouse_row_hashes adding _row_hash & _row_hash_at plus a dependent view.
+        with wh.cursor() as cur:
+            cur.execute(
+                "ALTER TABLE base_orchard_rowhash.items "
+                "ADD COLUMN _row_hash bytea, ADD COLUMN _row_hash_at timestamptz"
+            )
+            cur.execute(
+                "UPDATE base_orchard_rowhash.items SET _row_hash = decode('deadbeef', 'hex'), _row_hash_at = NOW()"
+            )
+            cur.execute(
+                "CREATE VIEW base_orchard_rowhash.items_view AS SELECT id, name FROM base_orchard_rowhash.items"
+            )
+            cur.execute("SELECT 'base_orchard_rowhash.items'::regclass::oid")
+            oid_before = cur.fetchone()[0]
+        wh.commit()
+
+        # Insert a third row in source and force a full reconcile sync.
+        with src.cursor() as cur:
+            cur.execute("INSERT INTO public.items VALUES (3, 'gamma')")
+        src.commit()
+
+        t1 = t0 + timedelta(days=2)
+        rep2 = sync_target(target, settings, now=t1)
+        assert rep2.status == "ok"
+
+        with wh.cursor() as cur:
+            cur.execute("SELECT 'base_orchard_rowhash.items'::regclass::oid")
+            oid_after = cur.fetchone()[0]
+            assert oid_after == oid_before  # Preserved OID: no DROP/CREATE rebuild!
+            cur.execute("SELECT id, name FROM base_orchard_rowhash.items ORDER BY id")
+            assert cur.fetchall() == [(1, "alpha"), (2, "beta"), (3, "gamma")]
+            cur.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = 'base_orchard_rowhash' AND table_name = 'items' "
+                "AND column_name IN ('_row_hash', '_row_hash_at') ORDER BY column_name"
+            )
+            assert [r[0] for r in cur.fetchall()] == ["_row_hash", "_row_hash_at"]
+    finally:
+        src.close()
+        wh.close()

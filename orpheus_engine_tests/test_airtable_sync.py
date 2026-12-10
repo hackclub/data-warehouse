@@ -4185,3 +4185,447 @@ def test_newly_excluded_http_cookie_columns_dropped_from_typed_and_scrubbed_from
             assert rows[1][1]["Picture of Cookie Cutter"] == "heart-shaped"
     finally:
         conn.close()
+
+
+def test_reconcile_purges_legacy_raw_rows_deleted_tables_and_vanished_bases(ephemeral_pg):  # noqa: F811
+    """Real Postgres 18: after cutover from legacy airtable_raw_all_bases_sync, daily
+    reconcile cleans up (a) legacy records deleted before the first new-writer sweep,
+    (b) deleted tables (both legacy-only and engine-synced), and (c) vanished/revoked
+    bases — all behind 2-sweep / 404 confirmation and circuit-breaker guards.
+    """
+    from orpheus_engine.defs.airtable_sync import (
+        MISSING_OBJECTS_TABLE,
+        RECORD_PRESENCE_TABLE,
+        SYNC_STATE_TABLE,
+        ensure_approvals_schema,
+        ensure_raw_all_bases_schema,
+        ensure_sync_state_schema,
+        run_reconcile,
+    )
+
+    dsn = _wh(ephemeral_pg, "at_legacy_cutover_reconcile")
+    conn = psycopg2.connect(dsn)
+    t_legacy = datetime(2026, 5, 1, 8, 0, tzinfo=timezone.utc)
+    t_sweep1 = datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc)
+    t_sweep2 = datetime(2026, 6, 2, 10, 0, tzinfo=timezone.utc)
+    t_sweep3 = datetime(2026, 6, 3, 10, 0, tzinfo=timezone.utc)
+
+    base_live = "appSynthLive0001"
+    base_gone_legacy = "appSynthGone0002"
+    base_gone_engine = "appSynthGone0003"
+    base_reappear = "appSynthReap0004"
+
+    tbl_live = "tblSynthLive0001"
+    tbl_gone_legacy = "tblSynthGone0002"
+    tbl_gone_engine = "tblSynthGone0003"
+
+    live_table_meta = {
+        "id": tbl_live,
+        "name": "Projects",
+        "fields": [{"id": "fldTitle", "name": "Title", "type": "singleLineText"}],
+    }
+    reappear_table_meta = {
+        "id": "tblSynthReap0001",
+        "name": "Notes",
+        "fields": [{"id": "fldBody", "name": "Body", "type": "singleLineText"}],
+    }
+
+    try:
+        ensure_approvals_schema(conn)
+        ensure_sync_state_schema(conn)
+        ensure_raw_all_bases_schema(conn)
+
+        # Seed legacy raw_all_bases state (zero rows in ops.airtable_sync_record_presence!)
+        # mimicking a cutover straight from legacy materialize_airtable_raw_all_bases_job.
+        with conn.cursor() as cur:
+            # Live base: 1 live record + 2 legacy-deleted records in tbl_live,
+            # plus 1 legacy-only table tbl_gone_legacy that was deleted in Airtable.
+            cur.execute(
+                """
+                INSERT INTO base_airtable_raw_all_bases.bases (base_id, base_name, schema, _synced_at)
+                VALUES
+                    (%s, 'Live App', '[]'::jsonb, %s),
+                    (%s, 'Legacy Revoked App', '[]'::jsonb, %s),
+                    (%s, 'Engine Revoked App', '[]'::jsonb, %s),
+                    (%s, 'Flaky Visibility App', '[]'::jsonb, %s)
+                """,
+                (
+                    base_live, t_legacy,
+                    base_gone_legacy, t_legacy,
+                    base_gone_engine, t_legacy,
+                    base_reappear, t_legacy,
+                ),
+            )
+            cur.execute(
+                """
+                INSERT INTO base_airtable_raw_all_bases.records
+                    (base_id, table_id, record_id, fields, _synced_at)
+                VALUES
+                    (%s, %s, 'recKeep000000001', '{"Title": "Still here"}'::jsonb, %s),
+                    (%s, %s, 'recDelLeg0000001', '{"Title": "Deleted before cutover 1"}'::jsonb, %s),
+                    (%s, %s, 'recDelLeg0000002', '{"Title": "Deleted before cutover 2"}'::jsonb, %s),
+                    (%s, %s, 'recGoneTbl000001', '{"Old": "From deleted legacy table"}'::jsonb, %s),
+                    (%s, %s, 'recGoneEngTbl001', '{"Old": "From deleted engine table"}'::jsonb, %s),
+                    (%s, 'tblGoneBaseLeg01', 'recGoneBase00001', '{"X": 1}'::jsonb, %s),
+                    (%s, 'tblGoneBaseEng01', 'recGoneBase00002', '{"Y": 2}'::jsonb, %s),
+                    (%s, 'tblSynthReap0001', 'recReap000000001', '{"Body": "Keep me"}'::jsonb, %s)
+                """,
+                (
+                    base_live, tbl_live, t_legacy,
+                    base_live, tbl_live, t_legacy,
+                    base_live, tbl_live, t_legacy,
+                    base_live, tbl_gone_legacy, t_legacy,
+                    base_live, tbl_gone_engine, t_legacy,
+                    base_gone_legacy, t_legacy,
+                    base_gone_engine, t_legacy,
+                    base_reappear, t_legacy,
+                ),
+            )
+
+            # Seed an engine-synced table tbl_gone_engine in base_live + typed table to verify DROP TABLE.
+            cur.execute("CREATE SCHEMA base_airtable_live_app")
+            cur.execute(
+                "CREATE TABLE base_airtable_live_app.removed_table (record_id TEXT PRIMARY KEY)"
+            )
+            cur.execute(
+                f"""
+                INSERT INTO {SYNC_STATE_TABLE}
+                    (base_id, table_id, target_schema, target_table, row_count)
+                VALUES (%s, %s, 'base_airtable_live_app', 'removed_table', 1)
+                """,
+                (base_live, tbl_gone_engine),
+            )
+
+            # Seed an engine-synced vanished base with its own typed schema to verify DROP SCHEMA.
+            cur.execute("CREATE SCHEMA base_airtable_engine_revoked_app")
+            cur.execute(
+                "CREATE TABLE base_airtable_engine_revoked_app.items (record_id TEXT PRIMARY KEY)"
+            )
+            cur.execute(
+                f"""
+                INSERT INTO {SYNC_STATE_TABLE}
+                    (base_id, table_id, target_schema, target_table, row_count)
+                VALUES (%s, 'tblGoneBaseEng01', 'base_airtable_engine_revoked_app', 'items', 1)
+                """,
+                (base_gone_engine,),
+            )
+        conn.commit()
+
+        # Sweep 1 (confirm_deletes_via_api=False):
+        # - Legacy deleted records in tbl_live get seeded into presence and marked missed=1 (not deleted yet).
+        # - Deleted tables (tbl_gone_legacy, tbl_gone_engine) get marked missed=1 (not purged yet).
+        # - Vanished bases (base_gone_legacy, base_gone_engine, base_reappear) get marked missed=1 (not purged yet).
+        client_s1 = FakeDualWriteClient(
+            bases=[{"id": base_live, "name": "Live App"}],
+            tables_by_base={base_live: [live_table_meta]},
+            pages_by_table={
+                (base_live, tbl_live): [
+                    (
+                        {
+                            "records": [
+                                {
+                                    "id": "recKeep000000001",
+                                    "createdTime": t_legacy.isoformat(),
+                                    "fields": {"fldTitle": "Still here"},
+                                }
+                            ]
+                        },
+                        t_sweep1,
+                    )
+                ]
+            },
+            existing_records={(base_live, tbl_live): {"recKeep000000001"}},
+        )
+        rep1 = run_reconcile(
+            client_s1, conn, confirm_deletes_via_api=False, now_fn=lambda: t_sweep1
+        )
+        assert rep1.status == "ok"
+        assert rep1.rows_deleted == 0
+
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT record_id, missed_sweep_count FROM {RECORD_PRESENCE_TABLE}
+                WHERE base_id = %s AND table_id = %s
+                ORDER BY record_id
+                """,
+                (base_live, tbl_live),
+            )
+            assert cur.fetchall() == [
+                ("recDelLeg0000001", 1),
+                ("recDelLeg0000002", 1),
+                ("recKeep000000001", 0),
+            ]
+            cur.execute(
+                f"""
+                SELECT object_type, base_id, table_id, missed_sweep_count
+                FROM {MISSING_OBJECTS_TABLE}
+                ORDER BY object_type, base_id, table_id
+                """
+            )
+            assert cur.fetchall() == [
+                ("base", base_gone_legacy, "", 1),
+                ("base", base_gone_engine, "", 1),
+                ("base", base_reappear, "", 1),
+                ("table", base_live, tbl_gone_legacy, 1),
+                ("table", base_live, tbl_gone_engine, 1),
+            ]
+
+        # Filtered reconcile (--base-id) must NEVER purge bases missing from the filtered slice!
+        rep_filtered = run_reconcile(
+            client_s1,
+            conn,
+            base_ids=[base_live],
+            confirm_deletes_via_api=False,
+            now_fn=lambda: t_sweep1,
+        )
+        assert rep_filtered.status == "ok"
+        with conn.cursor() as cur:
+            # Base-level missing counts must still be 1 (untouched by filtered reconcile).
+            cur.execute(
+                f"""
+                SELECT base_id, missed_sweep_count FROM {MISSING_OBJECTS_TABLE}
+                WHERE object_type = 'base' ORDER BY base_id
+                """
+            )
+            assert cur.fetchall() == [
+                (base_gone_legacy, 1),
+                (base_gone_engine, 1),
+                (base_reappear, 1),
+            ]
+
+        # Sweep 2: base_reappear comes back (resetting its counter); the remaining
+        # legacy-deleted records, vanished tables, and vanished bases hit sweep 2 and purge cleanly!
+        client_s2 = FakeDualWriteClient(
+            bases=[
+                {"id": base_live, "name": "Live App"},
+                {"id": base_reappear, "name": "Flaky Visibility App"},
+            ],
+            tables_by_base={
+                base_live: [live_table_meta],
+                base_reappear: [reappear_table_meta],
+            },
+            pages_by_table={
+                (base_live, tbl_live): [
+                    (
+                        {
+                            "records": [
+                                {
+                                    "id": "recKeep000000001",
+                                    "createdTime": t_legacy.isoformat(),
+                                    "fields": {"fldTitle": "Still here"},
+                                }
+                            ]
+                        },
+                        t_sweep2,
+                    )
+                ],
+                (base_reappear, "tblSynthReap0001"): [
+                    (
+                        {
+                            "records": [
+                                {
+                                    "id": "recReap000000001",
+                                    "createdTime": t_legacy.isoformat(),
+                                    "fields": {"fldBody": "Keep me"},
+                                }
+                            ]
+                        },
+                        t_sweep2,
+                    )
+                ],
+            },
+        )
+        rep2 = run_reconcile(
+            client_s2, conn, confirm_deletes_via_api=False, now_fn=lambda: t_sweep2
+        )
+        assert rep2.status == "ok"
+        # 2 vanished base raw rows deleted in sweep 2 (records & tables in base_live already purged on filtered sweep 2).
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT base_id, table_id, record_id FROM base_airtable_raw_all_bases.records ORDER BY base_id, table_id, record_id"
+            )
+            assert cur.fetchall() == [
+                (base_live, tbl_live, "recKeep000000001"),
+                (base_reappear, "tblSynthReap0001", "recReap000000001"),
+            ]
+            cur.execute(
+                "SELECT base_id FROM base_airtable_raw_all_bases.bases ORDER BY base_id"
+            )
+            assert cur.fetchall() == [(base_live,), (base_reappear,)]
+            # Deleted typed table and vanished engine base schema were dropped.
+            cur.execute("SELECT to_regclass('base_airtable_live_app.removed_table')")
+            assert cur.fetchone()[0] is None
+            cur.execute(
+                "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'base_airtable_engine_revoked_app'"
+            )
+            assert cur.fetchone() is None
+            # Missing-object tracking table is clean.
+            cur.execute(f"SELECT COUNT(*) FROM {MISSING_OBJECTS_TABLE}")
+            assert cur.fetchone()[0] == 0
+
+        # Also verify 404 confirmation deletes a legacy row on sweep 1 immediately.
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO base_airtable_raw_all_bases.records
+                    (base_id, table_id, record_id, fields, _synced_at)
+                VALUES (%s, %s, 'recLegacy404Del1', '{"Title": "Gone before sweep"}'::jsonb, %s)
+                """,
+                (base_live, tbl_live, t_legacy),
+            )
+        conn.commit()
+
+        client_s3 = FakeDualWriteClient(
+            bases=[
+                {"id": base_live, "name": "Live App"},
+                {"id": base_reappear, "name": "Flaky Visibility App"},
+            ],
+            tables_by_base={
+                base_live: [live_table_meta],
+                base_reappear: [reappear_table_meta],
+            },
+            pages_by_table={
+                (base_live, tbl_live): [
+                    (
+                        {
+                            "records": [
+                                {
+                                    "id": "recKeep000000001",
+                                    "createdTime": t_legacy.isoformat(),
+                                    "fields": {"fldTitle": "Still here"},
+                                }
+                            ]
+                        },
+                        t_sweep3,
+                    )
+                ],
+                (base_reappear, "tblSynthReap0001"): [
+                    (
+                        {
+                            "records": [
+                                {
+                                    "id": "recReap000000001",
+                                    "createdTime": t_legacy.isoformat(),
+                                    "fields": {"fldBody": "Keep me"},
+                                }
+                            ]
+                        },
+                        t_sweep3,
+                    )
+                ],
+            },
+            existing_records={
+                (base_live, tbl_live): {"recKeep000000001"},
+                (base_reappear, "tblSynthReap0001"): {"recReap000000001"},
+            },
+        )
+        rep3 = run_reconcile(
+            client_s3, conn, confirm_deletes_via_api=True, now_fn=lambda: t_sweep3
+        )
+        assert rep3.status == "ok"
+        assert rep3.rows_deleted == 1
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT record_id FROM base_airtable_raw_all_bases.records
+                WHERE base_id = %s AND table_id = %s
+                """,
+                (base_live, tbl_live),
+            )
+            assert cur.fetchall() == [("recKeep000000001",)]
+    finally:
+        conn.close()
+
+
+def test_reconcile_missing_base_circuit_breaker_and_dlt_schema_protection(ephemeral_pg):  # noqa: F811
+    """Real Postgres 18: missing-base circuit breaker aborts mass purges (>5% & >10 bases),
+    and purging a vanished dlt-managed base never drops its dlt-managed typed schema.
+    """
+    from orpheus_engine.defs.airtable_sync import (
+        MISSING_OBJECTS_TABLE,
+        SYNC_STATE_TABLE,
+        ensure_approvals_schema,
+        ensure_raw_all_bases_schema,
+        ensure_sync_state_schema,
+        run_reconcile,
+    )
+
+    dsn = _wh(ephemeral_pg, "at_missing_base_cb")
+    conn = psycopg2.connect(dsn)
+    t0 = datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 6, 2, 10, 0, tzinfo=timezone.utc)
+
+    base_live = "appSynthLive0001"
+    tbl_live = "tblSynthLive0001"
+    live_meta = {
+        "id": tbl_live,
+        "name": "Items",
+        "fields": [{"id": "fldName", "name": "Name", "type": "singleLineText"}],
+    }
+
+    try:
+        ensure_approvals_schema(conn)
+        ensure_sync_state_schema(conn)
+        ensure_raw_all_bases_schema(conn)
+
+        # 1) Seed 12 vanished bases (>10 and >5% of 13 total) -> circuit breaker must trip!
+        with conn.cursor() as cur:
+            for idx in range(12):
+                cur.execute(
+                    "INSERT INTO base_airtable_raw_all_bases.bases (base_id, base_name, schema, _synced_at) VALUES (%s, %s, '[]'::jsonb, %s)",
+                    (f"appSynthGone{idx:04d}", f"Gone {idx}", t0),
+                )
+        conn.commit()
+
+        client = FakeDualWriteClient(
+            bases=[{"id": base_live, "name": "Live"}],
+            tables_by_base={base_live: [live_meta]},
+            pages_by_table={
+                (base_live, tbl_live): [
+                    ({"records": [{"id": "recLive1", "createdTime": t0.isoformat(), "fields": {"fldName": "ok"}}]}, t0)
+                ]
+            },
+        )
+        rep_cb = run_reconcile(client, conn, confirm_deletes_via_api=False, now_fn=lambda: t0)
+        assert rep_cb.status == "ok"
+        assert rep_cb.circuit_breakers_tripped == 1
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM base_airtable_raw_all_bases.bases")
+            assert cur.fetchone()[0] == 13  # 12 vanished + 1 live, none purged
+            cur.execute(f"SELECT COUNT(*) FROM {MISSING_OBJECTS_TABLE}")
+            assert cur.fetchone()[0] == 0
+
+        # 2) Clear the 12 vanished bases and test a single vanished dlt-managed base:
+        #    raw_all_bases rows are purged after 2 sweeps, while the dlt-managed schema stays intact.
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM base_airtable_raw_all_bases.bases WHERE base_id <> %s", (base_live,))
+            cur.execute("CREATE SCHEMA base_airtable_campfire")
+            cur.execute("CREATE TABLE base_airtable_campfire.events (id TEXT PRIMARY KEY)")
+            cur.execute(
+                "INSERT INTO base_airtable_raw_all_bases.bases (base_id, base_name, schema, _synced_at) VALUES ('appSynthCamp0001', 'Campfire', '[]'::jsonb, %s)",
+                (t0,),
+            )
+            cur.execute(
+                "INSERT INTO base_airtable_raw_all_bases.records (base_id, table_id, record_id, fields, _synced_at) VALUES ('appSynthCamp0001', 'tblCamp1', 'recCamp1', '{}'::jsonb, %s)",
+                (t0,),
+            )
+            cur.execute(
+                f"INSERT INTO {SYNC_STATE_TABLE} (base_id, table_id, target_schema, target_table, row_count) VALUES ('appSynthCamp0001', 'tblCamp1', 'base_airtable_campfire', 'events', 1)"
+            )
+        conn.commit()
+
+        rep_d1 = run_reconcile(client, conn, confirm_deletes_via_api=False, now_fn=lambda: t0)
+        rep_d2 = run_reconcile(client, conn, confirm_deletes_via_api=False, now_fn=lambda: t1)
+        assert rep_d1.status == "ok" and rep_d2.status == "ok"
+        assert rep_d2.rows_deleted == 1
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM base_airtable_raw_all_bases.records WHERE base_id = 'appSynthCamp0001'")
+            assert cur.fetchone()[0] == 0
+            cur.execute("SELECT COUNT(*) FROM base_airtable_raw_all_bases.bases WHERE base_id = 'appSynthCamp0001'")
+            assert cur.fetchone()[0] == 0
+            # dlt-managed schema MUST NOT be dropped!
+            cur.execute("SELECT to_regclass('base_airtable_campfire.events')")
+            assert cur.fetchone()[0] is not None
+    finally:
+        conn.close()

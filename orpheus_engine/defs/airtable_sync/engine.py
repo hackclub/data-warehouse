@@ -53,6 +53,7 @@ from .approvals import (
     TABLE_STATUS_TABLE,
     AirtableApproval,
     TableDecision,
+    airtable_base_lock_key,
     airtable_schema_lock_key,
     classify_table,
     ensure_approvals_schema,
@@ -75,6 +76,7 @@ logger = logging.getLogger(__name__)
 
 SYNC_STATE_TABLE = "ops.airtable_sync_state"
 RECORD_PRESENCE_TABLE = "ops.airtable_sync_record_presence"
+MISSING_OBJECTS_TABLE = "ops.airtable_sync_missing_objects"
 RAW_ALL_BASES_SCHEMA = "base_airtable_raw_all_bases"
 RAW_ALL_BASES_BASES_TABLE = f"{RAW_ALL_BASES_SCHEMA}.bases"
 RAW_ALL_BASES_RECORDS_TABLE = f"{RAW_ALL_BASES_SCHEMA}.records"
@@ -92,6 +94,7 @@ DELETE_GRACE_PERIOD = timedelta(minutes=10)
 DELETE_CIRCUIT_BREAKER_RATIO = 0.05
 DELETE_CIRCUIT_BREAKER_MIN_ROWS = 10
 CONFIRM_DELETE_MAX_CANDIDATES = 25
+MISSING_OBJECT_PURGE_SWEEPS = 2
 MAX_SYNC_WORKERS = 32
 
 _NON_IDENT_RE = re.compile(r"[^a-z0-9]+")
@@ -150,6 +153,9 @@ class BaseSyncResult:
     status: str  # "ok", "skipped_excluded", "error"
     typed_skipped_dlt_managed: bool = False
     tables: list[TableSyncResult] = field(default_factory=list)
+    tables_purged: int = 0
+    purged_table_rows_deleted: int = 0
+    circuit_breaker_tripped: bool = False
     error: str | None = None
 
     @property
@@ -166,7 +172,7 @@ class BaseSyncResult:
 
     @property
     def rows_deleted(self) -> int:
-        return sum(t.rows_deleted for t in self.tables)
+        return sum(t.rows_deleted for t in self.tables) + self.purged_table_rows_deleted
 
 
 @dataclass
@@ -220,11 +226,13 @@ def airtable_table_lock_key(base_id: str, table_id: str) -> int:
 
 
 def ensure_sync_state_schema(conn: Any) -> None:
-    """Create ``ops.airtable_sync_state`` and ``ops.airtable_sync_record_presence`` idempotently."""
+    """Create ``ops.airtable_sync_state``, ``ops.airtable_sync_record_presence``, and ``ops.airtable_sync_missing_objects`` idempotently."""
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT to_regclass(%s) IS NOT NULL AND to_regclass(%s) IS NOT NULL",
-            (SYNC_STATE_TABLE, RECORD_PRESENCE_TABLE),
+            "SELECT to_regclass(%s) IS NOT NULL "
+            "AND to_regclass(%s) IS NOT NULL "
+            "AND to_regclass(%s) IS NOT NULL",
+            (SYNC_STATE_TABLE, RECORD_PRESENCE_TABLE, MISSING_OBJECTS_TABLE),
         )
         if cur.fetchone()[0]:
             conn.commit()
@@ -267,6 +275,16 @@ def ensure_sync_state_schema(conn: Any) -> None:
             );
             CREATE INDEX IF NOT EXISTS airtable_sync_record_presence_sweep_idx
                 ON {RECORD_PRESENCE_TABLE} (base_id, table_id, last_seen_sweep_at);
+
+            CREATE TABLE IF NOT EXISTS {MISSING_OBJECTS_TABLE} (
+                object_type TEXT NOT NULL CHECK (object_type IN ('base', 'table')),
+                base_id TEXT NOT NULL,
+                table_id TEXT NOT NULL DEFAULT '',
+                missed_sweep_count INTEGER NOT NULL DEFAULT 1,
+                first_missed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                last_missed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (object_type, base_id, table_id)
+            );
             """
         )
     conn.commit()
@@ -2238,7 +2256,6 @@ def sync_table(
             included_fids = [str(f["id"]) for f in plan.included_fields]
             offset: str | None = None
             earliest_server_date: datetime | None = None
-            seen_ids: set[str] = set()
 
             if not included_fids:
                 logger.warning(
@@ -2268,7 +2285,6 @@ def sync_table(
                         for rec in records:
                             rec_id = str(rec["id"])
                             page_ids.append(rec_id)
-                            seen_ids.add(rec_id)
                             clean_by_id, clean_by_name = sanitize_record_once(rec, plan)
                             if write_typed:
                                 typed_batch.append((rec_id, rec.get("createdTime"), clean_by_id))
@@ -2306,6 +2322,14 @@ def sync_table(
             # Daily full reconciliation + safe hard-delete detection (skip if nothing was fetched, e.g. 0 included fields)
             if effective_mode == "reconcile" and included_fids:
                 grace_cutoff = sweep_started_at - DELETE_GRACE_PERIOD
+                if dual_write_raw_all_bases:
+                    _seed_presence_from_raw_records(
+                        cur,
+                        base_id=base_id,
+                        table_id=table_id,
+                        sweep_started_at=sweep_started_at,
+                        grace_cutoff=grace_cutoff,
+                    )
                 cur.execute(
                     f"""
                     SELECT COUNT(*) FROM {RECORD_PRESENCE_TABLE}
@@ -2518,6 +2542,442 @@ def sync_table(
 
 
 # ---------------------------------------------------------------------------
+# Legacy-row presence seeding & vanished table/base reconciliation
+# ---------------------------------------------------------------------------
+
+
+def _seed_presence_from_raw_records(
+    cur: Any,
+    *,
+    base_id: str,
+    table_id: str,
+    sweep_started_at: datetime,
+    grace_cutoff: datetime,
+) -> int:
+    """Seed ``ops.airtable_sync_record_presence`` from pre-existing rows in
+    ``base_airtable_raw_all_bases.records`` that were not seen in this full sweep.
+
+    This ensures records written by the legacy ``airtable_raw_all_bases_sync`` job
+    and deleted before cutover pass through the exact same grace period, 2-sweep /
+    404 confirmation, and >5% (and >10 rows) delete circuit breaker.
+    """
+    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (RAW_ALL_BASES_RECORDS_TABLE,))
+    if not cur.fetchone()[0]:
+        return 0
+    fallback_old = grace_cutoff - timedelta(seconds=1)
+    before_sweep = sweep_started_at - timedelta(microseconds=1)
+    cur.execute(
+        f"""
+        INSERT INTO {RECORD_PRESENCE_TABLE} (
+            base_id, table_id, record_id, first_seen_at, last_seen_sweep_at,
+            missed_sweep_count, missing_since
+        )
+        SELECT
+            r.base_id,
+            r.table_id,
+            r.record_id,
+            LEAST(COALESCE(r._synced_at, %s::timestamptz), %s::timestamptz),
+            LEAST(COALESCE(r._synced_at, %s::timestamptz), %s::timestamptz),
+            0,
+            NULL
+        FROM {RAW_ALL_BASES_RECORDS_TABLE} r
+        WHERE r.base_id = %s
+          AND r.table_id = %s
+          AND NOT EXISTS (
+              SELECT 1
+              FROM {RECORD_PRESENCE_TABLE} p
+              WHERE p.base_id = r.base_id
+                AND p.table_id = r.table_id
+                AND p.record_id = r.record_id
+          )
+        ON CONFLICT (base_id, table_id, record_id) DO NOTHING
+        """,
+        (fallback_old, before_sweep, fallback_old, before_sweep, base_id, table_id),
+    )
+    return max(0, cur.rowcount or 0)
+
+
+def _distinct_raw_table_ids(cur: Any, base_id: str) -> set[str]:
+    """Loose index scan (skip scan) for distinct ``table_id`` values of one base in ``raw_all_bases.records``."""
+    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (RAW_ALL_BASES_RECORDS_TABLE,))
+    if not cur.fetchone()[0]:
+        return set()
+    cur.execute(
+        f"""
+        WITH RECURSIVE distinct_tables AS (
+            (
+                SELECT table_id
+                FROM {RAW_ALL_BASES_RECORDS_TABLE}
+                WHERE base_id = %s
+                ORDER BY table_id
+                LIMIT 1
+            )
+            UNION ALL
+            SELECT next_row.table_id
+            FROM distinct_tables d
+            CROSS JOIN LATERAL (
+                SELECT r.table_id
+                FROM {RAW_ALL_BASES_RECORDS_TABLE} r
+                WHERE r.base_id = %s
+                  AND r.table_id > d.table_id
+                ORDER BY r.table_id
+                LIMIT 1
+            ) next_row
+        )
+        SELECT table_id FROM distinct_tables
+        """,
+        (base_id, base_id),
+    )
+    return {str(row[0]) for row in cur.fetchall() if row[0]}
+
+
+def _distinct_raw_base_ids(cur: Any) -> set[str]:
+    """Return distinct ``base_id`` values across ``raw_all_bases.bases`` and ``raw_all_bases.records`` (skip scan)."""
+    out: set[str] = set()
+    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (RAW_ALL_BASES_BASES_TABLE,))
+    if cur.fetchone()[0]:
+        cur.execute(f"SELECT base_id FROM {RAW_ALL_BASES_BASES_TABLE}")
+        out.update(str(row[0]) for row in cur.fetchall() if row[0])
+    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (RAW_ALL_BASES_RECORDS_TABLE,))
+    if cur.fetchone()[0]:
+        cur.execute(
+            f"""
+            WITH RECURSIVE distinct_bases AS (
+                (
+                    SELECT base_id
+                    FROM {RAW_ALL_BASES_RECORDS_TABLE}
+                    ORDER BY base_id
+                    LIMIT 1
+                )
+                UNION ALL
+                SELECT next_row.base_id
+                FROM distinct_bases d
+                CROSS JOIN LATERAL (
+                    SELECT r.base_id
+                    FROM {RAW_ALL_BASES_RECORDS_TABLE} r
+                    WHERE r.base_id > d.base_id
+                    ORDER BY r.base_id
+                    LIMIT 1
+                ) next_row
+            )
+            SELECT base_id FROM distinct_bases
+            """
+        )
+        out.update(str(row[0]) for row in cur.fetchall() if row[0])
+    return out
+
+
+def _reconcile_missing_tables(
+    conn: Any,
+    *,
+    base_id: str,
+    live_table_ids: set[str],
+    write_typed: bool,
+    is_dlt_managed: bool,
+    dlt_managed_schemas: frozenset[str],
+    dual_write_raw_all_bases: bool,
+    now_fn: Any = None,
+) -> tuple[int, int, bool]:
+    """Prune tables no longer returned by ``get_base_tables(base_id)`` after
+    ``MISSING_OBJECT_PURGE_SWEEPS`` consecutive reconcile sweeps.
+
+    Returns ``(tables_purged, rows_deleted, circuit_breaker_tripped)``.
+    """
+    if not live_table_ids:
+        return 0, 0, False
+
+    now = (now_fn or (lambda: datetime.now(timezone.utc)))()
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (MISSING_OBJECTS_TABLE,))
+        has_missing_table = bool(cur.fetchone()[0])
+    if not has_missing_table:
+        ensure_sync_state_schema(conn)
+
+    state_targets: dict[str, tuple[str | None, str | None]] = {}
+    known_table_ids: set[str] = set()
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            DELETE FROM {MISSING_OBJECTS_TABLE}
+            WHERE object_type = 'table'
+              AND base_id = %s
+              AND table_id = ANY(%s)
+            """,
+            (base_id, sorted(live_table_ids)),
+        )
+        cur.execute(
+            f"SELECT table_id, target_schema, target_table FROM {SYNC_STATE_TABLE} WHERE base_id = %s",
+            (base_id,),
+        )
+        for tid, sch, tbl in cur.fetchall():
+            if tid:
+                tid_s = str(tid)
+                known_table_ids.add(tid_s)
+                state_targets[tid_s] = (str(sch) if sch else None, str(tbl) if tbl else None)
+        cur.execute(
+            f"SELECT DISTINCT table_id FROM {RECORD_PRESENCE_TABLE} WHERE base_id = %s",
+            (base_id,),
+        )
+        for (tid,) in cur.fetchall():
+            if tid:
+                known_table_ids.add(str(tid))
+        if dual_write_raw_all_bases:
+            known_table_ids.update(_distinct_raw_table_ids(cur, base_id))
+    conn.commit()
+
+    missing_table_ids = sorted(known_table_ids - live_table_ids)
+    if not missing_table_ids:
+        return 0, 0, False
+
+    total_tables = len(live_table_ids) + len(missing_table_ids)
+    if (
+        len(missing_table_ids) > DELETE_CIRCUIT_BREAKER_MIN_ROWS
+        and total_tables > 0
+        and (len(missing_table_ids) / total_tables) > DELETE_CIRCUIT_BREAKER_RATIO
+    ):
+        logger.warning(
+            "Airtable missing-table circuit breaker tripped for %s: %d of %d tables (%.1f%%) missing; aborting table purges",
+            base_id,
+            len(missing_table_ids),
+            total_tables,
+            100.0 * len(missing_table_ids) / total_tables,
+        )
+        return 0, 0, True
+
+    tables_purged = 0
+    rows_deleted = 0
+    for tid in missing_table_ids:
+        lock_key = airtable_table_lock_key(base_id, tid)
+        lock_acquired = False
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_try_advisory_lock(%s)", (lock_key,))
+                lock_acquired = bool(cur.fetchone()[0])
+            conn.commit()
+            if not lock_acquired:
+                continue
+
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    INSERT INTO {MISSING_OBJECTS_TABLE} (
+                        object_type, base_id, table_id, missed_sweep_count, first_missed_at, last_missed_at
+                    )
+                    VALUES ('table', %s, %s, 1, %s::timestamptz, %s::timestamptz)
+                    ON CONFLICT (object_type, base_id, table_id) DO UPDATE SET
+                        missed_sweep_count = {MISSING_OBJECTS_TABLE}.missed_sweep_count + 1,
+                        last_missed_at = EXCLUDED.last_missed_at
+                    RETURNING missed_sweep_count
+                    """,
+                    (base_id, tid, now, now),
+                )
+                missed_count = int(cur.fetchone()[0] or 0)
+                if missed_count >= MISSING_OBJECT_PURGE_SWEEPS:
+                    st_schema, st_table = state_targets.get(tid, (None, None))
+                    if (
+                        write_typed
+                        and not is_dlt_managed
+                        and st_schema
+                        and st_table
+                        and st_schema.startswith(AIRTABLE_TARGET_PREFIX)
+                        and st_schema not in RESERVED_AIRTABLE_SCHEMAS
+                        and st_schema not in dlt_managed_schemas
+                    ):
+                        cur.execute(
+                            sql.SQL("DROP TABLE IF EXISTS {}.{}").format(
+                                sql.Identifier(st_schema), sql.Identifier(st_table)
+                            )
+                        )
+                    if dual_write_raw_all_bases:
+                        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (RAW_ALL_BASES_RECORDS_TABLE,))
+                        if cur.fetchone()[0]:
+                            cur.execute(
+                                f"DELETE FROM {RAW_ALL_BASES_RECORDS_TABLE} WHERE base_id = %s AND table_id = %s",
+                                (base_id, tid),
+                            )
+                            rows_deleted += max(0, cur.rowcount or 0)
+                    cur.execute(
+                        f"DELETE FROM {RECORD_PRESENCE_TABLE} WHERE base_id = %s AND table_id = %s",
+                        (base_id, tid),
+                    )
+                    cur.execute(
+                        f"DELETE FROM {SYNC_STATE_TABLE} WHERE base_id = %s AND table_id = %s",
+                        (base_id, tid),
+                    )
+                    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (TABLE_STATUS_TABLE,))
+                    if cur.fetchone()[0]:
+                        cur.execute(
+                            f"DELETE FROM {TABLE_STATUS_TABLE} WHERE base_id = %s AND table_id = %s",
+                            (base_id, tid),
+                        )
+                    cur.execute(
+                        f"DELETE FROM {MISSING_OBJECTS_TABLE} WHERE object_type = 'table' AND base_id = %s AND table_id = %s",
+                        (base_id, tid),
+                    )
+                    tables_purged += 1
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            if lock_acquired:
+                try:
+                    with conn.cursor() as unlock_cur:
+                        unlock_cur.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
+                    conn.commit()
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+
+    return tables_purged, rows_deleted, False
+
+
+def _reconcile_missing_bases(
+    conn: Any,
+    *,
+    available_ids: set[str],
+    active_schemas: set[str],
+    dlt_managed_schemas: frozenset[str],
+    include_dlt_managed: bool,
+    dual_write_raw_all_bases: bool,
+    now_fn: Any = None,
+) -> tuple[int, int, bool]:
+    """Prune bases missing from ``list_bases()`` after ``MISSING_OBJECT_PURGE_SWEEPS``
+    consecutive full-account reconcile sweeps, guarded by a >5% (and >10 bases) circuit breaker.
+
+    Returns ``(bases_purged, rows_deleted, circuit_breaker_tripped)``.
+    """
+    if not available_ids:
+        return 0, 0, False
+
+    now = (now_fn or (lambda: datetime.now(timezone.utc)))()
+    known_base_ids: set[str] = set()
+    schemas_by_base: dict[str, set[str]] = {}
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            DELETE FROM {MISSING_OBJECTS_TABLE}
+            WHERE object_type = 'base'
+              AND base_id = ANY(%s)
+            """,
+            (sorted(available_ids),),
+        )
+        cur.execute(f"SELECT DISTINCT base_id, target_schema FROM {SYNC_STATE_TABLE}")
+        for bid, sch in cur.fetchall():
+            if bid:
+                bid_s = str(bid)
+                known_base_ids.add(bid_s)
+                if sch:
+                    schemas_by_base.setdefault(bid_s, set()).add(str(sch))
+        cur.execute(f"SELECT DISTINCT base_id FROM {RECORD_PRESENCE_TABLE}")
+        for (bid,) in cur.fetchall():
+            if bid:
+                known_base_ids.add(str(bid))
+        if dual_write_raw_all_bases:
+            known_base_ids.update(_distinct_raw_base_ids(cur))
+    conn.commit()
+
+    missing_base_ids = sorted(known_base_ids - available_ids)
+    if not missing_base_ids:
+        return 0, 0, False
+
+    total_known_bases = len(known_base_ids | available_ids)
+    if (
+        len(missing_base_ids) > DELETE_CIRCUIT_BREAKER_MIN_ROWS
+        and total_known_bases > 0
+        and (len(missing_base_ids) / total_known_bases) > DELETE_CIRCUIT_BREAKER_RATIO
+    ):
+        logger.warning(
+            "Airtable missing-base circuit breaker tripped: %d of %d bases (%.1f%%) missing from list_bases(); aborting base purges",
+            len(missing_base_ids),
+            total_known_bases,
+            100.0 * len(missing_base_ids) / total_known_bases,
+        )
+        return 0, 0, True
+
+    bases_purged = 0
+    rows_deleted = 0
+    for bid in missing_base_ids:
+        lock_key = airtable_base_lock_key(bid)
+        lock_acquired = False
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_try_advisory_lock(%s)", (lock_key,))
+                lock_acquired = bool(cur.fetchone()[0])
+            conn.commit()
+            if not lock_acquired:
+                continue
+
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    INSERT INTO {MISSING_OBJECTS_TABLE} (
+                        object_type, base_id, table_id, missed_sweep_count, first_missed_at, last_missed_at
+                    )
+                    VALUES ('base', %s, '', 1, %s::timestamptz, %s::timestamptz)
+                    ON CONFLICT (object_type, base_id, table_id) DO UPDATE SET
+                        missed_sweep_count = {MISSING_OBJECTS_TABLE}.missed_sweep_count + 1,
+                        last_missed_at = EXCLUDED.last_missed_at
+                    RETURNING missed_sweep_count
+                    """,
+                    (bid, now, now),
+                )
+                missed_count = int(cur.fetchone()[0] or 0)
+                if missed_count >= MISSING_OBJECT_PURGE_SWEEPS:
+                    for sch in sorted(schemas_by_base.get(bid, ())):
+                        if (
+                            sch.startswith(AIRTABLE_TARGET_PREFIX)
+                            and sch not in RESERVED_AIRTABLE_SCHEMAS
+                            and sch not in active_schemas
+                            and (include_dlt_managed or sch not in dlt_managed_schemas)
+                        ):
+                            cur.execute(
+                                f"SELECT EXISTS (SELECT 1 FROM {SYNC_STATE_TABLE} WHERE target_schema = %s AND base_id <> %s)",
+                                (sch, bid),
+                            )
+                            if not cur.fetchone()[0]:
+                                cur.execute("SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = %s", (sch,))
+                                if cur.fetchone() is not None:
+                                    cur.execute(
+                                        sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(sch))
+                                    )
+                    if dual_write_raw_all_bases:
+                        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (RAW_ALL_BASES_RECORDS_TABLE,))
+                        if cur.fetchone()[0]:
+                            cur.execute(f"DELETE FROM {RAW_ALL_BASES_RECORDS_TABLE} WHERE base_id = %s", (bid,))
+                            rows_deleted += max(0, cur.rowcount or 0)
+                        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (RAW_ALL_BASES_BASES_TABLE,))
+                        if cur.fetchone()[0]:
+                            cur.execute(f"DELETE FROM {RAW_ALL_BASES_BASES_TABLE} WHERE base_id = %s", (bid,))
+                    cur.execute(f"DELETE FROM {RECORD_PRESENCE_TABLE} WHERE base_id = %s", (bid,))
+                    cur.execute(f"DELETE FROM {SYNC_STATE_TABLE} WHERE base_id = %s", (bid,))
+                    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (TABLE_STATUS_TABLE,))
+                    if cur.fetchone()[0]:
+                        cur.execute(f"DELETE FROM {TABLE_STATUS_TABLE} WHERE base_id = %s", (bid,))
+                    cur.execute(f"DELETE FROM {MISSING_OBJECTS_TABLE} WHERE base_id = %s", (bid,))
+                    bases_purged += 1
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            if lock_acquired:
+                try:
+                    with conn.cursor() as unlock_cur:
+                        unlock_cur.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
+                    conn.commit()
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+
+    return bases_purged, rows_deleted, False
+
+
+# ---------------------------------------------------------------------------
 # Base & cycle orchestration
 # ---------------------------------------------------------------------------
 
@@ -2714,6 +3174,38 @@ def sync_base(
         )
         table_results.append(res)
 
+    tables_purged = 0
+    purged_table_rows_deleted = 0
+    base_cb_tripped = False
+    if mode == "reconcile":
+        live_table_ids = {str(t["id"]) for t in tables if t.get("id")}
+        try:
+            tables_purged, purged_table_rows_deleted, base_cb_tripped = _reconcile_missing_tables(
+                conn,
+                base_id=base_id,
+                live_table_ids=live_table_ids,
+                write_typed=write_typed,
+                is_dlt_managed=is_dlt_managed,
+                dlt_managed_schemas=dlt_managed_schemas,
+                dual_write_raw_all_bases=dual_write_raw_all_bases,
+                now_fn=now_fn,
+            )
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            redacted = redact_secrets(f"{type(exc).__name__}: {exc}", secrets, max_chars=500)
+            return BaseSyncResult(
+                base_id=base_id,
+                base_name=base_name,
+                target_schema=target_schema,
+                status="error",
+                typed_skipped_dlt_managed=not write_typed,
+                tables=table_results,
+                error=redacted,
+            )
+
     has_error = any(t.status == "error" for t in table_results)
     return BaseSyncResult(
         base_id=base_id,
@@ -2722,6 +3214,9 @@ def sync_base(
         status="error" if has_error else "ok",
         typed_skipped_dlt_managed=not write_typed,
         tables=table_results,
+        tables_purged=tables_purged,
+        purged_table_rows_deleted=purged_table_rows_deleted,
+        circuit_breaker_tripped=base_cb_tripped,
     )
 
 
@@ -3015,6 +3510,10 @@ def run_sync_cycle(
         elif bres.status == "error" and bres.error:
             report.errors.append({"base_id": bid, "base_name": bname, "error": bres.error})
 
+        report.rows_deleted += bres.purged_table_rows_deleted
+        if bres.circuit_breaker_tripped:
+            report.circuit_breakers_tripped += 1
+
         for tres in bres.tables:
             report.rows_fetched += tres.rows_fetched
             report.rows_written_typed += tres.rows_written_typed
@@ -3036,6 +3535,33 @@ def run_sync_cycle(
                         "error": tres.error,
                     }
                 )
+
+    if mode == "reconcile" and include_set is None and not exclude_set and available_ids:
+        active_schemas = {all_schema_names[bid] for bid in available_ids if bid in all_schema_names}
+        try:
+            _bases_purged, missing_base_rows_deleted, base_prune_cb = _reconcile_missing_bases(
+                conn,
+                available_ids=available_ids,
+                active_schemas=active_schemas,
+                dlt_managed_schemas=dlt_managed,
+                include_dlt_managed=include_dlt_managed,
+                dual_write_raw_all_bases=dual_write_raw_all_bases,
+                now_fn=now_fn,
+            )
+            report.rows_deleted += missing_base_rows_deleted
+            if base_prune_cb:
+                report.circuit_breakers_tripped += 1
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            report.errors.append(
+                {
+                    "base_id": "*",
+                    "error": redact_secrets(f"{type(exc).__name__}: {exc}", secrets, max_chars=500),
+                }
+            )
 
     report.duration_ms = int((time.monotonic() - t0) * 1000)
     if report.errors:

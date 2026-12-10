@@ -87,6 +87,9 @@ _PASSWORD_KV_RE = re.compile(
     re.IGNORECASE,
 )
 _NON_COMPARABLE_PG_TYPES = frozenset({"json", "xml"})
+# Warehouse-side columns added by warehouse_row_hashes for DuckLake incremental sync;
+# ignore them when comparing target vs source columns so Orchard tables are not rebuilt daily.
+WAREHOUSE_MANAGED_COLUMNS = frozenset({"_row_hash", "_row_hash_at"})
 DRIFT_BANNER_PREFIX = "[DRIFT PAUSED"
 PENDING_REVIEW_BANNER_PREFIX = "[PENDING INITIAL REVIEW"
 
@@ -881,7 +884,7 @@ def _ensure_target_table_compatible(
 
     existing_pk = _existing_target_pk(wh_conn, target_schema, tgt_table)
     desired_map = meta.column_map
-    removed_cols = set(existing) - set(desired_map)
+    removed_cols = set(existing) - set(desired_map) - WAREHOUSE_MANAGED_COLUMNS
     type_changed = any(
         not _canonical_type_match(existing[name], col.target_type)
         for name, col in desired_map.items()

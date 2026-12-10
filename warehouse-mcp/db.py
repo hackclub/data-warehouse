@@ -885,6 +885,7 @@ class Database:
                     parts.append(f"{st}={counts[st]}")
             labels.append(f"{schema} (unmaterialized; {', '.join(parts)})")
         return labels
+
     async def list_schemas(
         self,
         prefix: Optional[str] = None,
