@@ -340,6 +340,29 @@ def airtable_permissions_sync(context: dg.AssetExecutionContext) -> dg.Materiali
     return dg.MaterializeResult(metadata=metadata)
 
 
+def _legacy_raw_all_bases_in_flight(context: dg.AssetExecutionContext) -> str | None:
+    """Return a skip reason when the legacy 6-hourly raw_all_bases job is still draining in-flight."""
+    instance = getattr(context, "instance", None)
+    if instance is None or not hasattr(instance, "get_runs"):
+        return None
+    try:
+        runs = instance.get_runs(
+            filters=dg.RunsFilter(
+                job_name="materialize_airtable_raw_all_bases_job",
+                statuses=IN_FLIGHT_STATUSES,
+            ),
+            limit=1,
+        )
+    except Exception:
+        return None
+    if runs:
+        return (
+            f"legacy materialize_airtable_raw_all_bases_job run {runs[0].run_id} "
+            f"is still {runs[0].status.value}"
+        )
+    return None
+
+
 @dg.asset(
     key=AIRTABLE_HOT_SYNC_KEY,
     group_name=GROUP_NAME,
@@ -351,7 +374,7 @@ def airtable_permissions_sync(context: dg.AssetExecutionContext) -> dg.Materiali
     ),
 )
 def airtable_hot_sync(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
-    reason = _missing_config(pat=True)
+    reason = _missing_config(pat=True) or _legacy_raw_all_bases_in_flight(context)
     if reason:
         return _skipped(context, reason)
     settings = AirtableSyncSettings.from_env()
@@ -388,7 +411,7 @@ def airtable_hot_sync(context: dg.AssetExecutionContext) -> dg.MaterializeResult
     ),
 )
 def airtable_warm_cold_sync(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
-    reason = _missing_config(pat=True)
+    reason = _missing_config(pat=True) or _legacy_raw_all_bases_in_flight(context)
     if reason:
         return _skipped(context, reason)
     settings = AirtableSyncSettings.from_env()
@@ -425,7 +448,7 @@ def airtable_warm_cold_sync(context: dg.AssetExecutionContext) -> dg.Materialize
     ),
 )
 def airtable_daily_reconcile(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
-    reason = _missing_config(pat=True)
+    reason = _missing_config(pat=True) or _legacy_raw_all_bases_in_flight(context)
     if reason:
         return _skipped(context, reason)
     settings = AirtableSyncSettings.from_env()

@@ -418,3 +418,54 @@ def credential_field_ids(fields_by_id: Mapping[str, Any]) -> frozenset[str]:
         return _effective_field_type(field_obj) not in _NON_CREDENTIAL_FIELD_TYPES
 
     return frozenset(fid for fid in fields_by_id if is_credential(fid))
+
+
+def derived_excluded_field_ids(
+    fields_by_id: Mapping[str, Any],
+    seed_excluded_ids: Iterable[str],
+) -> frozenset[str]:
+    """Return ``seed_excluded_ids`` plus every derived field that transitively reads one."""
+    seeds = {str(fid) for fid in seed_excluded_ids if fid}
+    if not seeds:
+        return frozenset()
+    memo: dict[str, bool] = {}
+    visiting: set[str] = set()
+
+    def is_tainted(field_id: str) -> bool:
+        if field_id in memo:
+            return memo[field_id]
+        if field_id in seeds:
+            memo[field_id] = True
+            return True
+        field_obj = fields_by_id.get(field_id)
+        if field_obj is None or field_id in visiting:
+            return False
+        visiting.add(field_id)
+        result = False
+        if _field_type_of(field_obj) in _DERIVED_FIELD_TYPES:
+            result = any(is_tainted(src) for src in _source_field_ids(field_obj))
+        visiting.discard(field_id)
+        memo[field_id] = result
+        return result
+
+    return frozenset(fid for fid in fields_by_id if is_tainted(fid)) | seeds
+
+
+def propagate_approval_exclusions(
+    fields_by_id: Mapping[str, Any],
+    excluded_ids: Iterable[str],
+    redacted_ids: Iterable[str] = (),
+) -> frozenset[str]:
+    """Expand explicit approval exclusions to cover derived fields that read excluded or redacted fields.
+
+    - Any derived field (formula/lookup/rollup) transitively reading an excluded field is excluded.
+    - Any derived field transitively reading a ``redact_regex`` field is excluded unless that
+      derived field itself carries its own ``redact_regex`` rule (since Airtable computes
+      derived fields over raw unredacted values).
+    """
+    excl = derived_excluded_field_ids(fields_by_id, excluded_ids)
+    redacted_set = {str(fid) for fid in redacted_ids if fid} - excl
+    if not redacted_set:
+        return excl
+    tainted_by_redacted = derived_excluded_field_ids(fields_by_id, redacted_set) - redacted_set
+    return excl | tainted_by_redacted

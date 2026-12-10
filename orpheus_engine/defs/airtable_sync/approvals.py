@@ -41,6 +41,7 @@ from .fields import (
     credential_field_ids,
     is_sensitive_field_name,
     linked_lookup,
+    propagate_approval_exclusions,
     referenced_field_ids,
 )
 from .redaction import InvalidRedactRule, validate_redact_rule
@@ -265,6 +266,17 @@ def _unapproved_references(
     return missing
 
 
+def _collect_all_fields(
+    live_fields: Mapping[str, CatalogField],
+    other_tables: Mapping[str, tuple[Mapping[str, CatalogField], set[str] | None]] | None = None,
+) -> dict[str, CatalogField]:
+    all_fields: dict[str, CatalogField] = dict(live_fields)
+    for _tid, (other_flds, _synced) in (other_tables or {}).items():
+        for fid, cf in other_flds.items():
+            all_fields.setdefault(fid, cf)
+    return all_fields
+
+
 def _resolve_base_credential_ids(
     live_fields: Mapping[str, CatalogField],
     other_tables: Mapping[str, tuple[Mapping[str, CatalogField], set[str] | None]] | None = None,
@@ -272,11 +284,7 @@ def _resolve_base_credential_ids(
 ) -> frozenset[str]:
     if base_credential_ids is not None:
         return frozenset(str(fid) for fid in base_credential_ids)
-    all_fields: dict[str, Any] = dict(live_fields)
-    for _tid, (other_flds, _synced) in (other_tables or {}).items():
-        for fid, cf in other_flds.items():
-            all_fields.setdefault(fid, cf)
-    return credential_field_ids(all_fields)
+    return credential_field_ids(_collect_all_fields(live_fields, other_tables))
 
 
 def classify_table(
@@ -286,6 +294,7 @@ def classify_table(
     base_excluded: bool = False,
     other_tables: Mapping[str, tuple[Mapping[str, CatalogField], set[str] | None]] | None = None,
     base_credential_ids: Iterable[str] | None = None,
+    base_approval_excluded_ids: Iterable[str] | None = None,
 ) -> TableDecision:
     """Decide one table's status from its optional approval and live catalog fields."""
     if base_excluded:
@@ -298,7 +307,8 @@ def classify_table(
         other_tables=other_tables,
         base_credential_ids=base_credential_ids,
     )
-    det_excluded_ids = {fid for fid in live_fields if fid in cred_ids}
+    base_appr_excl = frozenset(str(fid) for fid in (base_approval_excluded_ids or ()))
+    det_excluded_ids = {fid for fid in live_fields if fid in cred_ids or fid in base_appr_excl}
 
     if approval is None:
         excluded_names = sorted({live_fields[fid].field_name or fid for fid in det_excluded_ids})
@@ -325,7 +335,7 @@ def classify_table(
         if live is None:
             diff["removed_fields"].append({"field_id": fid, "field_name": rule.get("field_name")})
             continue
-        if live.field_name != rule.get("field_name"):
+        if rule.get("field_name") is not None and live.field_name != rule.get("field_name"):
             diff["renamed_fields"].append({
                 "field_id": fid, "before": rule.get("field_name"), "after": live.field_name,
             })
@@ -335,10 +345,13 @@ def classify_table(
                 pause.append(f"synced field {fid} renamed to a credential-like name")
         if action not in SYNCED_FIELD_ACTIONS:
             continue
-        if live.field_type != rule.get("field_type"):
+        if rule.get("field_type") is not None and live.field_type != rule.get("field_type"):
             diff["type_changed"].append({"field_id": fid, "before": rule.get("field_type"), "after": live.field_type})
             pause.append(f"field {fid} type changed {rule.get('field_type')} -> {live.field_type}")
-        elif live.definition_fingerprint != rule.get("definition_fingerprint"):
+        elif (
+            rule.get("definition_fingerprint") is not None
+            and live.definition_fingerprint != rule.get("definition_fingerprint")
+        ):
             diff["definition_changed"].append({"field_id": fid, "field_type": live.field_type})
             pause.append(f"field {fid} definition changed")
         refs = _unapproved_references(live, live_fields, synced_ids, others)
@@ -352,13 +365,22 @@ def classify_table(
         diff["new_fields"].append({"field_id": fid, "field_name": f.field_name, "field_type": f.field_type})
 
     explicit_excluded_ids = {
-        fid for fid, r in approved.items() if r.get("action") == "exclude" and fid in live_fields
+        fid for fid, r in approved.items() if r.get("action") == "exclude"
     }
-    all_excluded_ids = det_excluded_ids | explicit_excluded_ids
+    explicit_redacted_ids = {
+        fid for fid, r in approved.items() if r.get("action") == "redact_regex"
+    }
+    all_fields_for_prop = _collect_all_fields(live_fields, others)
+    propagated_excl = propagate_approval_exclusions(
+        all_fields_for_prop,
+        explicit_excluded_ids | base_appr_excl,
+        explicit_redacted_ids,
+    )
+    all_excluded_ids = det_excluded_ids | {fid for fid in propagated_excl if fid in live_fields}
     excluded_names = sorted({live_fields[fid].field_name or fid for fid in all_excluded_ids})
     redacted_ids = {
-        fid for fid, r in approved.items()
-        if r.get("action") == "redact_regex" and fid in live_fields and fid not in all_excluded_ids
+        fid for fid in explicit_redacted_ids
+        if fid in live_fields and fid not in all_excluded_ids
     }
     redacted_names = sorted({live_fields[fid].field_name or fid for fid in redacted_ids})
     compact = {k: v for k, v in diff.items() if v}
@@ -411,6 +433,23 @@ def refresh_base_table_statuses(cur: Any, base_id: str) -> dict[str, TableDecisi
     for fields in catalog.values():
         all_base_fields.update(fields)
     base_cred_ids = credential_field_ids(all_base_fields)
+    base_explicit_excluded: set[str] = set()
+    base_explicit_redacted: set[str] = set()
+    if not base_excluded:
+        for tid, appr in approvals.items():
+            if tid == BASE_ROW or appr.table_action != "include":
+                continue
+            for fid, rule in (appr.approved_fields or {}).items():
+                act = rule.get("action")
+                if act == "exclude":
+                    base_explicit_excluded.add(str(fid))
+                elif act == "redact_regex":
+                    base_explicit_redacted.add(str(fid))
+    base_propagated_excl = propagate_approval_exclusions(
+        all_base_fields,
+        base_explicit_excluded,
+        base_explicit_redacted,
+    )
 
     others: dict[str, tuple[Mapping[str, CatalogField], set[str] | None]] = {}
     for table_id, fields in catalog.items():
@@ -427,6 +466,7 @@ def refresh_base_table_statuses(cur: Any, base_id: str) -> dict[str, TableDecisi
             base_excluded=base_excluded,
             other_tables=others,
             base_credential_ids=base_cred_ids,
+            base_approval_excluded_ids=base_propagated_excl,
         )
         prev = previous.get(table_id)
         if prev and prev[0] == STATUS_ERROR and decision.sync_status == STATUS_SYNCING:

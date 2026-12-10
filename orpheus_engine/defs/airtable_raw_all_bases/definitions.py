@@ -772,6 +772,18 @@ def airtable_raw_all_bases_sync(
     6. Deletes any rows with _synced_at < run timestamp (stale data)
     """
     log = context.log
+    from orpheus_engine.schedules import airtable_dual_writer_active_reason
+
+    active_reason = airtable_dual_writer_active_reason(getattr(context, "instance", None))
+    if active_reason:
+        log.warning(
+            "Skipping legacy airtable_raw_all_bases_sync because Dagster-native "
+            f"airtable_sync dual-writer is active ({active_reason})."
+        )
+        return Output(
+            None,
+            metadata={"skipped": True, "reason": active_reason},
+        )
     api = get_airtable_api()
 
     conn = get_db_connection()

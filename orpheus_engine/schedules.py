@@ -1,3 +1,6 @@
+import os
+from typing import Any
+
 import dagster as dg
 
 # Assets excluded from the main materialize_all_assets_job
@@ -418,10 +421,86 @@ materialize_airtable_raw_all_bases_job = dg.define_asset_job(
     },
 )
 
-airtable_raw_all_bases_6h_schedule = _make_skip_if_running_schedule(
+# The legacy 6-hourly raw all-Airtable-bases sync and the Dagster-native
+# airtable_sync Option C dual-writer both target base_airtable_raw_all_bases.
+# Keep them mutually exclusive: once any airtable_sync data schedule/sensor is
+# turned on (or AIRTABLE_SYNC_OWNS_RAW_ALL_BASES=1 is set), the legacy schedule
+# and asset automatically yield so the legacy job never overwrites approval
+# exclusions or redactions written by the dual-writer.
+AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR = "AIRTABLE_SYNC_OWNS_RAW_ALL_BASES"
+AIRTABLE_DUAL_WRITER_INSTIGATORS: frozenset[str] = frozenset({
+    "airtable_warm_cold_sync_schedule",
+    "airtable_daily_reconcile_schedule",
+    "airtable_hot_sync_sensor",
+})
+AIRTABLE_DUAL_WRITER_JOBS: tuple[str, ...] = (
+    "airtable_hot_sync_job",
+    "airtable_warm_cold_sync_job",
+    "airtable_daily_reconcile_job",
+)
+
+
+def airtable_dual_writer_active_reason(instance: Any | None = None) -> str | None:
+    """Return a non-empty reason when the Dagster-native Airtable dual-writer owns raw_all_bases."""
+    if (os.environ.get(AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR) or "").strip().lower() in {"1", "true", "yes"}:
+        return f"{AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR} is enabled"
+    if instance is None:
+        return None
+    if hasattr(instance, "all_instigator_state"):
+        try:
+            for state in instance.all_instigator_state():
+                status_val = getattr(state.status, "value", str(state.status))
+                if state.name in AIRTABLE_DUAL_WRITER_INSTIGATORS and status_val in {
+                    "RUNNING",
+                    "AUTOMATICALLY_RUNNING",
+                }:
+                    return f"{state.name} is {status_val}"
+        except Exception:
+            pass
+    if hasattr(instance, "get_runs"):
+        try:
+            for job_name in AIRTABLE_DUAL_WRITER_JOBS:
+                in_flight = instance.get_runs(
+                    filters=dg.RunsFilter(job_name=job_name, statuses=IN_FLIGHT_STATUSES),
+                    limit=1,
+                )
+                if in_flight:
+                    return f"{job_name} run {in_flight[0].run_id} is {in_flight[0].status.value}"
+        except Exception:
+            pass
+    return None
+
+
+def _airtable_raw_all_bases_schedule_fn(context: dg.ScheduleEvaluationContext):
+    active_reason = airtable_dual_writer_active_reason(context.instance)
+    if active_reason:
+        return dg.SkipReason(
+            f"Skipping legacy materialize_airtable_raw_all_bases_job: "
+            f"Dagster-native airtable_sync dual-writer is active ({active_reason})."
+        )
+    in_flight = context.instance.get_runs(
+        filters=dg.RunsFilter(
+            job_name=materialize_airtable_raw_all_bases_job.name,
+            statuses=IN_FLIGHT_STATUSES,
+        ),
+        limit=1,
+    )
+    if in_flight:
+        run = in_flight[0]
+        return dg.SkipReason(
+            f"Skipping {materialize_airtable_raw_all_bases_job.name} tick: run {run.run_id} is still "
+            f"{run.status.value}. Overlapping runs of the same sync assets "
+            "corrupt shared dlt/sling state; the next tick will pick up."
+        )
+    return dg.RunRequest()
+
+
+airtable_raw_all_bases_6h_schedule = dg.ScheduleDefinition(
     name="airtable_raw_all_bases_6h_schedule",
     job=materialize_airtable_raw_all_bases_job,
     cron_schedule="15 */6 * * *",                          # offset from all-assets :30
+    execution_timezone="America/New_York",
+    execution_fn=_airtable_raw_all_bases_schedule_fn,
     # New schedules deploy STOPPED unless told otherwise; this one replaces
     # cadence the all-assets job used to give, so it starts on deploy.
     default_status=dg.DefaultScheduleStatus.RUNNING,

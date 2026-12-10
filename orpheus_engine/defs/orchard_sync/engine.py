@@ -664,6 +664,8 @@ def _ensure_table_comment(
         )
         row = cur.fetchone()
         if row is None or not row[0]:
+            if not getattr(wh_conn, "autocommit", False):
+                wh_conn.rollback()
             return False
     try:
         with wh_conn.cursor() as cur:
@@ -1468,6 +1470,18 @@ def _sync_one_table(
         and not stats_reset_changed
         and (now - prev.last_synced_at).total_seconds() < settings.large_unindexed_interval_s
     ):
+        _ensure_table_comment(
+            wh_conn,
+            target.target_schema,
+            tgt_table,
+            orchard_table_comment(
+                target,
+                stats.schema_name,
+                stats.table_name,
+                excluded_columns=meta.excluded_columns.keys(),
+                redacted_columns=meta.redacted_columns,
+            ),
+        )
         return TableSyncResult(
             source_schema=stats.schema_name,
             table_name=stats.table_name,

@@ -328,3 +328,66 @@ def test_airtable_enterprise_resource_and_raw_all_bases_resolve_sync_pat(monkeyp
     assert get_airtable_api().api_key == "patUnifiedPrimary"
     monkeypatch.delenv("AIRTABLE_SYNC_PAT", raising=False)
     assert get_airtable_api().api_key == "patLegacyRawAll"
+
+
+def test_legacy_airtable_raw_all_bases_and_dual_writer_are_mutually_exclusive(monkeypatch):
+    """Legacy airtable_raw_all_bases_6h_schedule/asset yield whenever airtable_sync dual-writer is active, and dual-writer skips while legacy is draining."""
+    from types import SimpleNamespace
+
+    from orpheus_engine import schedules
+    from orpheus_engine.defs.airtable_raw_all_bases import definitions as legacy_raw
+    from orpheus_engine.defs.airtable_sync import definitions as ad
+
+    monkeypatch.delenv(schedules.AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR, raising=False)
+
+    # 1) When all airtable_sync instigators are STOPPED and no runs are in flight, legacy schedule runs normally.
+    with dg.instance_for_test() as inst:
+        ctx = dg.build_schedule_context(instance=inst)
+        res = schedules.airtable_raw_all_bases_6h_schedule.evaluate_tick(ctx)
+        assert res.run_requests
+
+    # 2) When AIRTABLE_SYNC_OWNS_RAW_ALL_BASES=1, legacy schedule AND asset skip cleanly.
+    monkeypatch.setenv(schedules.AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR, "1")
+    with dg.instance_for_test() as inst:
+        ctx = dg.build_schedule_context(instance=inst)
+        res = schedules.airtable_raw_all_bases_6h_schedule.evaluate_tick(ctx)
+        assert not res.run_requests
+        assert res.skip_message and "dual-writer is active" in res.skip_message
+
+        asset_ctx = dg.build_asset_context(instance=inst)
+        out = legacy_raw.airtable_raw_all_bases_sync(asset_ctx)
+        assert out.metadata["skipped"].value is True
+    monkeypatch.delenv(schedules.AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR, raising=False)
+
+    # 3) When an airtable_sync schedule/sensor is RUNNING in Dagster, legacy schedule yields.
+    fake_running_inst = SimpleNamespace(
+        all_instigator_state=lambda: [
+            SimpleNamespace(name="airtable_warm_cold_sync_schedule", status=SimpleNamespace(value="RUNNING"))
+        ],
+        get_runs=lambda **kw: [],
+    )
+    assert schedules.airtable_dual_writer_active_reason(fake_running_inst) == "airtable_warm_cold_sync_schedule is RUNNING"
+
+    fake_sensor_inst = SimpleNamespace(
+        all_instigator_state=lambda: [
+            SimpleNamespace(name="airtable_hot_sync_sensor", status=SimpleNamespace(value="RUNNING"))
+        ],
+        get_runs=lambda **kw: [],
+    )
+    assert schedules.airtable_dual_writer_active_reason(fake_sensor_inst) == "airtable_hot_sync_sensor is RUNNING"
+
+    # 4) While a legacy materialize_airtable_raw_all_bases_job run is draining in-flight,
+    #    airtable_sync data assets skip cleanly instead of writing concurrently.
+    from dagster._core.storage.dagster_run import DagsterRun
+
+    monkeypatch.setenv("AIRTABLE_SYNC_PAT", "patFakeTest123456")
+    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgresql://user:pw@127.0.0.1:5432/wh")
+    with dg.instance_for_test() as inst:
+        inst.run_storage.add_run(
+            DagsterRun(job_name="materialize_airtable_raw_all_bases_job", status=dg.DagsterRunStatus.STARTED)
+        )
+        for asset_fn in (ad.airtable_hot_sync, ad.airtable_warm_cold_sync, ad.airtable_daily_reconcile):
+            res = asset_fn(dg.build_asset_context(instance=inst))
+            assert isinstance(res, dg.MaterializeResult)
+            assert res.metadata["skipped"] is True
+            assert "materialize_airtable_raw_all_bases_job" in str(res.metadata["reason"])

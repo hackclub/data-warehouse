@@ -68,10 +68,12 @@ from .fields import (
     clean_field_value,
     compute_table_schema_fingerprint,
     credential_field_ids,
+    derived_excluded_field_ids,
     field_definition_fingerprint,
     is_credential_field_name,
     is_sensitive_field_name,
     jsonb_safe,
+    propagate_approval_exclusions,
 )
 from .permissions import (
     SOURCE_SYSTEM_AIRTABLE,
@@ -142,6 +144,7 @@ __all__ = [
     "compute_fields_hash",
     "compute_table_schema_fingerprint",
     "credential_field_ids",
+    "derived_excluded_field_ids",
     "ensure_approvals_schema",
     "ensure_catalog_schema",
     "ensure_raw_all_bases_schema",
@@ -158,6 +161,7 @@ __all__ = [
     "parse_hot_base_ids",
     "parse_http_date",
     "parse_retry_after",
+    "propagate_approval_exclusions",
     "record_pat_access_missing",
     "record_removed_bases",
     "redact_secrets",

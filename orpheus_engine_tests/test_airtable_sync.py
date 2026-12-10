@@ -2842,3 +2842,287 @@ def test_deterministic_table_status_across_catalog_sync_engine_error_and_exclusi
     assert after_base_excl[tid_link]["sync_status"] == "excluded"
     assert _q(conn, "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'base_airtable_status_semantics'") == []
     conn.close()
+
+
+def test_drift_paused_explicit_approval_is_respected_by_engine_and_preserves_drift_detected_at_real_postgres(
+    ephemeral_pg,  # noqa: F811
+):
+    """When an explicitly approved Airtable table drifts, engine pauses it without overwriting drift_paused or resetting drift_detected_at, while sibling tables keep syncing."""
+    from orpheus_engine.defs.airtable_sync import (
+        STATUS_REASON_APPROVAL_AND_DETERMINISTIC,
+        run_sync_cycle,
+        sync_airtable_catalog,
+    )
+
+    dsn = _wh(ephemeral_pg, "at_drift_pause_engine")
+    conn = psycopg2.connect(dsn)
+    t1 = datetime(2026, 12, 10, 14, 0, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 12, 10, 14, 5, 0, tzinfo=timezone.utc)
+    bid = "appDriftPause001"
+    tid_a = "tblDriftMain0001"
+    tid_b = "tblDriftSib00001"
+
+    tables_v1 = [
+        {
+            "id": tid_a,
+            "name": "Scores",
+            "fields": [
+                {"id": "fldName", "name": "Name", "type": "singleLineText"},
+                {"id": "fldScore", "name": "Score", "type": "number"},
+            ],
+        },
+        {
+            "id": tid_b,
+            "name": "Siblings",
+            "fields": [
+                {"id": "fldLabel", "name": "Label", "type": "singleLineText"},
+            ],
+        },
+    ]
+
+    class _DriftClient(FakeDualWriteClient):
+        def list_bases(self):
+            return list(self.bases)
+
+        def get_base_schema(self, base_id: str) -> dict[str, Any]:
+            return {"tables": list(self.tables_by_base.get(base_id, []))}
+
+    client = _DriftClient(
+        bases=[{"id": bid, "name": "Drift Base", "permissionLevel": "read"}],
+        tables_by_base={bid: copy.deepcopy(tables_v1)},
+        pages_by_table={
+            (bid, tid_a): [({"records": [{"id": "recA1", "fields": {"fldName": "Ada", "fldScore": 10}}]}, t1)],
+            (bid, tid_b): [({"records": [{"id": "recB1", "fields": {"fldLabel": "v1"}}]}, t1)],
+        },
+    )
+
+    # 1) Catalog sync + explicit v1 approval for tid_a
+    assert sync_airtable_catalog(client, conn, full=True).status == "ok"
+    fp_v1 = _q(
+        conn,
+        "SELECT live_schema_fingerprint FROM ops.airtable_sync_table_status WHERE base_id = %s AND table_id = %s",
+        (bid, tid_a),
+    )[0][0]
+    apply_airtable_approval_spec(
+        conn,
+        {
+            "schema_version": 1,
+            "base_id": bid,
+            "ops_run_ref": "drift-v1",
+            "approved_by": "reviewer@example.test",
+            "base_action": "include",
+            "tables": {
+                tid_a: {
+                    "table_action": "include",
+                    "table_schema_fingerprint": fp_v1,
+                    "fields": {
+                        "fldName": {"action": "include"},
+                        "fldScore": {"action": "include"},
+                    },
+                }
+            },
+        },
+    )
+    r1 = run_sync_cycle(client, conn, mode="incremental")
+    assert r1.status == "ok"
+    assert _q(conn, "SELECT COUNT(*) FROM base_airtable_drift_base.scores") == [(1,)]
+
+    # 2) Drift tid_a: fldScore changes type number -> currency; add a new row to both tables
+    tables_v2 = copy.deepcopy(tables_v1)
+    tables_v2[0]["fields"][1]["type"] = "currency"
+    client.tables_by_base[bid] = tables_v2
+    client.pages_by_table[(bid, tid_a)] = [
+        ({"records": [{"id": "recA2", "fields": {"fldName": "Grace", "fldScore": 99}}]}, t2)
+    ]
+    client.pages_by_table[(bid, tid_b)] = [
+        ({"records": [{"id": "recB2", "fields": {"fldLabel": "v2"}}]}, t2)
+    ]
+
+    # Catalog sync marks tid_a drift_paused with drift_detected_at = T1
+    assert sync_airtable_catalog(client, conn, full=True).status == "ok"
+    st_cat1 = _q(
+        conn,
+        "SELECT sync_status, status_reason, drift_detected_at FROM ops.airtable_sync_table_status WHERE base_id = %s AND table_id = %s",
+        (bid, tid_a),
+    )[0]
+    assert st_cat1[0] == "drift_paused"
+    assert "type changed" in (st_cat1[1] or "")
+    drift_at_t1 = st_cat1[2]
+    assert drift_at_t1 is not None
+
+    # 3) Engine run MUST pause tid_a (0 new rows written, status stays drift_paused, drift_detected_at unchanged)
+    # while sibling tid_b continues syncing normally!
+    r2 = run_sync_cycle(client, conn, mode="incremental")
+    assert r2.status == "ok"
+    by_tid = {t.table_id: t for t in r2.base_results[0].tables}
+    assert by_tid[tid_a].status == "drift_paused"
+    assert by_tid[tid_b].status == "ok"
+    assert _q(conn, "SELECT COUNT(*) FROM base_airtable_drift_base.scores") == [(1,)]
+    assert _q(conn, "SELECT COUNT(*) FROM base_airtable_drift_base.siblings") == [(2,)]
+    st_after_eng = _q(
+        conn,
+        "SELECT sync_status, status_reason, drift_detected_at FROM ops.airtable_sync_table_status WHERE base_id = %s AND table_id = %s",
+        (bid, tid_a),
+    )[0]
+    assert st_after_eng == ("drift_paused", st_cat1[1], drift_at_t1)
+
+    # 4) Subsequent catalog sync MUST preserve the exact same drift_detected_at (no reset/flip-flop!)
+    time.sleep(0.02)
+    assert sync_airtable_catalog(client, conn, full=True).status == "ok"
+    st_cat2 = _q(
+        conn,
+        "SELECT sync_status, status_reason, drift_detected_at FROM ops.airtable_sync_table_status WHERE base_id = %s AND table_id = %s",
+        (bid, tid_a),
+    )[0]
+    assert st_cat2 == ("drift_paused", st_cat1[1], drift_at_t1)
+
+    # 5) Re-approving v2 clears drift_paused and lets engine sync recA2 cleanly
+    fp_v2 = _q(
+        conn,
+        "SELECT live_schema_fingerprint FROM ops.airtable_sync_table_status WHERE base_id = %s AND table_id = %s",
+        (bid, tid_a),
+    )[0][0]
+    apply_airtable_approval_spec(
+        conn,
+        {
+            "schema_version": 1,
+            "base_id": bid,
+            "ops_run_ref": "drift-v2",
+            "approved_by": "reviewer@example.test",
+            "base_action": "include",
+            "tables": {
+                tid_a: {
+                    "table_action": "include",
+                    "table_schema_fingerprint": fp_v2,
+                    "fields": {
+                        "fldName": {"action": "include"},
+                        "fldScore": {"action": "include"},
+                    },
+                }
+            },
+        },
+    )
+    r3 = run_sync_cycle(client, conn, mode="incremental")
+    assert r3.status == "ok"
+    assert _q(conn, "SELECT COUNT(*) FROM base_airtable_drift_base.scores") == [(2,)]
+    st_resumed = _q(
+        conn,
+        "SELECT sync_status, status_reason, drift_detected_at, drift_diff_json "
+        "FROM ops.airtable_sync_table_status WHERE base_id = %s AND table_id = %s",
+        (bid, tid_a),
+    )[0]
+    assert st_resumed == ("syncing", STATUS_REASON_APPROVAL_AND_DETERMINISTIC, None, None)
+    conn.close()
+
+
+def test_derived_fields_reading_approval_excluded_or_redacted_fields_are_excluded():
+    """Formula/lookup/rollup fields reading an approval-excluded or redacted field are transitively excluded unless explicitly redacted."""
+    from orpheus_engine.defs.airtable_sync.engine import build_table_filter_plan, sanitize_record_once
+    from orpheus_engine.defs.airtable_sync.fields import propagate_approval_exclusions
+
+    t1_fields = [
+        {"id": "fldName", "name": "Name", "type": "singleLineText"},
+        {"id": "fldAddr", "name": "Home Address", "type": "singleLineText"},
+        {"id": "fldNote", "name": "Secret Note", "type": "singleLineText"},
+        {
+            "id": "fldAddrCopy",
+            "name": "Addr Copy",
+            "type": "formula",
+            "options": {"formula": "{fldAddr}", "referencedFieldIds": ["fldAddr"]},
+        },
+        {
+            "id": "fldNoteLeak",
+            "name": "Note Copy",
+            "type": "formula",
+            "options": {"formula": "{fldNote}", "referencedFieldIds": ["fldNote"]},
+        },
+        {
+            "id": "fldNoteRedactedCopy",
+            "name": "Note Redacted Copy",
+            "type": "formula",
+            "options": {"formula": "{fldNote}", "referencedFieldIds": ["fldNote"]},
+        },
+    ]
+    t2_fields = [
+        {"id": "fldTitle", "name": "Title", "type": "singleLineText"},
+        {
+            "id": "fldCrossAddr",
+            "name": "Cross Addr",
+            "type": "multipleLookupValues",
+            "options": {"recordLinkFieldId": "fldLink", "fieldIdInLinkedTable": "fldAddr"},
+        },
+    ]
+    redact_rule = [{"pattern": "tok_[a-z0-9]+", "replacement": "[REDACTED]", "flags": "g"}]
+    approval = AirtableApproval(
+        approval_id="00000000-0000-0000-0000-000000000099",
+        base_id=BASE,
+        table_id=TBL,
+        version=1,
+        base_action="include",
+        table_action="include",
+        table_schema_fingerprint="fp",
+        approved_fields={
+            "fldName": {"action": "include", "field_name": "Name", "field_type": "singleLineText"},
+            "fldAddr": {"action": "exclude", "field_name": "Home Address", "field_type": "singleLineText"},
+            "fldNote": {
+                "action": "redact_regex",
+                "field_name": "Secret Note",
+                "field_type": "singleLineText",
+                "rules": redact_rule,
+            },
+            "fldNoteRedactedCopy": {
+                "action": "redact_regex",
+                "field_name": "Note Redacted Copy",
+                "field_type": "formula",
+                "rules": redact_rule,
+            },
+        },
+    )
+
+    # Single-table: build_table_filter_plan must drop fldAddr, fldAddrCopy, AND fldNoteLeak, while keeping redacted fldNote & fldNoteRedactedCopy!
+    plan1 = build_table_filter_plan(t1_fields, frozenset(), approval=approval)
+    assert {"fldAddr", "fldAddrCopy", "fldNoteLeak"} <= plan1.excluded_field_ids
+    assert "fldName" not in plan1.excluded_field_ids
+    assert "fldNote" not in plan1.excluded_field_ids
+    assert "fldNoteRedactedCopy" not in plan1.excluded_field_ids
+
+    clean_by_id, clean_by_name = sanitize_record_once(
+        {
+            "id": "rec1",
+            "fields": {
+                "fldName": "Ada",
+                "fldAddr": "123 Private Ln",
+                "fldAddrCopy": "123 Private Ln",
+                "fldNote": "see tok_abc123",
+                "fldNoteLeak": "see tok_abc123",
+                "fldNoteRedactedCopy": "copy tok_abc123",
+            },
+        },
+        plan1,
+    )
+    assert clean_by_name == {
+        "Name": "Ada",
+        "Secret Note": "see [REDACTED]",
+        "Note Redacted Copy": "copy [REDACTED]",
+    }
+    assert "123 Private Ln" not in str(clean_by_id)
+    assert "tok_abc123" not in str(clean_by_id)
+
+    # Cross-table propagation: Table 2 lookup reading Table 1's excluded fldAddr is also excluded!
+    all_fields_by_id = {f["id"]: f for f in t1_fields + t2_fields}
+    base_prop = propagate_approval_exclusions(all_fields_by_id, {"fldAddr"}, {"fldNote", "fldNoteRedactedCopy"})
+    assert "fldCrossAddr" in base_prop
+    plan2 = build_table_filter_plan(
+        t2_fields,
+        frozenset(),
+        approval=None,
+        base_fields_by_id=all_fields_by_id,
+        base_approval_excluded_ids=base_prop,
+    )
+    assert "fldCrossAddr" in plan2.excluded_field_ids
+
+    # classify_table reports the exact same excluded_fields (including derived fields!)
+    live_cf1 = {f["id"]: CatalogField.from_api(TBL, f) for f in t1_fields}
+    dec1 = classify_table(approval, live_cf1)
+    assert {"Home Address", "Addr Copy", "Note Copy"} <= set(dec1.excluded_fields)
+    assert set(dec1.redacted_fields) == {"Secret Note", "Note Redacted Copy"}

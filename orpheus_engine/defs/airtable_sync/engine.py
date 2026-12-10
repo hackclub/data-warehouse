@@ -40,6 +40,7 @@ from orpheus_engine.warehouse_catalog import CATALOG_PATH, MAX_IDENTIFIER_BYTES,
 from .approvals import (
     APPROVALS_TABLE,
     BASE_ROW,
+    STATUS_DRIFT_PAUSED,
     STATUS_ERROR,
     STATUS_EXCLUDED,
     STATUS_REASON_APPROVAL_AND_DETERMINISTIC,
@@ -47,19 +48,22 @@ from .approvals import (
     STATUS_SYNCING,
     TABLE_STATUS_TABLE,
     AirtableApproval,
+    TableDecision,
     airtable_schema_lock_key,
+    classify_table,
     ensure_approvals_schema,
     load_current_approvals,
 )
 from .client import AirtableApiError, AirtableClient, attachment_field_ids, sanitize_attachments
 from .config import HOT_BASE_IDS_VAR, AirtableSyncSettings, parse_hot_base_ids
 from .fields import (
+    CatalogField,
     _effective_field_type,
     clean_field_value,
     compute_table_schema_fingerprint,
     credential_field_ids,
-    is_credential_field_name,
     jsonb_safe,
+    propagate_approval_exclusions,
 )
 from .redaction import apply_redact_rules, redact_secrets
 
@@ -636,6 +640,9 @@ def build_table_filter_plan(
     table_fields: Iterable[Mapping[str, Any]],
     base_credential_ids: frozenset[str],
     approval: AirtableApproval | None = None,
+    *,
+    base_fields_by_id: Mapping[str, Any] | None = None,
+    base_approval_excluded_ids: Iterable[str] | None = None,
 ) -> TableFilterPlan:
     """Combine deterministic credential filtering, attachment stripping, and optional approvals."""
     fields_list = [dict(f) for f in table_fields if f.get("id")]
@@ -650,7 +657,7 @@ def build_table_filter_plan(
             field_types_by_id={},
         )
 
-    extra_excluded: set[str] = set()
+    extra_excluded: set[str] = {str(fid) for fid in (base_approval_excluded_ids or ()) if fid}
     redact_rules: dict[str, list[dict[str, str]]] = {}
     if approval is not None:
         for fid, cfg in (approval.approved_fields or {}).items():
@@ -662,7 +669,17 @@ def build_table_filter_plan(
                 if rules:
                     redact_rules[str(fid)] = [dict(r) for r in rules]
 
-    excluded = base_credential_ids | extra_excluded
+    all_fields_map: dict[str, Any] = dict(base_fields_by_id) if base_fields_by_id is not None else {}
+    for f in fields_list:
+        all_fields_map[str(f["id"])] = f
+    propagated_excluded = propagate_approval_exclusions(
+        all_fields_map,
+        extra_excluded,
+        redact_rules.keys(),
+    )
+
+    excluded = base_credential_ids | propagated_excluded
+    redact_rules = {fid: rules for fid, rules in redact_rules.items() if fid not in excluded}
     included = [f for f in fields_list if str(f["id"]) not in excluded]
     att_ids = attachment_field_ids(included)
     names_by_id = {str(f["id"]): str(f.get("name") or f["id"]) for f in fields_list}
@@ -1351,13 +1368,108 @@ def _record_table_error(
                 ON CONFLICT (base_id, table_id) DO UPDATE SET
                     base_name = COALESCE(EXCLUDED.base_name, {TABLE_STATUS_TABLE}.base_name),
                     table_name = COALESCE(EXCLUDED.table_name, {TABLE_STATUS_TABLE}.table_name),
-                    sync_status = EXCLUDED.sync_status,
-                    status_reason = EXCLUDED.status_reason,
+                    sync_status = CASE
+                        WHEN {TABLE_STATUS_TABLE}.sync_status = %s THEN {TABLE_STATUS_TABLE}.sync_status
+                        ELSE EXCLUDED.sync_status
+                    END,
+                    status_reason = CASE
+                        WHEN {TABLE_STATUS_TABLE}.sync_status = %s THEN {TABLE_STATUS_TABLE}.status_reason
+                        ELSE EXCLUDED.status_reason
+                    END,
                     updated_at = NOW()
                 """,
-                (base_id, table_id, base_name, table_name, STATUS_ERROR, error_message[:1000]),
+                (
+                    base_id,
+                    table_id,
+                    base_name,
+                    table_name,
+                    STATUS_ERROR,
+                    error_message[:1000],
+                    STATUS_DRIFT_PAUSED,
+                    STATUS_DRIFT_PAUSED,
+                ),
             )
     conn.commit()
+
+
+def _upsert_drift_paused_table_status(
+    cur: Any,
+    *,
+    base_id: str,
+    table_id: str,
+    base_name: str | None,
+    table_name: str | None,
+    table_meta: Mapping[str, Any],
+    decision: TableDecision,
+    approval: AirtableApproval,
+) -> None:
+    """Record or preserve ``drift_paused`` without resetting ``drift_detected_at``."""
+    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (TABLE_STATUS_TABLE,))
+    if not cur.fetchone()[0]:
+        return
+    live_fp = compute_table_schema_fingerprint(
+        [f for f in (table_meta.get("fields") or []) if f.get("id")]
+    )
+    drift_diff_json = json.dumps(decision.drift_diff, sort_keys=True) if decision.drift_diff else None
+    cur.execute(
+        f"""
+        INSERT INTO {TABLE_STATUS_TABLE} (
+            base_id, table_id, base_name, table_name, sync_status, status_reason,
+            live_schema_fingerprint, approved_schema_fingerprint,
+            pending_new_fields_count, pending_new_fields,
+            drift_detected_at, drift_diff_json,
+            excluded_fields, redacted_fields,
+            approval_id, approval_version, ops_run_ref, updated_at
+        ) VALUES (
+            %s, %s, %s, %s, %s, %s,
+            %s, %s,
+            %s, %s,
+            NOW(), %s::jsonb,
+            %s, %s,
+            %s::uuid, %s, %s, NOW()
+        )
+        ON CONFLICT (base_id, table_id) DO UPDATE SET
+            base_name = COALESCE(EXCLUDED.base_name, {TABLE_STATUS_TABLE}.base_name),
+            table_name = COALESCE(EXCLUDED.table_name, {TABLE_STATUS_TABLE}.table_name),
+            sync_status = EXCLUDED.sync_status,
+            status_reason = EXCLUDED.status_reason,
+            live_schema_fingerprint = EXCLUDED.live_schema_fingerprint,
+            approved_schema_fingerprint = EXCLUDED.approved_schema_fingerprint,
+            pending_new_fields_count = EXCLUDED.pending_new_fields_count,
+            pending_new_fields = EXCLUDED.pending_new_fields,
+            drift_detected_at = CASE
+                WHEN {TABLE_STATUS_TABLE}.sync_status = %s AND {TABLE_STATUS_TABLE}.drift_detected_at IS NOT NULL
+                THEN {TABLE_STATUS_TABLE}.drift_detected_at
+                ELSE NOW()
+            END,
+            drift_diff_json = EXCLUDED.drift_diff_json,
+            excluded_fields = EXCLUDED.excluded_fields,
+            redacted_fields = EXCLUDED.redacted_fields,
+            approval_id = EXCLUDED.approval_id,
+            approval_version = EXCLUDED.approval_version,
+            ops_run_ref = EXCLUDED.ops_run_ref,
+            updated_at = NOW()
+        """,
+        (
+            base_id,
+            table_id,
+            base_name,
+            table_name,
+            STATUS_DRIFT_PAUSED,
+            decision.status_reason,
+            live_fp,
+            approval.table_schema_fingerprint,
+            len(decision.pending_new_field_ids),
+            decision.pending_new_field_ids,
+            drift_diff_json,
+            decision.excluded_fields,
+            decision.redacted_fields,
+            approval.approval_id,
+            approval.version,
+            approval.ops_run_ref,
+            STATUS_DRIFT_PAUSED,
+        ),
+    )
 
 
 def _upsert_engine_table_status(
@@ -1419,8 +1531,16 @@ def _upsert_engine_table_status(
         ON CONFLICT (base_id, table_id) DO UPDATE SET
             base_name = COALESCE(EXCLUDED.base_name, {TABLE_STATUS_TABLE}.base_name),
             table_name = COALESCE(EXCLUDED.table_name, {TABLE_STATUS_TABLE}.table_name),
-            sync_status = EXCLUDED.sync_status,
+            sync_status = CASE
+                WHEN {TABLE_STATUS_TABLE}.sync_status = %s
+                     AND {TABLE_STATUS_TABLE}.approval_id IS NOT DISTINCT FROM EXCLUDED.approval_id
+                THEN {TABLE_STATUS_TABLE}.sync_status
+                ELSE EXCLUDED.sync_status
+            END,
             status_reason = CASE
+                WHEN {TABLE_STATUS_TABLE}.sync_status = %s
+                     AND {TABLE_STATUS_TABLE}.approval_id IS NOT DISTINCT FROM EXCLUDED.approval_id
+                THEN {TABLE_STATUS_TABLE}.status_reason
                 WHEN {TABLE_STATUS_TABLE}.sync_status = %s
                      AND {TABLE_STATUS_TABLE}.pending_new_fields_count > 0
                      AND {TABLE_STATUS_TABLE}.approval_id IS NOT DISTINCT FROM EXCLUDED.approval_id
@@ -1429,7 +1549,34 @@ def _upsert_engine_table_status(
                 ELSE EXCLUDED.status_reason
             END,
             live_schema_fingerprint = COALESCE(EXCLUDED.live_schema_fingerprint, {TABLE_STATUS_TABLE}.live_schema_fingerprint),
-            approved_schema_fingerprint = COALESCE(EXCLUDED.approved_schema_fingerprint, {TABLE_STATUS_TABLE}.approved_schema_fingerprint),
+            approved_schema_fingerprint = EXCLUDED.approved_schema_fingerprint,
+            pending_new_fields_count = CASE
+                WHEN {TABLE_STATUS_TABLE}.approval_id IS NOT DISTINCT FROM EXCLUDED.approval_id
+                     AND EXCLUDED.approval_id IS NOT NULL
+                THEN {TABLE_STATUS_TABLE}.pending_new_fields_count
+                ELSE 0
+            END,
+            pending_new_fields = CASE
+                WHEN {TABLE_STATUS_TABLE}.approval_id IS NOT DISTINCT FROM EXCLUDED.approval_id
+                     AND EXCLUDED.approval_id IS NOT NULL
+                THEN {TABLE_STATUS_TABLE}.pending_new_fields
+                ELSE '{{}}'::text[]
+            END,
+            drift_detected_at = CASE
+                WHEN {TABLE_STATUS_TABLE}.sync_status = %s
+                     AND {TABLE_STATUS_TABLE}.approval_id IS NOT DISTINCT FROM EXCLUDED.approval_id
+                THEN {TABLE_STATUS_TABLE}.drift_detected_at
+                ELSE NULL
+            END,
+            drift_diff_json = CASE
+                WHEN {TABLE_STATUS_TABLE}.sync_status = %s
+                     AND {TABLE_STATUS_TABLE}.approval_id IS NOT DISTINCT FROM EXCLUDED.approval_id
+                THEN {TABLE_STATUS_TABLE}.drift_diff_json
+                WHEN {TABLE_STATUS_TABLE}.approval_id IS NOT DISTINCT FROM EXCLUDED.approval_id
+                     AND EXCLUDED.approval_id IS NOT NULL
+                THEN {TABLE_STATUS_TABLE}.drift_diff_json
+                ELSE NULL
+            END,
             excluded_fields = EXCLUDED.excluded_fields,
             redacted_fields = EXCLUDED.redacted_fields,
             approval_id = EXCLUDED.approval_id,
@@ -1455,7 +1602,11 @@ def _upsert_engine_table_status(
             approval.ops_run_ref if has_include_approval else None,
             last_synced_at,
             last_reconciled_at,
+            STATUS_DRIFT_PAUSED,
+            STATUS_DRIFT_PAUSED,
             STATUS_SYNCING,
+            STATUS_DRIFT_PAUSED,
+            STATUS_DRIFT_PAUSED,
         ),
     )
 
@@ -1640,6 +1791,9 @@ def sync_table(
     tier: str = "warm",
     confirm_deletes_via_api: bool = True,
     prev_field_names: Mapping[str, str] | None = None,
+    base_fields_by_id: Mapping[str, Any] | None = None,
+    base_approval_excluded_ids: Iterable[str] | None = None,
+    other_tables_for_drift: Mapping[str, tuple[Mapping[str, CatalogField], set[str] | None]] | None = None,
     now_fn: Any = None,
     secrets: Iterable[str] = (),
 ) -> TableSyncResult:
@@ -1653,6 +1807,8 @@ def sync_table(
         table_meta.get("fields") or [],
         base_credential_ids,
         approval=approval,
+        base_fields_by_id=base_fields_by_id,
+        base_approval_excluded_ids=base_approval_excluded_ids,
     )
     if plan.table_excluded:
         try:
@@ -1698,6 +1854,48 @@ def sync_table(
             mode=mode,
             typed_skipped_dlt_managed=not write_typed,
         )
+
+    # Respect drift_paused when an explicit include approval's approved fields drifted.
+    if approval is not None and approval.table_action == "include":
+        live_cf = {
+            str(f["id"]): CatalogField.from_api(table_id, f)
+            for f in (table_meta.get("fields") or [])
+            if f.get("id")
+        }
+        decision = classify_table(
+            approval,
+            live_cf,
+            other_tables=other_tables_for_drift,
+            base_credential_ids=base_credential_ids,
+            base_approval_excluded_ids=base_approval_excluded_ids,
+        )
+        if decision.sync_status == STATUS_DRIFT_PAUSED:
+            try:
+                with conn.cursor() as cur:
+                    _upsert_drift_paused_table_status(
+                        cur,
+                        base_id=base_id,
+                        table_id=table_id,
+                        base_name=base_name,
+                        table_name=table_name,
+                        table_meta=table_meta,
+                        decision=decision,
+                        approval=approval,
+                    )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+            return TableSyncResult(
+                base_id=base_id,
+                table_id=table_id,
+                table_name=table_name,
+                target_schema=target_schema if write_typed else None,
+                target_table=target_table if write_typed else None,
+                status="drift_paused",
+                mode=mode,
+                typed_skipped_dlt_managed=not write_typed,
+                error=decision.status_reason,
+            )
 
     clock_now = now_fn or (lambda: datetime.now(timezone.utc))
     sweep_started_at = clock_now()
@@ -2187,13 +2385,48 @@ def sync_base(
 
         tables = client.get_base_tables(base_id)
 
-        # Compute credential_field_ids across ALL tables of the base (lookups cross tables)
+        # Compute credential_field_ids and propagated approval exclusions across ALL tables of the base
         base_fields_by_id: dict[str, dict[str, Any]] = {}
         for tbl in tables:
             for f in tbl.get("fields") or []:
                 if f.get("id"):
                     base_fields_by_id[str(f["id"])] = dict(f)
         base_cred_ids = credential_field_ids(base_fields_by_id)
+
+        base_explicit_excluded: set[str] = set()
+        base_explicit_redacted: set[str] = set()
+        has_include_approval = False
+        for tid_k, appr in approvals.items():
+            if tid_k == BASE_ROW or appr.table_action != "include":
+                continue
+            has_include_approval = True
+            for fid, cfg in (appr.approved_fields or {}).items():
+                act = cfg.get("action")
+                if act == "exclude":
+                    base_explicit_excluded.add(str(fid))
+                elif act == "redact_regex":
+                    base_explicit_redacted.add(str(fid))
+        base_propagated_excl = propagate_approval_exclusions(
+            base_fields_by_id,
+            base_explicit_excluded,
+            base_explicit_redacted,
+        )
+
+        other_tables_for_drift: dict[str, tuple[Mapping[str, CatalogField], set[str] | None]] | None = None
+        if has_include_approval:
+            other_tables_for_drift = {}
+            for tbl in tables:
+                t_id = str(tbl.get("id") or "")
+                if not t_id:
+                    continue
+                t_cf = {
+                    str(f["id"]): CatalogField.from_api(t_id, f)
+                    for f in (tbl.get("fields") or [])
+                    if f.get("id")
+                }
+                t_appr = approvals.get(t_id)
+                synced_ids = t_appr.synced_field_ids() if t_appr and t_appr.table_action == "include" else None
+                other_tables_for_drift[t_id] = (t_cf, synced_ids)
 
         prev_field_names_by_table = _load_previous_base_field_names(conn, base_id)
 
@@ -2244,6 +2477,9 @@ def sync_base(
             tier=tier,
             confirm_deletes_via_api=confirm_deletes_via_api,
             prev_field_names=prev_field_names_by_table.get(tid),
+            base_fields_by_id=base_fields_by_id,
+            base_approval_excluded_ids=base_propagated_excl,
+            other_tables_for_drift=other_tables_for_drift,
             now_fn=now_fn,
             secrets=secrets,
         )
