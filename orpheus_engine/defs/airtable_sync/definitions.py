@@ -610,7 +610,7 @@ def _query_catalog_base_status(url: str, base_ids: tuple[str, ...]) -> dict[str,
                        EXISTS (
                            SELECT 1
                            FROM ops.airtable_catalog_tables t
-                           WHERE t.base_id = b.base_id AND t.removed_at IS NULL
+                           WHERE t.base_id = b.base_id
                        ) AS has_tables
                 FROM ops.airtable_catalog_bases b
                 WHERE b.base_id = ANY(%s)

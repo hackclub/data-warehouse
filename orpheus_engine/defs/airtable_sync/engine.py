@@ -1411,7 +1411,7 @@ def _load_previous_base_field_names(conn: Any, base_id: str) -> dict[str, dict[s
                 """
                 SELECT table_id, field_id, field_name
                 FROM ops.airtable_catalog_fields
-                WHERE base_id = %s AND removed_at IS NULL
+                WHERE base_id = %s
                 """,
                 (base_id,),
             )
@@ -1551,11 +1551,14 @@ def sync_table(
     circuit_breaker_tripped = False
     new_cursor_ts: datetime | None = None
 
+    lock_key = airtable_table_lock_key(base_id, table_id)
+    lock_acquired = False
     try:
         with conn.cursor() as cur:
-            # Per-table transaction advisory lock
-            cur.execute("SELECT pg_try_advisory_xact_lock(%s)", (airtable_table_lock_key(base_id, table_id),))
-            if not cur.fetchone()[0]:
+            # Per-table session advisory lock (held across short DDL tx + atomic data/cursor tx)
+            cur.execute("SELECT pg_try_advisory_lock(%s)", (lock_key,))
+            lock_acquired = bool(cur.fetchone()[0])
+            if not lock_acquired:
                 conn.rollback()
                 return TableSyncResult(
                     base_id=base_id,
@@ -1641,6 +1644,12 @@ def sync_table(
                     if fid in prev_names_map:
                         excluded_names_to_strip.add(prev_names_map[fid])
                 _strip_excluded_fields_from_raw(cur, base_id, table_id, excluded_names_to_strip)
+
+        # Commit short DDL/rename/strip transaction BEFORE starting paginated Airtable fetches so
+        # AccessExclusiveLock from ADD/DROP/ALTER/RENAME is never held across HTTP I/O.
+        conn.commit()
+
+        with conn.cursor() as cur:
 
             included_fids = [str(f["id"]) for f in plan.included_fields]
             offset: str | None = None
@@ -1910,6 +1919,17 @@ def sync_table(
             typed_skipped_dlt_managed=not write_typed,
             error=redacted,
         )
+    finally:
+        if lock_acquired:
+            try:
+                with conn.cursor() as unlock_cur:
+                    unlock_cur.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
 
 
 # ---------------------------------------------------------------------------

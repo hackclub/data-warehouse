@@ -2494,3 +2494,64 @@ def test_unknown_field_ids_dropped_and_colliding_or_swapped_column_names_safe(ep
     rows = _q(conn, "SELECT record_id, bar, foo FROM base_airtable_swap_base.items")
     assert rows == [("rec1", "new-a", "val-c")]
     conn.close()
+
+
+def test_sync_and_hot_sensor_catalog_queries_against_real_catalog_schema(ephemeral_pg):  # noqa: F811
+    """Verify sync_base and _query_catalog_base_status work when ops.airtable_catalog_* tables exist."""
+    from orpheus_engine.defs.airtable_sync import ensure_catalog_schema, run_sync_cycle
+    from orpheus_engine.defs.airtable_sync.definitions import _query_catalog_base_status
+
+    dsn = _wh(ephemeral_pg, "at_real_catalog_interop")
+    conn = psycopg2.connect(dsn)
+    ensure_catalog_schema(conn)
+
+    t1 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+    bid_ok = "appCatOkBase0001"
+    bid_inacc = "appCatNoPat00002"
+    tid_ok = "tblCatOk00000001"
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO ops.airtable_catalog_bases
+                (base_id, base_name, pat_accessible, first_seen_at, last_seen_at)
+            VALUES
+                (%s, 'Catalog OK', TRUE, NOW(), NOW()),
+                (%s, 'Catalog NoPAT', FALSE, NOW(), NOW())
+            """,
+            (bid_ok, bid_inacc),
+        )
+        cur.execute(
+            """
+            INSERT INTO ops.airtable_catalog_tables
+                (base_id, table_id, table_name, table_schema_fingerprint, field_count, first_seen_at, last_seen_at)
+            VALUES (%s, %s, 'Items', 'fp-table-1', 1, NOW(), NOW())
+            """,
+            (bid_ok, tid_ok),
+        )
+        cur.execute(
+            """
+            INSERT INTO ops.airtable_catalog_fields
+                (base_id, table_id, field_id, field_name, field_type, definition_fingerprint, first_seen_at, last_seen_at)
+            VALUES (%s, %s, 'fldCat1', 'Title', 'singleLineText', 'fp-field-1', NOW(), NOW())
+            """,
+            (bid_ok, tid_ok),
+        )
+    conn.commit()
+
+    # 1) Sensor catalog status query runs cleanly against real ops.airtable_catalog_* schema
+    status = _query_catalog_base_status(dsn, (bid_ok, bid_inacc))
+    assert status == {bid_ok: (True, True), bid_inacc: (False, False)}
+
+    # 2) Sync cycle runs cleanly when ops.airtable_catalog_fields exists
+    client = FakeDualWriteClient(
+        bases=[{"id": bid_ok, "name": "Catalog OK"}],
+        tables_by_base={
+            bid_ok: [{"id": tid_ok, "name": "Items", "fields": [{"id": "fldCat1", "name": "Title", "type": "singleLineText"}]}]
+        },
+        pages_by_table={(bid_ok, tid_ok): [({"records": [{"id": "rec1", "fields": {"fldCat1": "Hello"}}]}, t1)]},
+    )
+    report = run_sync_cycle(client, conn, mode="incremental")
+    assert report.status == "ok", f"expected ok with catalog schema present, got {report}"
+    assert report.rows_written_typed == 1
+    assert report.rows_written_raw == 1
+    conn.close()
