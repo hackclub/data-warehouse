@@ -43,6 +43,7 @@ COPY dashbored/ .
 # clone — if the model shape changes, the validator sees it immediately.
 COPY orpheus_engine/defs/ /opt/orpheus-engine/orpheus_engine/defs/
 COPY orpheus_engine_dbt/models/ /opt/orpheus-engine/orpheus_engine_dbt/models/
+COPY warehouse_catalog.json /opt/orpheus-engine/warehouse_catalog.json
 ENV REPO_ROOT=/opt/orpheus-engine
 
 RUN yarn build

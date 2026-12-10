@@ -3,10 +3,12 @@
   import python from 'highlight.js/lib/languages/python'
   import yaml from 'highlight.js/lib/languages/yaml'
   import sql from 'highlight.js/lib/languages/sql'
+  import json from 'highlight.js/lib/languages/json'
 
   hljs.registerLanguage('python', python)
   hljs.registerLanguage('yaml', yaml)
   hljs.registerLanguage('sql', sql)
+  hljs.registerLanguage('json', json)
 
   let { generated = {}, programName = '', formAction, backUrl = '', csrfToken, wid = '', validateUrl = '' } = $props()
 
@@ -45,6 +47,7 @@
   const slingTabs = [
     { key: 'assets_py', label: 'assets.py', lang: 'python' },
     { key: 'sources_yml', label: 'sources.yml', lang: 'yaml' },
+    { key: 'catalog_entry_json', label: 'warehouse_catalog.json', lang: 'json' },
     { key: 'dau_sql', label: 'DAU SQL', lang: 'sql' },
   ]
 
@@ -52,6 +55,7 @@
     { key: 'base_config', label: 'airtable config', lang: 'python' },
     { key: 'dlt_sync_assets', label: 'dlt assets', lang: 'python' },
     { key: 'sources_yml', label: 'sources.yml', lang: 'yaml' },
+    { key: 'catalog_entry_json', label: 'warehouse_catalog.json', lang: 'json' },
     { key: 'dau_sql', label: 'DAU SQL', lang: 'sql' },
   ]
 

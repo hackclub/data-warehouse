@@ -8,6 +8,7 @@ libcst and flask are not installed) the module skips instead of erroring.
 
 import ast
 import builtins
+import json
 from pathlib import Path
 
 import pytest
@@ -27,8 +28,10 @@ from app.services.github_pr_creator import (
     DLT_ASSETS_PATH,
     GENERATED_IDS_PATH,
     SOURCES_DIR,
+    WAREHOUSE_CATALOG_PATH,
     AirtablePrCreator,
     ConflictError,
+    GithubPrCreator,
     check_conflicts,
     check_program_file_conflict,
     patch_airtable_definitions,
@@ -37,6 +40,7 @@ from app.services.github_pr_creator import (
     patch_dlt_assets,
     patch_generated_ids,
     patch_sources_yml,
+    patch_warehouse_catalog,
     sources_file_content,
     _dbt_source_name,
     patch_dau_sql,
@@ -512,6 +516,8 @@ def test_validate_locally(generated):
     assert results["program_file"]["ok"]
     assert "test_program.yml" in results
     assert results["test_program.yml"]["ok"]
+    assert "warehouse_catalog.json" in results
+    assert results["warehouse_catalog.json"]["ok"]
     assert all(r["ok"] for r in results.values()), results
 
 
@@ -846,5 +852,79 @@ def test_hackatime_id_ht_claims():
 
 def test_validate_locally_airtable(airtable_generated):
     results = validate_locally(REPO_ROOT, PROGRAM, airtable_generated)
-    assert set(results) >= {"airtable/definitions.py", "dlt/assets.py", "airtable_test_program.yml"}
+    assert set(results) >= {
+        "airtable/definitions.py",
+        "dlt/assets.py",
+        "airtable_test_program.yml",
+        "warehouse_catalog.json",
+    }
     assert all(r["ok"] for r in results.values()), results
+
+
+def test_patch_warehouse_catalog_sling_external(generated):
+    catalog_source = repo_file(WAREHOUSE_CATALOG_PATH)
+    patched = patch_warehouse_catalog(catalog_source, generated)
+    doc = json.loads(patched)
+    assert patched == json.dumps(doc, indent=2) + "\n"
+    names = [s["name"] for s in doc["schemas"]]
+    assert names == sorted(names)
+    entry = next(s for s in doc["schemas"] if s["name"] == f"base_{PROGRAM}")
+    assert entry["layer"] == "base"
+    assert entry["domain"] == PROGRAM
+    assert entry["source"] == "sling"
+    assert entry["source_host"] == "external"
+    assert entry["status"] == "live"
+    assert entry["discoverable"] is True
+    assert entry["access"] == "agents"
+
+
+def test_patch_warehouse_catalog_sling_orchard():
+    state = {**WIZARD_STATE, "target_schema": f"base_orchard_{PROGRAM}"}
+    gen = CodeGenerator(state).generate()
+    patched = patch_warehouse_catalog(repo_file(WAREHOUSE_CATALOG_PATH), gen)
+    doc = json.loads(patched)
+    entry = next(s for s in doc["schemas"] if s["name"] == f"base_orchard_{PROGRAM}")
+    assert entry["source"] == "sling"
+    assert entry["source_host"] == "orchard"
+    assert "Orchard Postgres" in entry["comment"]
+    assert f'"object": "base_orchard_{PROGRAM}.{{stream_table}}"' in gen["replication_config"]
+    parsed_src = yaml.safe_load("version: 2\nsources:\n" + gen["sources_yml"])
+    assert parsed_src["sources"][0]["schema"] == f"base_orchard_{PROGRAM}"
+
+
+def test_patch_warehouse_catalog_airtable(airtable_generated):
+    patched = patch_warehouse_catalog(repo_file(WAREHOUSE_CATALOG_PATH), airtable_generated)
+    doc = json.loads(patched)
+    assert patched == json.dumps(doc, indent=2) + "\n"
+    names = [s["name"] for s in doc["schemas"]]
+    assert names == sorted(names)
+    entry = next(s for s in doc["schemas"] if s["name"] == f"base_airtable_{PROGRAM}")
+    assert entry["layer"] == "base"
+    assert entry["domain"] == f"airtable_{PROGRAM}"
+    assert entry["source"] == "dlt"
+    assert "source_host" not in entry
+    assert entry["status"] == "live"
+    assert entry["discoverable"] is True
+    assert entry["access"] == "agents"
+
+
+def test_patch_warehouse_catalog_refuses_duplicate(generated):
+    catalog_source = repo_file(WAREHOUSE_CATALOG_PATH)
+    patched = patch_warehouse_catalog(catalog_source, generated)
+    with pytest.raises(ConflictError):
+        patch_warehouse_catalog(patched, generated)
+
+
+def test_airtable_sources_yml_and_dau_sql_match(airtable_generated):
+    """dbt source `name` is airtable_<program> while Postgres `schema` is base_airtable_<program>."""
+    parsed = yaml.safe_load(sources_file_content(airtable_generated))
+    src = parsed["sources"][0]
+    assert src["name"] == f"airtable_{PROGRAM}"
+    assert src["schema"] == f"base_airtable_{PROGRAM}"
+    assert f"source('airtable_{PROGRAM}'," in airtable_generated["dau_sql"]
+
+
+def test_dau_preview_uses_marts_hackatime():
+    text = (Path(__file__).resolve().parent / "app" / "services" / "dau_preview.py").read_text()
+    assert "marts_hackatime.hourly_project_activity" in text
+    assert "public_hackatime_analytics" not in text

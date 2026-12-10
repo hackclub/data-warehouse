@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from .dau_sql import (
     DauSource,
     Flow,
@@ -45,6 +47,8 @@ class CodeGenerator:
             "definitions_import": f"{self.program}_warehouse_mirror",
             "definitions_asset_entry": f"    {self.program}_warehouse_mirror,",
             "sources_yml": self._sources_yml(),
+            "catalog_entry": self._catalog_entry(),
+            "catalog_entry_json": json.dumps(self._catalog_entry(), indent=2),
             "table_names": [self._table_name(key) for key in self._selected_tables()],
             "dau_program_window": program_window(dau, src),
             # Custom SQL replaces these CTEs outright, so building them would only
@@ -301,6 +305,21 @@ class CodeGenerator:
         ]
 
         return dump_source(source)
+
+    def _catalog_entry(self) -> dict:
+        is_orchard = self.target_schema.startswith("base_orchard_")
+        host_label = "Orchard Postgres" if is_orchard else "Postgres"
+        return {
+            "name": self.target_schema,
+            "layer": "base",
+            "domain": self.program,
+            "source": "sling",
+            "status": "live",
+            "discoverable": True,
+            "access": "agents",
+            "comment": f"{self.program_title}: faithful mirror of the program's {host_label} database (Sling).",
+            "source_host": "orchard" if is_orchard else "external",
+        }
 
     def _stream_entry(self, key: str) -> list[str]:
         sensitive = self._for_key(self.state.get("sensitive_columns") or {}, key) or []

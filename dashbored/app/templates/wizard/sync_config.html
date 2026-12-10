@@ -19,6 +19,7 @@
          "formAction": wurl("wizard.update_sync_config", wid=wid),
          "backUrl": wurl("wizard.tables", wid=wid),
          "wid": wid,
+         "programName": ws.get("program_name", ""),
          "targetSchema": ws.get("target_schema", ""),
          "csrfToken": "",
        } | tojson }}'>

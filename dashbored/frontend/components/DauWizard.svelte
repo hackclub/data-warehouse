@@ -339,7 +339,7 @@ GROUP BY columns 1-5. Filter out zero-duration entries.
 
     return `I need SQL CTEs for a program called "${programName}" in a data warehouse DAU (Daily Active Users) pipeline.
 
-The program's data is synced into a warehouse schema called "${sourceName}". Reference tables using dbt's source() macro.
+The program's data is declared as dbt source "${sourceName}". Reference tables using dbt's source() macro.
 Table and column names below are the warehouse spellings — use them exactly as written.
 
 ## Available tables:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import json
 import keyword
 import re
 import time
@@ -33,6 +34,10 @@ GENERATED_IDS_PATH = "orpheus_engine/defs/airtable/generated_ids.py"
 DLT_ASSETS_PATH = "orpheus_engine/defs/dlt/assets.py"
 SOURCES_DIR = "orpheus_engine_dbt/models/sources"
 DAU_MODEL_PATH = "orpheus_engine_dbt/models/summer_2026_analytics/summer_unified_time_log.sql"
+WAREHOUSE_CATALOG_PATH = "warehouse_catalog.json"
+
+_SCHEMA_IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
+_MAX_PG_IDENTIFIER_BYTES = 63
 
 
 class ConflictError(Exception):
@@ -110,6 +115,13 @@ class _GithubPrBase:
                 f"is already declared. Pick a different program name."
             )
 
+        if self.generated.get("catalog_entry"):
+            catalog_conflict = warehouse_catalog_conflict(
+                self._require_file(WAREHOUSE_CATALOG_PATH), self.generated
+            )
+            if catalog_conflict:
+                raise ConflictError(catalog_conflict)
+
         if not wants_dau(self.generated):
             return
         conflict = dau_model_conflict(self._require_file(DAU_MODEL_PATH), self.program)
@@ -141,6 +153,13 @@ class _GithubPrBase:
         return {"path": path, "mode": "100644", "type": "blob", "content": content}
 
     def _dau_tree_entries(self) -> list[dict]:
+        if self.generated.get("catalog_entry"):
+            catalog_conflict = warehouse_catalog_conflict(
+                self._require_file(WAREHOUSE_CATALOG_PATH), self.generated
+            )
+            if catalog_conflict:
+                raise ConflictError(catalog_conflict)
+
         if not wants_dau(self.generated):
             return []
         content = self._require_file(DAU_MODEL_PATH)
@@ -152,6 +171,13 @@ class _GithubPrBase:
             _sources_file_path(self.generated),
             sources_file_content(self.generated),
         )]
+
+    def _catalog_tree_entry(self) -> list[dict]:
+        if not self.generated.get("catalog_entry"):
+            return []
+        content = self._require_file(WAREHOUSE_CATALOG_PATH)
+        patched = patch_warehouse_catalog(content, self.generated)
+        return [self._blob(WAREHOUSE_CATALOG_PATH, patched)]
 
     def _dau_section(self) -> str:
         custom = custom_dau_sql(self.generated)
@@ -310,6 +336,7 @@ class GithubPrCreator(_GithubPrBase):
             self._blob(program_file_path, self.generated["program_file"]),
         ]
         entries.extend(self._sources_tree_entry())
+        entries.extend(self._catalog_tree_entry())
         entries.extend(self._dau_tree_entries())
         return entries
 
@@ -376,6 +403,7 @@ class AirtablePrCreator(_GithubPrBase):
             ),
         ]
         entries.extend(self._sources_tree_entry())
+        entries.extend(self._catalog_tree_entry())
         entries.extend(self._dau_tree_entries())
         return entries
 
@@ -1387,6 +1415,49 @@ def _yaml_check(patched: str, label: str):
     yaml.safe_load(patched)
 
 
+def _json_check(patched: str, label: str):
+    json.loads(patched)
+
+
+def warehouse_catalog_conflict(source: str, generated: dict) -> str | None:
+    entry = generated.get("catalog_entry")
+    if not entry:
+        return None
+    name = entry.get("name", "")
+    if not _SCHEMA_IDENT_RE.match(name) or len(name.encode("utf-8")) > _MAX_PG_IDENTIFIER_BYTES:
+        return (
+            f"Target schema {name!r} is not a valid Postgres identifier for "
+            f"{WAREHOUSE_CATALOG_PATH}."
+        )
+    try:
+        doc = json.loads(source)
+    except json.JSONDecodeError as e:
+        return f"'{WAREHOUSE_CATALOG_PATH}' is not valid JSON ({e})."
+    existing = {s.get("name") for s in doc.get("schemas", []) if isinstance(s, dict)}
+    if name in existing:
+        return (
+            f"Schema '{name}' is already declared in {WAREHOUSE_CATALOG_PATH}. "
+            f"Pick a different program or target schema name."
+        )
+    return None
+
+
+def patch_warehouse_catalog(source: str, generated: dict) -> str:
+    """Insert the new schema's entry into warehouse_catalog.json, sorted by name."""
+    entry = generated.get("catalog_entry")
+    if not entry:
+        return source
+    conflict = warehouse_catalog_conflict(source, generated)
+    if conflict:
+        raise ConflictError(conflict)
+    doc = json.loads(source)
+    schemas = list(doc.get("schemas", []))
+    schemas.append(entry)
+    schemas.sort(key=lambda s: s["name"])
+    doc["schemas"] = schemas
+    return json.dumps(doc, indent=2) + "\n"
+
+
 def validate_locally(repo_root: Path | None, program: str, generated: dict) -> dict:
     if repo_root is None:
         return {}
@@ -1414,6 +1485,12 @@ def validate_locally(repo_root: Path | None, program: str, generated: dict) -> d
             except SyntaxError as e:
                 results["program_file"] = {"ok": False, "error": str(e)}
         checks = []
+
+    if generated.get("catalog_entry"):
+        checks.append(
+            ("warehouse_catalog.json", WAREHOUSE_CATALOG_PATH,
+             lambda s: patch_warehouse_catalog(s, generated), _json_check)
+        )
 
     if wants_dau(generated):
         checks.append(

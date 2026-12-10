@@ -1,6 +1,7 @@
 """Generate Python/YAML code for Airtable-backed programs matching orpheus-engine patterns."""
 
 from __future__ import annotations
+import json
 import re
 
 from .dau_sql import (
@@ -36,6 +37,8 @@ class AirtableCodeGenerator:
             "base_config": self._base_config(tables),
             "dlt_sync_assets": self._dlt_sync_call(tables),
             "sources_yml": self._sources_yml(tables),
+            "catalog_entry": self._catalog_entry(),
+            "catalog_entry_json": json.dumps(self._catalog_entry(), indent=2),
             "table_names": [self._table_name(key) for key in tables],
             "airtable_schema": [
                 info for key in tables if (info := self._table_info(key))
@@ -66,6 +69,8 @@ class AirtableCodeGenerator:
     def _dau_source(self) -> DauSource:
         return DauSource(
             program=self.program,
+            # dbt source `name:` (matches _sources_yml and orpheus_engine_dbt/models/sources/airtable_*.yml);
+            # the Postgres warehouse schema is `base_airtable_<program>`.
             source_name=f"airtable_{self.program}",
             columns_for=self._columns,
             tables=self._selected_tables(),
@@ -219,6 +224,21 @@ class AirtableCodeGenerator:
             ],
         }
         return dump_source(source)
+
+    def _catalog_entry(self) -> dict:
+        return {
+            "name": f"base_airtable_{self.program}",
+            "layer": "base",
+            "domain": f"airtable_{self.program}",
+            "source": "dlt",
+            "status": "live",
+            "discoverable": True,
+            "access": "agents",
+            "comment": (
+                f"Airtable base {self.program}: selected tables loaded by dlt "
+                "(replace, swapped in without locking readers)."
+            ),
+        }
 
 
 def sanitize_name(name: str) -> str:

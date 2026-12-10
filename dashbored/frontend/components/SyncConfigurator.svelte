@@ -1,5 +1,5 @@
 <script>
-  let { schema = [], selectedTables = [], syncConfigs = {}, formAction, backUrl = '', csrfToken, wid = '', targetSchema = '' } = $props()
+  let { schema = [], selectedTables = [], syncConfigs = {}, formAction, backUrl = '', csrfToken, wid = '', programName = '', targetSchema = '' } = $props()
 
   const qname = t => `${t.schema || 'public'}.${t.name}`
   const canon = name => {
@@ -119,7 +119,7 @@
 
     {#if overrideSchema}
       <div class="sync-schema-note">
-        Target schema: <strong>{overrideSchema}</strong> <span class="sync-dim">(overridden from "{schema[0]?.name || 'program_name'}")</span>
+        Target schema: <strong>{overrideSchema}</strong> <span class="sync-dim">(overridden from "base_{programName || 'program_name'}")</span>
       </div>
     {/if}
   </div>

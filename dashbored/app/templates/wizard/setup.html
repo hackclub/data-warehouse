@@ -21,10 +21,10 @@
       <tr>
         <td valign="top"><span class="field-label">Program Name</span></td>
         <td>
-          <input type="text" name="program_name" value="{{ ws.get('program_name', '') }}"
+          <input type="text" name="program_name" id="program-name-input" value="{{ ws.get('program_name', '') }}"
                  placeholder="my-cool-program" class="webtv-input webtv-input-fixed" required
-                 oninput="var v=this.value.toLowerCase().replace(/[^a-z0-9_-]/g,'');document.getElementById('name-preview').textContent=v?'→ schema: '+v.replace(/-/g,'_'):'';document.getElementById('name-preview').style.color=v!==this.value?'#e0c840':'#888';">
-          <br><span class="field-hint" id="name-preview">{{ '→ schema: ' + ws.get('program_name', '') if ws.get('program_name') else 'Lowercase, hyphens OK. Becomes your warehouse schema name.' }}</span>
+                 oninput="updateSchemaPreview()">
+          <br><span class="field-hint" id="name-preview">{% if ws.get('program_name') %}→ schema: {{ 'base_airtable_' if ws.get('source_type') == 'airtable' else 'base_' }}{{ ws.get('program_name', '') }}{% else %}Lowercase, hyphens OK. Becomes your warehouse schema name (base_&lt;program&gt;).{% endif %}</span>
         </td>
       </tr>
       <tr><td colspan="2">&nbsp;</td></tr>
@@ -35,14 +35,14 @@
             <label class="source-card">
               <input type="radio" name="source_type" value="postgres"
                      {{ 'checked' if ws.get('source_type', 'postgres') == 'postgres' }}
-                     onchange="document.getElementById('pg-fields').style.display='';document.getElementById('at-fields').style.display='none';document.getElementById('setup-submit').value='Connect →';">
+                     onchange="document.getElementById('pg-fields').style.display='';document.getElementById('at-fields').style.display='none';document.getElementById('setup-submit').value='Connect →';updateSchemaPreview();">
               <img src="{{ url_for('static', filename='img/postgres.svg') }}" class="source-card-icon" alt="">
               <span class="source-card-label">PostgreSQL</span>
             </label>
             <label class="source-card">
               <input type="radio" name="source_type" value="airtable"
                      {{ 'checked' if ws.get('source_type') == 'airtable' }}
-                     onchange="document.getElementById('at-fields').style.display='';document.getElementById('pg-fields').style.display='none';document.getElementById('setup-submit').value='Continue →';">
+                     onchange="document.getElementById('at-fields').style.display='';document.getElementById('pg-fields').style.display='none';document.getElementById('setup-submit').value='Continue →';updateSchemaPreview();">
               <img src="{{ url_for('static', filename='img/airtable.png') }}" class="source-card-icon" alt="">
               <span class="source-card-label">Airtable <span class="source-card-tag">(experimental)</span></span>
             </label>
@@ -97,6 +97,15 @@
 
 {% include "connecting.html" %}
 <script>
+  function updateSchemaPreview() {
+    var input = document.getElementById('program-name-input');
+    var preview = document.getElementById('name-preview');
+    var src = document.querySelector('input[name="source_type"]:checked');
+    var prefix = (src && src.value === 'airtable') ? 'base_airtable_' : 'base_';
+    var v = input.value.toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    preview.textContent = v ? ('→ schema: ' + prefix + v.replace(/-/g, '_')) : '';
+    preview.style.color = v !== input.value ? '#e0c840' : '#888';
+  }
   document.querySelector('form[action*="introspect"]').addEventListener('submit', function() {
     var src = document.querySelector('input[name="source_type"]:checked');
     var label = (src && src.value === 'airtable') ? 'CONNECTING TO YOUR AIRTABLE' : 'CONNECTING TO YOUR DATABASE';
