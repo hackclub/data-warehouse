@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 import psycopg2
-from psycopg2 import sql
+from psycopg2 import errors as pg_errors, sql
 
 from .classifier import classify_table, normalize_pg_base_type
 from .config import (
@@ -505,17 +505,57 @@ def _fetch_max_watermark(wh_cur: Any, target_schema: str, tgt_table: str, col_na
     return row[0] if row and row[0] is not None else None
 
 
-def _ensure_target_schema_exists(wh_conn: Any, target_schema: str) -> None:
-    """Create the target schema only if absent so steady-state probes run zero DDL."""
+_COMMENT_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
+
+
+def orchard_schema_comment(target: OrchardSyncTarget) -> str:
+    """The ``COMMENT ON SCHEMA`` text for a schema orchard_sync owns.
+
+    Names only the Orchard project slug and database ID: never a host, login or password.
+    """
+    slug = _COMMENT_TOKEN_RE.sub("-", target.project_slug or "").strip("-") or "unknown"
+    database_id = _COMMENT_TOKEN_RE.sub("-", target.database_id or "").strip("-") or "unknown"
+    return (
+        f"Orchard project {slug}: near-real-time mirror of the program's Orchard Postgres "
+        f"database, managed by orchard_sync (Orchard database {database_id})."
+    )
+
+
+def _ensure_target_schema_exists(
+    wh_conn: Any,
+    target_schema: str,
+    comment: str | None = None,
+) -> None:
+    """Create the target schema if absent and keep its comment current.
+
+    Steady-state probes run zero DDL: nothing is executed when the schema exists and
+    already carries ``comment``.
+    """
     with wh_conn.cursor() as cur:
         cur.execute(
-            "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = %s",
+            "SELECT pg_catalog.obj_description(oid, 'pg_namespace') "
+            "FROM pg_catalog.pg_namespace WHERE nspname = %s",
             (target_schema,),
         )
-        if cur.fetchone() is not None:
+        row = cur.fetchone()
+        if row is not None and (comment is None or row[0] == comment):
             return
-        cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(target_schema)))
+        if row is None:
+            cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(target_schema)))
     wh_conn.commit()
+    if comment is None:
+        return
+    try:
+        with wh_conn.cursor() as cur:
+            cur.execute(
+                sql.SQL("COMMENT ON SCHEMA {} IS %s").format(sql.Identifier(target_schema)),
+                (comment,),
+            )
+        wh_conn.commit()
+    except pg_errors.InsufficientPrivilege:
+        # A schema this login does not own: the sync can still write into it.
+        wh_conn.rollback()
+        logger.warning("Cannot set the comment on schema %s: not its owner", target_schema)
 
 
 def _rebuild_via_ops_staging(
@@ -1170,7 +1210,9 @@ def sync_target(
         ):
             ro_conn = _try_connect_caught_up_replica(target, settings, probe.wal_lsn)
 
-        _ensure_target_schema_exists(wh_conn, target.target_schema)
+        _ensure_target_schema_exists(
+            wh_conn, target.target_schema, orchard_schema_comment(target)
+        )
 
         results: list[TableSyncResult] = []
         table_errors: list[str] = []

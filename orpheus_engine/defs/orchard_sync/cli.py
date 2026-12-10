@@ -7,12 +7,16 @@ import json
 import logging
 import sys
 import time
+from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
 import psycopg2
 
+from orpheus_engine.warehouse_catalog import CATALOG_PATH, load_schemas
+
 from .config import (
+    ORCHARD_TARGET_PREFIX,
     READY_DB_STATUSES,
     OrchardSyncTarget,
     SyncSettings,
@@ -36,6 +40,26 @@ logger = logging.getLogger(__name__)
 
 _READY_DB_STATUSES = READY_DB_STATUSES
 
+DEFAULT_CATALOG_PATH = CATALOG_PATH
+SKIP_REASON_SLING_MANAGED = "sling_managed"
+
+
+def load_sling_managed_orchard_schemas(catalog_path: Path | None = None) -> frozenset[str]:
+    """The ``base_orchard_*`` schemas ``warehouse_catalog.json`` declares as Sling mirrors.
+
+    Raises if the catalog is missing or malformed, so the guard never silently turns off.
+    """
+    path = Path(catalog_path) if catalog_path is not None else DEFAULT_CATALOG_PATH
+    try:
+        schemas = load_schemas(path)
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"{path.name} has a malformed schemas list") from exc
+    return frozenset(
+        schema.name
+        for schema in schemas
+        if schema.name.startswith(ORCHARD_TARGET_PREFIX) and schema.source == "sling"
+    )
+
 
 def discover_and_upsert_targets(
     client: OrchardApiClient,
@@ -45,9 +69,20 @@ def discover_and_upsert_targets(
     database_ids: list[str] | None = None,
     org_id: str | None = None,
     include_db_label: bool = False,
+    include_sling_managed: bool = False,
+    catalog_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Discover Orchard Postgres databases via the Orchard REST API and upsert targets."""
+    """Discover Orchard Postgres databases via the Orchard REST API and upsert targets.
+
+    Unless ``include_sling_managed`` is set, a database whose target schema is already
+    a Sling mirror in ``warehouse_catalog.json`` is skipped, so the two syncs never
+    write the same schema. Set it only when moving that schema off Sling.
+    """
+    sling_managed = (
+        frozenset() if include_sling_managed else load_sling_managed_orchard_schemas(catalog_path)
+    )
     ensure_orchard_sync_schema(conn)
+    skipped_sling_managed = 0
     skipped: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
 
@@ -99,6 +134,22 @@ def discover_and_upsert_targets(
                 connection=conn_payload,
                 include_db_label=include_db_label or slug_counts.get(slug, 0) > 1,
             )
+            if target.target_schema in sling_managed:
+                logger.warning(
+                    "Skipping Orchard database %s (project %s): %s is a Sling mirror in "
+                    "warehouse_catalog.json; pass --include-sling-managed to migrate it",
+                    target.database_id,
+                    target.project_slug,
+                    target.target_schema,
+                )
+                skipped.append({
+                    "database_id": target.database_id,
+                    "project_slug": target.project_slug,
+                    "target_schema": target.target_schema,
+                    "reason": SKIP_REASON_SLING_MANAGED,
+                })
+                skipped_sling_managed += 1
+                continue
             upsert_sync_target(conn, target, encryption_key)
             enrolled.append({
                 "database_id": target.database_id,
@@ -116,6 +167,7 @@ def discover_and_upsert_targets(
         "discovered": len(target_ids),
         "enrolled": enrolled,
         "skipped": skipped,
+        "skipped_sling_managed": skipped_sling_managed,
         "errors": errors,
     }
 
@@ -241,6 +293,7 @@ def _cmd_discover_targets(args: argparse.Namespace) -> int:
                 database_ids=args.database_id or None,
                 org_id=args.org_id,
                 include_db_label=args.include_db_label,
+                include_sling_managed=args.include_sling_managed,
             )
     finally:
         conn.close()
@@ -472,6 +525,11 @@ def build_parser() -> argparse.ArgumentParser:
     discover.add_argument("--database-id", action="append", help="Limit to specific Orchard database UUID(s)")
     discover.add_argument("--org-id", default=None, help="Limit discovery to one Orchard organization UUID")
     discover.add_argument("--include-db-label", action="store_true", help="Always include DB label in schema name")
+    discover.add_argument(
+        "--include-sling-managed",
+        action="store_true",
+        help="Also enroll databases whose schema is a Sling mirror in warehouse_catalog.json (migration only)",
+    )
 
     run_once = sub.add_parser("run-once", help="Run one sync cycle across due targets")
     run_once.add_argument("--database-id", action="append", help="Limit to specific Orchard database UUID(s)")

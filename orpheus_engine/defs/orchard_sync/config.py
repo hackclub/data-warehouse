@@ -76,7 +76,7 @@ class SyncSettings:
             f"-c statement_timeout={self.source_statement_timeout_ms} "
             f"-c lock_timeout={self.source_lock_timeout_ms} "
             f"-c idle_in_transaction_session_timeout={self.source_idle_in_tx_timeout_ms} "
-            "-c application_name=orchard-sync"
+            f"-c application_name={application_name()}"
         )
 
     @property
@@ -85,7 +85,7 @@ class SyncSettings:
             f"-c lock_timeout={self.warehouse_lock_timeout_ms} "
             f"-c statement_timeout={self.warehouse_statement_timeout_ms} "
             "-c client_connection_check_interval=10000 "
-            "-c application_name=orchard-sync"
+            f"-c application_name={application_name()}"
         )
 
     @classmethod
@@ -165,13 +165,28 @@ def resolve_warehouse_url(explicit: str | None = None) -> str:
     return url
 
 
+DEFAULT_APPLICATION_NAME = "orchard-sync"
+APPLICATION_NAME_VAR = "ORCHARD_SYNC_APPLICATION_NAME"
+
+
+def application_name() -> str:
+    """``application_name`` for every connection: ORCHARD_SYNC_APPLICATION_NAME or ``orchard-sync``.
+
+    bin/warehouse-orchard-sync sets it so elevated runs are labelled in pg_stat_activity.
+    Limited to characters that are safe inside a libpq ``options`` string.
+    """
+    raw = os.environ.get(APPLICATION_NAME_VAR) or ""
+    cleaned = re.sub(r"[^A-Za-z0-9_.:-]+", "-", raw.strip()).strip("-")[:63]
+    return cleaned or DEFAULT_APPLICATION_NAME
+
+
 def default_warehouse_session_options() -> str:
     """Default safe session options for read/admin CLI calls that do not need SyncSettings."""
     return (
         "-c lock_timeout=10000 "
         "-c statement_timeout=300000 "
         "-c client_connection_check_interval=10000 "
-        "-c application_name=orchard-sync"
+        f"-c application_name={application_name()}"
     )
 
 

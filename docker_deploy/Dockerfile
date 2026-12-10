@@ -17,7 +17,7 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
 WORKDIR /app
 
-COPY pyproject.toml uv.lock ./
+COPY pyproject.toml uv.lock warehouse_catalog.json ./
 COPY orpheus_engine ./orpheus_engine
 COPY orpheus_engine_dbt ./orpheus_engine_dbt
 COPY scripts ./scripts

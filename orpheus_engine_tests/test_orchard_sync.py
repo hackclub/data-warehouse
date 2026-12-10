@@ -6,6 +6,7 @@ Uses strictly synthetic fixtures (public repo — no real hostnames, emails, or 
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import json
 import os
 import shutil
 import socket
@@ -21,8 +22,11 @@ from orpheus_engine.defs.orchard_sync.classifier import (
     normalize_pg_base_type,
 )
 from orpheus_engine.defs.orchard_sync.cli import (
+    DEFAULT_CATALOG_PATH,
+    build_parser,
     build_target_from_orchard_payload,
     discover_and_upsert_targets,
+    load_sling_managed_orchard_schemas,
     main as cli_main,
 )
 from orpheus_engine.defs.orchard_sync.orchard_api import OrchardApiClient
@@ -38,9 +42,11 @@ from orpheus_engine.defs.orchard_sync.config import (
     sanitize_target_schema,
 )
 from orpheus_engine.defs.orchard_sync.engine import (
+    _ensure_target_schema_exists,
     compute_activity_tier,
     is_reconcile_due,
     is_target_due,
+    orchard_schema_comment,
     run_cycle,
     sanitize_error_message,
     sync_target,
@@ -252,9 +258,14 @@ def test_orchard_api_client_redacts_token_and_normalizes_base():
 def test_orchard_sync_has_zero_pdw_dependency():
     from pathlib import Path
 
-    pkg_dir = Path(__file__).resolve().parents[1] / "orpheus_engine" / "defs" / "orchard_sync"
-    cli_script = Path(__file__).resolve().parents[1] / "scripts" / "orchard_sync.py"
-    for path in [*pkg_dir.glob("*.py"), cli_script]:
+    repo_root = Path(__file__).resolve().parents[1]
+    pkg_dir = repo_root / "orpheus_engine" / "defs" / "orchard_sync"
+    extra_files = [
+        repo_root / "scripts" / "orchard_sync.py",
+        repo_root / "bin" / "warehouse-orchard-sync",
+        repo_root / "bin" / "_warehouse_orchard_sync_container.py",
+    ]
+    for path in [*pkg_dir.glob("*.py"), *extra_files]:
         text = path.read_text(encoding="utf-8")
         assert "pdw" not in text.lower(), f"Forbidden pdw reference found in {path}"
 
@@ -307,6 +318,244 @@ def test_discover_and_upsert_targets_filters_stopped_and_disambiguates(monkeypat
     ]
     assert len(summary["skipped"]) == 1 and summary["skipped"][0]["database_id"] == "db-stopped"
     assert len(summary["errors"]) == 1 and summary["errors"][0]["database_id"] == "db-broken"
+    assert summary["skipped_sling_managed"] == 0
+
+
+# --- Sling coexistence guard ----------------------------------------------------
+
+
+def _write_catalog(tmp_path, schemas):
+    full_schemas = [
+        {
+            "layer": "base",
+            "domain": "test",
+            "status": "live",
+            "discoverable": True,
+            "access": "agents",
+            "comment": "synthetic test entry",
+            **entry,
+        }
+        for entry in schemas
+    ]
+    path = tmp_path / "warehouse_catalog.json"
+    path.write_text(json.dumps({"version": 1, "schemas": full_schemas}))
+    return path
+
+
+def test_load_sling_managed_orchard_schemas_reads_only_sling_base_orchard(tmp_path):
+    catalog = _write_catalog(
+        tmp_path,
+        [
+            {"name": "base_orchard_legacy_app", "source": "sling"},
+            {"name": "base_orchard_new_app", "source": "orchard_sync"},
+            {"name": "base_other_source", "source": "sling"},
+            {"name": "marts_demo", "source": "dbt"},
+        ],
+    )
+    assert load_sling_managed_orchard_schemas(catalog) == frozenset({"base_orchard_legacy_app"})
+
+
+def test_default_catalog_declares_sling_orchard_mirrors():
+    assert DEFAULT_CATALOG_PATH.name == "warehouse_catalog.json"
+    assert DEFAULT_CATALOG_PATH.is_file()
+    managed = load_sling_managed_orchard_schemas()
+    assert managed and all(name.startswith("base_orchard_") for name in managed)
+
+
+def test_load_sling_managed_orchard_schemas_fails_closed(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        load_sling_managed_orchard_schemas(tmp_path / "missing.json")
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"version": 1}))
+    with pytest.raises(ValueError):
+        load_sling_managed_orchard_schemas(bad)
+
+
+class _SlingFakeClient:
+    def list_databases(self, *, org_id=None):
+        return [
+            {"id": "db-legacy", "status": "ready", "project": {"id": "p1", "slug": "legacy-app"}},
+            {"id": "db-new", "status": "ready", "project": {"id": "p2", "slug": "new-app"}},
+        ]
+
+    def get_database(self, database_id, *, fast=True):
+        slug = "legacy-app" if database_id == "db-legacy" else "new-app"
+        return {
+            "id": database_id,
+            "name": "main",
+            "internalHost": f"pg-{slug}-rw.demo.svc.cluster.local",
+            "project": {"id": f"proj-{slug}", "slug": slug},
+        }
+
+    def get_database_connection(self, database_id):
+        return {"user": "u_demo", "password": "synthetic-password-xyz", "database": "app_prod"}
+
+
+def _patch_state(monkeypatch):
+    upserted = []
+    monkeypatch.setattr("orpheus_engine.defs.orchard_sync.cli.ensure_orchard_sync_schema", lambda _conn: None)
+    monkeypatch.setattr(
+        "orpheus_engine.defs.orchard_sync.cli.upsert_sync_target",
+        lambda _conn, target, _key: upserted.append(target),
+    )
+    return upserted
+
+
+def test_discover_skips_sling_managed_schemas_by_default(monkeypatch, tmp_path, caplog):
+    catalog = _write_catalog(tmp_path, [{"name": "base_orchard_legacy_app", "source": "sling"}])
+    upserted = _patch_state(monkeypatch)
+    with caplog.at_level("WARNING"):
+        summary = discover_and_upsert_targets(
+            _SlingFakeClient(), object(), generate_encryption_key(), catalog_path=catalog  # type: ignore[arg-type]
+        )
+    assert [t.target_schema for t in upserted] == ["base_orchard_new_app"]
+    assert summary["skipped_sling_managed"] == 1
+    assert summary["skipped"] == [
+        {
+            "database_id": "db-legacy",
+            "project_slug": "legacy-app",
+            "target_schema": "base_orchard_legacy_app",
+            "reason": "sling_managed",
+        }
+    ]
+    assert [e["target_schema"] for e in summary["enrolled"]] == ["base_orchard_new_app"]
+    assert "base_orchard_legacy_app is a Sling mirror" in caplog.text
+    assert "synthetic-password-xyz" not in caplog.text + json.dumps(summary)
+
+
+def test_discover_include_sling_managed_opts_in(monkeypatch, tmp_path):
+    upserted = _patch_state(monkeypatch)
+    summary = discover_and_upsert_targets(
+        _SlingFakeClient(),
+        object(),  # type: ignore[arg-type]
+        generate_encryption_key(),
+        include_sling_managed=True,
+        catalog_path=tmp_path / "never-read.json",
+    )
+    assert sorted(t.target_schema for t in upserted) == ["base_orchard_legacy_app", "base_orchard_new_app"]
+    assert summary["skipped_sling_managed"] == 0 and summary["skipped"] == []
+
+
+def test_discover_targets_cli_flag():
+    parser = build_parser()
+    assert parser.parse_args(["discover-targets"]).include_sling_managed is False
+    assert parser.parse_args(["discover-targets", "--include-sling-managed"]).include_sling_managed is True
+
+
+# --- Schema comments ------------------------------------------------------------
+
+
+def _render_sql(query):
+    """Render psycopg2.sql objects without a server connection."""
+    from psycopg2 import sql as pg_sql
+
+    if isinstance(query, str):
+        return query
+    if isinstance(query, pg_sql.Composed):
+        return "".join(_render_sql(part) for part in query.seq)
+    if isinstance(query, pg_sql.SQL):
+        return query.string
+    if isinstance(query, pg_sql.Identifier):
+        return ".".join('"' + part + '"' for part in query.strings)
+    raise TypeError(type(query))
+
+
+class _RecordingCursor:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, query, params=None):
+        text = _render_sql(query)
+        self.conn.executed.append((text, params))
+
+    def fetchone(self):
+        return self.conn.namespace_row
+
+
+class _RecordingConn:
+    def __init__(self, namespace_row):
+        self.namespace_row = namespace_row
+        self.executed = []
+        self.commits = 0
+
+    def cursor(self):
+        return _RecordingCursor(self)
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        pass
+
+
+def _demo_target(**overrides):
+    fields = dict(
+        database_id="demo-db-1",
+        project_id="demo-proj-1",
+        project_slug="demo-app",
+        db_name="app_prod",
+        target_schema="base_orchard_demo_app",
+        internal_host="pg-demo-rw.demo.svc.cluster.local",
+        port=5432,
+        reader_user="u_demo",
+        password="synthetic-password-xyz",
+    )
+    fields.update(overrides)
+    return OrchardSyncTarget(**fields)
+
+
+def test_orchard_schema_comment_names_slug_and_id_only():
+    target = _demo_target()
+    comment = orchard_schema_comment(target)
+    assert "orchard_sync" in comment
+    assert "demo-app" in comment and "demo-db-1" in comment
+    for leaked in ("synthetic-password-xyz", "svc.cluster.local", "u_demo", "app_prod"):
+        assert leaked not in comment
+    odd = orchard_schema_comment(_demo_target(project_slug="x'; DROP SCHEMA y; --"))
+    assert odd.startswith("Orchard project x-DROP-SCHEMA-y: ") and ";" not in odd
+
+
+def _executed_sql(conn):
+    return [text for text, _ in conn.executed]
+
+
+@pytest.mark.parametrize(
+    "namespace_row, expect_create, expect_comment",
+    [
+        (None, True, True),  # missing schema: create it and set the comment
+        (("Old comment",), False, True),  # existing schema with another comment
+        ((None,), False, True),  # existing schema with no comment
+    ],
+)
+def test_ensure_target_schema_sets_comment(namespace_row, expect_create, expect_comment):
+    comment = orchard_schema_comment(_demo_target())
+    conn = _RecordingConn(namespace_row)
+    _ensure_target_schema_exists(conn, "base_orchard_demo_app", comment)
+    statements = _executed_sql(conn)
+    assert any("CREATE SCHEMA" in s for s in statements) is expect_create
+    comment_calls = [(t, p) for t, p in conn.executed if "COMMENT ON SCHEMA" in t]
+    assert bool(comment_calls) is expect_comment
+    assert comment_calls[0][1] == (comment,)
+    assert comment_calls[0][0] == 'COMMENT ON SCHEMA "base_orchard_demo_app" IS %s'
+    # Re-running once the comment is stored changes nothing.
+    conn.executed.clear()
+    conn.namespace_row = (comment,)
+    _ensure_target_schema_exists(conn, "base_orchard_demo_app", comment)
+    assert len(conn.executed) == 1
+
+
+def test_ensure_target_schema_is_a_noop_when_comment_matches():
+    comment = orchard_schema_comment(_demo_target())
+    conn = _RecordingConn((comment,))
+    _ensure_target_schema_exists(conn, "base_orchard_demo_app", comment)
+    assert len(conn.executed) == 1 and "pg_namespace" in conn.executed[0][0]
+    assert conn.commits == 0
 
 
 def test_build_relay_argv_single_and_multi_hop():
@@ -742,6 +991,11 @@ def test_end_to_end_real_postgres_sync_and_rls(ephemeral_pg):
     assert rep1.status == "ok"
     assert rep1.tables_synced == 7
     assert rep1.tables_skipped == 2  # sessions + solid_queue_jobs
+
+    with wh.cursor() as cur:
+        cur.execute("SELECT obj_description('base_orchard_demo_app'::regnamespace, 'pg_namespace')")
+        assert cur.fetchone()[0] == orchard_schema_comment(target)
+    wh.commit()
 
     with wh.cursor() as cur:
         # Excluded tables must NOT exist in target schema

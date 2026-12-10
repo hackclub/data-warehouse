@@ -1,4 +1,5 @@
-"""Shared by bin/warehouse-admin-psql and bin/warehouse-dbt. Standard library only.
+"""Shared by bin/warehouse-admin-psql, bin/warehouse-dbt and bin/warehouse-orchard-sync.
+Standard library only.
 
 Finds settings, reaches the warehouse host over SSH and picks one running
 container. The relay and the container names stay out of this public repo: they
