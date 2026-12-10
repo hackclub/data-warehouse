@@ -60,6 +60,9 @@ class AirtableSyncSettings:
     # GET /v0/{base}/{table}?fields[]=… falls back to POST …/listRecords past this many URL bytes.
     max_get_url_bytes: int = 6000
 
+    # Bounded multi-base concurrency sharing DualRateLimiter (1 <= max_workers <= 32).
+    max_workers: int = 8
+
     hot_interval_s: int = 60
     warm_interval_s: int = 300
     cold_interval_s: int = 1800
@@ -95,6 +98,8 @@ class AirtableSyncSettings:
                 raise ValueError(f"{name} must be positive")
         if self.max_retries < 0:
             raise ValueError("max_retries must be non-negative")
+        if isinstance(self.max_workers, bool) or not (1 <= self.max_workers <= 32):
+            raise ValueError("max_workers must be between 1 and 32")
         if self.throttle_floor_per_s > self.per_base_rate_per_s:
             raise ValueError("throttle_floor_per_s must not exceed per_base_rate_per_s")
         if self.per_base_rate_per_s > self.global_rate_per_s:

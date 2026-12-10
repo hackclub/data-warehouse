@@ -299,15 +299,39 @@ class AirtableClient:
             raise ValueError("An Airtable token is required")
         self._token = token
         self.settings = settings
-        if session is None:
-            import requests
-
-            session = requests.Session()
-        self.session = session
+        self._injected_session = session
+        self._session_local = threading.local()
+        self._sessions_lock = threading.Lock()
+        self._created_sessions: list[Any] = []
+        self._stats_lock = threading.Lock()
+        self._rng_lock = threading.Lock()
         self.limiter = limiter or DualRateLimiter(settings, sleep=sleep)
         self.sleep = sleep
         self.rng = rng or random.Random()
         self.stats = {"requests": 0, "retries_429": 0, "retries_5xx": 0, "post_list_records": 0}
+
+    def _get_session(self) -> Any:
+        if self._injected_session is not None:
+            return self._injected_session
+        local = self._session_local
+        sess = getattr(local, "session", None)
+        if sess is None:
+            import requests
+
+            sess = requests.Session()
+            with self._sessions_lock:
+                self._created_sessions.append(sess)
+                self._session_local.session = sess
+        return sess
+
+    @property
+    def session(self) -> Any:
+        """Current thread's HTTP session (or the caller-injected session)."""
+        return self._get_session()
+
+    def _inc_stat(self, key: str, delta: int = 1) -> None:
+        with self._stats_lock:
+            self.stats[key] += delta
 
     @classmethod
     def for_reconcile(cls, token: str, settings: AirtableSyncSettings, **kwargs: Any) -> "AirtableClient":
@@ -325,16 +349,35 @@ class AirtableClient:
         self.close()
 
     def close(self) -> None:
-        close = getattr(self.session, "close", None)
-        if callable(close):
-            close()
+        if self._injected_session is not None:
+            close = getattr(self._injected_session, "close", None)
+            if callable(close):
+                close()
+            return
+        with self._sessions_lock:
+            sessions = list(self._created_sessions)
+            self._created_sessions.clear()
+            self._session_local = threading.local()
+        first_exc: Exception | None = None
+        for sess in sessions:
+            close = getattr(sess, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception as exc:
+                    if first_exc is None:
+                        first_exc = exc
+        if first_exc is not None:
+            raise first_exc
 
     def __repr__(self) -> str:
         return f"AirtableClient(api_root={self.settings.api_root!r}, token=<set>)"
 
     def _backoff(self, attempt: int) -> float:
         base = min(self.settings.backoff_max_s, self.settings.backoff_base_s * (2 ** attempt))
-        return base + self.rng.uniform(0, self.settings.backoff_base_s)
+        with self._rng_lock:
+            jitter = self.rng.uniform(0, self.settings.backoff_base_s)
+        return base + jitter
 
     def _redact(self, text: Any) -> str:
         return redact_secrets(text, (self._token,), max_chars=500)
@@ -355,16 +398,16 @@ class AirtableClient:
         attempt = 0
         while True:
             self.limiter.acquire(base_id)
-            self.stats["requests"] += 1
+            self._inc_stat("requests")
             try:
-                resp = self.session.request(
+                resp = self._get_session().request(
                     method, url, params=params, json=json_body, headers=headers,
                     timeout=self.settings.request_timeout_s,
                 )
             except Exception as exc:  # connection errors, timeouts
                 if attempt >= self.settings.max_retries:
                     raise AirtableApiError(None, method, path, self._redact(exc)) from None
-                self.stats["retries_5xx"] += 1
+                self._inc_stat("retries_5xx")
                 self.sleep(self._backoff(attempt))
                 attempt += 1
                 continue
@@ -375,7 +418,7 @@ class AirtableClient:
                     raise AirtableApiError(429, method, path, "rate limited; retries exhausted", "RATE_LIMITED")
                 retry_after = parse_retry_after((resp.headers or {}).get("Retry-After"))
                 wait = max(retry_after or 0.0, self._backoff(attempt))
-                self.stats["retries_429"] += 1
+                self._inc_stat("retries_429")
                 logger.warning(
                     "Airtable 429 on %s %s (base=%s); waiting %.1fs, attempt %d",
                     method, path.split("?", 1)[0], base_id, wait, attempt + 1,
@@ -384,7 +427,7 @@ class AirtableClient:
                 attempt += 1
                 continue
             if status in _RETRYABLE_STATUSES and attempt < self.settings.max_retries:
-                self.stats["retries_5xx"] += 1
+                self._inc_stat("retries_5xx")
                 self.sleep(self._backoff(attempt))
                 attempt += 1
                 continue
@@ -469,7 +512,7 @@ class AirtableClient:
         """Fetch one page of records plus the parsed UTC ``Date`` header from Airtable."""
         method, path, params, body = self.list_records_request(base_id, table_id, **kwargs)
         if method == "POST":
-            self.stats["post_list_records"] += 1
+            self._inc_stat("post_list_records")
         page, resp_headers = self.request_with_headers(method, path, params=params, json_body=body)
         date_header = resp_headers.get("Date") or resp_headers.get("date")
         return page, parse_http_date(date_header)

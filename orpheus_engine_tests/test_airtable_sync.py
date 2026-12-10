@@ -3494,3 +3494,365 @@ def test_coercion_hardening_expanded_years_errors_overflow_and_nul_real_postgres
         ("recEx2", [], None, None),
     ]
     conn.close()
+
+
+# =========================================================================================
+# Concurrency & Thread-Safety Tests
+# =========================================================================================
+
+
+def test_airtable_sync_settings_max_workers_validation_and_env():
+    assert AirtableSyncSettings().max_workers == 8
+    assert AirtableSyncSettings(max_workers=1).max_workers == 1
+    assert AirtableSyncSettings(max_workers=32).max_workers == 32
+
+    for bad in (0, -1, 33, True, False):
+        with pytest.raises(ValueError, match="max_workers"):
+            AirtableSyncSettings(max_workers=bad)  # type: ignore[arg-type]
+
+    from_env = AirtableSyncSettings.from_env(env={"AIRTABLE_SYNC_MAX_WORKERS": "12"})
+    assert from_env.max_workers == 12
+    assert AirtableSyncSettings.from_env(env={"AIRTABLE_SYNC_MAX_WORKERS": "12"}, max_workers=4).max_workers == 4
+
+    for bad_env in ("0", "-1", "33"):
+        with pytest.raises(ValueError, match="max_workers"):
+            AirtableSyncSettings.from_env(env={"AIRTABLE_SYNC_MAX_WORKERS": bad_env})
+
+
+def test_airtable_client_thread_local_sessions_and_thread_safe_stats(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import requests
+
+    created: list[Any] = []
+    created_lock = threading.Lock()
+
+    class _TrackingSession:
+        def __init__(self) -> None:
+            self.closed = False
+            self.thread_ids: set[int] = set()
+            with created_lock:
+                created.append(self)
+
+        def request(self, method, url, params=None, json=None, headers=None, timeout=None):
+            self.thread_ids.add(threading.get_ident())
+            return FakeResponse(200, {"records": []})
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(requests, "Session", _TrackingSession)
+
+    settings = _settings(global_rate_per_s=1000.0, global_burst=1000, per_base_rate_per_s=1000.0, per_base_burst=1000)
+    barrier = threading.Barrier(4)
+    seen_sessions: dict[int, set[int]] = {}
+    seen_lock = threading.Lock()
+
+    with AirtableClient(FAKE_PAT, settings, sleep=lambda _s: None) as client:
+        def _worker(worker_idx: int) -> None:
+            tid = threading.get_ident()
+            barrier.wait(timeout=5)
+            local_ids: set[int] = set()
+            for req_idx in range(25):
+                local_ids.add(id(client.session))
+                client.list_records_page(f"appSynthThr{worker_idx:05d}", TBL, field_ids=[f"fld{i:014d}" for i in range(2)])
+                if req_idx == 0:
+                    # Also exercise POST fallback stat counter concurrently
+                    many = [f"fld{i:014d}" for i in range(400)]
+                    client.list_records_page(f"appSynthThr{worker_idx:05d}", TBL, field_ids=many)
+            with seen_lock:
+                seen_sessions[tid] = local_ids
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(_worker, i) for i in range(4)]
+            for f in futs:
+                f.result()
+
+        # Each of the 4 threads created and reused exactly 1 distinct session
+        assert len(created) == 4
+        assert len(seen_sessions) == 4
+        assert all(len(ids) == 1 for ids in seen_sessions.values())
+        assert len({next(iter(ids)) for ids in seen_sessions.values()}) == 4
+        assert all(len(s.thread_ids) == 1 for s in created)
+        assert client.stats["requests"] == 4 * 26
+        assert client.stats["post_list_records"] == 4
+        assert not any(s.closed for s in created)
+
+    # Exiting context manager closed ALL thread-local sessions cleanly
+    assert all(s.closed for s in created)
+
+    # Injected custom session remains 100% backward-compatible and shared across threads
+    injected_closed = []
+
+    class _CustomSession(FakeSession):
+        def close(self) -> None:
+            injected_closed.append(True)
+
+    custom = _CustomSession(default=FakeResponse(200, {"ok": True}))
+    with AirtableClient(FAKE_PAT, settings, session=custom, sleep=lambda _s: None) as c2:
+        assert c2.session is custom
+        assert c2.request("GET", f"/v0/{BASE}/{TBL}") == {"ok": True}
+    assert injected_closed == [True]
+
+
+def test_run_sync_cycle_concurrent_multi_base_real_postgres(ephemeral_pg):  # noqa: F811
+    import threading
+
+    from orpheus_engine.defs.airtable_sync import run_sync_cycle
+
+    dsn = _wh(ephemeral_pg, "at_concurrent_6bases")
+    conn = psycopg2.connect(dsn)
+    t1 = datetime(2026, 12, 10, 16, 0, 0, tzinfo=timezone.utc)
+
+    bases = [{"id": f"appSynthConc000{i}", "name": f"Conc Base {i}"} for i in range(1, 7)]
+    tables_by_base: dict[str, list[dict[str, Any]]] = {}
+    pages_by_table: dict[tuple[str, str], list[tuple[dict[str, Any], datetime | None]]] = {}
+    for b_idx, b in enumerate(bases, start=1):
+        bid = b["id"]
+        tables_by_base[bid] = []
+        for t_idx in (1, 2):
+            tid = f"tblSynthC{b_idx:02d}T{t_idx:02d}"
+            tables_by_base[bid].append(
+                {
+                    "id": tid,
+                    "name": f"Items {t_idx}",
+                    "fields": [
+                        {"id": f"fldName{b_idx}{t_idx}", "name": "Name", "type": "singleLineText"},
+                        {"id": f"fldNum{b_idx}{t_idx}", "name": "Count", "type": "number"},
+                    ],
+                }
+            )
+            recs = [
+                {
+                    "id": f"recB{b_idx}T{t_idx}R{r_idx}",
+                    "createdTime": "2026-12-10T15:00:00.000Z",
+                    "fields": {f"fldName{b_idx}{t_idx}": f"Item-{b_idx}-{t_idx}-{r_idx}", f"fldNum{b_idx}{t_idx}": r_idx},
+                }
+                for r_idx in range(1, 6)
+            ]
+            pages_by_table[(bid, tid)] = [({"records": recs}, t1)]
+
+    # Thread-safe double that reverses completion order via staggered delays and tracks peak overlap
+    active_lock = threading.Lock()
+    active_now = 0
+    peak_active = 0
+
+    class _ConcurrentFakeClient(FakeDualWriteClient):
+        def get_base_tables(self, base_id: str) -> list[dict[str, Any]]:
+            nonlocal active_now, peak_active
+            idx = int(base_id[-1])
+            with active_lock:
+                active_now += 1
+                peak_active = max(peak_active, active_now)
+            try:
+                # Earlier bases sleep slightly longer so later bases finish first
+                time.sleep((7 - idx) * 0.015)
+                return super().get_base_tables(base_id)
+            finally:
+                with active_lock:
+                    active_now -= 1
+
+        def list_records_page_with_meta(self, base_id: str, table_id: str, **kwargs: Any):
+            with active_lock:
+                return super().list_records_page_with_meta(base_id, table_id, **kwargs)
+
+    client = _ConcurrentFakeClient(bases=bases, tables_by_base=tables_by_base, pages_by_table=pages_by_table)
+
+    opened_conns: list[Any] = []
+    conns_lock = threading.Lock()
+
+    def _make_conn():
+        c = psycopg2.connect(dsn)
+        with conns_lock:
+            opened_conns.append(c)
+        return c
+
+    try:
+        report = run_sync_cycle(
+            client,
+            conn,
+            mode="incremental",
+            max_workers=4,
+            conn_factory=_make_conn,
+        )
+        assert report.status == "ok", f"expected ok, got {report}"
+        assert report.bases_scanned == 6
+        assert report.bases_synced == 6
+        assert report.tables_synced == 12
+        assert report.tables_errored == 0
+        assert report.errors == []
+        assert report.rows_fetched == 60
+        assert report.rows_written_typed == 60
+        assert report.rows_written_raw == 60
+
+        # Deterministic ordering matches `selected` regardless of worker completion order
+        assert [b.base_id for b in report.base_results] == [b["id"] for b in bases]
+        assert peak_active >= 2
+
+        # Reusable worker connections: at most max_workers=4 opened, and ALL closed cleanly
+        assert 1 <= len(opened_conns) <= 4
+        assert all(c.closed != 0 for c in opened_conns)
+
+        # Verify exact rows in typed schemas, raw_all_bases, sync_state, and table_status
+        for i in range(1, 7):
+            assert _n(conn, f"SELECT COUNT(*) FROM base_airtable_conc_base_{i}.items_1") == 5
+            assert _n(conn, f"SELECT COUNT(*) FROM base_airtable_conc_base_{i}.items_2") == 5
+        assert _n(conn, "SELECT COUNT(*) FROM base_airtable_raw_all_bases.bases") == 6
+        assert _n(conn, "SELECT COUNT(*) FROM base_airtable_raw_all_bases.records") == 60
+        assert _n(conn, "SELECT COUNT(*) FROM ops.airtable_sync_state") == 12
+        assert _n(conn, "SELECT COUNT(*) FROM ops.airtable_sync_table_status WHERE sync_status = 'syncing'") == 12
+
+        # Sequential fallback when max_workers=1 or conn_factory=None or single base must NOT open worker connections
+        opened_before = len(opened_conns)
+        r_seq = run_sync_cycle(client, conn, mode="incremental", max_workers=1, conn_factory=_make_conn)
+        assert r_seq.status == "ok" and len(opened_conns) == opened_before
+        r_single = run_sync_cycle(
+            client, conn, mode="incremental", base_ids=[bases[0]["id"]], max_workers=4, conn_factory=_make_conn
+        )
+        assert r_single.status == "ok" and len(opened_conns) == opened_before
+    finally:
+        conn.close()
+
+
+def test_run_sync_cycle_concurrent_per_base_error_isolation_real_postgres(ephemeral_pg):  # noqa: F811
+    import threading
+
+    from orpheus_engine.defs.airtable_sync import run_sync_cycle
+
+    dsn = _wh(ephemeral_pg, "at_concurrent_err_iso")
+    conn = psycopg2.connect(dsn)
+    t1 = datetime(2026, 12, 10, 16, 30, 0, tzinfo=timezone.utc)
+
+    bases = [{"id": f"appSynthErrI000{i}", "name": f"Iso Base {i}"} for i in range(1, 5)]
+    failing_bid = bases[1]["id"]
+    tables_by_base: dict[str, list[dict[str, Any]]] = {}
+    pages_by_table: dict[tuple[str, str], list[tuple[dict[str, Any], datetime | None]]] = {}
+    for i, b in enumerate(bases, start=1):
+        bid = b["id"]
+        tid = f"tblSynthIso000{i}"
+        tables_by_base[bid] = [
+            {"id": tid, "name": "Records", "fields": [{"id": f"fldN{i}", "name": "Name", "type": "singleLineText"}]}
+        ]
+        pages_by_table[(bid, tid)] = [
+            ({"records": [{"id": f"recIso{i}", "fields": {f"fldN{i}": f"ok-{i}"}}]}, t1)
+        ]
+
+    lock = threading.Lock()
+
+    class _FailingOneBaseClient(FakeDualWriteClient):
+        def get_base_tables(self, base_id: str) -> list[dict[str, Any]]:
+            if base_id == failing_bid:
+                raise AirtableApiError(500, "GET", f"/v0/meta/bases/{base_id}/tables", "synthetic upstream boom")
+            return super().get_base_tables(base_id)
+
+        def list_records_page_with_meta(self, base_id: str, table_id: str, **kwargs: Any):
+            with lock:
+                return super().list_records_page_with_meta(base_id, table_id, **kwargs)
+
+    opened_conns: list[Any] = []
+
+    def _make_conn():
+        c = psycopg2.connect(dsn)
+        with lock:
+            opened_conns.append(c)
+        return c
+
+    try:
+        client = _FailingOneBaseClient(bases=bases, tables_by_base=tables_by_base, pages_by_table=pages_by_table)
+        report = run_sync_cycle(
+            client,
+            conn,
+            mode="incremental",
+            max_workers=4,
+            conn_factory=_make_conn,
+        )
+        assert report.status == "partial_error"
+        assert report.bases_scanned == 4
+        assert report.bases_synced == 3
+        assert report.rows_written_typed == 3
+        assert report.rows_written_raw == 3
+        assert [b.base_id for b in report.base_results] == [b["id"] for b in bases]
+        assert report.base_results[1].status == "error"
+        assert "synthetic upstream boom" in (report.base_results[1].error or "")
+        assert len(report.errors) == 1
+        assert report.errors[0]["base_id"] == failing_bid
+        assert "synthetic upstream boom" in report.errors[0]["error"]
+
+        # The other 3 bases committed cleanly in both typed and raw_all_bases
+        for i in (1, 3, 4):
+            assert _n(conn, f"SELECT COUNT(*) FROM base_airtable_iso_base_{i}.records") == 1
+        assert _n(conn, "SELECT COUNT(*) FROM base_airtable_raw_all_bases.records") == 3
+        assert _n(conn, "SELECT COUNT(*) FROM ops.airtable_sync_state") == 3
+
+        # Zero leaked worker connections
+        assert opened_conns and all(c.closed != 0 for c in opened_conns)
+    finally:
+        conn.close()
+
+
+def test_cli_wires_max_workers_and_conn_factory(monkeypatch, capsys):
+    from orpheus_engine.defs.airtable_sync import cli
+    from orpheus_engine.defs.airtable_sync.engine import SyncCycleReport
+
+    parser = cli.build_parser()
+    for argv in (
+        ["run-once", "--base-id", "appSynth00000001", "--max-workers", "6"],
+        ["run-hot", "--max-workers", "5"],
+        ["run-warm-cold", "--max-workers", "4"],
+        ["reconcile", "--max-workers", "3"],
+    ):
+        parsed = parser.parse_args(argv)
+        assert parsed.max_workers == int(argv[-1])
+
+    monkeypatch.setenv("AIRTABLE_SYNC_PAT", FAKE_PAT)
+    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgres://user:pass@localhost/wh")
+    monkeypatch.delenv("AIRTABLE_SYNC_MAX_WORKERS", raising=False)
+
+    created_conns: list[Any] = []
+
+    class _DummyConn:
+        def __init__(self) -> None:
+            self.closed = False
+            created_conns.append(self)
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(cli, "_connect", lambda _args: _DummyConn())
+
+    captured: dict[str, Any] = {}
+
+    def _capture(name: str):
+        def _fn(_client, _conn, **kw):
+            captured[name] = kw
+            # Invoke conn_factory once to verify it opens a connection via _connect
+            wconn = kw["conn_factory"]()
+            wconn.close()
+            return SyncCycleReport(mode=name, status="ok")
+
+        return _fn
+
+    monkeypatch.setattr(cli, "run_sync_cycle", _capture("run_once"))
+    monkeypatch.setattr(cli, "run_hot_sync", _capture("run_hot"))
+    monkeypatch.setattr(cli, "run_warm_cold_sync", _capture("run_warm_cold"))
+    monkeypatch.setattr(cli, "run_reconcile", _capture("reconcile"))
+
+    assert cli.main(["run-once", "--base-id", "appSynth00000001", "--max-workers", "6"]) == 0
+    assert captured["run_once"]["max_workers"] == 6
+    assert callable(captured["run_once"]["conn_factory"])
+
+    assert cli.main(["run-hot", "--max-workers", "5"]) == 0
+    assert captured["run_hot"]["max_workers"] == 5
+
+    assert cli.main(["run-warm-cold"]) == 0
+    assert captured["run_warm_cold"]["max_workers"] == 8  # default
+
+    assert cli.main(["reconcile", "--max-workers", "3"]) == 0
+    assert captured["reconcile"]["max_workers"] == 3
+
+    # Invalid --max-workers rejected cleanly with exit code 1
+    assert cli.main(["run-once", "--base-id", "appSynth00000001", "--max-workers", "0"]) == 1
+    assert cli.main(["run-once", "--base-id", "appSynth00000001", "--max-workers", "33"]) == 1
+    capsys.readouterr()
+    assert all(c.closed for c in created_conns)

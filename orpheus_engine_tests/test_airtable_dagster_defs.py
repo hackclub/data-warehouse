@@ -408,3 +408,63 @@ def test_legacy_airtable_raw_all_bases_and_dual_writer_are_mutually_exclusive(mo
             assert isinstance(res, dg.MaterializeResult)
             assert res.metadata["skipped"] is True
             assert "materialize_airtable_raw_all_bases_job" in str(res.metadata["reason"])
+
+
+@pytest.mark.parametrize(
+    ("asset_fn", "runner_attr", "mode"),
+    [
+        (at_defs.airtable_hot_sync, "run_hot_sync", "hot"),
+        (at_defs.airtable_warm_cold_sync, "run_warm_cold_sync", "warm_cold"),
+        (at_defs.airtable_daily_reconcile, "run_reconcile", "reconcile"),
+    ],
+)
+def test_data_assets_wire_max_workers_and_conn_factory_under_advisory_lock(
+    monkeypatch, asset_fn, runner_attr, mode
+):
+    monkeypatch.setenv("AIRTABLE_SYNC_PAT", "patSynthetic12345.0123456789abcdef" * 2)
+    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgres://user:pass@localhost/wh")
+    monkeypatch.setenv("AIRTABLE_SYNC_MAX_WORKERS", "6")
+
+    events: list[str] = []
+    conns: list[Any] = []
+
+    @contextmanager
+    def _track_lock(_url: str, lock_name: str):
+        events.append(f"lock_acquired:{lock_name}")
+        try:
+            yield True
+        finally:
+            events.append(f"lock_released:{lock_name}")
+
+    class _DummyConn:
+        def __init__(self) -> None:
+            self.closed = False
+            conns.append(self)
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(at_defs, "_try_warehouse_lock", _track_lock)
+    monkeypatch.setattr(at_defs, "_connect_warehouse", lambda _url: _DummyConn())
+
+    captured: dict[str, Any] = {}
+
+    def _fake_runner(_client, _conn, **kw):
+        captured.update(kw)
+        events.append("runner_started")
+        wconn = kw["conn_factory"]()
+        wconn.close()
+        events.append("runner_finished")
+        return SyncCycleReport(mode=mode, status="ok", bases_scanned=2, bases_synced=2)
+
+    monkeypatch.setattr(at_defs, runner_attr, _fake_runner)
+
+    res = asset_fn(dg.build_asset_context())
+    assert isinstance(res, dg.MaterializeResult)
+    assert captured["max_workers"] == 6
+    assert callable(captured["conn_factory"])
+    # Main connection + worker connection opened inside lock and both closed before lock release
+    assert len(conns) == 2 and all(c.closed for c in conns)
+    assert events[0].startswith("lock_acquired:")
+    assert events[1:3] == ["runner_started", "runner_finished"]
+    assert events[3].startswith("lock_released:")

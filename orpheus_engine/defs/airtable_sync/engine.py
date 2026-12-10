@@ -27,12 +27,14 @@ import logging
 import math
 import os
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from psycopg2 import sql
 from psycopg2.extras import execute_values
@@ -90,6 +92,7 @@ DELETE_GRACE_PERIOD = timedelta(minutes=10)
 DELETE_CIRCUIT_BREAKER_RATIO = 0.05
 DELETE_CIRCUIT_BREAKER_MIN_ROWS = 10
 CONFIRM_DELETE_MAX_CANDIDATES = 25
+MAX_SYNC_WORKERS = 32
 
 _NON_IDENT_RE = re.compile(r"[^a-z0-9]+")
 _FIELD_ID_COMMENT_RE = re.compile(r"airtable_field_id=(fld[A-Za-z0-9]+)")
@@ -2813,9 +2816,21 @@ def run_sync_cycle(
     catalog_path: Path | None = None,
     now_fn: Any = None,
     secrets: Iterable[str] = (),
+    max_workers: int = 1,
+    conn_factory: Callable[[], Any] | None = None,
 ) -> SyncCycleReport:
-    """Run one sync cycle across selected Airtable bases."""
+    """Run one sync cycle across selected Airtable bases.
+
+    When ``max_workers > 1``, ``conn_factory`` is provided, and more than one base is
+    selected, bases are synced concurrently across a bounded ``ThreadPoolExecutor``
+    where each worker thread reuses one thread-local Postgres connection (closed
+    unconditionally before returning). All shared schema/table DDL completes and
+    commits on ``conn`` before any worker threads start.
+    """
     t0 = time.monotonic()
+    # CRITICAL DDL pre-step: complete & commit all shared schema/table DDL and
+    # schema-name resolution on the main connection BEFORE spawning any workers so
+    # worker threads never race on CREATE TABLE / ALTER TABLE on shared tables.
     ensure_sync_state_schema(conn)
     ensure_approvals_schema(conn)
     if dual_write_raw_all_bases:
@@ -2838,13 +2853,18 @@ def run_sync_cycle(
         else []
     )
 
-    selected = [
-        b
-        for b in all_bases
-        if b.get("id")
-        and (include_set is None or str(b["id"]) in include_set)
-        and str(b["id"]) not in exclude_set
-    ]
+    selected: list[Mapping[str, Any]] = []
+    seen_selected_ids: set[str] = set()
+    for b in all_bases:
+        raw_id = b.get("id")
+        if not raw_id:
+            continue
+        bid = str(raw_id)
+        if bid in seen_selected_ids:
+            continue
+        if (include_set is None or bid in include_set) and bid not in exclude_set:
+            seen_selected_ids.add(bid)
+            selected.append(b)
 
     report = SyncCycleReport(mode=mode, status="ok", bases_scanned=len(selected))
     for missing_bid in missing_requested:
@@ -2862,14 +2882,14 @@ def run_sync_cycle(
                 len(selected),
             )
 
-    for base in selected:
+    def _run_one_base(base: Mapping[str, Any], active_conn: Any) -> BaseSyncResult:
         bid = str(base["id"])
         bname = str(base.get("name") or bid)
         canon_schema = canonical_base_schema_name(bid, bname)
         try:
-            bres = sync_base(
+            return sync_base(
                 client,
-                conn,
+                active_conn,
                 base_id=bid,
                 base_name=bname,
                 target_schema=all_schema_names[bid],
@@ -2885,17 +2905,108 @@ def run_sync_cycle(
             )
         except Exception as exc:
             try:
-                conn.rollback()
+                active_conn.rollback()
             except Exception:
                 pass
             redacted = redact_secrets(f"{type(exc).__name__}: {exc}", secrets, max_chars=500)
-            bres = BaseSyncResult(
+            return BaseSyncResult(
                 base_id=bid,
                 base_name=bname,
                 target_schema=all_schema_names[bid],
                 status="error",
                 error=redacted,
             )
+
+    effective_workers = (
+        min(max_workers, len(selected), MAX_SYNC_WORKERS)
+        if max_workers > 1 and conn_factory is not None and len(selected) > 1
+        else 1
+    )
+
+    if effective_workers == 1:
+        base_results = [_run_one_base(base, conn) for base in selected]
+    else:
+        # Close the read transaction opened by _load_persisted_base_schemas() so the main
+        # connection does not sit idle-in-transaction while worker threads execute.
+        conn.commit()
+        worker_local = threading.local()
+        conns_lock = threading.Lock()
+        opened_conns: list[Any] = []
+
+        def _get_worker_conn() -> Any:
+            wconn = getattr(worker_local, "conn", None)
+            if wconn is None or getattr(wconn, "closed", 0):
+                wconn = conn_factory()
+                with conns_lock:
+                    opened_conns.append(wconn)
+                worker_local.conn = wconn
+            return wconn
+
+        def _worker(base: Mapping[str, Any]) -> BaseSyncResult:
+            bid = str(base["id"])
+            bname = str(base.get("name") or bid)
+            try:
+                wconn = _get_worker_conn()
+            except Exception as exc:
+                redacted = redact_secrets(f"{type(exc).__name__}: {exc}", secrets, max_chars=500)
+                return BaseSyncResult(
+                    base_id=bid,
+                    base_name=bname,
+                    target_schema=all_schema_names[bid],
+                    status="error",
+                    error=redacted,
+                )
+            res = _run_one_base(base, wconn)
+            if getattr(wconn, "closed", 0):
+                worker_local.conn = None
+            else:
+                try:
+                    wconn.rollback()
+                except Exception:
+                    worker_local.conn = None
+                    try:
+                        wconn.close()
+                    except Exception:
+                        pass
+            return res
+
+        ordered_results: list[BaseSyncResult | None] = [None] * len(selected)
+        try:
+            with ThreadPoolExecutor(max_workers=effective_workers, thread_name_prefix="airtable-sync") as executor:
+                future_to_idx = {
+                    executor.submit(_worker, base): idx for idx, base in enumerate(selected)
+                }
+                for fut in as_completed(future_to_idx):
+                    idx = future_to_idx[fut]
+                    base = selected[idx]
+                    try:
+                        ordered_results[idx] = fut.result()
+                    except Exception as exc:
+                        bid = str(base["id"])
+                        bname = str(base.get("name") or bid)
+                        redacted = redact_secrets(f"{type(exc).__name__}: {exc}", secrets, max_chars=500)
+                        ordered_results[idx] = BaseSyncResult(
+                            base_id=bid,
+                            base_name=bname,
+                            target_schema=all_schema_names[bid],
+                            status="error",
+                            error=redacted,
+                        )
+        finally:
+            with conns_lock:
+                to_close = list(opened_conns)
+                opened_conns.clear()
+            for wconn in to_close:
+                try:
+                    if not getattr(wconn, "closed", 0):
+                        wconn.close()
+                except Exception:
+                    pass
+        base_results = [r for r in ordered_results if r is not None]
+
+    for bres in base_results:
+        bid = bres.base_id
+        bname = bres.base_name
         report.base_results.append(bres)
         if bres.typed_skipped_dlt_managed:
             report.bases_skipped_dlt_managed += 1
@@ -2942,6 +3053,8 @@ def run_hot_sync(
     catalog_path: Path | None = None,
     now_fn: Any = None,
     secrets: Iterable[str] = (),
+    max_workers: int = 1,
+    conn_factory: Callable[[], Any] | None = None,
 ) -> SyncCycleReport:
     """Run incremental sync over configured hot bases (or ad-hoc ``base_ids`` without locking them hot)."""
     ensure_sync_state_schema(conn)
@@ -2965,6 +3078,8 @@ def run_hot_sync(
         catalog_path=catalog_path,
         now_fn=now_fn,
         secrets=secrets,
+        max_workers=max_workers,
+        conn_factory=conn_factory,
     )
     report.mode = "hot"
     return report
@@ -2980,6 +3095,8 @@ def run_warm_cold_sync(
     catalog_path: Path | None = None,
     now_fn: Any = None,
     secrets: Iterable[str] = (),
+    max_workers: int = 1,
+    conn_factory: Callable[[], Any] | None = None,
 ) -> SyncCycleReport:
     """Run incremental sync over all non-hot bases (or explicit ``base_ids``)."""
     ensure_sync_state_schema(conn)
@@ -2998,6 +3115,8 @@ def run_warm_cold_sync(
         catalog_path=catalog_path,
         now_fn=now_fn,
         secrets=secrets,
+        max_workers=max_workers,
+        conn_factory=conn_factory,
     )
     report.mode = "warm_cold"
     return report
@@ -3014,6 +3133,8 @@ def run_reconcile(
     catalog_path: Path | None = None,
     now_fn: Any = None,
     secrets: Iterable[str] = (),
+    max_workers: int = 1,
+    conn_factory: Callable[[], Any] | None = None,
 ) -> SyncCycleReport:
     """Run daily full reconciliation + safe hard-delete detection."""
     return run_sync_cycle(
@@ -3028,6 +3149,8 @@ def run_reconcile(
         catalog_path=catalog_path,
         now_fn=now_fn,
         secrets=secrets,
+        max_workers=max_workers,
+        conn_factory=conn_factory,
     )
 
 

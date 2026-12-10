@@ -386,7 +386,13 @@ def airtable_hot_sync(context: dg.AssetExecutionContext) -> dg.MaterializeResult
         conn = _connect_warehouse(wh_url)
         try:
             with AirtableClient(settings.require_pat(), settings) as client:
-                report = run_hot_sync(client, conn, secrets=settings.secrets)
+                report = run_hot_sync(
+                    client,
+                    conn,
+                    max_workers=settings.max_workers,
+                    conn_factory=lambda: _connect_warehouse(wh_url),
+                    secrets=settings.secrets,
+                )
         finally:
             conn.close()
 
@@ -423,7 +429,13 @@ def airtable_warm_cold_sync(context: dg.AssetExecutionContext) -> dg.Materialize
         conn = _connect_warehouse(wh_url)
         try:
             with AirtableClient(settings.require_pat(), settings) as client:
-                report = run_warm_cold_sync(client, conn, secrets=settings.secrets)
+                report = run_warm_cold_sync(
+                    client,
+                    conn,
+                    max_workers=settings.max_workers,
+                    conn_factory=lambda: _connect_warehouse(wh_url),
+                    secrets=settings.secrets,
+                )
         finally:
             conn.close()
 
@@ -460,7 +472,13 @@ def airtable_daily_reconcile(context: dg.AssetExecutionContext) -> dg.Materializ
         conn = _connect_warehouse(wh_url)
         try:
             with AirtableClient.for_reconcile(settings.require_pat(), settings) as client:
-                report = run_reconcile(client, conn, secrets=settings.secrets)
+                report = run_reconcile(
+                    client,
+                    conn,
+                    max_workers=settings.max_workers,
+                    conn_factory=lambda: _connect_warehouse(wh_url),
+                    secrets=settings.secrets,
+                )
         finally:
             conn.close()
 

@@ -3,10 +3,10 @@
     python scripts/airtable_sync.py init-schema
     python scripts/airtable_sync.py sync-catalog [--base-id app…] [--full] [--no-enterprise]
     python scripts/airtable_sync.py sync-permissions [--workspace-id wsp…] [--allow-empty]
-    python scripts/airtable_sync.py run-hot [--base-id app…] [--include-dlt-managed] [--no-dual-write-raw-all-bases]
-    python scripts/airtable_sync.py run-warm-cold [--base-id app…] [--include-dlt-managed] [--no-dual-write-raw-all-bases]
-    python scripts/airtable_sync.py reconcile [--base-id app…] [--include-dlt-managed] [--no-dual-write-raw-all-bases]
-    python scripts/airtable_sync.py run-once --base-id app… [--full | --reconcile] [--include-dlt-managed] [--no-dual-write-raw-all-bases]
+    python scripts/airtable_sync.py run-hot [--base-id app…] [--max-workers N] [--include-dlt-managed] [--no-dual-write-raw-all-bases]
+    python scripts/airtable_sync.py run-warm-cold [--base-id app…] [--max-workers N] [--include-dlt-managed] [--no-dual-write-raw-all-bases]
+    python scripts/airtable_sync.py reconcile [--base-id app…] [--max-workers N] [--include-dlt-managed] [--no-dual-write-raw-all-bases]
+    python scripts/airtable_sync.py run-once --base-id app… [--full | --reconcile] [--max-workers N] [--include-dlt-managed] [--no-dual-write-raw-all-bases]
     python scripts/airtable_sync.py pending-reviews [--base-id app…] [--json]
     python scripts/airtable_sync.py apply-approval (--file spec.json | --stdin)
     python scripts/airtable_sync.py status [--base-id app…]
@@ -140,7 +140,7 @@ def _cmd_sync_permissions(args: argparse.Namespace) -> int:
 
 
 def _cmd_run_hot(args: argparse.Namespace) -> int:
-    settings = AirtableSyncSettings.from_env()
+    settings = AirtableSyncSettings.from_env(max_workers=args.max_workers)
     conn = _connect(args)
     try:
         with AirtableClient(settings.require_pat(), settings) as client:
@@ -151,6 +151,8 @@ def _cmd_run_hot(args: argparse.Namespace) -> int:
                 include_dlt_managed=args.include_dlt_managed,
                 dual_write_raw_all_bases=not args.no_dual_write_raw_all_bases,
                 secrets=settings.secrets,
+                max_workers=settings.max_workers,
+                conn_factory=lambda: _connect(args),
             )
     finally:
         conn.close()
@@ -159,7 +161,7 @@ def _cmd_run_hot(args: argparse.Namespace) -> int:
 
 
 def _cmd_run_warm_cold(args: argparse.Namespace) -> int:
-    settings = AirtableSyncSettings.from_env()
+    settings = AirtableSyncSettings.from_env(max_workers=args.max_workers)
     conn = _connect(args)
     try:
         with AirtableClient(settings.require_pat(), settings) as client:
@@ -170,6 +172,8 @@ def _cmd_run_warm_cold(args: argparse.Namespace) -> int:
                 include_dlt_managed=args.include_dlt_managed,
                 dual_write_raw_all_bases=not args.no_dual_write_raw_all_bases,
                 secrets=settings.secrets,
+                max_workers=settings.max_workers,
+                conn_factory=lambda: _connect(args),
             )
     finally:
         conn.close()
@@ -178,7 +182,7 @@ def _cmd_run_warm_cold(args: argparse.Namespace) -> int:
 
 
 def _cmd_reconcile(args: argparse.Namespace) -> int:
-    settings = AirtableSyncSettings.from_env()
+    settings = AirtableSyncSettings.from_env(max_workers=args.max_workers)
     conn = _connect(args)
     try:
         with AirtableClient.for_reconcile(settings.require_pat(), settings) as client:
@@ -190,6 +194,8 @@ def _cmd_reconcile(args: argparse.Namespace) -> int:
                 dual_write_raw_all_bases=not args.no_dual_write_raw_all_bases,
                 confirm_deletes_via_api=not args.no_confirm_deletes,
                 secrets=settings.secrets,
+                max_workers=settings.max_workers,
+                conn_factory=lambda: _connect(args),
             )
     finally:
         conn.close()
@@ -198,7 +204,7 @@ def _cmd_reconcile(args: argparse.Namespace) -> int:
 
 
 def _cmd_run_once(args: argparse.Namespace) -> int:
-    settings = AirtableSyncSettings.from_env()
+    settings = AirtableSyncSettings.from_env(max_workers=args.max_workers)
     mode = "reconcile" if args.reconcile else ("full" if args.full else "incremental")
     conn = _connect(args)
     try:
@@ -212,6 +218,8 @@ def _cmd_run_once(args: argparse.Namespace) -> int:
                 include_dlt_managed=args.include_dlt_managed,
                 dual_write_raw_all_bases=not args.no_dual_write_raw_all_bases,
                 secrets=settings.secrets,
+                max_workers=settings.max_workers,
+                conn_factory=lambda: _connect(args),
             )
     finally:
         conn.close()
@@ -334,6 +342,12 @@ def build_parser() -> argparse.ArgumentParser:
             "--no-dual-write-raw-all-bases",
             action="store_true",
             help="Skip writing records to base_airtable_raw_all_bases.{bases, records}",
+        )
+        p.add_argument(
+            "--max-workers",
+            type=int,
+            default=None,
+            help="Max bases to sync concurrently (1-32; default: AIRTABLE_SYNC_MAX_WORKERS or 8)",
         )
 
     hot = sub.add_parser("run-hot", help="Run incremental sync over configured hot Airtable bases")
