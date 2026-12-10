@@ -1515,7 +1515,7 @@ def test_grants_and_memberships_share_one_lock_and_transaction_real_postgres(eph
 
 
 # =========================================================================================
-# Phase 2: Unified PAT, Deterministic Credential Filter, Option C Dual-Writer & Reconcile
+# Unified PAT, Deterministic Credential Filter, Single-Fetch Dual-Writer & Reconciliation
 # =========================================================================================
 
 
@@ -1694,8 +1694,8 @@ def test_option_c_dual_write_dlt_guard_comments_widening_rename_and_hash_real_po
                     "filename": "doc.pdf",
                     "size": 123,
                     "type": "application/pdf",
-                    "url": "https://v5.airtableusercontent.com/signed-secret",
-                    "thumbnails": {"small": {"url": "https://v5.airtableusercontent.com/thumb"}},
+                    "url": "https://attachments.example.test/signed-secret",
+                    "thumbnails": {"small": {"url": "https://attachments.example.test/thumb"}},
                 }
             ],
             "fldSecret": "sk_live_must_never_land",
@@ -1986,7 +1986,7 @@ def test_reconcile_grace_period_two_sweep_delete_and_circuit_breaker_real_postgr
 
 
 # =========================================================================================
-# Phase 2 Gate 1 Hardening Tests
+# Hardening & Edge-Case Tests
 # =========================================================================================
 
 
@@ -2410,4 +2410,87 @@ def test_gate1_hot_demotion_dlt_duplicate_guard_missing_base_and_per_base_isolat
     assert r_iso.bases_synced == 1
     assert any(e["base_id"] == base_a for e in r_iso.errors)
     assert any(b.base_id == base_b and b.status == "ok" for b in r_iso.base_results)
+    monkeypatch.setattr(sync_engine, "_upsert_raw_base", real_upsert)
+
+    # 5) Emptying AIRTABLE_SYNC_HOT_BASE_IDS="" demotes ALL hot bases back to warm
+    monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", "")
+    r_empty_hot = run_hot_sync(client, conn)
+    assert r_empty_hot.status == "ok" and r_empty_hot.bases_scanned == 0
+    tiers_empty = dict(_q(conn, "SELECT base_id, tier FROM ops.airtable_sync_state WHERE base_id = ANY(%s)", ([base_a, base_b],)))
+    assert tiers_empty == {base_a: "warm", base_b: "warm"}
+
+    # 6) Mixed accessible + inaccessible hot bases: accessible base syncs cleanly without failing run
+    monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", f"{base_a},appInaccessible99")
+    r_mixed = run_hot_sync(client, conn)
+    assert r_mixed.status == "ok"
+    assert r_mixed.bases_synced == 1
+    assert r_mixed.errors == []
+    conn.close()
+
+
+def test_unknown_field_ids_dropped_and_colliding_or_swapped_column_names_safe(ephemeral_pg):  # noqa: F811
+    from orpheus_engine.defs.airtable_sync import (
+        resolve_column_names,
+        run_sync_cycle,
+    )
+    from orpheus_engine.defs.airtable_sync.engine import (
+        build_table_filter_plan,
+        sanitize_record_once,
+    )
+
+    # 1) Unknown field IDs not in schema plan are dropped fail-closed
+    plan = build_table_filter_plan(
+        [{"id": "fldKnown1", "name": "Title", "type": "singleLineText"}],
+        base_credential_ids=frozenset(),
+    )
+    by_id, by_name = sanitize_record_once(
+        {"id": "rec1", "fields": {"fldKnown1": "Hello", "fldUnknownSecret": "leaked-val"}},
+        plan,
+    )
+    assert by_id == {"fldKnown1": "Hello"}
+    assert by_name == {"Title": "Hello"}
+
+    # 2) Adding a colliding field preserves existing column name (suffixes only newcomer)
+    cols = resolve_column_names(
+        [
+            {"id": "fldStatus1", "name": "Status"},
+            {"id": "fldStatus2", "name": "Status!"},
+        ],
+        persisted={"fldStatus1": "status"},
+    )
+    assert cols["fldStatus1"] == "status"
+    assert cols["fldStatus2"] != "status" and cols["fldStatus2"].startswith("status_")
+
+    # 3) Simultaneous rename (Foo -> Bar) + new field (Foo) in Postgres 18 succeeds cleanly
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_rename_swap"))
+    t1 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 12, 10, 12, 5, 0, tzinfo=timezone.utc)
+    bid, tid = "appSwapBase0001", "tblSwapTbl0001"
+    client = FakeDualWriteClient(
+        bases=[{"id": bid, "name": "Swap Base"}],
+        tables_by_base={
+            bid: [{"id": tid, "name": "Items", "fields": [{"id": "fldA", "name": "Foo", "type": "singleLineText"}]}]
+        },
+        pages_by_table={(bid, tid): [({"records": [{"id": "rec1", "fields": {"fldA": "old-a"}}]}, t1)]},
+    )
+    assert run_sync_cycle(client, conn, mode="incremental").status == "ok"
+
+    # Rename fldA Foo -> Bar AND add new fldC named Foo (ordered before fldA!)
+    client.tables_by_base[bid] = [
+        {
+            "id": tid,
+            "name": "Items",
+            "fields": [
+                {"id": "fldC", "name": "Foo", "type": "singleLineText"},
+                {"id": "fldA", "name": "Bar", "type": "singleLineText"},
+            ],
+        }
+    ]
+    client.pages_by_table[(bid, tid)] = [
+        ({"records": [{"id": "rec1", "fields": {"fldA": "new-a", "fldC": "val-c"}}]}, t2)
+    ]
+    r2 = run_sync_cycle(client, conn, mode="incremental")
+    assert r2.status == "ok", f"expected ok on swap rename, got {r2}"
+    rows = _q(conn, "SELECT record_id, bar, foo FROM base_airtable_swap_base.items")
+    assert rows == [("rec1", "new-a", "val-c")]
     conn.close()

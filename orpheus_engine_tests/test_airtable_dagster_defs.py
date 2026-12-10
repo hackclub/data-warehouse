@@ -205,6 +205,7 @@ def test_hot_sync_sensor_triggers_when_hot_base_due(monkeypatch):
     monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgres://user:pass@localhost/wh")
     monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", "appHotBase000001")
     monkeypatch.setattr(at_defs, "_query_hot_base_sync_times", lambda _url: {})
+    monkeypatch.setattr(at_defs, "_query_catalog_base_status", lambda _url, _ids: None)
     monkeypatch.setattr(
         at_defs,
         "_query_last_synced_for_bases",
@@ -222,6 +223,7 @@ def test_hot_sync_sensor_skips_when_hot_base_recently_synced(monkeypatch):
     monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgres://user:pass@localhost/wh")
     monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", "appHotBase000001")
     monkeypatch.setattr(at_defs, "_query_hot_base_sync_times", lambda _url: {})
+    monkeypatch.setattr(at_defs, "_query_catalog_base_status", lambda _url, _ids: None)
     monkeypatch.setattr(
         at_defs,
         "_query_last_synced_for_bases",
@@ -239,6 +241,7 @@ def test_hot_sync_sensor_uses_env_over_stale_db_hot_and_skips_inaccessible_catal
 
     # 1) When AIRTABLE_SYNC_HOT_BASE_IDS is set, stale DB tier='hot' bases are NOT treated as hot
     monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", "appHotCurrent001")
+    monkeypatch.setattr(at_defs, "_query_catalog_base_status", lambda _url, _ids: None)
     monkeypatch.setattr(
         at_defs,
         "_query_hot_base_sync_times",
@@ -252,6 +255,12 @@ def test_hot_sync_sensor_uses_env_over_stale_db_hot_and_skips_inaccessible_catal
     res_demoted = _eval_hot_sensor(_FakeInstance())
     assert isinstance(res_demoted, dg.SkipReason)
     assert "No hot Airtable base is due" in res_demoted.skip_message
+
+    # 1b) When AIRTABLE_SYNC_HOT_BASE_IDS is explicitly emptied (""), do NOT fall back to DB tier='hot'
+    monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", "")
+    res_empty_env = _eval_hot_sensor(_FakeInstance())
+    assert isinstance(res_empty_env, dg.SkipReason)
+    assert "No hot Airtable bases configured" in res_empty_env.skip_message
 
     # 2) Inaccessible or empty hot base IDs in a populated catalog do not trigger infinite empty runs
     monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", "appInaccessible1,appNoTables00001")
@@ -267,6 +276,28 @@ def test_hot_sync_sensor_uses_env_over_stale_db_hot_and_skips_inaccessible_catal
     res_inaccessible = _eval_hot_sensor(_FakeInstance())
     assert isinstance(res_inaccessible, dg.SkipReason)
     assert "inaccessible or have no catalog tables" in res_inaccessible.skip_message
+
+    # 3) Previously-synced base that later lost PAT access is skipped while accessible hot base still runs
+    monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", "appAccessible001,appLostAccess002")
+    monkeypatch.setattr(
+        at_defs,
+        "_query_last_synced_for_bases",
+        lambda _url, _ids: {
+            "appAccessible001": datetime.now(timezone.utc) - timedelta(minutes=10),
+            "appLostAccess002": datetime.now(timezone.utc) - timedelta(minutes=10),
+        },
+    )
+    monkeypatch.setattr(
+        at_defs,
+        "_query_catalog_base_status",
+        lambda _url, _ids: {
+            "appAccessible001": (True, True),
+            "appLostAccess002": (False, True),
+        },
+    )
+    res_mixed = _eval_hot_sensor(_FakeInstance())
+    assert isinstance(res_mixed, dg.RunRequest)
+    assert res_mixed.tags["airtable/due_hot_bases"] == "1"
 
 
 def test_airtable_enterprise_resource_and_raw_all_bases_resolve_sync_pat(monkeypatch):

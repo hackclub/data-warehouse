@@ -54,6 +54,7 @@ from .client import AirtableClient
 from .config import (
     ENTERPRISE_ACCOUNT_VAR,
     ENTERPRISE_PAT_VAR,
+    HOT_BASE_IDS_VAR,
     PAT_VAR,
     SYNC_PAT_VAR,
     AirtableSyncSettings,
@@ -691,18 +692,18 @@ def airtable_hot_sync_sensor(context: dg.SensorEvaluationContext):
                         f"({remaining_s}s remaining in {FAILURE_BACKOFF_SECONDS}s cooldown)."
                     )
 
-    env_hot = parse_hot_base_ids()
     try:
-        if env_hot:
-            env_times = _query_last_synced_for_bases(settings.warehouse_url, env_hot)
+        if HOT_BASE_IDS_VAR in os.environ:
+            env_hot = parse_hot_base_ids()
+            env_times = _query_last_synced_for_bases(settings.warehouse_url, env_hot) if env_hot else {}
             hot_map: dict[str, datetime | None] = {bid: env_times.get(bid) for bid in env_hot}
         else:
             db_hot = _query_hot_base_sync_times(settings.warehouse_url)
             hot_map = dict(db_hot) if db_hot else {}
 
-        never_synced = tuple(sorted(bid for bid, ts in hot_map.items() if ts is None))
+        all_hot_ids = tuple(sorted(hot_map.keys()))
         catalog_status = (
-            _query_catalog_base_status(settings.warehouse_url, never_synced) if never_synced else None
+            _query_catalog_base_status(settings.warehouse_url, all_hot_ids) if all_hot_ids else None
         )
     except Exception as exc:
         msg = redact_secrets(exc, settings.secrets, max_chars=300)
@@ -716,12 +717,12 @@ def airtable_hot_sync_sensor(context: dg.SensorEvaluationContext):
     due: list[tuple[str, datetime | None]] = []
     skipped_inaccessible: list[str] = []
     for bid, last_synced in sorted(hot_map.items()):
+        if catalog_status is not None:
+            info = catalog_status.get(bid)
+            if info is None or not info[0] or not info[1]:
+                skipped_inaccessible.append(bid)
+                continue
         if last_synced is None:
-            if catalog_status is not None:
-                info = catalog_status.get(bid)
-                if info is None or not info[0] or not info[1]:
-                    skipped_inaccessible.append(bid)
-                    continue
             due.append((bid, None))
         else:
             ts = last_synced if last_synced.tzinfo else last_synced.replace(tzinfo=timezone.utc)

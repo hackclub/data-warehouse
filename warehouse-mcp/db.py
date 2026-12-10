@@ -842,8 +842,13 @@ class Database:
         limit: Optional[int] = None,
     ) -> List[str]:
         """List non-system schemas, plus unmaterialized Orchard targets, with optional filtering."""
-        if limit is not None and limit < 0:
-            raise ValueError("limit must be non-negative")
+        if prefix is not None and not isinstance(prefix, str):
+            raise ValueError("prefix must be a string")
+        if search is not None and not isinstance(search, str):
+            raise ValueError("search must be a string")
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+                raise ValueError("limit must be a non-negative integer")
         sql = """
             SELECT schema_name
             FROM information_schema.schemata

@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -44,7 +45,7 @@ from .approvals import (
     load_current_approvals,
 )
 from .client import AirtableApiError, AirtableClient, attachment_field_ids, sanitize_attachments
-from .config import AirtableSyncSettings, parse_hot_base_ids
+from .config import HOT_BASE_IDS_VAR, AirtableSyncSettings, parse_hot_base_ids
 from .fields import (
     _effective_field_type,
     clean_field_value,
@@ -407,22 +408,47 @@ def resolve_table_names(
     return resolved
 
 
-def resolve_column_names(fields: Iterable[Mapping[str, Any]]) -> dict[str, str]:
-    """Deterministically map ``field_id -> pg_column_name`` (<= 63 UTF-8 bytes)."""
+def resolve_column_names(
+    fields: Iterable[Mapping[str, Any]],
+    *,
+    persisted: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Deterministically map ``field_id -> pg_column_name`` (<= 63 UTF-8 bytes).
+
+    When ``persisted`` maps ``field_id -> existing_pg_column_name`` for fields whose
+    name has not changed, those existing column names are reserved first so adding
+    a new colliding field (e.g. ``"Status!"`` next to ``"Status"``) suffixes only
+    the newcomer instead of renaming existing columns.
+    """
     entries = sorted(
         ((str(f["id"]), str(f.get("name") or "")) for f in fields if f.get("id")),
         key=lambda x: x[0],
     )
+    persisted_map = {
+        str(fid): str(cname)
+        for fid, cname in (persisted or {}).items()
+        if fid and cname and str(cname) not in SYSTEM_COLUMNS
+    }
+
+    resolved: dict[str, str] = {}
+    used: set[str] = set(SYSTEM_COLUMNS)
+    unassigned: list[tuple[str, str]] = []
+    for field_id, field_name in entries:
+        existing_col = persisted_map.get(field_id)
+        if existing_col and existing_col not in used:
+            resolved[field_id] = existing_col
+            used.add(existing_col)
+        else:
+            unassigned.append((field_id, field_name))
+
     raw_names: dict[str, str] = {}
     counts: dict[str, int] = {}
-    for field_id, field_name in entries:
+    for field_id, field_name in unassigned:
         candidate = _truncate_ident_bytes(slugify_identifier(field_name, fallback=field_id.lower(), digit_prefix="c_"))
         raw_names[field_id] = candidate
         counts[candidate] = counts.get(candidate, 0) + 1
 
-    resolved: dict[str, str] = {}
-    used: set[str] = set(SYSTEM_COLUMNS)
-    for field_id, _field_name in entries:
+    for field_id, _field_name in unassigned:
         candidate = raw_names[field_id]
         if counts[candidate] > 1 or candidate in used:
             candidate = _append_suffix_bytes(candidate, f"_{_short_id(field_id)}")
@@ -658,15 +684,14 @@ def sanitize_record_once(
     raw_fields = record.get("fields") or {}
     if not plan.included_fields:
         return {}, {}
-    # Step 1: drop excluded field ids (and any unknown field whose key looks like a credential)
+    # Step 1: keep only fields explicitly in the table's included schema plan (fail-closed on unknown field IDs)
     kept_raw: dict[str, Any] = {}
     for key, val in raw_fields.items():
         fid = str(key)
         if fid in plan.excluded_field_ids:
             continue
         if fid not in plan.field_names_by_id:
-            if is_credential_field_name(fid):
-                continue
+            continue
         kept_raw[fid] = val
 
     # Step 2: attachment-only signed URL stripping
@@ -938,7 +963,6 @@ def _ensure_typed_table(
             (desired_table_comment,),
         )
 
-    desired_cols = resolve_column_names(included_fields)
     existing = _load_existing_columns(cur, target_schema, target_table)
 
     # Drop any existing columns that belong to newly excluded fields (e.g. renamed to "API Key" or excluded by approval)
@@ -963,15 +987,24 @@ def _ensure_typed_table(
     existing_by_fid = {fid: col for col, (_dtype, fid, _cname) in existing.items() if fid}
     prev_names = dict(prev_field_names or {})
 
-    col_plan: dict[str, tuple[str, str]] = {}
+    # Preserve existing column names for unchanged fields so adding a colliding field never renames existing columns.
+    unchanged_persisted: dict[str, str] = {}
+    for f in included_fields:
+        fid = str(f["id"])
+        fname = str(f.get("name") or fid)
+        prev_col = existing_by_fid.get(fid)
+        if prev_col and prev_col in existing:
+            comment_old_name = existing[prev_col][2]
+            if not comment_old_name or comment_old_name == fname:
+                unchanged_persisted[fid] = prev_col
+    desired_cols = resolve_column_names(included_fields, persisted=unchanged_persisted)
+
+    # Pass 1: process field renames before adding/claiming any new columns so a simultaneous
+    # rename (Foo -> Bar) + new field (Foo) cannot clobber each other.
     for f in included_fields:
         fid = str(f["id"])
         fname = str(f.get("name") or fid)
         desired_col = desired_cols[fid]
-        desired_pg_type = airtable_type_to_pg(f)
-        desired_norm = _normalize_pg_type_name(desired_pg_type)
-
-        # Detect renameField via airtable_field_id column comment or previous catalog/schema name
         prev_col = existing_by_fid.get(fid)
         comment_old_name = existing[prev_col][2] if prev_col and prev_col in existing else None
         old_name = comment_old_name or prev_names.get(fid) or ""
@@ -981,6 +1014,7 @@ def _ensure_typed_table(
             if prev_col != desired_col and desired_col in existing:
                 # Collision with an existing column: keep prev_col to stay safe
                 desired_col = prev_col
+                desired_cols[fid] = prev_col
             handle_field_rename(
                 cur,
                 base_id,
@@ -1002,7 +1036,6 @@ def _ensure_typed_table(
                 prev_dtype, prev_fid, _ = existing[prev_col]
                 existing[prev_col] = (prev_dtype, prev_fid, fname)
         elif not prev_col and name_changed and dual_write_raw_all_bases:
-            # Column wasn't tagged yet, but catalog/raw schema recorded a rename
             handle_field_rename(
                 cur,
                 base_id,
@@ -1014,6 +1047,15 @@ def _ensure_typed_table(
                 target_table=None,
                 dual_write_raw_all_bases=True,
             )
+
+    # Pass 2: add new columns and widen types as needed
+    col_plan: dict[str, tuple[str, str]] = {}
+    for f in included_fields:
+        fid = str(f["id"])
+        fname = str(f.get("name") or fid)
+        desired_col = desired_cols[fid]
+        desired_pg_type = airtable_type_to_pg(f)
+        desired_norm = _normalize_pg_type_name(desired_pg_type)
 
         if desired_col not in existing:
             cur.execute(
@@ -1375,7 +1417,7 @@ def _load_previous_base_field_names(conn: Any, base_id: str) -> dict[str, dict[s
             )
             for tid, fid, fname in cur.fetchall():
                 if tid and fid and fname:
-                    out.setdefault(str(tid), {})[str(fid)] = str(fname)
+                    out.setdefault(str(tid), {}).setdefault(str(fid), str(fname))
     return out
 
 
@@ -1668,8 +1710,8 @@ def sync_table(
                         new_cursor_ts.isoformat() if new_cursor_ts else "NULL",
                     )
 
-            # Daily full reconciliation + safe hard-delete detection
-            if effective_mode == "reconcile":
+            # Daily full reconciliation + safe hard-delete detection (skip if nothing was fetched, e.g. 0 included fields)
+            if effective_mode == "reconcile" and included_fids:
                 grace_cutoff = sweep_started_at - DELETE_GRACE_PERIOD
                 cur.execute(
                     f"""
@@ -1909,6 +1951,24 @@ def sync_base(
         approvals = _load_approvals_if_present(conn, base_id)
         base_approval = approvals.get(BASE_ROW)
         if base_approval is not None and base_approval.base_action == "exclude_base":
+            with conn.cursor() as cur:
+                if write_typed and target_schema and target_schema not in RESERVED_AIRTABLE_SCHEMAS and not is_dlt_managed:
+                    cur.execute("SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = %s", (target_schema,))
+                    if cur.fetchone() is not None:
+                        cur.execute(
+                            sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(target_schema))
+                        )
+                if dual_write_raw_all_bases:
+                    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (RAW_RECORDS_TABLE,))
+                    if cur.fetchone()[0]:
+                        cur.execute(f"DELETE FROM {RAW_RECORDS_TABLE} WHERE base_id = %s", (base_id,))
+                    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (RAW_BASES_TABLE,))
+                    if cur.fetchone()[0]:
+                        cur.execute(f"DELETE FROM {RAW_BASES_TABLE} WHERE base_id = %s", (base_id,))
+                cur.execute("SELECT to_regclass(%s) IS NOT NULL", (RECORD_PRESENCE_TABLE,))
+                if cur.fetchone()[0]:
+                    cur.execute(f"DELETE FROM {RECORD_PRESENCE_TABLE} WHERE base_id = %s", (base_id,))
+            conn.commit()
             return BaseSyncResult(
                 base_id=base_id,
                 base_name=base_name,
@@ -1995,56 +2055,68 @@ def sync_base(
 def sync_hot_tier_from_env(conn: Any, env_hot_ids: Iterable[str] | None = None) -> int:
     """Reconcile ``ops.airtable_sync_state.tier`` with ``AIRTABLE_SYNC_HOT_BASE_IDS`` when configured.
 
-    When ``env_hot_ids`` (or ``AIRTABLE_SYNC_HOT_BASE_IDS``) is non-empty, promotes those
-    bases to ``tier = 'hot'`` and demotes any previously ``'hot'`` base no longer in the list
-    back to ``'warm'`` so it returns to the warm/cold pass cleanly. Returns the number of
-    demoted table rows.
+    When ``env_hot_ids`` is passed explicitly (even empty) OR ``AIRTABLE_SYNC_HOT_BASE_IDS``
+    is present in ``os.environ`` (even set to ``""``), promotes listed bases to ``tier = 'hot'``
+    and demotes any previously ``'hot'`` base no longer in the list back to ``'warm'`` so it
+    returns to the warm/cold pass cleanly. When ``env_hot_ids is None`` and the env var is not
+    set at all, leaves DB-managed ``tier = 'hot'`` rows untouched. Returns the number of demoted
+    table rows.
     """
-    hot_list = (
-        list(parse_hot_base_ids())
-        if env_hot_ids is None
-        else list(dict.fromkeys(str(b).strip() for b in env_hot_ids if str(b).strip()))
-    )
-    if not hot_list:
-        return 0
+    if env_hot_ids is None:
+        if HOT_BASE_IDS_VAR not in os.environ:
+            return 0
+        hot_list = list(parse_hot_base_ids())
+    else:
+        hot_list = list(dict.fromkeys(str(b).strip() for b in env_hot_ids if str(b).strip()))
+
     with conn.cursor() as cur:
         cur.execute("SELECT to_regclass(%s) IS NOT NULL", (SYNC_STATE_TABLE,))
         if not cur.fetchone()[0]:
             return 0
-        cur.execute(
-            f"""
-            UPDATE {SYNC_STATE_TABLE}
-            SET tier = 'warm',
-                updated_at = NOW()
-            WHERE tier = 'hot'
-              AND NOT (base_id = ANY(%s))
-            """,
-            (hot_list,),
-        )
-        demoted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
-        cur.execute(
-            f"""
-            UPDATE {SYNC_STATE_TABLE}
-            SET tier = 'hot',
-                updated_at = NOW()
-            WHERE base_id = ANY(%s)
-              AND tier <> 'hot'
-            """,
-            (hot_list,),
-        )
+        if not hot_list:
+            cur.execute(
+                f"""
+                UPDATE {SYNC_STATE_TABLE}
+                SET tier = 'warm',
+                    updated_at = NOW()
+                WHERE tier = 'hot'
+                """
+            )
+            demoted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        else:
+            cur.execute(
+                f"""
+                UPDATE {SYNC_STATE_TABLE}
+                SET tier = 'warm',
+                    updated_at = NOW()
+                WHERE tier = 'hot'
+                  AND NOT (base_id = ANY(%s))
+                """,
+                (hot_list,),
+            )
+            demoted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+            cur.execute(
+                f"""
+                UPDATE {SYNC_STATE_TABLE}
+                SET tier = 'hot',
+                    updated_at = NOW()
+                WHERE base_id = ANY(%s)
+                  AND tier <> 'hot'
+                """,
+                (hot_list,),
+            )
     conn.commit()
     return demoted
 
 
 def resolve_hot_base_ids(conn: Any, explicit_base_ids: Iterable[str] | None = None) -> list[str]:
-    """Hot bases from explicit args, else ``AIRTABLE_SYNC_HOT_BASE_IDS`` (if non-empty), else DB ``tier = 'hot'``."""
+    """Hot bases from explicit args, else ``AIRTABLE_SYNC_HOT_BASE_IDS`` (if set in env), else DB ``tier = 'hot'``."""
     if explicit_base_ids is not None:
         explicit = list(dict.fromkeys(str(bid).strip() for bid in explicit_base_ids if str(bid).strip()))
         if explicit:
             return explicit
-    env_hot = list(parse_hot_base_ids())
-    if env_hot:
-        return env_hot
+    if HOT_BASE_IDS_VAR in os.environ:
+        return list(parse_hot_base_ids())
     ids: list[str] = []
     with conn.cursor() as cur:
         cur.execute("SELECT to_regclass(%s) IS NOT NULL", (SYNC_STATE_TABLE,))
@@ -2067,6 +2139,7 @@ def run_sync_cycle(
     include_dlt_managed: bool = False,
     dual_write_raw_all_bases: bool = True,
     confirm_deletes_via_api: bool = True,
+    require_requested_bases: bool = True,
     catalog_path: Path | None = None,
     now_fn: Any = None,
     secrets: Iterable[str] = (),
@@ -2104,12 +2177,19 @@ def run_sync_cycle(
 
     report = SyncCycleReport(mode=mode, status="ok", bases_scanned=len(selected))
     for missing_bid in missing_requested:
-        report.errors.append(
-            {
-                "base_id": missing_bid,
-                "error": f"Requested base {missing_bid} was not found or is inaccessible to the Airtable token",
-            }
-        )
+        if require_requested_bases or not selected:
+            report.errors.append(
+                {
+                    "base_id": missing_bid,
+                    "error": f"Requested base {missing_bid} was not found or is inaccessible to the Airtable token",
+                }
+            )
+        else:
+            logger.warning(
+                "Skipping inaccessible hot/configured Airtable base %s (not visible to token); continuing with %d accessible base(s)",
+                missing_bid,
+                len(selected),
+            )
 
     for base in selected:
         bid = str(base["id"])
@@ -2194,9 +2274,8 @@ def run_hot_sync(
 ) -> SyncCycleReport:
     """Run incremental sync over configured hot bases (or ad-hoc ``base_ids`` without locking them hot)."""
     ensure_sync_state_schema(conn)
-    env_hot = parse_hot_base_ids()
-    if env_hot:
-        sync_hot_tier_from_env(conn, env_hot)
+    if HOT_BASE_IDS_VAR in os.environ:
+        sync_hot_tier_from_env(conn)
     explicit = [str(b).strip() for b in base_ids if str(b).strip()] if base_ids is not None else None
     hot_ids = resolve_hot_base_ids(conn, explicit)
     if not hot_ids:
@@ -2211,6 +2290,7 @@ def run_hot_sync(
         base_ids=hot_ids,
         include_dlt_managed=include_dlt_managed,
         dual_write_raw_all_bases=dual_write_raw_all_bases,
+        require_requested_bases=bool(explicit),
         catalog_path=catalog_path,
         now_fn=now_fn,
         secrets=secrets,
@@ -2232,9 +2312,8 @@ def run_warm_cold_sync(
 ) -> SyncCycleReport:
     """Run incremental sync over all non-hot bases (or explicit ``base_ids``)."""
     ensure_sync_state_schema(conn)
-    env_hot = parse_hot_base_ids()
-    if env_hot:
-        sync_hot_tier_from_env(conn, env_hot)
+    if HOT_BASE_IDS_VAR in os.environ:
+        sync_hot_tier_from_env(conn)
     hot_ids = [] if base_ids is not None else resolve_hot_base_ids(conn)
     report = run_sync_cycle(
         client,
