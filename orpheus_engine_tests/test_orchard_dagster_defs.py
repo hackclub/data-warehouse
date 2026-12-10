@@ -328,8 +328,8 @@ def test_sensor_requests_a_run_with_a_stable_run_key_when_targets_are_due(instan
     monkeypatch.setattr(od, "_query_due_candidates", lambda url: list(reversed(rows)))
     assert _evaluate_sensor(instance).run_requests[0].run_key == request.run_key
 
-    # A finished run (even a failure that never probed) changes the key.
-    _fake_run(instance, "orchard_data_sync_job", dg.DagsterRunStatus.FAILURE)
+    # A finished run changes the key so the next due tick is not suppressed.
+    _fake_run(instance, "orchard_data_sync_job", dg.DagsterRunStatus.SUCCESS)
     after_run = _evaluate_sensor(instance).run_requests[0].run_key
     assert after_run != request.run_key
 
@@ -337,6 +337,26 @@ def test_sensor_requests_a_run_with_a_stable_run_key_when_targets_are_due(instan
     rows[0] = _candidate("db-due", last_probed_at=long_ago + timedelta(hours=1))
     monkeypatch.setattr(od, "_query_due_candidates", lambda url: rows)
     assert _evaluate_sensor(instance).run_requests[0].run_key != after_run
+
+
+def test_sensor_backs_off_after_recent_failure_and_resumes_after_cooldown(instance, configured, monkeypatch):
+    long_ago = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(
+        od,
+        "_query_due_candidates",
+        lambda url: [_candidate("db-due", last_probed_at=long_ago)],
+    )
+    _fake_run(instance, "orchard_data_sync_job", dg.DagsterRunStatus.FAILURE)
+
+    # Immediately after a failed run, the sensor backs off instead of retrying every 2 minutes.
+    backed_off = _evaluate_sensor(instance)
+    assert not backed_off.run_requests
+    assert "Backing off after failed run" in backed_off.skip_message
+
+    # Once the cooldown elapses, the sensor triggers again with a fresh run_key.
+    monkeypatch.setattr(od, "FAILURE_BACKOFF_SECONDS", 0)
+    resumed = _evaluate_sensor(instance)
+    assert len(resumed.run_requests) == 1
 
 
 def test_run_key_is_deterministic():
@@ -370,6 +390,7 @@ def test_due_candidates_query_needs_an_included_approval_and_never_reads_passwor
     assert "a.is_current = TRUE" in sql
     assert "a.table_action = 'include'" in sql
     assert "a.db_action = 'include'" in sql
+    assert "NOT (a.source_schema = '*' AND a.table_name = '*')" in sql
 
 
 # ---------------------------------------------------------------------------
@@ -495,7 +516,7 @@ def test_target_discovery_keeps_the_sling_guard_and_reports(instance, configured
     monkeypatch.setattr(od, "discover_and_upsert_targets", _fake_discover)
     meta = _metadata(_materialize(od.orchard_target_discovery, instance), od.ORCHARD_TARGET_DISCOVERY_KEY)
     assert not calls[0].get("include_sling_managed", False)
-    assert (meta["enrolled"], meta["skipped"], meta["skipped_sling_managed"], meta["errors"]) == (1, 2, 1, 0)
+    assert (meta["enrolled"], meta["targets_skipped"], meta["skipped_sling_managed"], meta["errors"]) == (1, 2, 1, 0)
 
 
 def _target_report(database_id, *, status="ok", tables_synced=1, rows_synced=10, actions=()):

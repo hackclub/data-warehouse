@@ -88,6 +88,11 @@ ORCHARD_ASSET_KEYS: tuple[dg.AssetKey, ...] = (*ORCHARD_METADATA_ASSET_KEYS, ORC
 # Name of the warehouse advisory lock held for a whole orchard_data_sync cycle.
 DATA_SYNC_LOCK_NAME = "orchard_data_sync"
 
+# Backoff after a failed orchard_data_sync_job run so a persistent pre-probe
+# error (for example a bad decryption key on one target) does not launch a new
+# failing run on every 2-minute sensor tick.
+FAILURE_BACKOFF_SECONDS = 600
+
 _TABLE_STATUSES = (
     STATUS_SYNCING,
     STATUS_PENDING_INITIAL_REVIEW,
@@ -141,12 +146,16 @@ def _source_sslmode() -> str:
 
 
 def _connect_warehouse(url: str) -> Any:
-    return psycopg2.connect(url, options=default_warehouse_session_options())
+    return psycopg2.connect(
+        url,
+        connect_timeout=10,
+        options=default_warehouse_session_options(),
+    )
 
 
 def _advisory_lock_key(lock_name: str) -> int:
     """A stable signed 64-bit key for pg_advisory_lock, derived from a name."""
-    digest = hashlib.sha256(f"orchard_sync:{lock_name}".encode("utf-8")).digest()
+    digest = hashlib.sha256(f"orchard_sync_cycle:{lock_name}".encode("utf-8")).digest()
     return int.from_bytes(digest[:8], "big", signed=True)
 
 
@@ -161,6 +170,7 @@ def _try_warehouse_lock(url: str, lock_name: str) -> Iterator[bool]:
     """
     conn = psycopg2.connect(
         url,
+        connect_timeout=10,
         application_name=f"orpheus sync lock {lock_name}"[:63],
         keepalives=1,
         keepalives_idle=30,
@@ -229,7 +239,7 @@ def orchard_target_discovery(context: dg.AssetExecutionContext) -> dg.Materializ
 
     metadata = {
         "enrolled": len(summary["enrolled"]),
-        "skipped": len(summary["skipped"]),
+        "targets_skipped": len(summary["skipped"]),
         "skipped_sling_managed": int(summary.get("skipped_sling_managed", 0)),
         "errors": len(summary["errors"]),
     }
@@ -270,7 +280,12 @@ def orchard_catalog_sync(context: dg.AssetExecutionContext) -> dg.MaterializeRes
                 org_id=_org_id(),
                 source_sslmode=_source_sslmode(),
             )
-        statuses = _table_status_counts(conn)
+        try:
+            statuses = _table_status_counts(conn)
+        except Exception:
+            if report.status == "ok":
+                raise
+            statuses = {status: 0 for status in _TABLE_STATUSES}
     finally:
         conn.close()
 
@@ -453,6 +468,7 @@ WHERE t.enabled = TRUE
         AND a.is_current = TRUE
         AND a.db_action = 'include'
         AND a.table_action = 'include'
+        AND NOT (a.source_schema = '*' AND a.table_name = '*')
   )
 ORDER BY t.database_id
 """
@@ -571,8 +587,36 @@ def orchard_data_sync_sensor(context: dg.SensorEvaluationContext):
     if not due:
         return dg.SkipReason(f"No approved Orchard target is due ({len(rows)} with approvals).")
 
-    latest = context.instance.get_runs(filters=dg.RunsFilter(job_name=job_name), limit=1)
-    last_run_id = latest[0].run_id if latest else None
+    latest_records = context.instance.get_run_records(
+        filters=dg.RunsFilter(job_name=job_name),
+        limit=1,
+    )
+    last_run_id: str | None = None
+    if latest_records:
+        latest_record = latest_records[0]
+        last_run_id = latest_record.dagster_run.run_id
+        if latest_record.dagster_run.status == dg.DagsterRunStatus.FAILURE:
+            failed_ts = (
+                latest_record.end_time
+                or latest_record.update_timestamp
+                or latest_record.create_timestamp
+            )
+            if failed_ts is not None:
+                failed_at = (
+                    failed_ts
+                    if isinstance(failed_ts, datetime)
+                    else datetime.fromtimestamp(float(failed_ts), tz=timezone.utc)
+                )
+                if failed_at.tzinfo is None:
+                    failed_at = failed_at.replace(tzinfo=timezone.utc)
+                elapsed_s = (now - failed_at).total_seconds()
+                if elapsed_s < FAILURE_BACKOFF_SECONDS:
+                    remaining_s = max(1, int(FAILURE_BACKOFF_SECONDS - elapsed_s))
+                    return dg.SkipReason(
+                        f"Backing off after failed run {last_run_id} "
+                        f"({remaining_s}s remaining in {FAILURE_BACKOFF_SECONDS}s cooldown)."
+                    )
+
     return dg.RunRequest(
         run_key=compute_data_sync_run_key(due, last_run_id),
         tags={"orchard/due_targets": str(len(due))},
