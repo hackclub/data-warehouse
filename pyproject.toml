@@ -56,6 +56,11 @@ dependencies = [
     # Security: GHSA-5rjg-fvgr-3xxf path traversal fix (>=78.1.1); capped <81
     # because setuptools 81 removed pkg_resources, which dlt imports at runtime.
     "setuptools>=78.1.1,<81",
+    # Security: CVE-2026-{111182,111186,111189,120505,120506} – orjson RCE and
+    # cache-poisoning via weak hash.  meteorjson[orjson] is a patched fork with
+    # an import hook that redirects transitive `import orjson` from dagster-dbt
+    # and dlt.  See https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/
+    "meteorjson[orjson]>=3.12,<4",
 ]
 
 [project.optional-dependencies]
