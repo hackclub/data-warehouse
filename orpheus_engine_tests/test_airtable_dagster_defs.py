@@ -1,0 +1,233 @@
+"""Tests for Dagster-native Airtable sync definitions (Phase 2)."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from typing import Any
+
+import dagster as dg
+import pytest
+
+from orpheus_engine.defs.airtable_sync import definitions as at_defs
+from orpheus_engine.defs.airtable_sync.engine import SyncCycleReport
+from orpheus_engine.schedules import EXCLUDED_FROM_MAIN_JOB, materialize_all_assets_job
+
+
+def test_airtable_sync_assets_excluded_from_main_job_and_default_stopped():
+    expected_keys = {
+        dg.AssetKey("airtable_catalog_sync"),
+        dg.AssetKey("airtable_permissions_sync"),
+        dg.AssetKey("airtable_hot_sync"),
+        dg.AssetKey("airtable_warm_cold_sync"),
+        dg.AssetKey("airtable_daily_reconcile"),
+    }
+    assert expected_keys <= EXCLUDED_FROM_MAIN_JOB
+
+    # All schedules and sensors must deploy STOPPED
+    for sched in (
+        at_defs.airtable_metadata_schedule,
+        at_defs.airtable_warm_cold_schedule,
+        at_defs.airtable_daily_reconcile_schedule,
+    ):
+        assert sched.default_status == dg.DefaultScheduleStatus.STOPPED
+
+    assert at_defs.airtable_hot_sync_sensor.default_status == dg.DefaultSensorStatus.STOPPED
+    assert at_defs.airtable_hot_sync_sensor.minimum_interval_seconds == 120
+
+    # Serial job + no-auto-retry tags present on all jobs
+    for job in (
+        at_defs.airtable_metadata_sync_job,
+        at_defs.airtable_hot_sync_job,
+        at_defs.airtable_warm_cold_sync_job,
+        at_defs.airtable_daily_reconcile_job,
+    ):
+        assert job.tags.get("dagster/max_retries") == "0"
+        assert job.tags.get("orpheus/serial-job") == job.name
+        assert int(job.tags["dagster/max_runtime"]) > 0
+
+    # Definitions object loads cleanly with all 5 assets
+    asset_keys = {a.key for a in at_defs.defs.assets}
+    assert asset_keys == expected_keys
+    assert materialize_all_assets_job is not None
+
+
+@pytest.mark.parametrize(
+    "asset_fn",
+    [
+        at_defs.airtable_catalog_sync,
+        at_defs.airtable_permissions_sync,
+        at_defs.airtable_hot_sync,
+        at_defs.airtable_warm_cold_sync,
+        at_defs.airtable_daily_reconcile,
+    ],
+)
+def test_assets_skip_cleanly_when_config_missing(monkeypatch, asset_fn):
+    for var in (
+        "AIRTABLE_SYNC_PAT",
+        "AIRTABLE_PERSONAL_ACCESS_TOKEN",
+        "AIRTABLE_ENTERPRISE_PAT",
+        "AIRTABLE_ENTERPRISE_ACCOUNT_ID",
+        "WAREHOUSE_COOLIFY_URL",
+        "AIRTABLE_SYNC_WAREHOUSE_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    ctx = dg.build_asset_context()
+    result = asset_fn(ctx)
+    assert isinstance(result, dg.MaterializeResult)
+    assert result.metadata["skipped"] is True
+
+
+@pytest.mark.parametrize(
+    "asset_fn",
+    [
+        at_defs.airtable_hot_sync,
+        at_defs.airtable_warm_cold_sync,
+        at_defs.airtable_daily_reconcile,
+    ],
+)
+def test_data_assets_skip_when_advisory_lock_held(monkeypatch, asset_fn):
+    monkeypatch.setenv("AIRTABLE_SYNC_PAT", "patSynthetic12345.0123456789abcdef" * 2)
+    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgres://user:pass@localhost/wh")
+
+    @contextmanager
+    def _locked(_url: str, _name: str):
+        yield False
+
+    monkeypatch.setattr(at_defs, "_try_warehouse_lock", _locked)
+    ctx = dg.build_asset_context()
+    result = asset_fn(ctx)
+    assert isinstance(result, dg.MaterializeResult)
+    assert result.metadata["skipped"] is True
+    assert "advisory lock" in str(result.metadata["reason"])
+
+
+def test_hot_sync_asset_succeeds_with_structured_metadata(monkeypatch):
+    monkeypatch.setenv("AIRTABLE_SYNC_PAT", "patSynthetic12345.0123456789abcdef" * 2)
+    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgres://user:pass@localhost/wh")
+
+    @contextmanager
+    def _unlocked(_url: str, _name: str):
+        yield True
+
+    class _DummyConn:
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(at_defs, "_try_warehouse_lock", _unlocked)
+    monkeypatch.setattr(at_defs, "_connect_warehouse", lambda _url: _DummyConn())
+    monkeypatch.setattr(
+        at_defs,
+        "run_hot_sync",
+        lambda _client, _conn, **_kw: SyncCycleReport(
+            mode="hot",
+            status="ok",
+            bases_scanned=1,
+            bases_synced=1,
+            tables_synced=2,
+            rows_fetched=10,
+            rows_written_typed=10,
+            rows_written_raw=10,
+        ),
+    )
+
+    ctx = dg.build_asset_context()
+    result = at_defs.airtable_hot_sync(ctx)
+    assert isinstance(result, dg.MaterializeResult)
+    assert result.metadata["bases_synced"] == 1
+    assert result.metadata["rows_written_typed"] == 10
+    assert result.metadata["rows_written_raw"] == 10
+
+
+class _FakeInstance:
+    def __init__(self, *, in_flight: list[Any] | None = None, run_records: list[Any] | None = None):
+        self._in_flight = in_flight or []
+        self._run_records = run_records or []
+
+    def get_runs(self, **_kw: Any):
+        return self._in_flight
+
+    def get_run_records(self, **_kw: Any):
+        return self._run_records
+
+
+def _eval_hot_sensor(instance: _FakeInstance) -> Any:
+    ctx = SimpleNamespace(instance=instance, log=SimpleNamespace(warning=lambda *_a, **_k: None))
+    return at_defs.airtable_hot_sync_sensor._raw_fn(ctx)
+
+
+def test_hot_sync_sensor_skips_in_flight(monkeypatch):
+    run = SimpleNamespace(run_id="run-inflight-1", status=dg.DagsterRunStatus.STARTED)
+    res = _eval_hot_sensor(_FakeInstance(in_flight=[run]))
+    assert isinstance(res, dg.SkipReason)
+    assert "run-inflight-1" in res.skip_message
+
+
+def test_hot_sync_sensor_skips_missing_config(monkeypatch):
+    for var in ("AIRTABLE_SYNC_PAT", "AIRTABLE_PERSONAL_ACCESS_TOKEN", "WAREHOUSE_COOLIFY_URL", "AIRTABLE_SYNC_WAREHOUSE_URL"):
+        monkeypatch.delenv(var, raising=False)
+    res = _eval_hot_sensor(_FakeInstance())
+    assert isinstance(res, dg.SkipReason)
+    assert "not configured" in res.skip_message
+
+
+def test_hot_sync_sensor_enforces_failure_backoff(monkeypatch):
+    monkeypatch.setenv("AIRTABLE_SYNC_PAT", "patSynthetic12345.0123456789abcdef" * 2)
+    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgres://user:pass@localhost/wh")
+    monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", "appHotBase000001")
+
+    recent_failure = SimpleNamespace(
+        dagster_run=SimpleNamespace(run_id="run-failed-1", status=dg.DagsterRunStatus.FAILURE),
+        end_time=datetime.now(timezone.utc) - timedelta(seconds=60),
+        update_timestamp=None,
+        create_timestamp=None,
+    )
+    res = _eval_hot_sensor(_FakeInstance(run_records=[recent_failure]))
+    assert isinstance(res, dg.SkipReason)
+    assert "Backing off after failed run run-failed-1" in res.skip_message
+
+
+def test_hot_sync_sensor_skips_when_no_hot_bases_configured(monkeypatch):
+    monkeypatch.setenv("AIRTABLE_SYNC_PAT", "patSynthetic12345.0123456789abcdef" * 2)
+    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgres://user:pass@localhost/wh")
+    monkeypatch.delenv("AIRTABLE_SYNC_HOT_BASE_IDS", raising=False)
+    monkeypatch.setattr(at_defs, "_query_hot_base_sync_times", lambda _url: {})
+    monkeypatch.setattr(at_defs, "_query_last_synced_for_bases", lambda _url, _ids: {})
+
+    res = _eval_hot_sensor(_FakeInstance())
+    assert isinstance(res, dg.SkipReason)
+    assert "No hot Airtable bases configured" in res.skip_message
+
+
+def test_hot_sync_sensor_triggers_when_hot_base_due(monkeypatch):
+    monkeypatch.setenv("AIRTABLE_SYNC_PAT", "patSynthetic12345.0123456789abcdef" * 2)
+    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgres://user:pass@localhost/wh")
+    monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", "appHotBase000001")
+    monkeypatch.setattr(at_defs, "_query_hot_base_sync_times", lambda _url: {})
+    monkeypatch.setattr(
+        at_defs,
+        "_query_last_synced_for_bases",
+        lambda _url, _ids: {"appHotBase000001": datetime.now(timezone.utc) - timedelta(minutes=5)},
+    )
+
+    res = _eval_hot_sensor(_FakeInstance())
+    assert isinstance(res, dg.RunRequest)
+    assert res.run_key.startswith("airtable_hot_sync:")
+    assert res.tags["airtable/due_hot_bases"] == "1"
+
+
+def test_hot_sync_sensor_skips_when_hot_base_recently_synced(monkeypatch):
+    monkeypatch.setenv("AIRTABLE_SYNC_PAT", "patSynthetic12345.0123456789abcdef" * 2)
+    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgres://user:pass@localhost/wh")
+    monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", "appHotBase000001")
+    monkeypatch.setattr(at_defs, "_query_hot_base_sync_times", lambda _url: {})
+    monkeypatch.setattr(
+        at_defs,
+        "_query_last_synced_for_bases",
+        lambda _url, _ids: {"appHotBase000001": datetime.now(timezone.utc) - timedelta(seconds=5)},
+    )
+
+    res = _eval_hot_sensor(_FakeInstance())
+    assert isinstance(res, dg.SkipReason)
+    assert "No hot Airtable base is due" in res.skip_message

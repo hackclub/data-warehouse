@@ -882,3 +882,106 @@ def test_list_columns_supports_spaced_table_names_and_rejects_control_chars(serv
     assert cols.orchard_status["excluded_columns"] == ["raw_headers"]
     assert "## base_orchard_demo.tabAPI Request Log" in desc
     assert len(rejected) == 8
+
+
+def test_list_schemas_prefix_search_limit_filtering(server, monkeypatch):
+    """list_schemas supports optional prefix, search, and limit filters while staying backwards-compatible."""
+    with server.admin() as conn, conn.cursor() as cur:
+        cur.execute("CREATE SCHEMA IF NOT EXISTS base_airtable_alpha")
+        cur.execute("CREATE SCHEMA IF NOT EXISTS base_airtable_beta")
+        cur.execute("CREATE SCHEMA IF NOT EXISTS marts_alpha_summary")
+
+    async def use(database):
+        all_schemas = await database.list_schemas()
+        by_prefix = await database.list_schemas(prefix="base_airtable_")
+        by_search = await database.list_schemas(search="ALPHA")
+        by_both = await database.list_schemas(prefix="base_airtable_", search="beta")
+        by_limit = await database.list_schemas(prefix="base_airtable_", limit=1)
+        return all_schemas, by_prefix, by_search, by_both, by_limit
+
+    all_schemas, by_prefix, by_search, by_both, by_limit = _on_database(server.mcp_url(), monkeypatch, use)
+    assert "base_airtable_alpha" in all_schemas
+    assert "base_airtable_beta" in all_schemas
+    assert by_prefix == sorted(s for s in all_schemas if s.startswith("base_airtable_"))
+    assert "base_airtable_alpha" in by_search and "marts_alpha_summary" in by_search
+    assert "base_airtable_beta" not in by_search
+    assert by_both == ["base_airtable_beta"]
+    assert len(by_limit) == 1 and by_limit[0] == by_prefix[0]
+
+
+def test_airtable_status_surfacing_and_graceful_degradation(server, monkeypatch):
+    """describe_schema and list_columns surface ops.airtable_sync_table_status and degrade cleanly when absent."""
+    with server.admin() as conn, conn.cursor() as cur:
+        cur.execute("CREATE SCHEMA IF NOT EXISTS ops")
+        cur.execute("CREATE SCHEMA IF NOT EXISTS base_airtable_alpha")
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS base_airtable_alpha.members (record_id TEXT PRIMARY KEY, full_name TEXT)"
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ops.airtable_sync_table_status (
+                base_id TEXT NOT NULL,
+                table_id TEXT NOT NULL,
+                base_name TEXT,
+                table_name TEXT,
+                sync_status TEXT NOT NULL,
+                status_reason TEXT,
+                drift_detected_at TIMESTAMPTZ,
+                excluded_fields TEXT[] NOT NULL DEFAULT '{}',
+                redacted_fields TEXT[] NOT NULL DEFAULT '{}',
+                last_synced_at TIMESTAMPTZ,
+                PRIMARY KEY (base_id, table_id)
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ops.airtable_sync_state (
+                base_id TEXT NOT NULL,
+                table_id TEXT NOT NULL,
+                target_schema TEXT,
+                target_table TEXT,
+                last_synced_at TIMESTAMPTZ,
+                PRIMARY KEY (base_id, table_id)
+            )
+            """
+        )
+        cur.execute(
+            """
+            INSERT INTO ops.airtable_sync_table_status
+                (base_id, table_id, base_name, table_name, sync_status, excluded_fields, redacted_fields, last_synced_at)
+            VALUES
+                ('appAlpha00001', 'tblMembers01', 'Alpha', 'Members', 'syncing', ARRAY['api_key'], ARRAY['notes'], NOW())
+            ON CONFLICT (base_id, table_id) DO UPDATE SET sync_status = EXCLUDED.sync_status
+            """
+        )
+        cur.execute(
+            """
+            INSERT INTO ops.airtable_sync_state (base_id, table_id, target_schema, target_table, last_synced_at)
+            VALUES ('appAlpha00001', 'tblMembers01', 'base_airtable_alpha', 'members', NOW())
+            ON CONFLICT (base_id, table_id) DO UPDATE SET target_schema = EXCLUDED.target_schema
+            """
+        )
+
+    async def use_present(database):
+        desc = await database.describe_schema("base_airtable_alpha")
+        cols = await database.list_columns("base_airtable_alpha", "members")
+        return desc, cols
+
+    desc, cols = _on_database(server.mcp_url(), monkeypatch, use_present)
+    assert "Airtable sync status: syncing" in desc
+    assert "Excluded fields: api_key" in desc
+    assert "Redacted fields: notes" in desc
+    assert cols.airtable_status is not None
+    assert cols.airtable_status["sync_status"] == "syncing"
+    assert cols.airtable_status["excluded_fields"] == ["api_key"]
+
+    # Drop tables to verify graceful degradation on UndefinedTable
+    with server.admin() as conn, conn.cursor() as cur:
+        cur.execute("DROP TABLE IF EXISTS ops.airtable_sync_table_status")
+        cur.execute("DROP TABLE IF EXISTS ops.airtable_sync_state")
+
+    desc_fallback, cols_fallback = _on_database(server.mcp_url(), monkeypatch, use_present)
+    assert "base_airtable_alpha.members" in desc_fallback
+    assert "Airtable sync status:" not in desc_fallback
+    assert cols_fallback.airtable_status is None

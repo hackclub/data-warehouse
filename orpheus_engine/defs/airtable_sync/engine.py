@@ -1,0 +1,1804 @@
+"""Option C single-fetch dual-writer polling engine for near-realtime Airtable sync.
+
+Each updated Airtable page is fetched ONCE, filtered and sanitized ONCE in memory
+(deterministic credential-field filter + ``multipleAttachments``-only signed URL
+stripping + optional non-blocking ``ops.airtable_sync_approvals`` exclusions and
+``redact_regex`` rules), and written in a single per-table Postgres transaction to:
+
+1. Per-base typed schemas (``base_airtable_<slug>.<table>``), skipping any schema
+   declared as dlt/fivetran-managed in ``warehouse_catalog.json`` unless
+   ``include_dlt_managed=True``.
+2. ``base_airtable_raw_all_bases.{bases, records}`` (unless
+   ``dual_write_raw_all_bases=False``), preserving field-name JSONB keys for
+   backwards compatibility while using ``fields_hash`` to skip unchanged writes.
+
+Incremental polling uses Airtable's HTTP ``Date`` response header minus a 5-minute
+overlap window (never the local clock) and commits rows + cursor atomically in the
+same transaction. Daily reconciliation performs a full sweep under a per-table
+advisory lock with a 10-minute new-record grace period, 2-sweep absence (or
+small-batch 404 confirmation), and a >5% (and >10 rows) delete circuit breaker.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterable, Mapping
+
+from psycopg2 import sql
+from psycopg2.extras import execute_values
+
+from orpheus_engine.warehouse_catalog import CATALOG_PATH, MAX_IDENTIFIER_BYTES, load_schemas
+
+from .approvals import (
+    APPROVALS_TABLE,
+    BASE_ROW,
+    AirtableApproval,
+    airtable_schema_lock_key,
+    load_current_approvals,
+)
+from .client import AirtableApiError, AirtableClient, attachment_field_ids, sanitize_attachments
+from .config import AirtableSyncSettings, parse_hot_base_ids
+from .fields import (
+    _effective_field_type,
+    clean_field_value,
+    credential_field_ids,
+    is_credential_field_name,
+    jsonb_safe,
+)
+from .redaction import apply_redact_rules, redact_secrets
+
+logger = logging.getLogger(__name__)
+
+SYNC_STATE_TABLE = "ops.airtable_sync_state"
+RECORD_PRESENCE_TABLE = "ops.airtable_sync_record_presence"
+RAW_ALL_BASES_SCHEMA = "base_airtable_raw_all_bases"
+RAW_ALL_BASES_BASES_TABLE = f"{RAW_ALL_BASES_SCHEMA}.bases"
+RAW_ALL_BASES_RECORDS_TABLE = f"{RAW_ALL_BASES_SCHEMA}.records"
+
+AIRTABLE_TARGET_PREFIX = "base_airtable_"
+RESERVED_AIRTABLE_SCHEMAS = frozenset({
+    "base_airtable_raw_all_bases",
+    "base_airtable_audit_logs",
+    "base_airtable_users",
+})
+SYSTEM_COLUMNS = frozenset({"record_id", "_created_time", "_synced_at"})
+
+CURSOR_OVERLAP = timedelta(minutes=5)
+DELETE_GRACE_PERIOD = timedelta(minutes=10)
+DELETE_CIRCUIT_BREAKER_RATIO = 0.05
+DELETE_CIRCUIT_BREAKER_MIN_ROWS = 10
+CONFIRM_DELETE_MAX_CANDIDATES = 25
+
+_NON_IDENT_RE = re.compile(r"[^a-z0-9]+")
+_FIELD_ID_COMMENT_RE = re.compile(r"airtable_field_id=(fld[A-Za-z0-9]+)")
+
+
+# ---------------------------------------------------------------------------
+# Reports
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TableSyncResult:
+    base_id: str
+    table_id: str
+    table_name: str
+    target_schema: str | None
+    target_table: str | None
+    status: str  # "ok", "skipped_excluded", "skipped_locked", "error"
+    mode: str  # "incremental", "full", "reconcile"
+    rows_fetched: int = 0
+    rows_written_typed: int = 0
+    rows_written_raw: int = 0
+    rows_deleted: int = 0
+    typed_skipped_dlt_managed: bool = False
+    circuit_breaker_tripped: bool = False
+    cursor_ts: datetime | None = None
+    error: str | None = None
+
+
+@dataclass
+class BaseSyncResult:
+    base_id: str
+    base_name: str
+    target_schema: str
+    status: str  # "ok", "skipped_excluded", "error"
+    typed_skipped_dlt_managed: bool = False
+    tables: list[TableSyncResult] = field(default_factory=list)
+    error: str | None = None
+
+    @property
+    def rows_fetched(self) -> int:
+        return sum(t.rows_fetched for t in self.tables)
+
+    @property
+    def rows_written_typed(self) -> int:
+        return sum(t.rows_written_typed for t in self.tables)
+
+    @property
+    def rows_written_raw(self) -> int:
+        return sum(t.rows_written_raw for t in self.tables)
+
+    @property
+    def rows_deleted(self) -> int:
+        return sum(t.rows_deleted for t in self.tables)
+
+
+@dataclass
+class SyncCycleReport:
+    mode: str
+    status: str  # "ok", "partial_error", "error"
+    bases_scanned: int = 0
+    bases_synced: int = 0
+    bases_skipped_dlt_managed: int = 0
+    tables_synced: int = 0
+    tables_excluded: int = 0
+    tables_errored: int = 0
+    rows_fetched: int = 0
+    rows_written_typed: int = 0
+    rows_written_raw: int = 0
+    rows_deleted: int = 0
+    circuit_breakers_tripped: int = 0
+    duration_ms: int = 0
+    base_results: list[BaseSyncResult] = field(default_factory=list)
+    errors: list[dict[str, Any]] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "status": self.status,
+            "bases_scanned": self.bases_scanned,
+            "bases_synced": self.bases_synced,
+            "bases_skipped_dlt_managed": self.bases_skipped_dlt_managed,
+            "tables_synced": self.tables_synced,
+            "tables_excluded": self.tables_excluded,
+            "tables_errored": self.tables_errored,
+            "rows_fetched": self.rows_fetched,
+            "rows_written_typed": self.rows_written_typed,
+            "rows_written_raw": self.rows_written_raw,
+            "rows_deleted": self.rows_deleted,
+            "circuit_breakers_tripped": self.circuit_breakers_tripped,
+            "duration_ms": self.duration_ms,
+            "errors": self.errors,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Advisory locks & DDL
+# ---------------------------------------------------------------------------
+
+
+def airtable_table_lock_key(base_id: str, table_id: str) -> int:
+    """Stable signed 64-bit advisory lock key for one Airtable table."""
+    digest = hashlib.sha256(f"airtable_sync_table:{base_id}:{table_id}".encode("utf-8")).digest()[:8]
+    return int.from_bytes(digest, byteorder="big", signed=True)
+
+
+def ensure_sync_state_schema(conn: Any) -> None:
+    """Create ``ops.airtable_sync_state`` and ``ops.airtable_sync_record_presence`` idempotently."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT to_regclass(%s) IS NOT NULL AND to_regclass(%s) IS NOT NULL",
+            (SYNC_STATE_TABLE, RECORD_PRESENCE_TABLE),
+        )
+        if cur.fetchone()[0]:
+            conn.commit()
+            return
+        cur.execute("SELECT pg_advisory_xact_lock(%s)", (airtable_schema_lock_key(),))
+        cur.execute("SET LOCAL lock_timeout = '30s'")
+        cur.execute("CREATE SCHEMA IF NOT EXISTS ops")
+        cur.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {SYNC_STATE_TABLE} (
+                base_id TEXT NOT NULL,
+                table_id TEXT NOT NULL,
+                last_cursor_ts TIMESTAMPTZ,
+                last_synced_at TIMESTAMPTZ,
+                last_reconciled_at TIMESTAMPTZ,
+                tier TEXT NOT NULL DEFAULT 'warm' CHECK (tier IN ('hot', 'warm', 'cold')),
+                consecutive_errors INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                row_count BIGINT NOT NULL DEFAULT 0,
+                target_schema TEXT,
+                target_table TEXT,
+                first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (base_id, table_id)
+            );
+            CREATE INDEX IF NOT EXISTS airtable_sync_state_tier_idx
+                ON {SYNC_STATE_TABLE} (tier, last_synced_at);
+            CREATE INDEX IF NOT EXISTS airtable_sync_state_target_idx
+                ON {SYNC_STATE_TABLE} (target_schema, target_table);
+
+            CREATE TABLE IF NOT EXISTS {RECORD_PRESENCE_TABLE} (
+                base_id TEXT NOT NULL,
+                table_id TEXT NOT NULL,
+                record_id TEXT NOT NULL,
+                first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                last_seen_sweep_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                missed_sweep_count INTEGER NOT NULL DEFAULT 0,
+                missing_since TIMESTAMPTZ,
+                PRIMARY KEY (base_id, table_id, record_id)
+            );
+            CREATE INDEX IF NOT EXISTS airtable_sync_record_presence_sweep_idx
+                ON {RECORD_PRESENCE_TABLE} (base_id, table_id, last_seen_sweep_at);
+            """
+        )
+    conn.commit()
+
+
+def ensure_raw_all_bases_schema(conn: Any) -> None:
+    """Create/upgrade ``base_airtable_raw_all_bases.{bases, records}`` with ``fields_hash``."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(%s)", (airtable_schema_lock_key(),))
+        cur.execute("SET LOCAL lock_timeout = '30s'")
+        cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(RAW_ALL_BASES_SCHEMA)))
+        cur.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {RAW_ALL_BASES_BASES_TABLE} (
+                base_id TEXT PRIMARY KEY,
+                base_name TEXT,
+                schema JSONB,
+                _synced_at TIMESTAMPTZ DEFAULT NOW()
+            );
+            CREATE TABLE IF NOT EXISTS {RAW_ALL_BASES_RECORDS_TABLE} (
+                base_id TEXT NOT NULL,
+                table_id TEXT NOT NULL,
+                record_id TEXT NOT NULL,
+                fields JSONB,
+                fields_hash TEXT,
+                _synced_at TIMESTAMPTZ DEFAULT NOW(),
+                PRIMARY KEY (base_id, table_id, record_id)
+            );
+            ALTER TABLE {RAW_ALL_BASES_RECORDS_TABLE}
+                ADD COLUMN IF NOT EXISTS fields_hash TEXT;
+            """
+        )
+    conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# Naming, dlt-coexistence guard & Postgres type mapping
+# ---------------------------------------------------------------------------
+
+
+def _truncate_ident_bytes(name: str, max_bytes: int = MAX_IDENTIFIER_BYTES) -> str:
+    encoded = name.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return name
+    trimmed = encoded[:max_bytes]
+    while trimmed:
+        try:
+            return trimmed.decode("utf-8").rstrip("_")
+        except UnicodeDecodeError:
+            trimmed = trimmed[:-1]
+    return "x"
+
+
+def _append_suffix_bytes(base: str, suffix: str, max_bytes: int = MAX_IDENTIFIER_BYTES) -> str:
+    suffix_bytes = suffix.encode("utf-8")
+    budget = max(1, max_bytes - len(suffix_bytes))
+    head = _truncate_ident_bytes(base, budget).rstrip("_")
+    return f"{head}{suffix}"
+
+
+def slugify_identifier(name: str, *, fallback: str = "item", digit_prefix: str = "t_") -> str:
+    """Deterministic lowercase Postgres-safe identifier slug."""
+    slug = _NON_IDENT_RE.sub("_", (name or "").strip().lower()).strip("_")
+    if not slug:
+        slug = _NON_IDENT_RE.sub("_", fallback.lower()).strip("_") or "item"
+    if slug[0].isdigit():
+        slug = f"{digit_prefix}{slug}"
+    return slug
+
+
+def _short_id(airtable_id: str) -> str:
+    cleaned = _NON_IDENT_RE.sub("", (airtable_id or "").lower())
+    return cleaned[-6:] if len(cleaned) > 6 else (cleaned or "id")
+
+
+def resolve_base_schema_names(bases: Iterable[tuple[str, str]]) -> dict[str, str]:
+    """Deterministically map ``base_id -> base_airtable_<slug>`` (<= 63 UTF-8 bytes).
+
+    Bases whose names produce the same slug (e.g. multiple ``"Untitled Base"``
+    bases) or collide with ``RESERVED_AIRTABLE_SCHEMAS`` are disambiguated with
+    ``_<short_base_id>``.
+    """
+    entries = sorted(((str(bid), str(bname or "")) for bid, bname in bases), key=lambda x: x[0])
+    raw_names: dict[str, str] = {}
+    counts: dict[str, int] = {}
+    for base_id, base_name in entries:
+        slug = slugify_identifier(base_name, fallback=base_id.lower(), digit_prefix="b_")
+        candidate = _truncate_ident_bytes(f"{AIRTABLE_TARGET_PREFIX}{slug}")
+        raw_names[base_id] = candidate
+        counts[candidate] = counts.get(candidate, 0) + 1
+
+    resolved: dict[str, str] = {}
+    used: set[str] = set()
+    for base_id, _base_name in entries:
+        candidate = raw_names[base_id]
+        needs_disambig = (
+            counts[candidate] > 1
+            or candidate in RESERVED_AIRTABLE_SCHEMAS
+            or candidate in used
+        )
+        if needs_disambig:
+            candidate = _append_suffix_bytes(candidate, f"_{_short_id(base_id)}")
+            if candidate in used:
+                candidate = _append_suffix_bytes(candidate, f"_{hashlib.sha256(base_id.encode()).hexdigest()[:6]}")
+        used.add(candidate)
+        resolved[base_id] = candidate
+    return resolved
+
+
+def resolve_table_names(tables: Iterable[tuple[str, str]]) -> dict[str, str]:
+    """Deterministically map ``table_id -> pg_table_name`` (<= 63 UTF-8 bytes)."""
+    entries = sorted(((str(tid), str(tname or "")) for tid, tname in tables), key=lambda x: x[0])
+    raw_names: dict[str, str] = {}
+    counts: dict[str, int] = {}
+    for table_id, table_name in entries:
+        candidate = _truncate_ident_bytes(slugify_identifier(table_name, fallback=table_id.lower(), digit_prefix="t_"))
+        raw_names[table_id] = candidate
+        counts[candidate] = counts.get(candidate, 0) + 1
+
+    resolved: dict[str, str] = {}
+    used: set[str] = set()
+    for table_id, _table_name in entries:
+        candidate = raw_names[table_id]
+        if counts[candidate] > 1 or candidate in used:
+            candidate = _append_suffix_bytes(candidate, f"_{_short_id(table_id)}")
+            if candidate in used:
+                candidate = _append_suffix_bytes(candidate, f"_{hashlib.sha256(table_id.encode()).hexdigest()[:6]}")
+        used.add(candidate)
+        resolved[table_id] = candidate
+    return resolved
+
+
+def resolve_column_names(fields: Iterable[Mapping[str, Any]]) -> dict[str, str]:
+    """Deterministically map ``field_id -> pg_column_name`` (<= 63 UTF-8 bytes)."""
+    entries = sorted(
+        ((str(f["id"]), str(f.get("name") or "")) for f in fields if f.get("id")),
+        key=lambda x: x[0],
+    )
+    raw_names: dict[str, str] = {}
+    counts: dict[str, int] = {}
+    for field_id, field_name in entries:
+        candidate = _truncate_ident_bytes(slugify_identifier(field_name, fallback=field_id.lower(), digit_prefix="c_"))
+        raw_names[field_id] = candidate
+        counts[candidate] = counts.get(candidate, 0) + 1
+
+    resolved: dict[str, str] = {}
+    used: set[str] = set(SYSTEM_COLUMNS)
+    for field_id, _field_name in entries:
+        candidate = raw_names[field_id]
+        if counts[candidate] > 1 or candidate in used:
+            candidate = _append_suffix_bytes(candidate, f"_{_short_id(field_id)}")
+            if candidate in used:
+                candidate = _append_suffix_bytes(candidate, f"_{hashlib.sha256(field_id.encode()).hexdigest()[:6]}")
+        used.add(candidate)
+        resolved[field_id] = candidate
+    return resolved
+
+
+def load_dlt_managed_airtable_schemas(catalog_path: Path | None = None) -> frozenset[str]:
+    """Existing ``base_airtable_*`` schemas managed by dlt (or frozen fivetran) in ``warehouse_catalog.json``."""
+    path = Path(catalog_path) if catalog_path is not None else CATALOG_PATH
+    schemas = load_schemas(path)
+    return frozenset(
+        s.name
+        for s in schemas
+        if s.name.startswith(AIRTABLE_TARGET_PREFIX)
+        and s.name not in RESERVED_AIRTABLE_SCHEMAS
+        and s.source in ("dlt", "fivetran")
+    )
+
+
+def airtable_type_to_pg(field_obj: Mapping[str, Any]) -> str:
+    """Map an Airtable field schema dict to a Postgres column type."""
+    ftype = str(field_obj.get("type") or "")
+    if ftype in ("multipleLookupValues", "lookup"):
+        return "JSONB"
+    if ftype in ("formula", "rollup"):
+        eff = _effective_field_type(field_obj)
+        if eff == "checkbox":
+            return "BOOLEAN"
+        if eff in ("number", "currency", "percent", "duration", "rating"):
+            return "DOUBLE PRECISION"
+        if eff == "date":
+            return "DATE"
+        if eff in ("dateTime", "createdTime", "lastModifiedTime"):
+            return "TIMESTAMPTZ"
+        if eff in ("singleLineText", "multilineText", "richText", "email", "url", "phoneNumber", "singleSelect"):
+            return "TEXT"
+        return "JSONB"
+    if ftype == "checkbox":
+        return "BOOLEAN"
+    if ftype in ("autoNumber", "count"):
+        return "BIGINT"
+    if ftype in ("number", "currency", "percent", "duration", "rating"):
+        return "DOUBLE PRECISION"
+    if ftype == "date":
+        return "DATE"
+    if ftype in ("dateTime", "createdTime", "lastModifiedTime"):
+        return "TIMESTAMPTZ"
+    if ftype in (
+        "multipleSelects",
+        "multipleRecordLinks",
+        "multipleAttachments",
+        "multipleCollaborators",
+        "singleCollaborator",
+        "createdBy",
+        "lastModifiedBy",
+        "button",
+        "externalSyncSource",
+    ):
+        return "JSONB"
+    return "TEXT"
+
+
+def _normalize_pg_type_name(pg_type: str) -> str:
+    t = pg_type.strip().lower()
+    aliases = {
+        "double precision": "double precision",
+        "float8": "double precision",
+        "bigint": "bigint",
+        "int8": "bigint",
+        "boolean": "boolean",
+        "bool": "boolean",
+        "timestamp with time zone": "timestamptz",
+        "timestamptz": "timestamptz",
+        "date": "date",
+        "jsonb": "jsonb",
+        "text": "text",
+        "character varying": "text",
+    }
+    return aliases.get(t, t)
+
+
+def coerce_pg_value(value: Any, pg_type: str) -> Any:
+    """Coerce a cleaned Airtable cell value to fit ``pg_type`` safely."""
+    if value is None:
+        return None
+    norm = _normalize_pg_type_name(pg_type)
+    if norm == "jsonb":
+        return json.dumps(value, ensure_ascii=False)
+    if norm == "text":
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, ensure_ascii=False)
+        return str(value)
+    if norm == "boolean":
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        if isinstance(value, str):
+            low = value.strip().lower()
+            if low in ("true", "t", "1", "yes"):
+                return True
+            if low in ("false", "f", "0", "no"):
+                return False
+        return None
+    if norm == "bigint":
+        if isinstance(value, bool):
+            return int(value)
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float):
+            return int(value)
+        if isinstance(value, str):
+            try:
+                return int(float(value.strip()))
+            except ValueError:
+                return None
+        return None
+    if norm == "double precision":
+        if isinstance(value, bool):
+            return float(int(value))
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            try:
+                return float(value.strip())
+            except ValueError:
+                return None
+        return None
+    if norm == "date":
+        if isinstance(value, str):
+            text = value.strip()
+            return text[:10] if len(text) >= 10 else None
+        return None
+    if norm == "timestamptz":
+        if isinstance(value, str):
+            return value.strip() or None
+        return None
+    return value
+
+
+def compute_fields_hash(fields_by_name: Mapping[str, Any]) -> str:
+    """Stable SHA-256 hex digest of a record's cleaned ``fields`` JSONB payload."""
+    canonical = json.dumps(fields_by_name, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def build_incremental_formula(since: datetime) -> str:
+    """Airtable ``filterByFormula`` returning records created or modified after ``since`` (UTC)."""
+    iso = since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    return (
+        f"OR(IS_AFTER(LAST_MODIFIED_TIME(), DATETIME_PARSE('{iso}')), "
+        f"IS_AFTER(CREATED_TIME(), DATETIME_PARSE('{iso}')))"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Field filtering & single-pass sanitization
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TableFilterPlan:
+    table_excluded: bool
+    excluded_field_ids: frozenset[str]
+    attachment_ids: frozenset[str]
+    redact_rules_by_field_id: dict[str, list[dict[str, str]]]
+    included_fields: list[dict[str, Any]]
+    field_names_by_id: dict[str, str]
+    field_types_by_id: dict[str, str]
+
+
+def build_table_filter_plan(
+    table_fields: Iterable[Mapping[str, Any]],
+    base_credential_ids: frozenset[str],
+    approval: AirtableApproval | None = None,
+) -> TableFilterPlan:
+    """Combine deterministic credential filtering, attachment stripping, and optional approvals."""
+    fields_list = [dict(f) for f in table_fields if f.get("id")]
+    if approval is not None and approval.table_action == "exclude":
+        return TableFilterPlan(
+            table_excluded=True,
+            excluded_field_ids=frozenset(str(f["id"]) for f in fields_list),
+            attachment_ids=frozenset(),
+            redact_rules_by_field_id={},
+            included_fields=[],
+            field_names_by_id={},
+            field_types_by_id={},
+        )
+
+    extra_excluded: set[str] = set()
+    redact_rules: dict[str, list[dict[str, str]]] = {}
+    if approval is not None:
+        for fid, cfg in (approval.approved_fields or {}).items():
+            action = cfg.get("action")
+            if action == "exclude":
+                extra_excluded.add(str(fid))
+            elif action == "redact_regex":
+                rules = cfg.get("rules") or cfg.get("redact_regex") or []
+                if rules:
+                    redact_rules[str(fid)] = [dict(r) for r in rules]
+
+    excluded = base_credential_ids | extra_excluded
+    included = [f for f in fields_list if str(f["id"]) not in excluded]
+    att_ids = attachment_field_ids(included)
+    names_by_id = {str(f["id"]): str(f.get("name") or f["id"]) for f in fields_list}
+    types_by_id = {str(f["id"]): str(f.get("type") or "") for f in fields_list}
+    return TableFilterPlan(
+        table_excluded=False,
+        excluded_field_ids=excluded,
+        attachment_ids=att_ids,
+        redact_rules_by_field_id=redact_rules,
+        included_fields=included,
+        field_names_by_id=names_by_id,
+        field_types_by_id=types_by_id,
+    )
+
+
+def sanitize_record_once(
+    record: Mapping[str, Any],
+    plan: TableFilterPlan,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Sanitize one Airtable record ONCE into ``(clean_by_field_id, clean_by_field_name)``.
+
+    1. Drops excluded fields (deterministic credential filter + optional approval exclusions).
+    2. Strips expiring signed URLs from ``multipleAttachments`` fields ONLY.
+    3. Applies optional approval ``redact_regex`` rules.
+    4. Applies ``clean_field_value`` (drops NULs/surrogates, turns Airtable error/specialValue dicts into None).
+    """
+    raw_fields = record.get("fields") or {}
+    # Step 1: drop excluded field ids (and any unknown field whose name looks like a credential)
+    kept_raw: dict[str, Any] = {}
+    for key, val in raw_fields.items():
+        fid = str(key)
+        if fid in plan.excluded_field_ids:
+            continue
+        fname = plan.field_names_by_id.get(fid, fid)
+        ftype = plan.field_types_by_id.get(fid)
+        if fid not in plan.field_names_by_id and is_credential_field_name(fname, ftype):
+            continue
+        kept_raw[fid] = val
+
+    # Step 2: attachment-only signed URL stripping
+    att_clean = sanitize_attachments(kept_raw, plan.attachment_ids)
+
+    # Step 3 & 4: optional redact_regex + JSONB value cleaning
+    clean_by_id: dict[str, Any] = {}
+    clean_by_name: dict[str, Any] = {}
+    for fid, val in att_clean.items():
+        rules = plan.redact_rules_by_field_id.get(fid)
+        if rules:
+            val = apply_redact_rules(val, rules)
+        cleaned = clean_field_value(val)
+        clean_by_id[fid] = cleaned
+        fname = jsonb_safe(plan.field_names_by_id.get(fid, fid))
+        clean_by_name[fname] = cleaned
+
+    return clean_by_id, clean_by_name
+
+
+# ---------------------------------------------------------------------------
+# Typed schema DDL, evolution & renameField
+# ---------------------------------------------------------------------------
+
+
+def _load_existing_columns(cur: Any, schema_name: str, table_name: str) -> dict[str, tuple[str, str | None]]:
+    """Return ``{col_name: (normalized_pg_type, field_id_from_comment)}`` for an existing table."""
+    cur.execute(
+        """
+        SELECT c.column_name,
+               c.data_type,
+               pg_catalog.col_description(cls.oid, c.ordinal_position::int) AS col_comment
+        FROM information_schema.columns c
+        JOIN pg_catalog.pg_namespace n ON n.nspname = c.table_schema
+        JOIN pg_catalog.pg_class cls ON cls.relnamespace = n.oid AND cls.relname = c.table_name
+        WHERE c.table_schema = %s AND c.table_name = %s
+        """,
+        (schema_name, table_name),
+    )
+    out: dict[str, tuple[str, str | None]] = {}
+    for col_name, data_type, comment in cur.fetchall():
+        fid = None
+        if comment:
+            m = _FIELD_ID_COMMENT_RE.search(comment)
+            if m:
+                fid = m.group(1)
+        out[str(col_name)] = (_normalize_pg_type_name(str(data_type)), fid)
+    return out
+
+
+def handle_field_rename(
+    conn_or_cur: Any,
+    base_id: str,
+    table_id: str,
+    field_id: str,
+    old_name: str,
+    new_name: str,
+    *,
+    target_schema: str | None = None,
+    target_table: str | None = None,
+    old_column: str | None = None,
+    new_column: str | None = None,
+    dual_write_raw_all_bases: bool = True,
+) -> dict[str, Any]:
+    """Propagate an Airtable ``renameField`` without extra Airtable API calls.
+
+    Renames the typed Postgres column (when ``target_schema``/``target_table`` exist)
+    and rewrites the JSONB key in ``base_airtable_raw_all_bases.records`` (plus
+    recomputes ``fields_hash`` in Postgres or via JSONB rebuild).
+    """
+    is_conn = hasattr(conn_or_cur, "cursor")
+    cur = conn_or_cur.cursor() if is_conn else conn_or_cur
+    renamed_column = False
+    raw_rows_updated = 0
+    try:
+        if target_schema and target_table:
+            existing = _load_existing_columns(cur, target_schema, target_table)
+            src_col = old_column
+            if not src_col:
+                for col_name, (_dtype, comment_fid) in existing.items():
+                    if comment_fid == field_id:
+                        src_col = col_name
+                        break
+            if not src_col:
+                candidate_old = _truncate_ident_bytes(
+                    slugify_identifier(old_name, fallback=field_id.lower(), digit_prefix="c_")
+                )
+                if candidate_old in existing:
+                    src_col = candidate_old
+            dst_col = new_column or _truncate_ident_bytes(
+                slugify_identifier(new_name, fallback=field_id.lower(), digit_prefix="c_")
+            )
+            if dst_col in SYSTEM_COLUMNS:
+                dst_col = _append_suffix_bytes(dst_col, f"_{_short_id(field_id)}")
+            if src_col and src_col in existing and src_col != dst_col and dst_col not in existing:
+                cur.execute(
+                    sql.SQL("ALTER TABLE {}.{} RENAME COLUMN {} TO {}").format(
+                        sql.Identifier(target_schema),
+                        sql.Identifier(target_table),
+                        sql.Identifier(src_col),
+                        sql.Identifier(dst_col),
+                    )
+                )
+                cur.execute(
+                    sql.SQL("COMMENT ON COLUMN {}.{}.{} IS %s").format(
+                        sql.Identifier(target_schema),
+                        sql.Identifier(target_table),
+                        sql.Identifier(dst_col),
+                    ),
+                    (f"airtable_field_id={field_id}; name={new_name}",),
+                )
+                renamed_column = True
+
+        if dual_write_raw_all_bases and old_name and new_name and old_name != new_name:
+            cur.execute("SELECT to_regclass(%s) IS NOT NULL", (RAW_ALL_BASES_RECORDS_TABLE,))
+            if cur.fetchone()[0]:
+                cur.execute(
+                    f"""
+                    SELECT record_id, fields
+                    FROM {RAW_ALL_BASES_RECORDS_TABLE}
+                    WHERE base_id = %s AND table_id = %s AND fields ? %s
+                    """,
+                    (base_id, table_id, old_name),
+                )
+                rows_to_update = cur.fetchall()
+                if rows_to_update:
+                    payload = []
+                    for rec_id, fdict in rows_to_update:
+                        updated = dict(fdict or {})
+                        val = updated.pop(old_name, None)
+                        updated[new_name] = val
+                        payload.append(
+                            (
+                                json.dumps(updated, ensure_ascii=False),
+                                compute_fields_hash(updated),
+                                base_id,
+                                table_id,
+                                rec_id,
+                            )
+                        )
+                    cur.executemany(
+                        f"""
+                        UPDATE {RAW_ALL_BASES_RECORDS_TABLE}
+                        SET fields = %s::jsonb, fields_hash = %s
+                        WHERE base_id = %s AND table_id = %s AND record_id = %s
+                        """,
+                        payload,
+                    )
+                    raw_rows_updated = len(payload)
+
+        # Also update ops.airtable_catalog_fields if present
+        cur.execute("SELECT to_regclass('ops.airtable_catalog_fields') IS NOT NULL")
+        if cur.fetchone()[0]:
+            cur.execute(
+                """
+                UPDATE ops.airtable_catalog_fields
+                SET field_name = %s
+                WHERE base_id = %s AND table_id = %s AND field_id = %s
+                """,
+                (new_name, base_id, table_id, field_id),
+            )
+
+        if is_conn:
+            conn_or_cur.commit()
+    finally:
+        if is_conn:
+            cur.close()
+
+    return {
+        "renamed_column": renamed_column,
+        "raw_rows_updated": raw_rows_updated,
+    }
+
+
+def _ensure_typed_table(
+    cur: Any,
+    *,
+    base_id: str,
+    base_name: str,
+    table_id: str,
+    table_name: str,
+    target_schema: str,
+    target_table: str,
+    included_fields: list[dict[str, Any]],
+    dual_write_raw_all_bases: bool,
+) -> dict[str, tuple[str, str]]:
+    """Ensure typed schema, table, columns, comments, renames, and safe type widening.
+
+    Returns ``{field_id: (pg_col_name, effective_pg_type)}``.
+    """
+    cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(target_schema)))
+    cur.execute(
+        sql.SQL("COMMENT ON SCHEMA {} IS %s").format(sql.Identifier(target_schema)),
+        (f"Airtable base {base_name} ({base_id}), synced by airtable_sync.",),
+    )
+    cur.execute(
+        sql.SQL(
+            """
+            CREATE TABLE IF NOT EXISTS {}.{} (
+                record_id TEXT PRIMARY KEY,
+                _created_time TIMESTAMPTZ,
+                _synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        ).format(sql.Identifier(target_schema), sql.Identifier(target_table))
+    )
+    cur.execute(
+        sql.SQL("COMMENT ON TABLE {}.{} IS %s").format(
+            sql.Identifier(target_schema), sql.Identifier(target_table)
+        ),
+        (f"Airtable table {table_name} ({table_id}) in base {base_name} ({base_id}).",),
+    )
+
+    desired_cols = resolve_column_names(included_fields)
+    existing = _load_existing_columns(cur, target_schema, target_table)
+    existing_by_fid = {fid: col for col, (_dtype, fid) in existing.items() if fid}
+
+    col_plan: dict[str, tuple[str, str]] = {}
+    for f in included_fields:
+        fid = str(f["id"])
+        fname = str(f.get("name") or fid)
+        desired_col = desired_cols[fid]
+        desired_pg_type = airtable_type_to_pg(f)
+        desired_norm = _normalize_pg_type_name(desired_pg_type)
+
+        # Detect renameField via airtable_field_id column comment
+        prev_col = existing_by_fid.get(fid)
+        if prev_col and prev_col != desired_col:
+            if desired_col not in existing:
+                # Extract old field name from existing comment if available for raw JSONB rename
+                cur.execute(
+                    """
+                    SELECT pg_catalog.col_description(cls.oid, c.ordinal_position::int)
+                    FROM information_schema.columns c
+                    JOIN pg_catalog.pg_namespace n ON n.nspname = c.table_schema
+                    JOIN pg_catalog.pg_class cls ON cls.relnamespace = n.oid AND cls.relname = c.table_name
+                    WHERE c.table_schema = %s AND c.table_name = %s AND c.column_name = %s
+                    """,
+                    (target_schema, target_table, prev_col),
+                )
+                row = cur.fetchone()
+                old_name = ""
+                if row and row[0] and "; name=" in row[0]:
+                    old_name = row[0].split("; name=", 1)[1]
+                handle_field_rename(
+                    cur,
+                    base_id,
+                    table_id,
+                    fid,
+                    old_name=old_name,
+                    new_name=fname,
+                    target_schema=target_schema,
+                    target_table=target_table,
+                    old_column=prev_col,
+                    new_column=desired_col,
+                    dual_write_raw_all_bases=dual_write_raw_all_bases,
+                )
+                existing[desired_col] = existing.pop(prev_col)
+                existing_by_fid[fid] = desired_col
+            else:
+                # Collision with an existing column: keep prev_col to stay safe
+                desired_col = prev_col
+
+        if desired_col not in existing:
+            cur.execute(
+                sql.SQL("ALTER TABLE {}.{} ADD COLUMN IF NOT EXISTS {} " + desired_pg_type).format(
+                    sql.Identifier(target_schema),
+                    sql.Identifier(target_table),
+                    sql.Identifier(desired_col),
+                )
+            )
+            cur.execute(
+                sql.SQL("COMMENT ON COLUMN {}.{}.{} IS %s").format(
+                    sql.Identifier(target_schema),
+                    sql.Identifier(target_table),
+                    sql.Identifier(desired_col),
+                ),
+                (f"airtable_field_id={fid}; name={fname}",),
+            )
+            existing[desired_col] = (desired_norm, fid)
+            col_plan[fid] = (desired_col, desired_norm)
+        else:
+            existing_type, existing_fid = existing[desired_col]
+            effective_type = existing_type
+            if existing_type != desired_norm and existing_type != "text":
+                # Safe widening to TEXT when Airtable field type changes
+                cur.execute(
+                    sql.SQL("ALTER TABLE {}.{} ALTER COLUMN {} TYPE TEXT USING {}::text").format(
+                        sql.Identifier(target_schema),
+                        sql.Identifier(target_table),
+                        sql.Identifier(desired_col),
+                        sql.Identifier(desired_col),
+                    )
+                )
+                effective_type = "text"
+                existing[desired_col] = ("text", fid)
+            if existing_fid != fid:
+                cur.execute(
+                    sql.SQL("COMMENT ON COLUMN {}.{}.{} IS %s").format(
+                        sql.Identifier(target_schema),
+                        sql.Identifier(target_table),
+                        sql.Identifier(desired_col),
+                    ),
+                    (f"airtable_field_id={fid}; name={fname}",),
+                )
+            col_plan[fid] = (desired_col, effective_type)
+
+    return col_plan
+
+
+# ---------------------------------------------------------------------------
+# Batch dual-write helpers
+# ---------------------------------------------------------------------------
+
+
+def _upsert_typed_batch(
+    cur: Any,
+    target_schema: str,
+    target_table: str,
+    col_plan: Mapping[str, tuple[str, str]],
+    rows: list[tuple[str, Any, dict[str, Any]]],
+    synced_at: datetime,
+) -> int:
+    """Upsert sanitized rows into ``target_schema.target_table`` with ``IS DISTINCT FROM`` guard."""
+    if not rows:
+        return 0
+    ordered_fids = sorted(col_plan.keys())
+    data_cols = [col_plan[fid][0] for fid in ordered_fids]
+    all_cols = ["record_id", "_created_time", "_synced_at", *data_cols]
+
+    values: list[tuple[Any, ...]] = []
+    template_parts = ["%s", "%s::timestamptz", "%s::timestamptz"]
+    for fid in ordered_fids:
+        pg_type = col_plan[fid][1]
+        if pg_type == "jsonb":
+            template_parts.append("%s::jsonb")
+        elif pg_type == "timestamptz":
+            template_parts.append("%s::timestamptz")
+        elif pg_type == "date":
+            template_parts.append("%s::date")
+        else:
+            template_parts.append("%s")
+
+    for rec_id, created_time, clean_by_id in rows:
+        row_vals: list[Any] = [rec_id, created_time, synced_at]
+        for fid in ordered_fids:
+            pg_type = col_plan[fid][1]
+            row_vals.append(coerce_pg_value(clean_by_id.get(fid), pg_type))
+        values.append(tuple(row_vals))
+
+    table_ident = sql.SQL("{}.{}").format(sql.Identifier(target_schema), sql.Identifier(target_table))
+    col_idents = sql.SQL(", ").join(sql.Identifier(c) for c in all_cols)
+
+    if data_cols:
+        update_cols = ["_created_time", *data_cols, "_synced_at"]
+        set_clause = sql.SQL(", ").join(
+            sql.SQL("{} = EXCLUDED.{}").format(sql.Identifier(c), sql.Identifier(c))
+            for c in update_cols
+        )
+        distinct_clause = sql.SQL(" OR ").join(
+            sql.SQL("{}.{} IS DISTINCT FROM EXCLUDED.{}").format(
+                table_ident, sql.Identifier(c), sql.Identifier(c)
+            )
+            for c in ("_created_time", *data_cols)
+        )
+        query = sql.SQL(
+            "INSERT INTO {table} ({cols}) VALUES %s "
+            "ON CONFLICT (record_id) DO UPDATE SET {sets} WHERE {distinct}"
+        ).format(table=table_ident, cols=col_idents, sets=set_clause, distinct=distinct_clause)
+    else:
+        query = sql.SQL(
+            "INSERT INTO {table} ({cols}) VALUES %s ON CONFLICT (record_id) DO NOTHING"
+        ).format(table=table_ident, cols=col_idents)
+
+    execute_values(cur, query.as_string(cur), values, template=f"({', '.join(template_parts)})", page_size=500)
+    return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+
+
+def _upsert_raw_base(cur: Any, base_id: str, base_name: str, tables_schema: list[dict[str, Any]], synced_at: datetime) -> None:
+    cur.execute(
+        f"""
+        INSERT INTO {RAW_ALL_BASES_BASES_TABLE} (base_id, base_name, schema, _synced_at)
+        VALUES (%s, %s, %s::jsonb, %s::timestamptz)
+        ON CONFLICT (base_id) DO UPDATE SET
+            base_name = EXCLUDED.base_name,
+            schema = EXCLUDED.schema,
+            _synced_at = EXCLUDED._synced_at
+        """,
+        (base_id, base_name, json.dumps({"tables": tables_schema}, ensure_ascii=False), synced_at),
+    )
+
+
+def _upsert_raw_records_batch(
+    cur: Any,
+    base_id: str,
+    table_id: str,
+    rows: list[tuple[str, dict[str, Any]]],
+    synced_at: datetime,
+) -> int:
+    """Upsert sanitized records into ``base_airtable_raw_all_bases.records`` skipping unchanged hashes."""
+    if not rows:
+        return 0
+    values = [
+        (
+            base_id,
+            table_id,
+            rec_id,
+            json.dumps(clean_by_name, ensure_ascii=False),
+            compute_fields_hash(clean_by_name),
+            synced_at,
+        )
+        for rec_id, clean_by_name in rows
+    ]
+    execute_values(
+        cur,
+        f"""
+        INSERT INTO {RAW_ALL_BASES_RECORDS_TABLE}
+            (base_id, table_id, record_id, fields, fields_hash, _synced_at)
+        VALUES %s
+        ON CONFLICT (base_id, table_id, record_id) DO UPDATE SET
+            fields = EXCLUDED.fields,
+            fields_hash = EXCLUDED.fields_hash,
+            _synced_at = EXCLUDED._synced_at
+        WHERE {RAW_ALL_BASES_RECORDS_TABLE}.fields_hash IS DISTINCT FROM EXCLUDED.fields_hash
+        """,
+        values,
+        template="(%s, %s, %s, %s::jsonb, %s, %s::timestamptz)",
+        page_size=500,
+    )
+    return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+
+
+def _upsert_record_presence_batch(
+    cur: Any,
+    base_id: str,
+    table_id: str,
+    record_ids: Iterable[str],
+    seen_at: datetime,
+) -> None:
+    ids = [(base_id, table_id, rid, seen_at, seen_at) for rid in record_ids]
+    if not ids:
+        return
+    execute_values(
+        cur,
+        f"""
+        INSERT INTO {RECORD_PRESENCE_TABLE}
+            (base_id, table_id, record_id, first_seen_at, last_seen_sweep_at, missed_sweep_count, missing_since)
+        VALUES %s
+        ON CONFLICT (base_id, table_id, record_id) DO UPDATE SET
+            last_seen_sweep_at = EXCLUDED.last_seen_sweep_at,
+            missed_sweep_count = 0,
+            missing_since = NULL
+        """,
+        ids,
+        template="(%s, %s, %s, %s::timestamptz, %s::timestamptz, 0, NULL)",
+        page_size=1000,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Per-table sync & reconciliation
+# ---------------------------------------------------------------------------
+
+
+def _load_table_state(cur: Any, base_id: str, table_id: str) -> dict[str, Any] | None:
+    cur.execute(
+        f"""
+        SELECT last_cursor_ts, last_synced_at, last_reconciled_at, tier,
+               consecutive_errors, row_count, target_schema, target_table
+        FROM {SYNC_STATE_TABLE}
+        WHERE base_id = %s AND table_id = %s
+        """,
+        (base_id, table_id),
+    )
+    row = cur.fetchone()
+    if not row:
+        return None
+    return {
+        "last_cursor_ts": row[0],
+        "last_synced_at": row[1],
+        "last_reconciled_at": row[2],
+        "tier": row[3],
+        "consecutive_errors": int(row[4] or 0),
+        "row_count": int(row[5] or 0),
+        "target_schema": row[6],
+        "target_table": row[7],
+    }
+
+
+def _record_table_error(
+    conn: Any,
+    *,
+    base_id: str,
+    table_id: str,
+    target_schema: str | None,
+    target_table: str | None,
+    tier: str,
+    error_message: str,
+) -> None:
+    """Increment ``consecutive_errors`` without ever advancing ``last_cursor_ts``."""
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            INSERT INTO {SYNC_STATE_TABLE}
+                (base_id, table_id, tier, consecutive_errors, last_error, target_schema, target_table, updated_at)
+            VALUES (%s, %s, %s, 1, %s, %s, %s, NOW())
+            ON CONFLICT (base_id, table_id) DO UPDATE SET
+                consecutive_errors = {SYNC_STATE_TABLE}.consecutive_errors + 1,
+                last_error = EXCLUDED.last_error,
+                target_schema = COALESCE(EXCLUDED.target_schema, {SYNC_STATE_TABLE}.target_schema),
+                target_table = COALESCE(EXCLUDED.target_table, {SYNC_STATE_TABLE}.target_table),
+                updated_at = NOW()
+            """,
+            (base_id, table_id, tier, error_message[:1000], target_schema, target_table),
+        )
+    conn.commit()
+
+
+def sync_table(
+    client: AirtableClient,
+    conn: Any,
+    *,
+    base_id: str,
+    base_name: str,
+    table_meta: Mapping[str, Any],
+    base_credential_ids: frozenset[str],
+    target_schema: str,
+    target_table: str,
+    write_typed: bool,
+    dual_write_raw_all_bases: bool = True,
+    approval: AirtableApproval | None = None,
+    mode: str = "incremental",
+    tier: str = "warm",
+    confirm_deletes_via_api: bool = True,
+    now_fn: Any = None,
+    secrets: Iterable[str] = (),
+) -> TableSyncResult:
+    """Fetch, sanitize ONCE, and dual-write one Airtable table atomically.
+
+    ``mode`` is ``"incremental"``, ``"full"``, or ``"reconcile"``.
+    """
+    table_id = str(table_meta["id"])
+    table_name = str(table_meta.get("name") or table_id)
+    plan = build_table_filter_plan(
+        table_meta.get("fields") or [],
+        base_credential_ids,
+        approval=approval,
+    )
+    if plan.table_excluded:
+        return TableSyncResult(
+            base_id=base_id,
+            table_id=table_id,
+            table_name=table_name,
+            target_schema=target_schema if write_typed else None,
+            target_table=target_table if write_typed else None,
+            status="skipped_excluded",
+            mode=mode,
+            typed_skipped_dlt_managed=not write_typed,
+        )
+
+    clock_now = now_fn or (lambda: datetime.now(timezone.utc))
+    sweep_started_at = clock_now()
+    rows_fetched = 0
+    rows_written_typed = 0
+    rows_written_raw = 0
+    rows_deleted = 0
+    circuit_breaker_tripped = False
+    new_cursor_ts: datetime | None = None
+
+    try:
+        with conn.cursor() as cur:
+            # Per-table transaction advisory lock
+            cur.execute("SELECT pg_try_advisory_xact_lock(%s)", (airtable_table_lock_key(base_id, table_id),))
+            if not cur.fetchone()[0]:
+                conn.rollback()
+                return TableSyncResult(
+                    base_id=base_id,
+                    table_id=table_id,
+                    table_name=table_name,
+                    target_schema=target_schema if write_typed else None,
+                    target_table=target_table if write_typed else None,
+                    status="skipped_locked",
+                    mode=mode,
+                    typed_skipped_dlt_managed=not write_typed,
+                )
+
+            state = _load_table_state(cur, base_id, table_id)
+            effective_tier = (state["tier"] if state and state.get("tier") else tier)
+            last_cursor = state["last_cursor_ts"] if state else None
+            effective_mode = mode
+            if mode == "incremental" and last_cursor is None:
+                effective_mode = "full"
+
+            formula = (
+                build_incremental_formula(last_cursor)
+                if effective_mode == "incremental" and last_cursor is not None
+                else None
+            )
+
+            col_plan: dict[str, tuple[str, str]] = {}
+            if write_typed:
+                col_plan = _ensure_typed_table(
+                    cur,
+                    base_id=base_id,
+                    base_name=base_name,
+                    table_id=table_id,
+                    table_name=table_name,
+                    target_schema=target_schema,
+                    target_table=target_table,
+                    included_fields=plan.included_fields,
+                    dual_write_raw_all_bases=dual_write_raw_all_bases,
+                )
+
+            included_fids = [str(f["id"]) for f in plan.included_fields]
+            offset: str | None = None
+            earliest_server_date: datetime | None = None
+            seen_ids: set[str] = set()
+
+            while True:
+                page, server_date = client.list_records_page_with_meta(
+                    base_id,
+                    table_id,
+                    field_ids=included_fids,
+                    offset=offset,
+                    filter_by_formula=formula,
+                )
+                if server_date is not None:
+                    if earliest_server_date is None or server_date < earliest_server_date:
+                        earliest_server_date = server_date
+
+                records = page.get("records") or []
+                if records:
+                    rows_fetched += len(records)
+                    typed_batch: list[tuple[str, Any, dict[str, Any]]] = []
+                    raw_batch: list[tuple[str, dict[str, Any]]] = []
+                    page_ids: list[str] = []
+                    for rec in records:
+                        rec_id = str(rec["id"])
+                        page_ids.append(rec_id)
+                        seen_ids.add(rec_id)
+                        clean_by_id, clean_by_name = sanitize_record_once(rec, plan)
+                        if write_typed:
+                            typed_batch.append((rec_id, rec.get("createdTime"), clean_by_id))
+                        if dual_write_raw_all_bases:
+                            raw_batch.append((rec_id, clean_by_name))
+
+                    if write_typed:
+                        rows_written_typed += _upsert_typed_batch(
+                            cur, target_schema, target_table, col_plan, typed_batch, sweep_started_at
+                        )
+                    if dual_write_raw_all_bases:
+                        rows_written_raw += _upsert_raw_records_batch(
+                            cur, base_id, table_id, raw_batch, sweep_started_at
+                        )
+                    _upsert_record_presence_batch(cur, base_id, table_id, page_ids, sweep_started_at)
+
+                offset = page.get("offset")
+                if not offset:
+                    break
+
+            # Cursor comes from Airtable's HTTP Date header minus 5-minute overlap.
+            anchor_ts = earliest_server_date or sweep_started_at
+            new_cursor_ts = anchor_ts - CURSOR_OVERLAP
+
+            # Daily full reconciliation + safe hard-delete detection
+            if effective_mode == "reconcile":
+                grace_cutoff = sweep_started_at - DELETE_GRACE_PERIOD
+                cur.execute(
+                    f"""
+                    SELECT COUNT(*) FROM {RECORD_PRESENCE_TABLE}
+                    WHERE base_id = %s AND table_id = %s
+                    """,
+                    (base_id, table_id),
+                )
+                total_known = int(cur.fetchone()[0] or 0)
+
+                cur.execute(
+                    f"""
+                    UPDATE {RECORD_PRESENCE_TABLE}
+                    SET missed_sweep_count = missed_sweep_count + 1,
+                        missing_since = COALESCE(missing_since, %s::timestamptz)
+                    WHERE base_id = %s
+                      AND table_id = %s
+                      AND last_seen_sweep_at < %s::timestamptz
+                      AND first_seen_at < %s::timestamptz
+                    RETURNING record_id, missed_sweep_count
+                    """,
+                    (sweep_started_at, base_id, table_id, sweep_started_at, grace_cutoff),
+                )
+                missing_rows = cur.fetchall()
+                confirmed_to_delete: list[str] = []
+                single_miss_candidates: list[str] = []
+                for rec_id, missed_count in missing_rows:
+                    if int(missed_count) >= 2:
+                        confirmed_to_delete.append(str(rec_id))
+                    else:
+                        single_miss_candidates.append(str(rec_id))
+
+                # Optional small-batch 404 confirmation for 1st-miss candidates
+                if (
+                    confirm_deletes_via_api
+                    and single_miss_candidates
+                    and len(single_miss_candidates) <= CONFIRM_DELETE_MAX_CANDIDATES
+                ):
+                    abort_deletes_due_to_api = False
+                    for rec_id in single_miss_candidates:
+                        try:
+                            client.get_record(base_id, table_id, rec_id)
+                        except AirtableApiError as api_exc:
+                            if api_exc.status_code == 404:
+                                confirmed_to_delete.append(rec_id)
+                            else:
+                                # 403 / 5xx -> abort all deletes for safety
+                                abort_deletes_due_to_api = True
+                                break
+                    if abort_deletes_due_to_api:
+                        confirmed_to_delete = []
+
+                # Circuit breaker: abort deletes if >5% of table AND >10 rows
+                if (
+                    len(confirmed_to_delete) > DELETE_CIRCUIT_BREAKER_MIN_ROWS
+                    and total_known > 0
+                    and (len(confirmed_to_delete) / total_known) > DELETE_CIRCUIT_BREAKER_RATIO
+                ):
+                    circuit_breaker_tripped = True
+                    logger.warning(
+                        "Airtable delete circuit breaker tripped for %s/%s: "
+                        "%d of %d rows (%.1f%%) missing; aborting deletes",
+                        base_id,
+                        table_id,
+                        len(confirmed_to_delete),
+                        total_known,
+                        100.0 * len(confirmed_to_delete) / total_known,
+                    )
+                    confirmed_to_delete = []
+
+                if confirmed_to_delete:
+                    if write_typed:
+                        cur.execute(
+                            sql.SQL("DELETE FROM {}.{} WHERE record_id = ANY(%s)").format(
+                                sql.Identifier(target_schema), sql.Identifier(target_table)
+                            ),
+                            (confirmed_to_delete,),
+                        )
+                    if dual_write_raw_all_bases:
+                        cur.execute(
+                            f"""
+                            DELETE FROM {RAW_ALL_BASES_RECORDS_TABLE}
+                            WHERE base_id = %s AND table_id = %s AND record_id = ANY(%s)
+                            """,
+                            (base_id, table_id, confirmed_to_delete),
+                        )
+                    cur.execute(
+                        f"""
+                        DELETE FROM {RECORD_PRESENCE_TABLE}
+                        WHERE base_id = %s AND table_id = %s AND record_id = ANY(%s)
+                        """,
+                        (base_id, table_id, confirmed_to_delete),
+                    )
+                    rows_deleted = len(confirmed_to_delete)
+
+            # Compute current row count from presence table
+            cur.execute(
+                f"SELECT COUNT(*) FROM {RECORD_PRESENCE_TABLE} WHERE base_id = %s AND table_id = %s",
+                (base_id, table_id),
+            )
+            current_row_count = int(cur.fetchone()[0] or 0)
+
+            # Commit (rows, new_cursor) atomically in the SAME transaction
+            reconciled_at_val = sweep_started_at if effective_mode == "reconcile" else None
+            cur.execute(
+                f"""
+                INSERT INTO {SYNC_STATE_TABLE} (
+                    base_id, table_id, last_cursor_ts, last_synced_at, last_reconciled_at,
+                    tier, consecutive_errors, last_error, row_count,
+                    target_schema, target_table, first_seen_at, updated_at
+                )
+                VALUES (
+                    %s, %s, %s::timestamptz, %s::timestamptz, %s::timestamptz,
+                    %s, 0, NULL, %s,
+                    %s, %s, %s::timestamptz, NOW()
+                )
+                ON CONFLICT (base_id, table_id) DO UPDATE SET
+                    last_cursor_ts = EXCLUDED.last_cursor_ts,
+                    last_synced_at = EXCLUDED.last_synced_at,
+                    last_reconciled_at = COALESCE(EXCLUDED.last_reconciled_at, {SYNC_STATE_TABLE}.last_reconciled_at),
+                    consecutive_errors = 0,
+                    last_error = NULL,
+                    row_count = EXCLUDED.row_count,
+                    target_schema = EXCLUDED.target_schema,
+                    target_table = EXCLUDED.target_table,
+                    updated_at = NOW()
+                """,
+                (
+                    base_id,
+                    table_id,
+                    new_cursor_ts,
+                    sweep_started_at,
+                    reconciled_at_val,
+                    effective_tier,
+                    current_row_count,
+                    target_schema if write_typed else None,
+                    target_table if write_typed else None,
+                    sweep_started_at,
+                ),
+            )
+
+            # Best-effort update of ops.airtable_sync_table_status timestamps if present
+            cur.execute("SELECT to_regclass('ops.airtable_sync_table_status') IS NOT NULL")
+            if cur.fetchone()[0]:
+                cur.execute(
+                    """
+                    UPDATE ops.airtable_sync_table_status
+                    SET last_synced_at = %s::timestamptz,
+                        last_reconciled_at = COALESCE(%s::timestamptz, last_reconciled_at),
+                        updated_at = NOW()
+                    WHERE base_id = %s AND table_id = %s
+                    """,
+                    (sweep_started_at, reconciled_at_val, base_id, table_id),
+                )
+
+        conn.commit()
+        return TableSyncResult(
+            base_id=base_id,
+            table_id=table_id,
+            table_name=table_name,
+            target_schema=target_schema if write_typed else None,
+            target_table=target_table if write_typed else None,
+            status="ok",
+            mode=effective_mode,
+            rows_fetched=rows_fetched,
+            rows_written_typed=rows_written_typed,
+            rows_written_raw=rows_written_raw,
+            rows_deleted=rows_deleted,
+            typed_skipped_dlt_managed=not write_typed,
+            circuit_breaker_tripped=circuit_breaker_tripped,
+            cursor_ts=new_cursor_ts,
+        )
+    except Exception as exc:
+        conn.rollback()
+        redacted = redact_secrets(f"{type(exc).__name__}: {exc}", secrets, max_chars=500)
+        try:
+            _record_table_error(
+                conn,
+                base_id=base_id,
+                table_id=table_id,
+                target_schema=target_schema if write_typed else None,
+                target_table=target_table if write_typed else None,
+                tier=tier,
+                error_message=redacted,
+            )
+        except Exception:
+            conn.rollback()
+        return TableSyncResult(
+            base_id=base_id,
+            table_id=table_id,
+            table_name=table_name,
+            target_schema=target_schema if write_typed else None,
+            target_table=target_table if write_typed else None,
+            status="error",
+            mode=mode,
+            typed_skipped_dlt_managed=not write_typed,
+            error=redacted,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Base & cycle orchestration
+# ---------------------------------------------------------------------------
+
+
+def _load_approvals_if_present(conn: Any, base_id: str) -> dict[str, AirtableApproval]:
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (APPROVALS_TABLE,))
+        if not cur.fetchone()[0]:
+            return {}
+        return load_current_approvals(cur, base_id)
+
+
+def sync_base(
+    client: AirtableClient,
+    conn: Any,
+    *,
+    base_id: str,
+    base_name: str,
+    target_schema: str,
+    dlt_managed_schemas: frozenset[str],
+    include_dlt_managed: bool = False,
+    dual_write_raw_all_bases: bool = True,
+    mode: str = "incremental",
+    tier: str = "warm",
+    confirm_deletes_via_api: bool = True,
+    now_fn: Any = None,
+    secrets: Iterable[str] = (),
+) -> BaseSyncResult:
+    """Sync all tables of one Airtable base."""
+    approvals = _load_approvals_if_present(conn, base_id)
+    base_approval = approvals.get(BASE_ROW)
+    if base_approval is not None and base_approval.base_action == "exclude_base":
+        return BaseSyncResult(
+            base_id=base_id,
+            base_name=base_name,
+            target_schema=target_schema,
+            status="skipped_excluded",
+        )
+
+    write_typed = include_dlt_managed or (target_schema not in dlt_managed_schemas)
+    try:
+        tables = client.get_base_tables(base_id)
+    except Exception as exc:
+        redacted = redact_secrets(f"{type(exc).__name__}: {exc}", secrets, max_chars=500)
+        return BaseSyncResult(
+            base_id=base_id,
+            base_name=base_name,
+            target_schema=target_schema,
+            status="error",
+            typed_skipped_dlt_managed=not write_typed,
+            error=redacted,
+        )
+
+    # Compute credential_field_ids across ALL tables of the base (lookups cross tables)
+    base_fields_by_id: dict[str, dict[str, Any]] = {}
+    for tbl in tables:
+        for f in tbl.get("fields") or []:
+            if f.get("id"):
+                base_fields_by_id[str(f["id"])] = dict(f)
+    base_cred_ids = credential_field_ids(base_fields_by_id)
+
+    if dual_write_raw_all_bases:
+        synced_at = (now_fn or (lambda: datetime.now(timezone.utc)))()
+        with conn.cursor() as cur:
+            _upsert_raw_base(cur, base_id, base_name, tables, synced_at)
+        conn.commit()
+
+    table_names = resolve_table_names(
+        (str(t["id"]), str(t.get("name") or t["id"])) for t in tables if t.get("id")
+    )
+
+    table_results: list[TableSyncResult] = []
+    for tbl in tables:
+        tid = str(tbl.get("id") or "")
+        if not tid:
+            continue
+        res = sync_table(
+            client,
+            conn,
+            base_id=base_id,
+            base_name=base_name,
+            table_meta=tbl,
+            base_credential_ids=base_cred_ids,
+            target_schema=target_schema,
+            target_table=table_names[tid],
+            write_typed=write_typed,
+            dual_write_raw_all_bases=dual_write_raw_all_bases,
+            approval=approvals.get(tid),
+            mode=mode,
+            tier=tier,
+            confirm_deletes_via_api=confirm_deletes_via_api,
+            now_fn=now_fn,
+            secrets=secrets,
+        )
+        table_results.append(res)
+
+    has_error = any(t.status == "error" for t in table_results)
+    return BaseSyncResult(
+        base_id=base_id,
+        base_name=base_name,
+        target_schema=target_schema,
+        status="error" if has_error else "ok",
+        typed_skipped_dlt_managed=not write_typed,
+        tables=table_results,
+    )
+
+
+def resolve_hot_base_ids(conn: Any, explicit_base_ids: Iterable[str] | None = None) -> list[str]:
+    """Hot bases from explicit args, ``AIRTABLE_SYNC_HOT_BASE_IDS``, or ``ops.airtable_sync_state.tier = 'hot'``."""
+    ids: list[str] = []
+    seen: set[str] = set()
+    for bid in explicit_base_ids or ():
+        if bid and bid not in seen:
+            seen.add(bid)
+            ids.append(bid)
+    for bid in parse_hot_base_ids():
+        if bid not in seen:
+            seen.add(bid)
+            ids.append(bid)
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (SYNC_STATE_TABLE,))
+        if cur.fetchone()[0]:
+            cur.execute(f"SELECT DISTINCT base_id FROM {SYNC_STATE_TABLE} WHERE tier = 'hot' ORDER BY base_id")
+            for (bid,) in cur.fetchall():
+                if bid and bid not in seen:
+                    seen.add(bid)
+                    ids.append(str(bid))
+    return ids
+
+
+def run_sync_cycle(
+    client: AirtableClient,
+    conn: Any,
+    *,
+    mode: str = "incremental",
+    tier: str = "warm",
+    base_ids: Iterable[str] | None = None,
+    exclude_base_ids: Iterable[str] | None = None,
+    include_dlt_managed: bool = False,
+    dual_write_raw_all_bases: bool = True,
+    confirm_deletes_via_api: bool = True,
+    catalog_path: Path | None = None,
+    now_fn: Any = None,
+    secrets: Iterable[str] = (),
+) -> SyncCycleReport:
+    """Run one sync cycle across selected Airtable bases."""
+    t0 = time.monotonic()
+    ensure_sync_state_schema(conn)
+    if dual_write_raw_all_bases:
+        ensure_raw_all_bases_schema(conn)
+
+    dlt_managed = load_dlt_managed_airtable_schemas(catalog_path)
+    all_bases = client.list_bases()
+    all_schema_names = resolve_base_schema_names(
+        (str(b["id"]), str(b.get("name") or b["id"])) for b in all_bases if b.get("id")
+    )
+
+    include_set = set(base_ids) if base_ids is not None else None
+    exclude_set = set(exclude_base_ids or ())
+    selected = [
+        b
+        for b in all_bases
+        if b.get("id")
+        and (include_set is None or str(b["id"]) in include_set)
+        and str(b["id"]) not in exclude_set
+    ]
+
+    report = SyncCycleReport(mode=mode, status="ok", bases_scanned=len(selected))
+    for base in selected:
+        bid = str(base["id"])
+        bname = str(base.get("name") or bid)
+        bres = sync_base(
+            client,
+            conn,
+            base_id=bid,
+            base_name=bname,
+            target_schema=all_schema_names[bid],
+            dlt_managed_schemas=dlt_managed,
+            include_dlt_managed=include_dlt_managed,
+            dual_write_raw_all_bases=dual_write_raw_all_bases,
+            mode=mode,
+            tier=tier,
+            confirm_deletes_via_api=confirm_deletes_via_api,
+            now_fn=now_fn,
+            secrets=secrets,
+        )
+        report.base_results.append(bres)
+        if bres.typed_skipped_dlt_managed:
+            report.bases_skipped_dlt_managed += 1
+        if bres.status == "ok":
+            report.bases_synced += 1
+        elif bres.status == "error" and bres.error:
+            report.errors.append({"base_id": bid, "base_name": bname, "error": bres.error})
+
+        for tres in bres.tables:
+            report.rows_fetched += tres.rows_fetched
+            report.rows_written_typed += tres.rows_written_typed
+            report.rows_written_raw += tres.rows_written_raw
+            report.rows_deleted += tres.rows_deleted
+            if tres.circuit_breaker_tripped:
+                report.circuit_breakers_tripped += 1
+            if tres.status == "ok":
+                report.tables_synced += 1
+            elif tres.status == "skipped_excluded":
+                report.tables_excluded += 1
+            elif tres.status == "error":
+                report.tables_errored += 1
+                report.errors.append(
+                    {
+                        "base_id": bid,
+                        "table_id": tres.table_id,
+                        "table_name": tres.table_name,
+                        "error": tres.error,
+                    }
+                )
+
+    report.duration_ms = int((time.monotonic() - t0) * 1000)
+    if report.errors:
+        report.status = "error" if report.tables_synced == 0 and report.bases_synced == 0 else "partial_error"
+    return report
+
+
+def run_hot_sync(
+    client: AirtableClient,
+    conn: Any,
+    *,
+    base_ids: Iterable[str] | None = None,
+    include_dlt_managed: bool = False,
+    dual_write_raw_all_bases: bool = True,
+    catalog_path: Path | None = None,
+    now_fn: Any = None,
+    secrets: Iterable[str] = (),
+) -> SyncCycleReport:
+    """Run incremental sync over configured hot bases."""
+    ensure_sync_state_schema(conn)
+    hot_ids = resolve_hot_base_ids(conn, base_ids)
+    if not hot_ids:
+        return SyncCycleReport(mode="hot", status="ok")
+    report = run_sync_cycle(
+        client,
+        conn,
+        mode="incremental",
+        tier="hot",
+        base_ids=hot_ids,
+        include_dlt_managed=include_dlt_managed,
+        dual_write_raw_all_bases=dual_write_raw_all_bases,
+        catalog_path=catalog_path,
+        now_fn=now_fn,
+        secrets=secrets,
+    )
+    report.mode = "hot"
+    return report
+
+
+def run_warm_cold_sync(
+    client: AirtableClient,
+    conn: Any,
+    *,
+    base_ids: Iterable[str] | None = None,
+    include_dlt_managed: bool = False,
+    dual_write_raw_all_bases: bool = True,
+    catalog_path: Path | None = None,
+    now_fn: Any = None,
+    secrets: Iterable[str] = (),
+) -> SyncCycleReport:
+    """Run incremental sync over all non-hot bases (or explicit ``base_ids``)."""
+    ensure_sync_state_schema(conn)
+    hot_ids = [] if base_ids is not None else resolve_hot_base_ids(conn)
+    report = run_sync_cycle(
+        client,
+        conn,
+        mode="incremental",
+        tier="warm",
+        base_ids=base_ids,
+        exclude_base_ids=hot_ids,
+        include_dlt_managed=include_dlt_managed,
+        dual_write_raw_all_bases=dual_write_raw_all_bases,
+        catalog_path=catalog_path,
+        now_fn=now_fn,
+        secrets=secrets,
+    )
+    report.mode = "warm_cold"
+    return report
+
+
+def run_reconcile(
+    client: AirtableClient,
+    conn: Any,
+    *,
+    base_ids: Iterable[str] | None = None,
+    include_dlt_managed: bool = False,
+    dual_write_raw_all_bases: bool = True,
+    confirm_deletes_via_api: bool = True,
+    catalog_path: Path | None = None,
+    now_fn: Any = None,
+    secrets: Iterable[str] = (),
+) -> SyncCycleReport:
+    """Run daily full reconciliation + safe hard-delete detection."""
+    return run_sync_cycle(
+        client,
+        conn,
+        mode="reconcile",
+        tier="warm",
+        base_ids=base_ids,
+        include_dlt_managed=include_dlt_managed,
+        dual_write_raw_all_bases=dual_write_raw_all_bases,
+        confirm_deletes_via_api=confirm_deletes_via_api,
+        catalog_path=catalog_path,
+        now_fn=now_fn,
+        secrets=secrets,
+    )
+
+
+def create_reconcile_client(settings: AirtableSyncSettings) -> AirtableClient:
+    return AirtableClient.for_reconcile(settings.require_pat(), settings)

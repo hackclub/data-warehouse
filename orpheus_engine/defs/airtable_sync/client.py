@@ -193,6 +193,24 @@ class DualRateLimiter:
                 self.global_bucket.paused_until = max(self.global_bucket.paused_until, now + pause_s)
 
 
+def parse_http_date(value: str | None) -> datetime | None:
+    """Parse an HTTP ``Date`` header into a timezone-aware UTC ``datetime``."""
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        when = email.utils.parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when.astimezone(timezone.utc)
+
+
 def parse_retry_after(value: str | None, *, now: datetime | None = None) -> float | None:
     """Seconds to wait from a ``Retry-After`` header (delta-seconds or an HTTP date)."""
     if value is None:
@@ -321,14 +339,14 @@ class AirtableClient:
     def _redact(self, text: Any) -> str:
         return redact_secrets(text, (self._token,), max_chars=500)
 
-    def request(
+    def request_with_headers(
         self,
         method: str,
         path: str,
         *,
         params: list[tuple[str, str]] | Mapping[str, Any] | None = None,
         json_body: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], dict[str, str]]:
         url = self.settings.api_root + path
         base_id = extract_base_id(path)
         headers = {"Authorization": f"Bearer {self._token}"}
@@ -373,9 +391,21 @@ class AirtableClient:
             if status >= 400:
                 raise self._error(resp, method, path)
             self.limiter.record_success(base_id)
+            resp_headers = {str(k): str(v) for k, v in (getattr(resp, "headers", None) or {}).items()}
             if status == 204 or not getattr(resp, "content", b"x"):
-                return {}
-            return resp.json()
+                return {}, resp_headers
+            return resp.json(), resp_headers
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: list[tuple[str, str]] | Mapping[str, Any] | None = None,
+        json_body: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        body, _ = self.request_with_headers(method, path, params=params, json_body=json_body)
+        return body
 
     def _error(self, resp: Any, method: str, path: str) -> AirtableApiError:
         error_type = None
@@ -433,11 +463,28 @@ class AirtableClient:
             body["sort"] = [{"field": s["field"], "direction": s.get("direction", "asc")} for s in sort_list]
         return "POST", path + "/listRecords", None, body
 
-    def list_records_page(self, base_id: str, table_id: str, **kwargs: Any) -> dict[str, Any]:
+    def list_records_page_with_meta(
+        self, base_id: str, table_id: str, **kwargs: Any
+    ) -> tuple[dict[str, Any], datetime | None]:
+        """Fetch one page of records plus the parsed UTC ``Date`` header from Airtable."""
         method, path, params, body = self.list_records_request(base_id, table_id, **kwargs)
         if method == "POST":
             self.stats["post_list_records"] += 1
-        return self.request(method, path, params=params, json_body=body)
+        page, resp_headers = self.request_with_headers(method, path, params=params, json_body=body)
+        date_header = resp_headers.get("Date") or resp_headers.get("date")
+        return page, parse_http_date(date_header)
+
+    def list_records_page(self, base_id: str, table_id: str, **kwargs: Any) -> dict[str, Any]:
+        page, _ = self.list_records_page_with_meta(base_id, table_id, **kwargs)
+        return page
+
+    def get_record(self, base_id: str, table_id: str, record_id: str) -> dict[str, Any]:
+        """Fetch a single record by id (used for small-batch 404 delete confirmation)."""
+        return self.request(
+            "GET",
+            f"/v0/{base_id}/{table_id}/{record_id}",
+            params=[("returnFieldsByFieldId", "true")],
+        )
 
     def iter_records(self, base_id: str, table_id: str, **kwargs: Any) -> Iterator[dict[str, Any]]:
         offset = None

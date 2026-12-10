@@ -27,12 +27,13 @@ TOOL = REPO_ROOT / "bin" / "warehouse-airtable-sync"
 CONTAINER_SOURCE = REPO_ROOT / "bin" / "_warehouse_airtable_sync_container.py"
 APP_CONTAINER = "fake-app"
 
+FAKE_SYNC_PAT = "synthetic-airtable-sync-pat-for-tests"
 FAKE_PAT = "synthetic-airtable-pat-for-tests"
 FAKE_ENTERPRISE_PAT = "synthetic-enterprise-pat-for-tests"
 FAKE_ACCOUNT = "entSyntheticAcct1"
 FAKE_CONTAINER_URL = "postgres://sync_login:synthetic-container-password@db.example.test/warehouse"
 CONTAINER_OWN_PAT = "synthetic-container-own-pat"
-SECRETS = (FAKE_PAT, FAKE_ENTERPRISE_PAT, "synthetic-container-password", CONTAINER_OWN_PAT)
+SECRETS = (FAKE_SYNC_PAT, FAKE_PAT, FAKE_ENTERPRISE_PAT, "synthetic-container-password", CONTAINER_OWN_PAT)
 
 STUB_SSH = """#!/bin/sh
 # Like real ssh: drop the host, join the rest and hand it to a shell.
@@ -89,6 +90,8 @@ print(json.dumps({{
     "has_warehouse_url": bool(os.environ.get("WAREHOUSE_COOLIFY_URL")),
     "pat_ok": os.environ.get("AIRTABLE_PERSONAL_ACCESS_TOKEN") == {pat!r},
     "has_pat": "AIRTABLE_PERSONAL_ACCESS_TOKEN" in os.environ,
+    "sync_pat_ok": os.environ.get("AIRTABLE_SYNC_PAT") == {sync_pat!r},
+    "has_sync_pat": "AIRTABLE_SYNC_PAT" in os.environ,
     "enterprise_ok": os.environ.get("AIRTABLE_ENTERPRISE_PAT") == {ent!r},
     "has_enterprise": "AIRTABLE_ENTERPRISE_PAT" in os.environ,
     "account": os.environ.get("AIRTABLE_ENTERPRISE_ACCOUNT_ID"),
@@ -125,7 +128,12 @@ class Host:
         self._executable(stub_bin / "docker", STUB_DOCKER.format(python=sys.executable, own_pat=CONTAINER_OWN_PAT))
         self._executable(
             self.app_root / ".venv" / "bin" / "python",
-            STUB_APP_PYTHON.format(python=sys.executable, pat=FAKE_PAT, ent=FAKE_ENTERPRISE_PAT),
+            STUB_APP_PYTHON.format(
+                python=sys.executable,
+                pat=FAKE_PAT,
+                sync_pat=FAKE_SYNC_PAT,
+                ent=FAKE_ENTERPRISE_PAT,
+            ),
         )
         self.dotenv = root / "fake.env"
         self.dotenv.write_text("")
@@ -191,21 +199,20 @@ def test_requires_elevated_and_a_reason_before_touching_the_host(host):
     assert host.logged() == ""
 
 
-@pytest.mark.parametrize("command", ["daemon", "run-once", "drop-everything"])
+@pytest.mark.parametrize("command", ["daemon", "drop-everything"])
 def test_refuses_other_commands(host, command):
     result = host.run("--elevated", "--reason", "x", command)
     assert result.returncode == 2
-    assert (
-        "--elevated runs only apply-approval, init-schema, pending-reviews, status, "
-        "sync-catalog, sync-permissions"
-    ) in result.stderr
+    assert "--elevated runs only" in result.stderr
+    assert "reconcile" in result.stderr and "run-hot" in result.stderr and "run-once" in result.stderr
     assert host.logged() == ""
 
 
 @pytest.mark.parametrize(
     "flag",
     ["--warehouse-url", "--warehouse-url=postgres://x", "--warehouse", "--token", "--pat=abc",
-     "--enterprise-pat", "--api-key", "--password", "--ssh-relay", "--ssh-relay-cmd=ssh x"],
+     "--sync-pat", "--sync-pat=xyz", "--enterprise-pat", "--api-key", "--password",
+     "--ssh-relay", "--ssh-relay-cmd=ssh x"],
 )
 def test_refuses_secret_and_connection_flags_on_argv(host, flag):
     for command in ("sync-catalog", "sync-permissions", "status"):
@@ -217,13 +224,42 @@ def test_refuses_secret_and_connection_flags_on_argv(host, flag):
 
 def test_needs_the_tokens_in_the_environment_and_never_prints_them(host):
     result = host.run("--elevated", "--reason", "x", "sync-catalog", AIRTABLE_PERSONAL_ACCESS_TOKEN=None)
-    assert result.returncode == 2 and "sync-catalog needs AIRTABLE_PERSONAL_ACCESS_TOKEN" in result.stderr
+    assert result.returncode == 2 and "AIRTABLE_SYNC_PAT or AIRTABLE_PERSONAL_ACCESS_TOKEN" in result.stderr
     result = host.run("--elevated", "--reason", "x", "sync-permissions", AIRTABLE_ENTERPRISE_PAT="")
-    assert result.returncode == 2 and "sync-permissions needs AIRTABLE_ENTERPRISE_PAT" in result.stderr
+    assert result.returncode == 2 and "AIRTABLE_SYNC_PAT or AIRTABLE_ENTERPRISE_PAT" in result.stderr
     result = host.run("--elevated", "--reason", "x", "sync-permissions", AIRTABLE_ENTERPRISE_ACCOUNT_ID=None)
     assert result.returncode == 2 and "AIRTABLE_ENTERPRISE_ACCOUNT_ID" in result.stderr
+    result = host.run("--elevated", "--reason", "x", "run-hot", AIRTABLE_PERSONAL_ACCESS_TOKEN=None)
+    assert result.returncode == 2 and "AIRTABLE_SYNC_PAT or AIRTABLE_PERSONAL_ACCESS_TOKEN" in result.stderr
     _assert_no_secrets(host, result.stdout, result.stderr)
     assert host.logged() == ""
+
+
+def test_unified_sync_pat_works_for_all_commands(host):
+    for cmd, extra_args in (
+        ("sync-catalog", []),
+        ("sync-permissions", []),
+        ("run-hot", []),
+        ("run-warm-cold", []),
+        ("reconcile", []),
+        ("run-once", ["--base-id", "appSynthBase00001"]),
+    ):
+        res = host.run(
+            "--elevated",
+            "--reason",
+            f"test-{cmd}",
+            cmd,
+            *extra_args,
+            AIRTABLE_SYNC_PAT=FAKE_SYNC_PAT,
+            AIRTABLE_PERSONAL_ACCESS_TOKEN=None,
+            AIRTABLE_ENTERPRISE_PAT=None,
+        )
+        assert res.returncode == 0, res.stderr
+        rep = _report(res)
+        assert rep["command"] == cmd
+        assert rep["sync_pat_ok"] is True
+        assert rep["dagster_loaded"] is False
+    _assert_no_secrets(host, res.stdout, res.stderr)
 
 
 def test_sync_catalog_runs_the_uploaded_tree_in_the_container(host):
@@ -333,12 +369,18 @@ def test_upload_holds_only_the_sync_package_and_its_needs():
         "orpheus_engine/defs/airtable_sync/__init__.py",
         "orpheus_engine/defs/airtable_sync/cli.py",
         "orpheus_engine/defs/airtable_sync/client.py",
+        "orpheus_engine/defs/airtable_sync/engine.py",
         "orpheus_engine/permission_grants.py",
+        "orpheus_engine/warehouse_catalog.py",
         "scripts/airtable_sync.py",
+        "warehouse_catalog.json",
     } <= names
+    assert "orpheus_engine/defs/airtable_sync/definitions.py" not in names
     for name in names:
         assert "__pycache__" not in name and not name.endswith(".pyc")
-        assert name.startswith(("orpheus_engine/defs/airtable_sync/", "orpheus_engine/", "scripts/airtable_sync"))
+        assert name.startswith(
+            ("orpheus_engine/defs/airtable_sync/", "orpheus_engine/", "scripts/airtable_sync", "warehouse_catalog.json")
+        )
         assert "orchard" not in name
     for name in ("orpheus_engine/__init__.py", "orpheus_engine/defs/__init__.py"):
         assert files[name] == b""

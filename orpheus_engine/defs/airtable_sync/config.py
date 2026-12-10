@@ -11,9 +11,11 @@ import os
 from dataclasses import dataclass, field, fields, replace
 from typing import Mapping
 
+SYNC_PAT_VAR = "AIRTABLE_SYNC_PAT"
 PAT_VAR = "AIRTABLE_PERSONAL_ACCESS_TOKEN"
 ENTERPRISE_PAT_VAR = "AIRTABLE_ENTERPRISE_PAT"
 ENTERPRISE_ACCOUNT_VAR = "AIRTABLE_ENTERPRISE_ACCOUNT_ID"
+HOT_BASE_IDS_VAR = "AIRTABLE_SYNC_HOT_BASE_IDS"
 WAREHOUSE_URL_VAR = "WAREHOUSE_COOLIFY_URL"
 # Overrides WAREHOUSE_COOLIFY_URL for local runs; bin/warehouse-airtable-sync drops it.
 WAREHOUSE_OVERRIDE_VAR = "AIRTABLE_SYNC_WAREHOUSE_URL"
@@ -105,9 +107,10 @@ class AirtableSyncSettings:
         def get(name: str) -> str:
             return (source.get(name) or "").strip()
 
+        sync_pat = get(SYNC_PAT_VAR)
         values: dict[str, object] = {
-            "pat": get(PAT_VAR),
-            "enterprise_pat": get(ENTERPRISE_PAT_VAR),
+            "pat": sync_pat or get(PAT_VAR),
+            "enterprise_pat": sync_pat or get(ENTERPRISE_PAT_VAR),
             "enterprise_account_id": get(ENTERPRISE_ACCOUNT_VAR),
             "warehouse_url": get(WAREHOUSE_OVERRIDE_VAR) or get(WAREHOUSE_URL_VAR),
         }
@@ -124,12 +127,14 @@ class AirtableSyncSettings:
 
     def require_pat(self) -> str:
         if not self.pat:
-            raise ValueError(f"{PAT_VAR} must be set")
+            raise ValueError(f"{SYNC_PAT_VAR} or {PAT_VAR} must be set")
         return self.pat
 
     def require_enterprise(self) -> tuple[str, str]:
         if not self.enterprise_pat or not self.enterprise_account_id:
-            raise ValueError(f"{ENTERPRISE_PAT_VAR} and {ENTERPRISE_ACCOUNT_VAR} must be set")
+            raise ValueError(
+                f"{SYNC_PAT_VAR} (or {ENTERPRISE_PAT_VAR}) and {ENTERPRISE_ACCOUNT_VAR} must be set"
+            )
         return self.enterprise_pat, self.enterprise_account_id
 
     def require_warehouse_url(self) -> str:
@@ -160,6 +165,21 @@ def resolve_warehouse_url(explicit: str | None = None, env: Mapping[str, str] | 
     if not url:
         raise ValueError(f"{WAREHOUSE_OVERRIDE_VAR} or {WAREHOUSE_URL_VAR} must be set")
     return url
+
+
+def parse_hot_base_ids(raw: str | None = None, env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """Parse comma- or whitespace-separated Airtable base IDs from env or raw string."""
+    if raw is None:
+        source = os.environ if env is None else env
+        raw = source.get(HOT_BASE_IDS_VAR) or ""
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in str(raw).replace(",", " ").split():
+        cleaned = part.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return tuple(out)
 
 
 def application_name() -> str:

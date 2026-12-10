@@ -46,10 +46,18 @@ from _warehouse_relay import (  # noqa: E402
 )
 
 # Each command, and the secrets it needs from the caller's environment.
-ELEVATED_COMMANDS: dict[str, tuple[str, ...]] = {
+# A tuple of strings means "all required"; a nested tuple means "any one of these".
+ELEVATED_COMMANDS: dict[str, tuple[str | tuple[str, ...], ...]] = {
     "init-schema": (),
-    "sync-catalog": ("AIRTABLE_PERSONAL_ACCESS_TOKEN",),
-    "sync-permissions": ("AIRTABLE_ENTERPRISE_PAT", "AIRTABLE_ENTERPRISE_ACCOUNT_ID"),
+    "sync-catalog": (("AIRTABLE_SYNC_PAT", "AIRTABLE_PERSONAL_ACCESS_TOKEN"),),
+    "sync-permissions": (
+        ("AIRTABLE_SYNC_PAT", "AIRTABLE_ENTERPRISE_PAT"),
+        "AIRTABLE_ENTERPRISE_ACCOUNT_ID",
+    ),
+    "run-hot": (("AIRTABLE_SYNC_PAT", "AIRTABLE_PERSONAL_ACCESS_TOKEN"),),
+    "run-warm-cold": (("AIRTABLE_SYNC_PAT", "AIRTABLE_PERSONAL_ACCESS_TOKEN"),),
+    "reconcile": (("AIRTABLE_SYNC_PAT", "AIRTABLE_PERSONAL_ACCESS_TOKEN"),),
+    "run-once": (("AIRTABLE_SYNC_PAT", "AIRTABLE_PERSONAL_ACCESS_TOKEN"),),
     "pending-reviews": (),
     "apply-approval": (),
     "status": (),
@@ -57,6 +65,7 @@ ELEVATED_COMMANDS: dict[str, tuple[str, ...]] = {
 OPTIONAL_ENV: dict[str, tuple[str, ...]] = {
     # Enterprise workspace discovery flags bases the PAT cannot read.
     "sync-catalog": ("AIRTABLE_ENTERPRISE_PAT", "AIRTABLE_ENTERPRISE_ACCOUNT_ID"),
+    "run-hot": ("AIRTABLE_SYNC_HOT_BASE_IDS",),
 }
 # Secrets and connection targets come from the environment, and the container
 # reaches Airtable directly, so none of these may be passed on argv.
@@ -64,6 +73,7 @@ REFUSED_FLAGS = (
     "--warehouse-url",
     "--token",
     "--pat",
+    "--sync-pat",
     "--api-token",
     "--api-key",
     "--enterprise-pat",
@@ -77,8 +87,13 @@ REFUSED_FLAGS = (
 UPLOAD_GLOBS = (
     "orpheus_engine/defs/airtable_sync/*.py",
     "orpheus_engine/permission_grants.py",
+    "orpheus_engine/warehouse_catalog.py",
     "scripts/airtable_sync.py",
+    "warehouse_catalog.json",
 )
+# The Dagster wiring imports orpheus_engine.schedules and Dagster itself; the CLI
+# never imports it, so it stays out of the upload.
+UPLOAD_EXCLUDE = frozenset({"orpheus_engine/defs/airtable_sync/definitions.py"})
 EMPTY_PACKAGES = (
     "orpheus_engine/__init__.py",
     "orpheus_engine/defs/__init__.py",
@@ -100,16 +115,29 @@ def refuse_secret_flags(sync_args: list[str]) -> None:
 
 def secrets_from_env(command: str) -> dict[str, str]:
     supplied: dict[str, str] = {}
-    missing = []
-    for name in ELEVATED_COMMANDS[command]:
-        value = (os.environ.get(name) or "").strip()
-        if value:
-            supplied[name] = value
+    missing: list[str] = []
+    for req in ELEVATED_COMMANDS[command]:
+        if isinstance(req, tuple):
+            found = False
+            for name in req:
+                value = (os.environ.get(name) or "").strip()
+                if value:
+                    supplied[name] = value
+                    found = True
+                    break
+            if not found:
+                missing.append(" or ".join(req))
         else:
-            missing.append(name)
+            value = (os.environ.get(req) or "").strip()
+            if value:
+                supplied[req] = value
+            else:
+                missing.append(req)
     if missing:
         raise Refused(f"{command} needs {', '.join(missing)} in this shell's environment")
     for name in OPTIONAL_ENV.get(command, ()):
+        if name in supplied:
+            continue
         value = (os.environ.get(name) or "").strip()
         if value:
             supplied[name] = value
@@ -123,7 +151,9 @@ def upload_files(repo_root: Path = REPO_ROOT) -> dict[str, bytes]:
         if not matches:
             raise Refused(f"nothing to upload at {pattern}")
         for path in matches:
-            files[path.relative_to(repo_root).as_posix()] = path.read_bytes()
+            name = path.relative_to(repo_root).as_posix()
+            if name not in UPLOAD_EXCLUDE:
+                files[name] = path.read_bytes()
     return files
 
 

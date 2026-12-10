@@ -22,6 +22,13 @@ EXCLUDED_FROM_MAIN_JOB: set[dg.AssetKey] = {
     dg.AssetKey("orchard_catalog_sync"),
     dg.AssetKey("orchard_permissions_sync"),
     dg.AssetKey("orchard_data_sync"),
+    # Polling near-realtime Airtable sync (orpheus_engine/defs/airtable_sync/definitions.py)
+    # runs on its own metadata/hot/warm-cold/reconcile schedules and sensor.
+    dg.AssetKey("airtable_catalog_sync"),
+    dg.AssetKey("airtable_permissions_sync"),
+    dg.AssetKey("airtable_hot_sync"),
+    dg.AssetKey("airtable_warm_cold_sync"),
+    dg.AssetKey("airtable_daily_reconcile"),
 }
 
 # Run statuses that count as "still in flight" for the skip-if-running schedules.

@@ -610,9 +610,10 @@ def _validate_table_name(table_name: str) -> None:
 
 
 class ColumnListResult(tuple):
-    """2-tuple ``(columns, total)`` carrying optional Orchard table status metadata."""
+    """2-tuple ``(columns, total)`` carrying optional Orchard/Airtable table status metadata."""
 
     orchard_status: Optional[Dict[str, Any]]
+    airtable_status: Optional[Dict[str, Any]]
 
     def __new__(
         cls,
@@ -620,9 +621,11 @@ class ColumnListResult(tuple):
         total: int,
         *,
         orchard_status: Optional[Dict[str, Any]] = None,
+        airtable_status: Optional[Dict[str, Any]] = None,
     ) -> "ColumnListResult":
         obj = super().__new__(cls, (columns, total))
         obj.orchard_status = orchard_status
+        obj.airtable_status = airtable_status
         return obj
 
 
@@ -832,8 +835,15 @@ class Database:
             labels.append(f"{schema} (unmaterialized; {', '.join(parts)})")
         return labels
 
-    async def list_schemas(self) -> List[str]:
-        """List all non-system schemas in the database, plus unmaterialized Orchard target schemas."""
+    async def list_schemas(
+        self,
+        prefix: Optional[str] = None,
+        search: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> List[str]:
+        """List non-system schemas, plus unmaterialized Orchard targets, with optional filtering."""
+        if limit is not None and limit < 0:
+            raise ValueError("limit must be non-negative")
         sql = """
             SELECT schema_name
             FROM information_schema.schemata
@@ -845,9 +855,16 @@ class Database:
         rows, _ = await self.execute_query(sql)
         materialized = [row['schema_name'] for row in rows if not is_hidden_schema(row['schema_name'])]
         unmaterialized = await self._fetch_unmaterialized_orchard_schemas(set(materialized))
-        if not unmaterialized:
-            return materialized
-        return sorted(materialized + unmaterialized)
+        schemas = sorted(materialized + unmaterialized) if unmaterialized else materialized
+        if prefix:
+            low_prefix = prefix.lower()
+            schemas = [s for s in schemas if s.lower().startswith(low_prefix)]
+        if search:
+            low_search = search.lower()
+            schemas = [s for s in schemas if low_search in s.lower()]
+        if limit is not None:
+            schemas = schemas[:limit]
+        return schemas
 
     async def _fetch_orchard_table_status(
         self,
@@ -929,6 +946,91 @@ class Database:
             lines.append(f"Redacted columns: {', '.join(redacted)}")
         return "\n".join(lines) + "\n"
 
+    async def _fetch_airtable_table_status(
+        self,
+        schema_name: str,
+        table_name: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Query ``ops.airtable_sync_table_status`` joined with ``ops.airtable_sync_state``, degrading cleanly."""
+        status_sql = """
+            SELECT s.base_id,
+                   s.table_id,
+                   s.base_name,
+                   s.table_name,
+                   st.target_table,
+                   s.sync_status,
+                   s.status_reason,
+                   s.drift_detected_at,
+                   COALESCE(st.last_synced_at, s.last_synced_at) AS last_synced_at,
+                   s.excluded_fields,
+                   s.redacted_fields
+            FROM ops.airtable_sync_table_status s
+            JOIN ops.airtable_sync_state st
+              ON st.base_id = s.base_id AND st.table_id = s.table_id
+            WHERE st.target_schema = %s
+              AND st.target_table = %s
+            ORDER BY s.base_id, s.table_id
+            LIMIT 1
+        """
+        try:
+            rows, _ = await self.execute_query_with_params(status_sql, (schema_name, table_name))
+            return rows[0] if rows else None
+        except (
+            psycopg.errors.UndefinedTable,
+            psycopg.errors.InvalidSchemaName,
+            psycopg.errors.InsufficientPrivilege,
+        ):
+            return None
+
+    async def _fetch_airtable_table_statuses(self, schema_name: str) -> list[dict[str, Any]]:
+        """Query ``ops.airtable_sync_table_status`` for ``schema_name``, degrading cleanly if absent."""
+        status_sql = """
+            SELECT s.base_id,
+                   s.table_id,
+                   s.base_name,
+                   s.table_name,
+                   st.target_table,
+                   s.sync_status,
+                   s.status_reason,
+                   s.drift_detected_at,
+                   COALESCE(st.last_synced_at, s.last_synced_at) AS last_synced_at,
+                   s.excluded_fields,
+                   s.redacted_fields
+            FROM ops.airtable_sync_table_status s
+            JOIN ops.airtable_sync_state st
+              ON st.base_id = s.base_id AND st.table_id = s.table_id
+            WHERE st.target_schema = %s
+            ORDER BY st.target_table, s.table_id
+        """
+        try:
+            rows, _ = await self.execute_query_with_params(status_sql, (schema_name,))
+            return rows
+        except (
+            psycopg.errors.UndefinedTable,
+            psycopg.errors.InvalidSchemaName,
+            psycopg.errors.InsufficientPrivilege,
+        ):
+            return []
+
+    @staticmethod
+    def _format_airtable_status_lines(status_row: dict[str, Any]) -> str:
+        """Render Airtable sync status metadata for a materialized table."""
+        parts = [f"Airtable sync status: {status_row['sync_status']}"]
+        if status_row.get("last_synced_at") is not None:
+            parts.append(f"last_synced_at={status_row['last_synced_at']}")
+        if status_row.get("drift_detected_at") is not None:
+            parts.append(f"drift_detected_at={status_row['drift_detected_at']}")
+        lines = ["; ".join(parts)]
+        if status_row.get("status_reason"):
+            lines.append(f"Status reason: {status_row['status_reason']}")
+        excluded = status_row.get("excluded_fields") or []
+        if excluded:
+            lines.append(f"Excluded fields: {', '.join(excluded)}")
+        redacted = status_row.get("redacted_fields") or []
+        if redacted:
+            lines.append(f"Redacted fields: {', '.join(redacted)}")
+        return "\n".join(lines) + "\n"
+
     async def describe_schema(
         self,
         schema_name: str,
@@ -979,8 +1081,12 @@ class Database:
         status_by_wh_table = {
             row["warehouse_table_name"]: row for row in orchard_statuses
         }
+        airtable_statuses = await self._fetch_airtable_table_statuses(schema_name)
+        airtable_by_wh_table = {
+            row["target_table"]: row for row in airtable_statuses if row.get("target_table")
+        }
 
-        if not tables and not orchard_statuses:
+        if not tables and not orchard_statuses and not airtable_statuses:
             return f"Schema '{schema_name}' not found or has no tables."
 
         output_parts = [f"# Schema: {schema_name}\n"]
@@ -1018,6 +1124,8 @@ class Database:
                 table_block += f"{table_row['table_comment']}\n"
             if table_name in status_by_wh_table:
                 table_block += self._format_orchard_status_lines(status_by_wh_table[table_name])
+            if table_name in airtable_by_wh_table:
+                table_block += self._format_airtable_status_lines(airtable_by_wh_table[table_name])
             table_block += f"Columns ({total_columns} total)"
             if total_columns > max_columns:
                 table_block += f" - showing first {max_columns}"
@@ -1164,7 +1272,13 @@ class Database:
         )
 
         orchard_status = await self._fetch_orchard_table_status(schema_name, table_name)
-        return ColumnListResult(columns, total, orchard_status=orchard_status)
+        airtable_status = await self._fetch_airtable_table_status(schema_name, table_name)
+        return ColumnListResult(
+            columns,
+            total,
+            orchard_status=orchard_status,
+            airtable_status=airtable_status,
+        )
 
 
 # Global database instance

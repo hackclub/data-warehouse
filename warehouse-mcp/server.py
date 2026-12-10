@@ -310,7 +310,20 @@ async def list_tools() -> list[Tool]:
             ),
             inputSchema={
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "prefix": {
+                        "type": "string",
+                        "description": "Optional prefix filter (e.g. 'base_airtable_', 'marts_')"
+                    },
+                    "search": {
+                        "type": "string",
+                        "description": "Optional case-insensitive substring filter"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Optional maximum number of schemas to return"
+                    }
+                },
                 "required": []
             }
         ),
@@ -476,7 +489,10 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
             return [TextContent(type="text", text=response)]
         
         elif name == "list_schemas":
-            schemas = await db.list_schemas()
+            prefix = arguments.get("prefix")
+            search = arguments.get("search")
+            limit = arguments.get("limit")
+            schemas = await db.list_schemas(prefix=prefix, search=search, limit=limit)
             row_count = len(schemas)
             
             response = "Available schemas:\n"
@@ -503,14 +519,19 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
             result = await db.list_columns(schema_name, table_name, offset, limit)
             columns, total = result
             orchard_status = getattr(result, "orchard_status", None)
+            airtable_status = getattr(result, "airtable_status", None)
             row_count = len(columns)
             
             if not columns:
+                status_blocks = []
                 if orchard_status:
-                    status_block = db._format_orchard_status_lines(orchard_status).rstrip()
+                    status_blocks.append(db._format_orchard_status_lines(orchard_status).rstrip())
+                if airtable_status:
+                    status_blocks.append(db._format_airtable_status_lines(airtable_status).rstrip())
+                if status_blocks:
                     return [TextContent(
                         type="text",
-                        text=f"No materialized columns for {schema_name}.{table_name}.\n{status_block}"
+                        text=f"No materialized columns for {schema_name}.{table_name}.\n" + "\n".join(status_blocks)
                     )]
                 return [TextContent(
                     type="text",
@@ -523,6 +544,8 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
             ]
             if orchard_status:
                 lines.append(db._format_orchard_status_lines(orchard_status).rstrip())
+            if airtable_status:
+                lines.append(db._format_airtable_status_lines(airtable_status).rstrip())
             lines.extend([
                 "",
                 "| Column | Type | Nullable | Default |",

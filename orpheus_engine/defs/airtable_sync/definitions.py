@@ -1,0 +1,710 @@
+"""Dagster definitions for the polling-based near-realtime Airtable sync.
+
+Five assets, four jobs, three schedules and one sensor. Everything runs natively
+inside the Dagster app — no standalone daemon container.
+
+Metadata (every 15 minutes, ``airtable_metadata_sync_job``):
+
+- ``airtable_catalog_sync``: metadata-only catalog snapshot and SCD2 field history
+  into ``ops.airtable_catalog_*`` + ``ops.airtable_sync_table_status``.
+- ``airtable_permissions_sync``: Airtable Enterprise workspace/base/group/interface
+  access into ``ops.permission_*``.
+
+Data (Option C single-fetch dual-writer into ``base_airtable_<slug>.*`` and
+``base_airtable_raw_all_bases.{bases, records}``):
+
+- ``airtable_hot_sync``: incremental poll of hot bases (``AIRTABLE_SYNC_HOT_BASE_IDS``
+  or ``ops.airtable_sync_state.tier = 'hot'``), started by ``airtable_hot_sync_sensor``.
+- ``airtable_warm_cold_sync``: hourly incremental poll of all non-hot bases.
+- ``airtable_daily_reconcile``: daily full sweep with safe 2-sweep / 404 hard-delete
+  detection and a >5% (and >10 rows) circuit breaker.
+
+Missing configuration: when ``AIRTABLE_SYNC_PAT`` (or legacy PAT) / warehouse URL
+is unset, assets log a warning and return a materialization with ``skipped=True``
+instead of failing.
+
+All schedules and the hot sensor deploy STOPPED. All five assets are listed in
+``EXCLUDED_FROM_MAIN_JOB`` so the 6-hourly all-assets job never overlaps them.
+"""
+
+import hashlib
+import os
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from typing import Any, Iterator
+
+import dagster as dg
+import psycopg2
+
+from orpheus_engine.schedules import (
+    IN_FLIGHT_STATUSES,
+    NO_AUTO_RETRY_TAGS,
+    _make_skip_if_running_schedule,
+)
+
+from .approvals import (
+    STATUS_DRIFT_PAUSED,
+    STATUS_ERROR,
+    STATUS_EXCLUDED,
+    STATUS_PENDING_INITIAL_REVIEW,
+    STATUS_SYNCING,
+    TABLE_STATUS_TABLE,
+)
+from .client import AirtableClient
+from .config import (
+    ENTERPRISE_ACCOUNT_VAR,
+    ENTERPRISE_PAT_VAR,
+    PAT_VAR,
+    SYNC_PAT_VAR,
+    AirtableSyncSettings,
+    parse_hot_base_ids,
+    resolve_warehouse_url,
+    warehouse_session_options,
+)
+from .engine import (
+    SYNC_STATE_TABLE,
+    run_hot_sync,
+    run_reconcile,
+    run_warm_cold_sync,
+)
+from .permissions import sync_airtable_permissions
+from .redaction import redact_secrets
+from .schema_history import sync_airtable_catalog
+
+GROUP_NAME = "airtable_sync"
+
+AIRTABLE_CATALOG_SYNC_KEY = dg.AssetKey("airtable_catalog_sync")
+AIRTABLE_PERMISSIONS_SYNC_KEY = dg.AssetKey("airtable_permissions_sync")
+AIRTABLE_HOT_SYNC_KEY = dg.AssetKey("airtable_hot_sync")
+AIRTABLE_WARM_COLD_SYNC_KEY = dg.AssetKey("airtable_warm_cold_sync")
+AIRTABLE_DAILY_RECONCILE_KEY = dg.AssetKey("airtable_daily_reconcile")
+
+AIRTABLE_METADATA_ASSET_KEYS: tuple[dg.AssetKey, ...] = (
+    AIRTABLE_CATALOG_SYNC_KEY,
+    AIRTABLE_PERMISSIONS_SYNC_KEY,
+)
+AIRTABLE_ASSET_KEYS: tuple[dg.AssetKey, ...] = (
+    *AIRTABLE_METADATA_ASSET_KEYS,
+    AIRTABLE_HOT_SYNC_KEY,
+    AIRTABLE_WARM_COLD_SYNC_KEY,
+    AIRTABLE_DAILY_RECONCILE_KEY,
+)
+
+HOT_SYNC_LOCK_NAME = "airtable_hot_sync"
+WARM_COLD_SYNC_LOCK_NAME = "airtable_warm_cold_sync"
+DAILY_RECONCILE_LOCK_NAME = "airtable_daily_reconcile"
+
+# Backoff after a failed hot sync run so persistent errors do not trigger
+# failing runs on every 2-minute sensor tick.
+FAILURE_BACKOFF_SECONDS = 600
+
+_TABLE_STATUSES = (
+    STATUS_SYNCING,
+    STATUS_PENDING_INITIAL_REVIEW,
+    STATUS_DRIFT_PAUSED,
+    STATUS_EXCLUDED,
+    STATUS_ERROR,
+)
+
+
+# ---------------------------------------------------------------------------
+# Environment, locks & helpers
+# ---------------------------------------------------------------------------
+
+
+def _env(name: str) -> str:
+    return (os.environ.get(name) or "").strip()
+
+
+def _warehouse_url_or_none() -> str | None:
+    try:
+        return resolve_warehouse_url()
+    except ValueError:
+        return None
+
+
+def _missing_config(*, pat: bool = False, enterprise: bool = False) -> str | None:
+    """Return why an Airtable sync asset cannot run, or None when configured."""
+    missing: list[str] = []
+    if _warehouse_url_or_none() is None:
+        missing.append("WAREHOUSE_COOLIFY_URL (or AIRTABLE_SYNC_WAREHOUSE_URL)")
+    sync_pat = _env(SYNC_PAT_VAR)
+    if pat and not (sync_pat or _env(PAT_VAR)):
+        missing.append(f"{SYNC_PAT_VAR} (or {PAT_VAR})")
+    if enterprise:
+        if not (sync_pat or _env(ENTERPRISE_PAT_VAR)):
+            missing.append(f"{SYNC_PAT_VAR} (or {ENTERPRISE_PAT_VAR})")
+        if not _env(ENTERPRISE_ACCOUNT_VAR):
+            missing.append(ENTERPRISE_ACCOUNT_VAR)
+    if not missing:
+        return None
+    return f"{' and '.join(missing)} {'is' if len(missing) == 1 else 'are'} not set"
+
+
+def _skipped(context: dg.AssetExecutionContext, reason: str) -> dg.MaterializeResult:
+    context.log.warning(f"Skipping {context.asset_key.to_user_string()}: {reason}")
+    return dg.MaterializeResult(metadata={"skipped": True, "reason": reason})
+
+
+def _connect_warehouse(url: str) -> Any:
+    return psycopg2.connect(
+        url,
+        connect_timeout=10,
+        options=warehouse_session_options(),
+    )
+
+
+def _advisory_lock_key(lock_name: str) -> int:
+    digest = hashlib.sha256(f"airtable_sync_cycle:{lock_name}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
+@contextmanager
+def _try_warehouse_lock(url: str, lock_name: str) -> Iterator[bool]:
+    """Hold a session-level warehouse advisory lock; yield False if another session has it."""
+    conn = psycopg2.connect(
+        url,
+        connect_timeout=10,
+        application_name=f"orpheus sync lock {lock_name}"[:63],
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=3,
+    )
+    key = _advisory_lock_key(lock_name)
+    acquired = False
+    try:
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_try_advisory_lock(%s)", (key,))
+            acquired = bool(cur.fetchone()[0])
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_unlock(%s)", (key,))
+            except psycopg2.Error:
+                pass
+        conn.close()
+
+
+def _table_status_counts(conn: Any) -> dict[str, int]:
+    counts = {status: 0 for status in _TABLE_STATUSES}
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (TABLE_STATUS_TABLE,))
+        if not cur.fetchone()[0]:
+            return counts
+        cur.execute(f"SELECT sync_status, COUNT(*) FROM {TABLE_STATUS_TABLE} GROUP BY sync_status")
+        for status, count in cur.fetchall():
+            counts[str(status)] = int(count)
+    return counts
+
+
+def _cycle_metadata(report: Any) -> dict[str, Any]:
+    return {
+        "mode": report.mode,
+        "status": report.status,
+        "bases_scanned": report.bases_scanned,
+        "bases_synced": report.bases_synced,
+        "bases_skipped_dlt_managed": report.bases_skipped_dlt_managed,
+        "tables_synced": report.tables_synced,
+        "tables_excluded": report.tables_excluded,
+        "tables_errored": report.tables_errored,
+        "rows_fetched": report.rows_fetched,
+        "rows_written_typed": report.rows_written_typed,
+        "rows_written_raw": report.rows_written_raw,
+        "rows_deleted": report.rows_deleted,
+        "circuit_breakers_tripped": report.circuit_breakers_tripped,
+        "duration_ms": report.duration_ms,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Assets
+# ---------------------------------------------------------------------------
+
+
+@dg.asset(
+    key=AIRTABLE_CATALOG_SYNC_KEY,
+    group_name=GROUP_NAME,
+    compute_kind="postgres",
+    description=(
+        "Metadata-only Airtable catalog sync and SCD2 field history into "
+        "ops.airtable_catalog_*; refreshes ops.airtable_sync_table_status."
+    ),
+)
+def airtable_catalog_sync(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
+    reason = _missing_config(pat=True)
+    if reason:
+        return _skipped(context, reason)
+    settings = AirtableSyncSettings.from_env()
+    conn = _connect_warehouse(settings.require_warehouse_url())
+    enterprise_client = None
+    try:
+        with AirtableClient(settings.require_pat(), settings) as client:
+            if settings.enterprise_pat and settings.enterprise_account_id:
+                enterprise_client = AirtableClient(settings.enterprise_pat, settings)
+            report = sync_airtable_catalog(
+                client,
+                conn,
+                enterprise_client=enterprise_client,
+                enterprise_account_id=settings.enterprise_account_id or None,
+                sweep_interval=timedelta(seconds=settings.catalog_full_sweep_interval_s),
+                secrets=settings.secrets,
+            )
+        try:
+            statuses = _table_status_counts(conn)
+        except Exception:
+            if report.status == "ok":
+                raise
+            statuses = {status: 0 for status in _TABLE_STATUSES}
+    finally:
+        if enterprise_client is not None:
+            enterprise_client.close()
+        conn.close()
+
+    metadata: dict[str, Any] = {
+        "sync_run_id": report.sync_run_id,
+        "status": report.status,
+        "mode": report.mode,
+        "bases_listed": report.bases_listed,
+        "bases_introspected": report.bases_introspected,
+        "tables_scanned": report.tables_scanned,
+        "fields_scanned": report.fields_scanned,
+        "events_written": report.events_written,
+        "base_errors": len(report.base_errors),
+        "duration_ms": report.duration_ms,
+        "tables_syncing": statuses[STATUS_SYNCING],
+        "pending_reviews": statuses[STATUS_PENDING_INITIAL_REVIEW],
+        "drift_paused": statuses[STATUS_DRIFT_PAUSED],
+        "tables_excluded": statuses[STATUS_EXCLUDED],
+        "tables_error": statuses[STATUS_ERROR],
+    }
+    context.log.info(f"Airtable catalog sync: {metadata}")
+    if report.status != "ok":
+        if report.base_errors:
+            metadata["base_error_details"] = dg.MetadataValue.json(report.base_errors)
+        raise dg.Failure(
+            description=f"Airtable catalog sync finished with status {report.status}: {report.error or ''}".strip(),
+            metadata=metadata,
+        )
+    return dg.MaterializeResult(metadata=metadata)
+
+
+@dg.asset(
+    key=AIRTABLE_PERMISSIONS_SYNC_KEY,
+    group_name=GROUP_NAME,
+    compute_kind="postgres",
+    description=(
+        "Airtable Enterprise workspace, base, group, interface, and share access "
+        "into ops.permission_* (full history)."
+    ),
+)
+def airtable_permissions_sync(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
+    reason = _missing_config(enterprise=True)
+    if reason:
+        return _skipped(context, reason)
+    settings = AirtableSyncSettings.from_env()
+    token, account_id = settings.require_enterprise()
+    conn = _connect_warehouse(settings.require_warehouse_url())
+    try:
+        with AirtableClient(token, settings) as client:
+            report = sync_airtable_permissions(
+                client,
+                conn,
+                account_id,
+                secrets=settings.secrets,
+            )
+    finally:
+        conn.close()
+
+    metadata: dict[str, Any] = {
+        "sync_run_id": report.sync_run_id,
+        "status": report.status,
+        "active_grants": report.active_grants,
+        "grants_added": report.grants_added,
+        "grants_revoked": report.grants_revoked,
+        "grants_changed": report.grants_changed,
+        "grants_unchanged": report.grants_unchanged,
+        "metadata_updated": report.metadata_updated,
+        "duration_ms": report.duration_ms,
+    }
+    context.log.info(f"Airtable permissions sync: {metadata}")
+    if report.status not in {"ok", "skipped_locked"}:
+        raise dg.Failure(
+            description=f"Airtable permissions sync finished with status {report.status}: {report.error or ''}".strip(),
+            metadata=metadata,
+        )
+    return dg.MaterializeResult(metadata=metadata)
+
+
+@dg.asset(
+    key=AIRTABLE_HOT_SYNC_KEY,
+    group_name=GROUP_NAME,
+    compute_kind="postgres",
+    description=(
+        "Incremental Option C dual-write poll over hot Airtable bases "
+        "(AIRTABLE_SYNC_HOT_BASE_IDS or ops.airtable_sync_state.tier = 'hot'). "
+        "Holds a warehouse advisory lock so two runs never overlap."
+    ),
+)
+def airtable_hot_sync(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
+    reason = _missing_config(pat=True)
+    if reason:
+        return _skipped(context, reason)
+    settings = AirtableSyncSettings.from_env()
+    wh_url = settings.require_warehouse_url()
+
+    with _try_warehouse_lock(wh_url, HOT_SYNC_LOCK_NAME) as acquired:
+        if not acquired:
+            return _skipped(context, "another airtable_hot_sync cycle holds the warehouse advisory lock")
+        conn = _connect_warehouse(wh_url)
+        try:
+            with AirtableClient(settings.require_pat(), settings) as client:
+                report = run_hot_sync(client, conn, secrets=settings.secrets)
+        finally:
+            conn.close()
+
+    metadata = _cycle_metadata(report)
+    context.log.info(f"Airtable hot sync: {metadata}")
+    if report.errors:
+        metadata["error_details"] = dg.MetadataValue.json(report.errors)
+        raise dg.Failure(
+            description=f"Airtable hot sync encountered {len(report.errors)} error(s).",
+            metadata=metadata,
+        )
+    return dg.MaterializeResult(metadata=metadata)
+
+
+@dg.asset(
+    key=AIRTABLE_WARM_COLD_SYNC_KEY,
+    group_name=GROUP_NAME,
+    compute_kind="postgres",
+    description=(
+        "Hourly incremental Option C dual-write poll over all non-hot Airtable bases. "
+        "Holds a warehouse advisory lock so two runs never overlap."
+    ),
+)
+def airtable_warm_cold_sync(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
+    reason = _missing_config(pat=True)
+    if reason:
+        return _skipped(context, reason)
+    settings = AirtableSyncSettings.from_env()
+    wh_url = settings.require_warehouse_url()
+
+    with _try_warehouse_lock(wh_url, WARM_COLD_SYNC_LOCK_NAME) as acquired:
+        if not acquired:
+            return _skipped(context, "another airtable_warm_cold_sync cycle holds the warehouse advisory lock")
+        conn = _connect_warehouse(wh_url)
+        try:
+            with AirtableClient(settings.require_pat(), settings) as client:
+                report = run_warm_cold_sync(client, conn, secrets=settings.secrets)
+        finally:
+            conn.close()
+
+    metadata = _cycle_metadata(report)
+    context.log.info(f"Airtable warm/cold sync: {metadata}")
+    if report.errors:
+        metadata["error_details"] = dg.MetadataValue.json(report.errors)
+        raise dg.Failure(
+            description=f"Airtable warm/cold sync encountered {len(report.errors)} error(s).",
+            metadata=metadata,
+        )
+    return dg.MaterializeResult(metadata=metadata)
+
+
+@dg.asset(
+    key=AIRTABLE_DAILY_RECONCILE_KEY,
+    group_name=GROUP_NAME,
+    compute_kind="postgres",
+    description=(
+        "Daily full reconciliation sweep across Airtable bases with 2-sweep / 404 "
+        "hard-delete detection, 10-minute grace period, and >5% delete circuit breaker."
+    ),
+)
+def airtable_daily_reconcile(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
+    reason = _missing_config(pat=True)
+    if reason:
+        return _skipped(context, reason)
+    settings = AirtableSyncSettings.from_env()
+    wh_url = settings.require_warehouse_url()
+
+    with _try_warehouse_lock(wh_url, DAILY_RECONCILE_LOCK_NAME) as acquired:
+        if not acquired:
+            return _skipped(context, "another airtable_daily_reconcile cycle holds the warehouse advisory lock")
+        conn = _connect_warehouse(wh_url)
+        try:
+            with AirtableClient.for_reconcile(settings.require_pat(), settings) as client:
+                report = run_reconcile(client, conn, secrets=settings.secrets)
+        finally:
+            conn.close()
+
+    metadata = _cycle_metadata(report)
+    context.log.info(f"Airtable daily reconcile: {metadata}")
+    if report.errors:
+        metadata["error_details"] = dg.MetadataValue.json(report.errors)
+        raise dg.Failure(
+            description=f"Airtable daily reconcile encountered {len(report.errors)} error(s).",
+            metadata=metadata,
+        )
+    return dg.MaterializeResult(metadata=metadata)
+
+
+# ---------------------------------------------------------------------------
+# Jobs & schedules (all default STOPPED)
+# ---------------------------------------------------------------------------
+
+airtable_metadata_sync_job = dg.define_asset_job(
+    name="airtable_metadata_sync_job",
+    selection=dg.AssetSelection.assets(*AIRTABLE_METADATA_ASSET_KEYS),
+    tags={
+        "dagster/max_runtime": "1800",  # 30 min
+        "orpheus/serial-job": "airtable_metadata_sync_job",
+        **NO_AUTO_RETRY_TAGS,
+    },
+)
+
+airtable_hot_sync_job = dg.define_asset_job(
+    name="airtable_hot_sync_job",
+    selection=dg.AssetSelection.assets(AIRTABLE_HOT_SYNC_KEY),
+    tags={
+        "dagster/max_runtime": "1800",  # 30 min
+        "orpheus/serial-job": "airtable_hot_sync_job",
+        **NO_AUTO_RETRY_TAGS,
+    },
+)
+
+airtable_warm_cold_sync_job = dg.define_asset_job(
+    name="airtable_warm_cold_sync_job",
+    selection=dg.AssetSelection.assets(AIRTABLE_WARM_COLD_SYNC_KEY),
+    tags={
+        "dagster/max_runtime": "3600",  # 60 min
+        "orpheus/serial-job": "airtable_warm_cold_sync_job",
+        **NO_AUTO_RETRY_TAGS,
+    },
+)
+
+airtable_daily_reconcile_job = dg.define_asset_job(
+    name="airtable_daily_reconcile_job",
+    selection=dg.AssetSelection.assets(AIRTABLE_DAILY_RECONCILE_KEY),
+    tags={
+        "dagster/max_runtime": "14400",  # 4 h
+        "orpheus/serial-job": "airtable_daily_reconcile_job",
+        **NO_AUTO_RETRY_TAGS,
+    },
+)
+
+airtable_metadata_schedule = _make_skip_if_running_schedule(
+    name="airtable_metadata_schedule",
+    job=airtable_metadata_sync_job,
+    cron_schedule="*/15 * * * *",
+    default_status=dg.DefaultScheduleStatus.STOPPED,
+)
+
+airtable_warm_cold_schedule = _make_skip_if_running_schedule(
+    name="airtable_warm_cold_schedule",
+    job=airtable_warm_cold_sync_job,
+    cron_schedule="15 * * * *",
+    default_status=dg.DefaultScheduleStatus.STOPPED,
+)
+
+airtable_daily_reconcile_schedule = _make_skip_if_running_schedule(
+    name="airtable_daily_reconcile_schedule",
+    job=airtable_daily_reconcile_job,
+    cron_schedule="0 4 * * *",
+    default_status=dg.DefaultScheduleStatus.STOPPED,
+)
+
+
+# ---------------------------------------------------------------------------
+# Hot sync sensor (default STOPPED)
+# ---------------------------------------------------------------------------
+
+
+def _query_hot_base_sync_times(url: str) -> dict[str, datetime | None] | None:
+    """Return ``{base_id: min(last_synced_at)}`` for hot bases in ``ops.airtable_sync_state``.
+
+    Returns ``None`` if ``ops.airtable_sync_state`` does not exist yet.
+    """
+    conn = psycopg2.connect(
+        url,
+        connect_timeout=10,
+        options="-c statement_timeout=30000 -c default_transaction_read_only=on",
+        application_name="orpheus airtable_hot_sync_sensor",
+    )
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass(%s) IS NOT NULL", (SYNC_STATE_TABLE,))
+            if not cur.fetchone()[0]:
+                return None
+            cur.execute(
+                f"""
+                SELECT base_id, MIN(last_synced_at)
+                FROM {SYNC_STATE_TABLE}
+                WHERE tier = 'hot'
+                GROUP BY base_id
+                ORDER BY base_id
+                """
+            )
+            return {str(row[0]): row[1] for row in cur.fetchall()}
+    finally:
+        conn.close()
+
+
+def _query_last_synced_for_bases(url: str, base_ids: tuple[str, ...]) -> dict[str, datetime | None]:
+    if not base_ids:
+        return {}
+    conn = psycopg2.connect(
+        url,
+        connect_timeout=10,
+        options="-c statement_timeout=30000 -c default_transaction_read_only=on",
+        application_name="orpheus airtable_hot_sync_sensor",
+    )
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass(%s) IS NOT NULL", (SYNC_STATE_TABLE,))
+            if not cur.fetchone()[0]:
+                return {}
+            cur.execute(
+                f"""
+                SELECT base_id, MIN(last_synced_at)
+                FROM {SYNC_STATE_TABLE}
+                WHERE base_id = ANY(%s)
+                GROUP BY base_id
+                """,
+                (list(base_ids),),
+            )
+            return {str(row[0]): row[1] for row in cur.fetchall()}
+    finally:
+        conn.close()
+
+
+def compute_hot_sync_run_key(due: list[tuple[str, datetime | None]], last_run_id: str | None) -> str:
+    parts = [
+        f"{bid}@{synced.isoformat() if synced is not None else 'never'}"
+        for bid, synced in sorted(due, key=lambda x: x[0])
+    ]
+    parts.append(f"after:{last_run_id or 'none'}")
+    digest = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]
+    return f"airtable_hot_sync:{digest}"
+
+
+@dg.sensor(
+    name="airtable_hot_sync_sensor",
+    job=airtable_hot_sync_job,
+    minimum_interval_seconds=120,
+    default_status=dg.DefaultSensorStatus.STOPPED,
+    description=(
+        "Starts airtable_hot_sync_job when any configured hot Airtable base is due. "
+        "Skips while a run is in flight, during 600s post-failure backoff, or when no hot bases are configured."
+    ),
+)
+def airtable_hot_sync_sensor(context: dg.SensorEvaluationContext):
+    job_name = airtable_hot_sync_job.name
+    in_flight = context.instance.get_runs(
+        filters=dg.RunsFilter(job_name=job_name, statuses=IN_FLIGHT_STATUSES),
+        limit=1,
+    )
+    if in_flight:
+        run = in_flight[0]
+        return dg.SkipReason(f"Run {run.run_id} of {job_name} is still {run.status.value}.")
+
+    reason = _missing_config(pat=True)
+    if reason:
+        return dg.SkipReason(f"Airtable hot sync is not configured: {reason}.")
+
+    try:
+        settings = AirtableSyncSettings.from_env()
+    except ValueError as exc:
+        return dg.SkipReason(f"Airtable sync settings are invalid: {redact_secrets(exc)}")
+
+    now = datetime.now(timezone.utc)
+    latest_records = context.instance.get_run_records(
+        filters=dg.RunsFilter(job_name=job_name),
+        limit=1,
+    )
+    last_run_id: str | None = None
+    if latest_records:
+        latest_record = latest_records[0]
+        last_run_id = latest_record.dagster_run.run_id
+        if latest_record.dagster_run.status == dg.DagsterRunStatus.FAILURE:
+            failed_ts = (
+                latest_record.end_time
+                or latest_record.update_timestamp
+                or latest_record.create_timestamp
+            )
+            if failed_ts is not None:
+                failed_at = (
+                    failed_ts
+                    if isinstance(failed_ts, datetime)
+                    else datetime.fromtimestamp(float(failed_ts), tz=timezone.utc)
+                )
+                if failed_at.tzinfo is None:
+                    failed_at = failed_at.replace(tzinfo=timezone.utc)
+                elapsed_s = (now - failed_at).total_seconds()
+                if elapsed_s < FAILURE_BACKOFF_SECONDS:
+                    remaining_s = max(1, int(FAILURE_BACKOFF_SECONDS - elapsed_s))
+                    return dg.SkipReason(
+                        f"Backing off after failed run {last_run_id} "
+                        f"({remaining_s}s remaining in {FAILURE_BACKOFF_SECONDS}s cooldown)."
+                    )
+
+    env_hot = parse_hot_base_ids()
+    try:
+        db_hot = _query_hot_base_sync_times(settings.warehouse_url)
+        env_times = _query_last_synced_for_bases(settings.warehouse_url, env_hot) if env_hot else {}
+    except Exception as exc:
+        msg = redact_secrets(exc, settings.secrets, max_chars=300)
+        context.log.warning(f"airtable_hot_sync_sensor could not read sync state: {msg}")
+        return dg.SkipReason(f"Could not read Airtable sync state: {msg}")
+
+    hot_map: dict[str, datetime | None] = {}
+    if db_hot:
+        hot_map.update(db_hot)
+    for bid in env_hot:
+        hot_map.setdefault(bid, env_times.get(bid))
+
+    if not hot_map:
+        return dg.SkipReason("No hot Airtable bases configured (AIRTABLE_SYNC_HOT_BASE_IDS or tier='hot').")
+
+    cutoff = now - timedelta(seconds=settings.hot_interval_s)
+    due: list[tuple[str, datetime | None]] = []
+    for bid, last_synced in sorted(hot_map.items()):
+        if last_synced is None:
+            due.append((bid, None))
+        else:
+            ts = last_synced if last_synced.tzinfo else last_synced.replace(tzinfo=timezone.utc)
+            if ts <= cutoff:
+                due.append((bid, ts))
+
+    if not due:
+        return dg.SkipReason(f"No hot Airtable base is due ({len(hot_map)} configured).")
+
+    return dg.RunRequest(
+        run_key=compute_hot_sync_run_key(due, last_run_id),
+        tags={"airtable/due_hot_bases": str(len(due))},
+    )
+
+
+defs = dg.Definitions(
+    assets=[
+        airtable_catalog_sync,
+        airtable_permissions_sync,
+        airtable_hot_sync,
+        airtable_warm_cold_sync,
+        airtable_daily_reconcile,
+    ],
+    jobs=[
+        airtable_metadata_sync_job,
+        airtable_hot_sync_job,
+        airtable_warm_cold_sync_job,
+        airtable_daily_reconcile_job,
+    ],
+    schedules=[
+        airtable_metadata_schedule,
+        airtable_warm_cold_schedule,
+        airtable_daily_reconcile_schedule,
+    ],
+    sensors=[airtable_hot_sync_sensor],
+)

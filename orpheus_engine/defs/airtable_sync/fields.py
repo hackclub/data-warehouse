@@ -8,8 +8,10 @@ never changes a fingerprint and never pauses a table.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 
@@ -177,3 +179,242 @@ def is_sensitive_field_name(name: str) -> bool:
     if "token" in words:
         return not any(w in _TOKEN_COUNTING_WORDS for w in words)
     return False
+
+
+# --- Deterministic credential-field filter & JSONB cleaning ----------------------------
+# Ported from orpheus_engine/defs/airtable_raw_all_bases/definitions.py so the
+# polling dual-writer and the legacy 6h sync apply identical deterministic
+# pattern matching + derived-field inheritance, supporting both dict-shaped
+# Airtable REST API fields and attribute-based field objects (including CatalogField).
+
+_NON_CREDENTIAL_FIELD_TYPES = frozenset({
+    "number", "currency", "percent", "duration", "rating", "checkbox",
+    "date", "dateTime", "createdTime", "lastModifiedTime", "autoNumber",
+    "count", "multipleRecordLinks", "email", "phoneNumber",
+    "createdBy", "lastModifiedBy", "singleCollaborator", "multipleCollaborators",
+})
+_PASSWORD_WORDS = frozenset({"password", "passwd", "passcode", "passphrase", "passkey"})
+_PASS_WORD = "pass"
+_NETWORK_WORDS = frozenset({"wifi", "wlan", "network"})
+_ABOUT_A_CREDENTIAL_WORDS = frozenset({
+    "expires", "expiry", "expiration", "expired", "attempt", "attempts",
+    "scope", "scopes", "type", "clicked", "needs", "verified", "sent",
+    "requested", "enabled", "modified",
+})
+_HASH_WORDS = frozenset({"hash", "hashed", "sha", "digest", "encrypted", "ciphertext"})
+_CREDENTIAL_WORDS = frozenset({
+    "otp", "totp", "2fa", "mfa", "jwt", "credential", "apikey", "accesstoken",
+    "refreshtoken", "authtoken", "sessiontoken", "bearer",
+})
+_CREDENTIAL_WHOLE_NAMES = frozenset({"secret", "webhook"})
+_AUTH_WORD = "auth"
+_AUTH_NOT_CREDENTIAL_WORDS = frozenset({
+    "id", "email", "flow", "status", "provider", "method", "started",
+    "finished", "completed", "linked", "account", "user", "username",
+})
+_CREDENTIAL_PAIRS = frozenset({
+    ("api", "secret"), ("client", "secret"), ("secret", "code"),
+    ("verification", "code"), ("verify", "code"), ("auth", "code"), ("login", "code"),
+    ("magic", "code"), ("access", "code"), ("code", "verifier"),
+    ("magic", "link"), ("login", "link"), ("reset", "link"), ("auth", "link"),
+    ("oauth", "state"),
+    ("webhook", "url"),
+})
+_KEY_QUALIFIERS = frozenset({
+    "api", "access", "secret", "private", "auth", "voter", "license", "stream",
+    "signing", "encryption", "ssh", "activation", "product", "host",
+    "game", "steam", "mc", "minecraft",
+    "airtable", "hackatime", "wakatime", "github", "slack", "openai",
+    "anthropic", "stripe", "hcb", "loops", "fillout", "twilio", "sendgrid",
+    "shipstation", "zenventory",
+})
+_TOKEN_WORD = "token"
+_CREDENTIAL_TOKEN_COUNTING_WORDS = frozenset({
+    "count", "earned", "earn", "balance", "usage", "used", "use",
+    "amount", "total", "spent", "spend", "limit", "cost",
+    "price", "number", "num", "awarded", "award", "reward",
+    "input", "output", "prompt", "completion", "per", "max", "min", "remaining",
+    "left", "given", "granted", "bonus", "estimate", "estimated", "budget",
+})
+_CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_WORD_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_SINGULAR = {
+    "passwords": "password", "passcodes": "passcode", "passphrases": "passphrase",
+    "passkeys": "passkey", "passes": "pass", "secrets": "secret",
+    "credentials": "credential", "apikeys": "apikey",
+    "keys": "key", "codes": "code", "links": "link", "tokens": "token",
+    "otps": "otp", "jwts": "jwt", "counts": "count", "totals": "total",
+    "limits": "limit", "costs": "cost", "rewards": "reward", "awards": "award",
+}
+_DERIVED_FIELD_TYPES = frozenset({"multipleLookupValues", "lookup", "rollup", "formula"})
+_LINK_FIELD_TYPE = "multipleRecordLinks"
+
+
+def _jsonb_safe(value: Any) -> Any:
+    """Make every string Postgres jsonb can store: drop NULs and replace lone UTF-16 surrogates."""
+    if isinstance(value, str):
+        value = value.replace("\x00", "")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            value = value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+        return value
+    if isinstance(value, dict):
+        return {_jsonb_safe(k): _jsonb_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_jsonb_safe(v) for v in value]
+    return value
+
+
+def _clean_field_value(value: Any) -> Any:
+    """Normalize an Airtable cell value for Postgres JSONB/scalar storage."""
+    if isinstance(value, dict):
+        if "specialValue" in value or "error" in value:
+            return None
+    return _jsonb_safe(value)
+
+
+jsonb_safe = _jsonb_safe
+clean_field_value = _clean_field_value
+
+
+def _field_name_words(name: str) -> list[str]:
+    spaced = _CAMEL_RE.sub(" ", str(name))
+    words = [w for w in _WORD_SPLIT_RE.split(spaced.lower()) if w]
+    joined: list[str] = []
+    for w in words:
+        if w == "fi" and joined and joined[-1] == "wi":
+            joined[-1] = "wifi"
+        else:
+            joined.append(_SINGULAR.get(w, w))
+    return joined
+
+
+def _has_ordered_pair(words: list[str], first: str, second: str) -> bool:
+    return first in words and second in words[words.index(first) + 1:]
+
+
+@functools.lru_cache(maxsize=131072)
+def is_credential_field_name(name: str, field_type: str | None = None) -> bool:
+    """True when an Airtable field's name says it holds a credential and its type can hold one."""
+    if field_type in _NON_CREDENTIAL_FIELD_TYPES:
+        return False
+    words = _field_name_words(name)
+    if not words:
+        return False
+    if any(w in _PASSWORD_WORDS for w in words):
+        return True
+    if _PASS_WORD in words and any(w in _NETWORK_WORDS for w in words):
+        return True
+    if any(w in _ABOUT_A_CREDENTIAL_WORDS for w in words) or (len(words) > 1 and words[-1] == "at"):
+        return False
+    if any(w in _HASH_WORDS for w in words):
+        return False
+    joined = "".join(words)
+    if any(w in _CREDENTIAL_WORDS for w in words) or joined in _CREDENTIAL_WORDS:
+        return True
+    if joined in _CREDENTIAL_WHOLE_NAMES:
+        return True
+    if any(_has_ordered_pair(words, a, b) for a, b in _CREDENTIAL_PAIRS):
+        return True
+    if "key" in words and any(q in words[: len(words) - words[::-1].index("key") - 1] for q in _KEY_QUALIFIERS):
+        return True
+    if _AUTH_WORD in words and not any(w in _AUTH_NOT_CREDENTIAL_WORDS for w in words):
+        return True
+    if _TOKEN_WORD in words:
+        return not any(w in _CREDENTIAL_TOKEN_COUNTING_WORDS for w in words)
+    return False
+
+
+def _field_name_of(field_obj: Any) -> str:
+    if isinstance(field_obj, Mapping):
+        return str(field_obj.get("name") or "")
+    if isinstance(field_obj, CatalogField):
+        return field_obj.field_name
+    return str(getattr(field_obj, "name", "") or "")
+
+
+def _field_type_of(field_obj: Any) -> str | None:
+    if isinstance(field_obj, Mapping):
+        t = field_obj.get("type")
+        return str(t) if t is not None else None
+    if isinstance(field_obj, CatalogField):
+        return field_obj.field_type or None
+    t = getattr(field_obj, "type", None)
+    return str(t) if t is not None else None
+
+
+def _field_options_of(field_obj: Any) -> Any:
+    if isinstance(field_obj, Mapping):
+        return field_obj.get("options")
+    return getattr(field_obj, "options", None)
+
+
+def _field_option(options: Any, snake: str, camel: str) -> Any:
+    if options is None:
+        return None
+    if isinstance(options, Mapping):
+        return options.get(camel, options.get(snake))
+    return getattr(options, snake, getattr(options, camel, None))
+
+
+def _effective_field_type(field_obj: Any) -> str | None:
+    options = _field_options_of(field_obj)
+    result = _field_option(options, "result", "result")
+    if isinstance(result, Mapping):
+        result_type = result.get("type")
+    else:
+        result_type = getattr(result, "type", None)
+    return str(result_type) if result_type else _field_type_of(field_obj)
+
+
+def _source_field_ids(field_obj: Any) -> list[str]:
+    options = _field_options_of(field_obj)
+    link_id = _field_option(options, "record_link_field_id", "recordLinkFieldId")
+    ids: list[str] = []
+    looked_up = _field_option(options, "field_id_in_linked_table", "fieldIdInLinkedTable")
+    if looked_up:
+        ids.append(str(looked_up))
+    for ref in _field_option(options, "referenced_field_ids", "referencedFieldIds") or []:
+        if ref and ref != link_id and str(ref) not in ids:
+            ids.append(str(ref))
+    return ids
+
+
+def credential_field_ids(fields_by_id: Mapping[str, Any]) -> frozenset[str]:
+    """Ids of a base's fields whose values are left out because they hold or inherit credentials.
+
+    Supports dict-shaped Airtable REST API field objects, ``CatalogField`` instances,
+    and attribute-based pyairtable field objects.
+    """
+    memo: dict[str, bool] = {}
+    visiting: set[str] = set()
+
+    def is_credential(field_id: str) -> bool:
+        if field_id in memo:
+            return memo[field_id]
+        field_obj = fields_by_id.get(field_id)
+        if field_obj is None or field_id in visiting:
+            return False
+        visiting.add(field_id)
+        name = _field_name_of(field_obj)
+        field_type = _field_type_of(field_obj)
+        if field_type in _DERIVED_FIELD_TYPES or field_type == _LINK_FIELD_TYPE:
+            result = is_credential_field_name(name)
+        else:
+            result = is_credential_field_name(name, _effective_field_type(field_obj))
+        if not result and field_type in _DERIVED_FIELD_TYPES:
+            result = any(carries_credential(src) for src in _source_field_ids(field_obj))
+        visiting.discard(field_id)
+        memo[field_id] = result
+        return result
+
+    def carries_credential(field_id: str) -> bool:
+        if not is_credential(field_id):
+            return False
+        field_obj = fields_by_id[field_id]
+        if _field_type_of(field_obj) == _LINK_FIELD_TYPE:
+            return True
+        return _effective_field_type(field_obj) not in _NON_CREDENTIAL_FIELD_TYPES
+
+    return frozenset(fid for fid in fields_by_id if is_credential(fid))

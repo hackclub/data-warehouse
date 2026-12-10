@@ -21,9 +21,11 @@ APP_ROOT = "/app"
 WAREHOUSE_URL_VAR = "WAREHOUSE_COOLIFY_URL"
 # The only variables the caller may pass. Anything else in the payload is ignored.
 PAYLOAD_ENV_VARS = (
+    "AIRTABLE_SYNC_PAT",
     "AIRTABLE_PERSONAL_ACCESS_TOKEN",
     "AIRTABLE_ENTERPRISE_PAT",
     "AIRTABLE_ENTERPRISE_ACCOUNT_ID",
+    "AIRTABLE_SYNC_HOT_BASE_IDS",
 )
 # Removed so the sync always writes as this container's WAREHOUSE_COOLIFY_URL login,
 # and uses only the tokens the caller chose to send for this command.

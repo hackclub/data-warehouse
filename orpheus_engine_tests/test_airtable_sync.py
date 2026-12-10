@@ -769,7 +769,9 @@ def test_airtable_sync_has_no_personal_tool_dependency():
             for name in names:
                 assert forbidden not in name.lower(), (path, name)
                 if path in shipped:
-                    assert not name.startswith(("dagster", "pyairtable", "polars")), (path, name)
+                    assert not name.startswith(("pyairtable", "polars")), (path, name)
+                    if path.name != "definitions.py":
+                        assert not name.startswith("dagster"), (path, name)
 
 
 # --- Real Postgres integration -------------------------------------------------------------
@@ -1509,4 +1511,475 @@ def test_grants_and_memberships_share_one_lock_and_transaction_real_postgres(eph
     applied = _at_sync(client, conn)
     assert applied.status == "ok" and applied.grants_revoked >= 1
     assert applied.stats["group_members"]["memberships_removed"] == 2
+    conn.close()
+
+
+# =========================================================================================
+# Phase 2: Unified PAT, Deterministic Credential Filter, Option C Dual-Writer & Reconcile
+# =========================================================================================
+
+
+def test_unified_sync_pat_resolution_and_fallbacks():
+    s1 = AirtableSyncSettings.from_env(
+        env={
+            "AIRTABLE_SYNC_PAT": "patUnified123456.0123456789abcdef" * 2,
+            "AIRTABLE_PERSONAL_ACCESS_TOKEN": "patLegacy123456.0123456789abcdef" * 2,
+            "AIRTABLE_ENTERPRISE_PAT": "patEntLegacy123.0123456789abcdef" * 2,
+            "AIRTABLE_ENTERPRISE_ACCOUNT_ID": "entSynth01",
+        }
+    )
+    assert s1.require_pat() == "patUnified123456.0123456789abcdef" * 2
+    assert s1.require_enterprise() == ("patUnified123456.0123456789abcdef" * 2, "entSynth01")
+
+    # Fallback to legacy tokens when AIRTABLE_SYNC_PAT is unset
+    s2 = AirtableSyncSettings.from_env(
+        env={
+            "AIRTABLE_PERSONAL_ACCESS_TOKEN": "patLegacyOnly",
+            "AIRTABLE_ENTERPRISE_PAT": "patEntOnly",
+            "AIRTABLE_ENTERPRISE_ACCOUNT_ID": "entSynth02",
+        }
+    )
+    assert s2.require_pat() == "patLegacyOnly"
+    assert s2.require_enterprise() == ("patEntOnly", "entSynth02")
+
+
+def test_deterministic_credential_filter_and_derived_inheritance_on_dicts():
+    from orpheus_engine.defs.airtable_sync import credential_field_ids, is_credential_field_name
+
+    assert is_credential_field_name("API Key", "singleLineText") is True
+    assert is_credential_field_name("Password", "singleLineText") is True
+    assert is_credential_field_name("Tokens Earned", "number") is False
+    assert is_credential_field_name("Token Balance", "singleLineText") is False
+    assert is_credential_field_name("Auth Token", "singleLineText") is True
+    assert is_credential_field_name("Token Expires At", "dateTime") is False
+
+    fields_by_id = {
+        "fldName": {"id": "fldName", "name": "Full Name", "type": "singleLineText"},
+        "fldKey": {"id": "fldKey", "name": "Stripe API Key", "type": "singleLineText"},
+        "fldFormulaCopy": {
+            "id": "fldFormulaCopy",
+            "name": "Display Copy",
+            "type": "formula",
+            "options": {"referencedFieldIds": ["fldKey"], "result": {"type": "singleLineText"}},
+        },
+        "fldLookupCopy": {
+            "id": "fldLookupCopy",
+            "name": "Linked Value",
+            "type": "multipleLookupValues",
+            "options": {"recordLinkFieldId": "fldLink", "fieldIdInLinkedTable": "fldKey"},
+        },
+        "fldSafeFormula": {
+            "id": "fldSafeFormula",
+            "name": "Greeting",
+            "type": "formula",
+            "options": {"referencedFieldIds": ["fldName"], "result": {"type": "singleLineText"}},
+        },
+    }
+    cred_ids = credential_field_ids(fields_by_id)
+    assert {"fldKey", "fldFormulaCopy", "fldLookupCopy"} <= cred_ids
+    assert "fldName" not in cred_ids and "fldSafeFormula" not in cred_ids
+
+
+def test_resolve_base_schema_names_disambiguates_duplicates_and_truncates():
+    from orpheus_engine.defs.airtable_sync import resolve_base_schema_names
+
+    long_name = "A Very Long Program Base Name " * 5
+    mapping = resolve_base_schema_names([
+        ("appDupBase000001", "Untitled Base"),
+        ("appDupBase000002", "Untitled Base"),
+        ("appLongBase00003", long_name),
+        ("appRawCollide004", "Raw All Bases"),
+    ])
+    assert mapping["appDupBase000001"] != mapping["appDupBase000002"]
+    assert mapping["appDupBase000001"].startswith("base_airtable_untitled_base_")
+    assert mapping["appDupBase000002"].startswith("base_airtable_untitled_base_")
+    assert mapping["appRawCollide004"] != "base_airtable_raw_all_bases"
+    for schema in mapping.values():
+        assert len(schema.encode("utf-8")) <= 63
+
+
+class FakeDualWriteClient:
+    """In-memory Airtable API double returning pages + HTTP Date headers + get_record."""
+
+    def __init__(
+        self,
+        bases: list[dict[str, Any]],
+        tables_by_base: dict[str, list[dict[str, Any]]],
+        pages_by_table: dict[tuple[str, str], list[tuple[dict[str, Any], datetime | None]]],
+        *,
+        existing_records: dict[tuple[str, str], set[str]] | None = None,
+        get_record_error: AirtableApiError | None = None,
+    ):
+        self.bases = bases
+        self.tables_by_base = tables_by_base
+        self.pages_by_table = pages_by_table
+        self.existing_records = existing_records if existing_records is not None else {}
+        self.get_record_error = get_record_error
+        self.list_calls: list[dict[str, Any]] = []
+        self.get_record_calls: list[tuple[str, str, str]] = []
+
+    def list_bases(self) -> list[dict[str, Any]]:
+        return copy.deepcopy(self.bases)
+
+    def get_base_tables(self, base_id: str) -> list[dict[str, Any]]:
+        return copy.deepcopy(self.tables_by_base[base_id])
+
+    def list_records_page_with_meta(
+        self,
+        base_id: str,
+        table_id: str,
+        *,
+        field_ids=(),
+        offset=None,
+        filter_by_formula=None,
+        **_kw: Any,
+    ) -> tuple[dict[str, Any], datetime | None]:
+        self.list_calls.append(
+            {
+                "base_id": base_id,
+                "table_id": table_id,
+                "field_ids": list(field_ids),
+                "offset": offset,
+                "filter_by_formula": filter_by_formula,
+            }
+        )
+        pages = self.pages_by_table[(base_id, table_id)]
+        idx = 0 if offset is None else int(offset)
+        entry = pages[idx]
+        if isinstance(entry, Exception):
+            raise entry
+        return copy.deepcopy(entry[0]), entry[1]
+
+    def get_record(self, base_id: str, table_id: str, record_id: str) -> dict[str, Any]:
+        self.get_record_calls.append((base_id, table_id, record_id))
+        if self.get_record_error is not None:
+            raise self.get_record_error
+        if record_id in self.existing_records.get((base_id, table_id), set()):
+            return {"id": record_id, "fields": {}}
+        raise AirtableApiError(404, "GET", f"/v0/{base_id}/{table_id}/{record_id}", "not found", "NOT_FOUND")
+
+
+def test_option_c_dual_write_dlt_guard_comments_widening_rename_and_hash_real_postgres(ephemeral_pg):  # noqa: F811
+    from orpheus_engine.defs.airtable_sync import (
+        ensure_approvals_schema,
+        handle_field_rename,
+        run_sync_cycle,
+    )
+
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_dual_write"))
+    server_t1 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+
+    base_custom = "appSynthCustom01"
+    base_dlt = "appSynthCampfir1"  # name "Campfire" -> base_airtable_campfire (dlt-managed!)
+    tbl_main = "tblSynthMain0001"
+    tbl_dlt = "tblSynthCamp0001"
+
+    fields_v1 = [
+        {"id": "fldName", "name": "Name", "type": "singleLineText"},
+        {"id": "fldScore", "name": "Score", "type": "number"},
+        {"id": "fldSite", "name": "Website", "type": "url"},
+        {"id": "fldFiles", "name": "Attachments", "type": "multipleAttachments"},
+        {"id": "fldSecret", "name": "API Key", "type": "singleLineText"},
+    ]
+    rec1 = {
+        "id": "rec001",
+        "createdTime": "2026-12-01T10:00:00.000Z",
+        "fields": {
+            "fldName": "Alice\x00",
+            "fldScore": 42,
+            "fldSite": "https://example.test/keep-me",
+            "fldFiles": [
+                {
+                    "id": "att1",
+                    "filename": "doc.pdf",
+                    "size": 123,
+                    "type": "application/pdf",
+                    "url": "https://v5.airtableusercontent.com/signed-secret",
+                    "thumbnails": {"small": {"url": "https://v5.airtableusercontent.com/thumb"}},
+                }
+            ],
+            "fldSecret": "sk_live_must_never_land",
+        },
+    }
+
+    client = FakeDualWriteClient(
+        bases=[
+            {"id": base_custom, "name": "Synthetic Program"},
+            {"id": base_dlt, "name": "Campfire"},
+        ],
+        tables_by_base={
+            base_custom: [{"id": tbl_main, "name": "Submissions", "fields": fields_v1}],
+            base_dlt: [
+                {
+                    "id": tbl_dlt,
+                    "name": "Events",
+                    "fields": [{"id": "fldTitle", "name": "Title", "type": "singleLineText"}],
+                }
+            ],
+        },
+        pages_by_table={
+            (base_custom, tbl_main): [({"records": [rec1]}, server_t1)],
+            (base_dlt, tbl_dlt): [({"records": [{"id": "recD1", "fields": {"fldTitle": "Hackathon"}}]}, server_t1)],
+        },
+    )
+
+    rep1 = run_sync_cycle(client, conn, mode="incremental")
+    assert rep1.status == "ok"
+    assert rep1.bases_scanned == 2 and rep1.bases_synced == 2
+    assert rep1.bases_skipped_dlt_managed == 1
+    assert rep1.rows_fetched == 2
+    assert rep1.rows_written_typed == 1  # only custom base wrote typed schema
+    assert rep1.rows_written_raw == 2    # BOTH bases wrote to base_airtable_raw_all_bases!
+
+    # Single fetch per table!
+    assert len(client.list_calls) == 2
+    # Credential field was NOT even requested in fields[]
+    custom_call = next(c for c in client.list_calls if c["base_id"] == base_custom)
+    assert "fldSecret" not in custom_call["field_ids"]
+
+    # dlt-managed schema was NOT created
+    assert _q(conn, "SELECT schema_name FROM information_schema.schemata WHERE schema_name = 'base_airtable_campfire'") == []
+    # Custom typed schema & table created with comments
+    schema_comment = _q(
+        conn, "SELECT obj_description(oid, 'pg_namespace') FROM pg_namespace WHERE nspname = 'base_airtable_synthetic_program'"
+    )[0][0]
+    assert base_custom in schema_comment
+    table_comment = _q(
+        conn, "SELECT obj_description('base_airtable_synthetic_program.submissions'::regclass, 'pg_class')"
+    )[0][0]
+    assert tbl_main in table_comment
+
+    # Typed row: NUL stripped, credential absent, website url preserved, attachment signed url stripped
+    typed_row = _q(
+        conn,
+        "SELECT record_id, name, score, website, attachments FROM base_airtable_synthetic_program.submissions",
+    )[0]
+    assert typed_row[0] == "rec001"
+    assert typed_row[1] == "Alice"
+    assert typed_row[2] == 42.0
+    assert typed_row[3] == "https://example.test/keep-me"
+    assert typed_row[4] == [{"id": "att1", "filename": "doc.pdf", "size": 123, "type": "application/pdf"}]
+    assert _q(
+        conn,
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema = 'base_airtable_synthetic_program' AND column_name = 'api_key'",
+    ) == []
+
+    # Raw all bases row: field-name JSONB keys preserved, credential dropped, attachment url stripped, dlt base present!
+    raw_custom = _q(
+        conn,
+        "SELECT fields, fields_hash, _synced_at FROM base_airtable_raw_all_bases.records WHERE record_id = 'rec001'",
+    )[0]
+    assert raw_custom[0]["Name"] == "Alice"
+    assert raw_custom[0]["Website"] == "https://example.test/keep-me"
+    assert "API Key" not in raw_custom[0]
+    assert "url" not in raw_custom[0]["Attachments"][0]
+    assert raw_custom[1] is not None
+    assert _n(conn, "SELECT COUNT(*) FROM base_airtable_raw_all_bases.records WHERE record_id = 'recD1'") == 1
+
+    # Cursor stored as Airtable HTTP Date header minus 5 minutes
+    cursor_ts = _q(
+        conn, "SELECT last_cursor_ts FROM ops.airtable_sync_state WHERE base_id = %s AND table_id = %s", (base_custom, tbl_main)
+    )[0][0]
+    assert cursor_ts == datetime(2026, 12, 10, 11, 55, 0, tzinfo=timezone.utc)
+
+    # Re-running with identical data skips unchanged writes in BOTH typed and raw tables (fields_hash & IS DISTINCT FROM)
+    server_t2 = datetime(2026, 12, 10, 12, 5, 0, tzinfo=timezone.utc)
+    client.pages_by_table[(base_custom, tbl_main)] = [({"records": [rec1]}, server_t2)]
+    client.list_calls.clear()
+    rep2 = run_sync_cycle(client, conn, mode="incremental", base_ids=[base_custom])
+    assert rep2.status == "ok"
+    assert rep2.rows_fetched == 1
+    assert rep2.rows_written_typed == 0
+    assert rep2.rows_written_raw == 0
+    # Verify incremental formula used the stored cursor (11:55:00Z)
+    assert "2026-12-10T11:55:00.000Z" in client.list_calls[0]["filter_by_formula"]
+
+    # Safe type widening: fldScore changes from number -> singleLineText
+    fields_v2 = copy.deepcopy(fields_v1)
+    fields_v2[1]["type"] = "singleLineText"
+    client.tables_by_base[base_custom][0]["fields"] = fields_v2
+    rec1_widened = copy.deepcopy(rec1)
+    rec1_widened["fields"]["fldScore"] = "forty-two"
+    client.pages_by_table[(base_custom, tbl_main)] = [({"records": [rec1_widened]}, server_t2)]
+    rep3 = run_sync_cycle(client, conn, mode="incremental", base_ids=[base_custom])
+    assert rep3.status == "ok"
+    col_type = _q(
+        conn,
+        "SELECT data_type FROM information_schema.columns "
+        "WHERE table_schema = 'base_airtable_synthetic_program' AND table_name = 'submissions' AND column_name = 'score'",
+    )[0][0]
+    assert col_type == "text"
+    assert _q(conn, "SELECT score FROM base_airtable_synthetic_program.submissions WHERE record_id = 'rec001'") == [("forty-two",)]
+
+    # renameField without extra Airtable API calls
+    rename_res = handle_field_rename(
+        conn,
+        base_custom,
+        tbl_main,
+        "fldName",
+        old_name="Name",
+        new_name="Applicant Name",
+        target_schema="base_airtable_synthetic_program",
+        target_table="submissions",
+    )
+    assert rename_res["renamed_column"] is True
+    assert rename_res["raw_rows_updated"] == 1
+    assert _q(conn, "SELECT applicant_name FROM base_airtable_synthetic_program.submissions WHERE record_id = 'rec001'") == [("Alice",)]
+    raw_after_rename = _q(
+        conn, "SELECT fields FROM base_airtable_raw_all_bases.records WHERE record_id = 'rec001'"
+    )[0][0]
+    assert raw_after_rename["Applicant Name"] == "Alice" and "Name" not in raw_after_rename
+
+    # dual_write_raw_all_bases=False writes only typed table
+    rec2 = {"id": "rec002", "fields": {"fldName": "Bob", "fldScore": "99"}}
+    fields_v2[0]["name"] = "Applicant Name"
+    client.pages_by_table[(base_custom, tbl_main)] = [({"records": [rec2]}, server_t2)]
+    rep4 = run_sync_cycle(client, conn, mode="incremental", base_ids=[base_custom], dual_write_raw_all_bases=False)
+    assert rep4.status == "ok" and rep4.rows_written_typed == 1 and rep4.rows_written_raw == 0
+    assert _n(conn, "SELECT COUNT(*) FROM base_airtable_raw_all_bases.records WHERE record_id = 'rec002'") == 0
+
+    # Optional non-blocking approval: exclude table skips it; redact_regex applies on top of credential filter
+    ensure_approvals_schema(conn)
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO ops.airtable_sync_approvals
+                (approval_id, base_id, table_id, version, is_current, approved_by, ops_run_ref,
+                 base_action, table_action, approved_fields_json)
+            VALUES
+                ('00000000-0000-0000-0000-000000000099', %s, %s, 1, TRUE, 'rev@example.test', 'ref-1',
+                 'include', 'include', %s::jsonb)
+            """,
+            (
+                base_custom,
+                tbl_main,
+                json.dumps(
+                    {
+                        "fldName": {
+                            "action": "redact_regex",
+                            "rules": [{"pattern": r"\d{3}-\d{4}", "replacement": "[PHONE]", "flags": "g"}],
+                        }
+                    }
+                ),
+            ),
+        )
+    conn.commit()
+    rec3 = {"id": "rec003", "fields": {"fldName": "Call 555-1234", "fldScore": "10"}}
+    client.pages_by_table[(base_custom, tbl_main)] = [({"records": [rec3]}, server_t2)]
+    rep5 = run_sync_cycle(client, conn, mode="incremental", base_ids=[base_custom])
+    assert rep5.status == "ok"
+    assert _q(
+        conn, "SELECT applicant_name FROM base_airtable_synthetic_program.submissions WHERE record_id = 'rec003'"
+    ) == [("Call [PHONE]",)]
+    conn.close()
+
+
+def test_atomic_cursor_commit_rolls_back_on_mid_pagination_failure_real_postgres(ephemeral_pg):  # noqa: F811
+    from orpheus_engine.defs.airtable_sync import run_sync_cycle
+
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_atomic_cursor"))
+    base_id = "appSynthAtomic01"
+    table_id = "tblSynthAtomic01"
+    t1 = datetime(2026, 12, 10, 10, 0, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 12, 10, 11, 0, 0, tzinfo=timezone.utc)
+
+    client = FakeDualWriteClient(
+        bases=[{"id": base_id, "name": "Atomic Base"}],
+        tables_by_base={
+            base_id: [
+                {
+                    "id": table_id,
+                    "name": "Items",
+                    "fields": [{"id": "fldVal", "name": "Val", "type": "singleLineText"}],
+                }
+            ]
+        },
+        pages_by_table={
+            (base_id, table_id): [({"records": [{"id": "recA", "fields": {"fldVal": "v1"}}]}, t1)]
+        },
+    )
+    r1 = run_sync_cycle(client, conn, mode="incremental")
+    assert r1.status == "ok"
+    cursor_before = _q(
+        conn, "SELECT last_cursor_ts FROM ops.airtable_sync_state WHERE base_id = %s AND table_id = %s", (base_id, table_id)
+    )[0][0]
+    assert cursor_before == datetime(2026, 12, 10, 9, 55, 0, tzinfo=timezone.utc)
+
+    # Page 1 succeeds, Page 2 fails with 503 -> BOTH page 1 rows AND cursor advance MUST roll back!
+    client.pages_by_table[(base_id, table_id)] = [
+        ({"records": [{"id": "recB", "fields": {"fldVal": "v2"}}], "offset": "1"}, t2),
+        AirtableApiError(503, "GET", f"/v0/{base_id}/{table_id}", "upstream error"),
+    ]
+    r2 = run_sync_cycle(client, conn, mode="incremental")
+    assert r2.status == "error" and r2.tables_errored == 1
+    # recB must NOT have been committed
+    assert _n(conn, "SELECT COUNT(*) FROM base_airtable_atomic_base.items WHERE record_id = 'recB'") == 0
+    assert _n(conn, "SELECT COUNT(*) FROM base_airtable_raw_all_bases.records WHERE record_id = 'recB'") == 0
+    # Cursor must NOT have moved; consecutive_errors incremented
+    cursor_after, errs = _q(
+        conn,
+        "SELECT last_cursor_ts, consecutive_errors FROM ops.airtable_sync_state WHERE base_id = %s AND table_id = %s",
+        (base_id, table_id),
+    )[0]
+    assert cursor_after == cursor_before and errs == 1
+    conn.close()
+
+
+def test_reconcile_grace_period_two_sweep_delete_and_circuit_breaker_real_postgres(ephemeral_pg):  # noqa: F811
+    from orpheus_engine.defs.airtable_sync import run_reconcile
+
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_reconcile"))
+    base_id = "appSynthRec00001"
+    table_id = "tblSynthRec00001"
+
+    # Seed 25 records at T0
+    t0 = datetime(2026, 12, 10, 8, 0, 0, tzinfo=timezone.utc)
+    all_recs = [{"id": f"rec{i:03d}", "fields": {"fldVal": f"v{i}"}} for i in range(25)]
+    client = FakeDualWriteClient(
+        bases=[{"id": base_id, "name": "Reconcile Base"}],
+        tables_by_base={
+            base_id: [
+                {
+                    "id": table_id,
+                    "name": "Items",
+                    "fields": [{"id": "fldVal", "name": "Val", "type": "singleLineText"}],
+                }
+            ]
+        },
+        pages_by_table={(base_id, table_id): [({"records": all_recs}, t0)]},
+    )
+    r0 = run_reconcile(client, conn, confirm_deletes_via_api=False, now_fn=lambda: t0)
+    assert r0.status == "ok" and r0.rows_fetched == 25
+
+    # 1) Grace period (<10 minutes): rec000 missing at T0+5m -> NOT counted as missed, NOT deleted
+    t_5m = datetime(2026, 12, 10, 8, 5, 0, tzinfo=timezone.utc)
+    client.pages_by_table[(base_id, table_id)] = [({"records": all_recs[1:]}, t_5m)]
+    r_grace = run_reconcile(client, conn, confirm_deletes_via_api=False, now_fn=lambda: t_5m)
+    assert r_grace.status == "ok" and r_grace.rows_deleted == 0
+    assert _n(conn, "SELECT COUNT(*) FROM base_airtable_reconcile_base.items") == 25
+
+    # 2) After 10m grace: 1st miss does NOT delete when confirm_deletes_via_api=False
+    t_20m = datetime(2026, 12, 10, 8, 20, 0, tzinfo=timezone.utc)
+    client.pages_by_table[(base_id, table_id)] = [({"records": all_recs[1:]}, t_20m)]
+    r_miss1 = run_reconcile(client, conn, confirm_deletes_via_api=False, now_fn=lambda: t_20m)
+    assert r_miss1.status == "ok" and r_miss1.rows_deleted == 0
+    assert _n(conn, "SELECT COUNT(*) FROM base_airtable_reconcile_base.items WHERE record_id = 'rec000'") == 1
+
+    # 3) 2nd consecutive miss deletes rec000 from typed, raw, and presence tables
+    t_30m = datetime(2026, 12, 10, 8, 30, 0, tzinfo=timezone.utc)
+    client.pages_by_table[(base_id, table_id)] = [({"records": all_recs[1:]}, t_30m)]
+    r_miss2 = run_reconcile(client, conn, confirm_deletes_via_api=False, now_fn=lambda: t_30m)
+    assert r_miss2.status == "ok" and r_miss2.rows_deleted == 1
+    assert _n(conn, "SELECT COUNT(*) FROM base_airtable_reconcile_base.items WHERE record_id = 'rec000'") == 0
+    assert _n(conn, "SELECT COUNT(*) FROM base_airtable_raw_all_bases.records WHERE record_id = 'rec000'") == 0
+
+    # 4) Circuit breaker: >5% AND >10 rows missing (15 of 24 rows missing, confirmed via 404) -> aborts ALL deletes!
+    t_40m = datetime(2026, 12, 10, 8, 40, 0, tzinfo=timezone.utc)
+    client.pages_by_table[(base_id, table_id)] = [({"records": all_recs[16:]}, t_40m)]
+    r_cb = run_reconcile(client, conn, confirm_deletes_via_api=True, now_fn=lambda: t_40m)
+    assert r_cb.status == "ok"
+    assert r_cb.circuit_breakers_tripped == 1
+    assert r_cb.rows_deleted == 0
+    assert _n(conn, "SELECT COUNT(*) FROM base_airtable_reconcile_base.items") == 24
     conn.close()

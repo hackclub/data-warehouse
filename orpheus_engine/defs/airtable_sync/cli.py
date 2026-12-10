@@ -3,13 +3,18 @@
     python scripts/airtable_sync.py init-schema
     python scripts/airtable_sync.py sync-catalog [--base-id app…] [--full] [--no-enterprise]
     python scripts/airtable_sync.py sync-permissions [--workspace-id wsp…] [--allow-empty]
+    python scripts/airtable_sync.py run-hot [--base-id app…] [--include-dlt-managed] [--no-dual-write-raw-all-bases]
+    python scripts/airtable_sync.py run-warm-cold [--base-id app…] [--include-dlt-managed] [--no-dual-write-raw-all-bases]
+    python scripts/airtable_sync.py reconcile [--base-id app…] [--include-dlt-managed] [--no-dual-write-raw-all-bases]
+    python scripts/airtable_sync.py run-once --base-id app… [--full | --reconcile] [--include-dlt-managed] [--no-dual-write-raw-all-bases]
     python scripts/airtable_sync.py pending-reviews [--base-id app…] [--json]
     python scripts/airtable_sync.py apply-approval (--file spec.json | --stdin)
     python scripts/airtable_sync.py status [--base-id app…]
 
-Tokens come from the environment only (``AIRTABLE_PERSONAL_ACCESS_TOKEN``,
-``AIRTABLE_ENTERPRISE_PAT``, ``AIRTABLE_ENTERPRISE_ACCOUNT_ID``); the warehouse
-DSN from ``AIRTABLE_SYNC_WAREHOUSE_URL`` or ``WAREHOUSE_COOLIFY_URL``.
+Tokens come from the environment only (``AIRTABLE_SYNC_PAT`` or
+``AIRTABLE_PERSONAL_ACCESS_TOKEN`` / ``AIRTABLE_ENTERPRISE_PAT``, plus
+``AIRTABLE_ENTERPRISE_ACCOUNT_ID``); the warehouse DSN from
+``AIRTABLE_SYNC_WAREHOUSE_URL`` or ``WAREHOUSE_COOLIFY_URL``.
 """
 
 from __future__ import annotations
@@ -31,6 +36,13 @@ from .approvals import (
 )
 from .client import AirtableApiError, AirtableClient
 from .config import AirtableSyncSettings, resolve_warehouse_url, warehouse_session_options
+from .engine import (
+    ensure_sync_state_schema,
+    run_hot_sync,
+    run_reconcile,
+    run_sync_cycle,
+    run_warm_cold_sync,
+)
 from .redaction import redact_secrets
 from .schema_history import CATALOG_SYNC_RUNS_TABLE, ensure_catalog_schema, sync_airtable_catalog
 
@@ -49,6 +61,8 @@ SCHEMA_TABLES = (
     "ops.airtable_catalog_sync_runs",
     "ops.airtable_sync_approvals",
     "ops.airtable_sync_table_status",
+    "ops.airtable_sync_state",
+    "ops.airtable_sync_record_presence",
 )
 
 
@@ -70,6 +84,7 @@ def _cmd_init_schema(args: argparse.Namespace) -> int:
         ensure_permission_schema(conn)
         ensure_catalog_schema(conn)
         ensure_approvals_schema(conn)
+        ensure_sync_state_schema(conn)
     finally:
         conn.close()
     _print({"status": "ok", "tables": list(SCHEMA_TABLES)})
@@ -122,6 +137,86 @@ def _cmd_sync_permissions(args: argparse.Namespace) -> int:
         conn.close()
     _print(report.as_dict())
     return 0 if report.status in {"ok", "skipped_locked"} else 1
+
+
+def _cmd_run_hot(args: argparse.Namespace) -> int:
+    settings = AirtableSyncSettings.from_env()
+    conn = _connect(args)
+    try:
+        with AirtableClient(settings.require_pat(), settings) as client:
+            report = run_hot_sync(
+                client,
+                conn,
+                base_ids=args.base_id or None,
+                include_dlt_managed=args.include_dlt_managed,
+                dual_write_raw_all_bases=not args.no_dual_write_raw_all_bases,
+                secrets=settings.secrets,
+            )
+    finally:
+        conn.close()
+    _print(report.as_dict())
+    return 0 if report.status == "ok" else 1
+
+
+def _cmd_run_warm_cold(args: argparse.Namespace) -> int:
+    settings = AirtableSyncSettings.from_env()
+    conn = _connect(args)
+    try:
+        with AirtableClient(settings.require_pat(), settings) as client:
+            report = run_warm_cold_sync(
+                client,
+                conn,
+                base_ids=args.base_id or None,
+                include_dlt_managed=args.include_dlt_managed,
+                dual_write_raw_all_bases=not args.no_dual_write_raw_all_bases,
+                secrets=settings.secrets,
+            )
+    finally:
+        conn.close()
+    _print(report.as_dict())
+    return 0 if report.status == "ok" else 1
+
+
+def _cmd_reconcile(args: argparse.Namespace) -> int:
+    settings = AirtableSyncSettings.from_env()
+    conn = _connect(args)
+    try:
+        with AirtableClient.for_reconcile(settings.require_pat(), settings) as client:
+            report = run_reconcile(
+                client,
+                conn,
+                base_ids=args.base_id or None,
+                include_dlt_managed=args.include_dlt_managed,
+                dual_write_raw_all_bases=not args.no_dual_write_raw_all_bases,
+                confirm_deletes_via_api=not args.no_confirm_deletes,
+                secrets=settings.secrets,
+            )
+    finally:
+        conn.close()
+    _print(report.as_dict())
+    return 0 if report.status == "ok" else 1
+
+
+def _cmd_run_once(args: argparse.Namespace) -> int:
+    settings = AirtableSyncSettings.from_env()
+    mode = "reconcile" if args.reconcile else ("full" if args.full else "incremental")
+    conn = _connect(args)
+    try:
+        client_factory = AirtableClient.for_reconcile if mode == "reconcile" else AirtableClient
+        with client_factory(settings.require_pat(), settings) as client:
+            report = run_sync_cycle(
+                client,
+                conn,
+                mode=mode,
+                base_ids=args.base_id or None,
+                include_dlt_managed=args.include_dlt_managed,
+                dual_write_raw_all_bases=not args.no_dual_write_raw_all_bases,
+                secrets=settings.secrets,
+            )
+    finally:
+        conn.close()
+    _print(report.as_dict())
+    return 0 if report.status == "ok" else 1
 
 
 def _cmd_pending_reviews(args: argparse.Namespace) -> int:
@@ -223,6 +318,35 @@ def build_parser() -> argparse.ArgumentParser:
     perms.add_argument("--workspace-id", action="append", help="Limit the sync (and revocations) to workspace id(s)")
     perms.add_argument("--allow-empty", action="store_true", help="Allow an empty snapshot to revoke every grant")
 
+    def _add_sync_flags(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--base-id", action="append", help="Limit to specific base id(s)")
+        p.add_argument(
+            "--include-dlt-managed",
+            action="store_true",
+            help="Also write per-base typed schemas that collide with dlt-managed warehouse_catalog.json entries",
+        )
+        p.add_argument(
+            "--no-dual-write-raw-all-bases",
+            action="store_true",
+            help="Skip writing records to base_airtable_raw_all_bases.{bases, records}",
+        )
+
+    hot = sub.add_parser("run-hot", help="Run incremental sync over configured hot Airtable bases")
+    _add_sync_flags(hot)
+
+    warm_cold = sub.add_parser("run-warm-cold", help="Run incremental sync over non-hot Airtable bases")
+    _add_sync_flags(warm_cold)
+
+    rec = sub.add_parser("reconcile", help="Run full reconciliation sweep with safe hard-delete detection")
+    _add_sync_flags(rec)
+    rec.add_argument("--no-confirm-deletes", action="store_true", help="Do not call single-record GET for 404 confirmation")
+
+    once = sub.add_parser("run-once", help="Run one sync cycle for specific base id(s)")
+    _add_sync_flags(once)
+    once_mode = once.add_mutually_exclusive_group()
+    once_mode.add_argument("--full", action="store_true", help="Ignore stored cursor and do a full fetch")
+    once_mode.add_argument("--reconcile", action="store_true", help="Full fetch with hard-delete reconciliation")
+
     pending = sub.add_parser("pending-reviews", help="Tables awaiting review, drift-paused or with new fields")
     pending.add_argument("--base-id", action="append", help="Limit to specific base id(s)")
     pending.add_argument("--json", action="store_true", help="Output structured JSON")
@@ -247,6 +371,10 @@ def main(argv: list[str] | None = None) -> int:
         "init-schema": _cmd_init_schema,
         "sync-catalog": _cmd_sync_catalog,
         "sync-permissions": _cmd_sync_permissions,
+        "run-hot": _cmd_run_hot,
+        "run-warm-cold": _cmd_run_warm_cold,
+        "reconcile": _cmd_reconcile,
+        "run-once": _cmd_run_once,
         "pending-reviews": _cmd_pending_reviews,
         "apply-approval": _cmd_apply_approval,
         "status": _cmd_status,
