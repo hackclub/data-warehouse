@@ -80,9 +80,13 @@ def get_db_connection():
 
 
 def get_airtable_api() -> AirtableApi:
-    token = os.getenv("AIRTABLE_PERSONAL_ACCESS_TOKEN")
+    token = (os.getenv("AIRTABLE_SYNC_PAT") or "").strip() or (
+        os.getenv("AIRTABLE_PERSONAL_ACCESS_TOKEN") or ""
+    ).strip()
     if not token:
-        raise ValueError("AIRTABLE_PERSONAL_ACCESS_TOKEN environment variable is not set")
+        raise ValueError(
+            "AIRTABLE_SYNC_PAT or AIRTABLE_PERSONAL_ACCESS_TOKEN environment variable is not set"
+        )
     api = AirtableApi(token)
     # Strip 429 from pyairtable's internal retry list. By default pyairtable retries
     # 429s with short waits, exhausts its own retry budget, then throws RetryError —

@@ -1983,3 +1983,431 @@ def test_reconcile_grace_period_two_sweep_delete_and_circuit_breaker_real_postgr
     assert r_cb.rows_deleted == 0
     assert _n(conn, "SELECT COUNT(*) FROM base_airtable_reconcile_base.items") == 24
     conn.close()
+
+
+# =========================================================================================
+# Phase 2 Gate 1 Hardening Tests
+# =========================================================================================
+
+
+def test_cli_run_once_requires_base_id():
+    from orpheus_engine.defs.airtable_sync import cli
+
+    parser = cli.build_parser()
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["run-once"])
+    assert exc.value.code == 2
+
+    parsed = parser.parse_args(["run-once", "--base-id", "appSynthOnce0001"])
+    assert parsed.command == "run-once"
+    assert parsed.base_id == ["appSynthOnce0001"]
+
+
+def test_reconcile_403_and_5xx_during_404_confirmation_abort_deletes_real_postgres(ephemeral_pg):  # noqa: F811
+    from orpheus_engine.defs.airtable_sync import run_reconcile
+
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_reconcile_err_abort"))
+    base_id = "appSynthErrDel01"
+    table_id = "tblSynthErrDel01"
+    t0 = datetime(2026, 12, 10, 8, 0, 0, tzinfo=timezone.utc)
+    recs = [{"id": f"rec{i:03d}", "fields": {"fldVal": f"v{i}"}} for i in range(5)]
+
+    client = FakeDualWriteClient(
+        bases=[{"id": base_id, "name": "Err Delete Base"}],
+        tables_by_base={
+            base_id: [
+                {
+                    "id": table_id,
+                    "name": "Items",
+                    "fields": [{"id": "fldVal", "name": "Val", "type": "singleLineText"}],
+                }
+            ]
+        },
+        pages_by_table={(base_id, table_id): [({"records": recs}, t0)]},
+    )
+    assert run_reconcile(client, conn, confirm_deletes_via_api=False, now_fn=lambda: t0).status == "ok"
+
+    # Past 10-minute grace period, rec000 missing; 403 during confirmation aborts deletes
+    t1 = datetime(2026, 12, 10, 8, 20, 0, tzinfo=timezone.utc)
+    client.pages_by_table[(base_id, table_id)] = [({"records": recs[1:]}, t1)]
+    client.get_record_error = AirtableApiError(403, "GET", f"/v0/{base_id}/{table_id}/rec000", "forbidden", "FORBIDDEN")
+    r403 = run_reconcile(client, conn, confirm_deletes_via_api=True, now_fn=lambda: t1)
+    assert r403.status == "ok" and r403.rows_deleted == 0
+    assert _n(conn, "SELECT COUNT(*) FROM base_airtable_err_delete_base.items WHERE record_id = 'rec000'") == 1
+
+    # Reset missed_sweep_count so rec000 is again a 1st-miss candidate; 503 during confirmation aborts deletes
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE ops.airtable_sync_record_presence SET missed_sweep_count = 0 WHERE record_id = 'rec000'"
+        )
+    conn.commit()
+    t2 = datetime(2026, 12, 10, 8, 40, 0, tzinfo=timezone.utc)
+    client.pages_by_table[(base_id, table_id)] = [({"records": recs[1:]}, t2)]
+    client.get_record_error = AirtableApiError(503, "GET", f"/v0/{base_id}/{table_id}/rec000", "unavailable")
+    r503 = run_reconcile(client, conn, confirm_deletes_via_api=True, now_fn=lambda: t2)
+    assert r503.status == "ok" and r503.rows_deleted == 0
+    assert _n(conn, "SELECT COUNT(*) FROM base_airtable_err_delete_base.items WHERE record_id = 'rec000'") == 1
+    conn.close()
+
+
+def test_gate1_schema_shape_legacy_overwrite_auto_rename_missing_date_and_exclusions_real_postgres(
+    ephemeral_pg,  # noqa: F811
+):
+    from orpheus_engine.defs.airtable_sync import (
+        ensure_approvals_schema,
+        run_sync_cycle,
+    )
+
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_gate1_core"))
+    t1 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+    base_id = "appSynthGate1001"
+    table_id = "tblSynthGate1001"
+    empty_table_id = "tblSynthOnlyCred"
+
+    fields_v1 = [
+        {"id": "fldName", "name": "Name", "type": "singleLineText"},
+        {"id": "fldNotes", "name": "Notes", "type": "singleLineText"},
+        {"id": "fldFiles", "name": "Files", "type": "multipleAttachments"},
+    ]
+    rec1 = {
+        "id": "recG1",
+        "fields": {
+            "fldName": "Alice",
+            "fldNotes": "initial note",
+            "fldFiles": [
+                {
+                    "id": "att1",
+                    "filename": "a.png",
+                    "size": 10,
+                    "type": "image/png",
+                    "url": "https://v5.airtableusercontent.com/signed-v1",
+                }
+            ],
+        },
+    }
+
+    client = FakeDualWriteClient(
+        bases=[{"id": base_id, "name": "Gate One Base"}],
+        tables_by_base={
+            base_id: [
+                {"id": table_id, "name": "Entries", "fields": copy.deepcopy(fields_v1)},
+                {
+                    "id": empty_table_id,
+                    "name": "SecretsOnly",
+                    "fields": [{"id": "fldOnlySecret", "name": "API Key", "type": "singleLineText"}],
+                },
+            ]
+        },
+        pages_by_table={
+            (base_id, table_id): [({"records": [rec1]}, t1)],
+            (base_id, empty_table_id): [({"records": [{"id": "recS1", "fields": {"fldOnlySecret": "leak"}}]}, t1)],
+        },
+    )
+
+    r1 = run_sync_cycle(client, conn, mode="incremental")
+    assert r1.status == "ok"
+
+    # 1) 0 included fields table MUST NOT send an unfiltered list_records request!
+    assert all(c["table_id"] != empty_table_id for c in client.list_calls)
+    assert _n(conn, "SELECT COUNT(*) FROM base_airtable_raw_all_bases.records WHERE table_id = %s", (empty_table_id,)) == 0
+
+    # 2) base_airtable_raw_all_bases.bases.schema has exact legacy list shape
+    raw_schema = _q(conn, "SELECT schema FROM base_airtable_raw_all_bases.bases WHERE base_id = %s", (base_id,))[0][0]
+    assert isinstance(raw_schema, list)
+    entry_schema = next(t for t in raw_schema if t["table_id"] == table_id)
+    assert entry_schema == {
+        "table_id": table_id,
+        "table_name": "Entries",
+        "fields": [
+            {"id": "fldName", "name": "Name", "type": "singleLineText"},
+            {"id": "fldNotes", "name": "Notes", "type": "singleLineText"},
+            {"id": "fldFiles", "name": "Files", "type": "multipleAttachments"},
+        ],
+    }
+
+    # 3) Legacy 6h writer overwrites `fields` with signed URL WITHOUT updating `fields_hash` -> next sync repairs it!
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE base_airtable_raw_all_bases.records
+            SET fields = jsonb_set(fields, '{Files,0,url}', '"https://v5.airtableusercontent.com/reintroduced"'::jsonb)
+            WHERE base_id = %s AND table_id = %s AND record_id = 'recG1'
+            """,
+            (base_id, table_id),
+        )
+    conn.commit()
+    t2 = datetime(2026, 12, 10, 12, 5, 0, tzinfo=timezone.utc)
+    client.pages_by_table[(base_id, table_id)] = [({"records": [rec1]}, t2)]
+    r_repair = run_sync_cycle(client, conn, mode="incremental", base_ids=[base_id])
+    assert r_repair.status == "ok"
+    assert r_repair.rows_written_raw == 1  # repaired even though fields_hash matched!
+    repaired_fields = _q(
+        conn, "SELECT fields FROM base_airtable_raw_all_bases.records WHERE record_id = 'recG1'"
+    )[0][0]
+    assert "url" not in repaired_fields["Files"][0]
+
+    # 4) Missing Date header keeps cursor unchanged (never advances with local clock)
+    cursor_before = _q(
+        conn, "SELECT last_cursor_ts FROM ops.airtable_sync_state WHERE base_id = %s AND table_id = %s", (base_id, table_id)
+    )[0][0]
+    assert cursor_before == datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+    client.pages_by_table[(base_id, table_id)] = [({"records": [rec1]}, None)]
+    r_nodate = run_sync_cycle(
+        client,
+        conn,
+        mode="incremental",
+        base_ids=[base_id],
+        now_fn=lambda: datetime(2026, 12, 10, 23, 0, 0, tzinfo=timezone.utc),
+    )
+    assert r_nodate.status == "ok"
+    cursor_after_nodate = _q(
+        conn, "SELECT last_cursor_ts FROM ops.airtable_sync_state WHERE base_id = %s AND table_id = %s", (base_id, table_id)
+    )[0][0]
+    assert cursor_after_nodate == cursor_before
+
+    # 5) Automatic field rename detected & applied during normal sync (no manual handle_field_rename call!)
+    #    AND newly excluded credential field (fldNotes renamed to "API Key") dropped from typed table & stripped from raw_all_bases!
+    fields_v2 = [
+        {"id": "fldName", "name": "Full Name", "type": "singleLineText"},
+        {"id": "fldNotes", "name": "API Key", "type": "singleLineText"},
+        {"id": "fldFiles", "name": "Files", "type": "multipleAttachments"},
+    ]
+    client.tables_by_base[base_id][0]["fields"] = fields_v2
+    # Return 0 changed records so rename + exclusion must happen purely from metadata during sync!
+    t3 = datetime(2026, 12, 10, 12, 10, 0, tzinfo=timezone.utc)
+    client.pages_by_table[(base_id, table_id)] = [({"records": []}, t3)]
+    r_rename = run_sync_cycle(client, conn, mode="incremental", base_ids=[base_id])
+    assert r_rename.status == "ok"
+
+    cols = {
+        c
+        for (c,) in _q(
+            conn,
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'base_airtable_gate_one_base' AND table_name = 'entries'",
+        )
+    }
+    assert "full_name" in cols and "name" not in cols
+    assert "notes" not in cols and "api_key" not in cols  # newly excluded credential column dropped!
+    assert _q(conn, "SELECT full_name FROM base_airtable_gate_one_base.entries WHERE record_id = 'recG1'") == [("Alice",)]
+    raw_after = _q(conn, "SELECT fields FROM base_airtable_raw_all_bases.records WHERE record_id = 'recG1'")[0][0]
+    assert raw_after["Full Name"] == "Alice" and "Name" not in raw_after
+    assert "Notes" not in raw_after and "API Key" not in raw_after  # stripped from raw_all_bases too!
+
+    # 6) Active approval with table_action='exclude' drops typed table and clears raw_all_bases + presence rows
+    ensure_approvals_schema(conn)
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO ops.airtable_sync_approvals
+                (approval_id, base_id, table_id, version, is_current, approved_by, ops_run_ref,
+                 base_action, table_action, approved_fields_json)
+            VALUES
+                ('00000000-0000-0000-0000-000000000101', %s, %s, 1, TRUE, 'rev@example.test', 'ref-ex',
+                 'include', 'exclude', '{}'::jsonb)
+            """,
+            (base_id, table_id),
+        )
+    conn.commit()
+    r_excl = run_sync_cycle(client, conn, mode="incremental", base_ids=[base_id])
+    assert r_excl.status == "ok" and r_excl.tables_excluded == 1
+    assert _q(conn, "SELECT to_regclass('base_airtable_gate_one_base.entries')") == [(None,)]
+    assert _n(conn, "SELECT COUNT(*) FROM base_airtable_raw_all_bases.records WHERE base_id = %s AND table_id = %s", (base_id, table_id)) == 0
+    assert _n(conn, "SELECT COUNT(*) FROM ops.airtable_sync_record_presence WHERE base_id = %s AND table_id = %s", (base_id, table_id)) == 0
+    conn.close()
+
+
+def test_gate1_concurrent_hot_and_reconcile_same_base_no_lock_contention_real_postgres(ephemeral_pg):  # noqa: F811
+    import threading
+
+    from orpheus_engine.defs.airtable_sync import run_sync_cycle, sync_table
+
+    dsn = _wh(ephemeral_pg, "at_concurrent_tables")
+    conn_setup = psycopg2.connect(dsn)
+    base_id = "appSynthConc0001"
+    tbl_a = "tblSynthConcA001"
+    tbl_b = "tblSynthConcB001"
+    t1 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+
+    table_a = {"id": tbl_a, "name": "Table A", "fields": [{"id": "fldA", "name": "A", "type": "singleLineText"}]}
+    table_b = {"id": tbl_b, "name": "Table B", "fields": [{"id": "fldB", "name": "B", "type": "singleLineText"}]}
+    client = FakeDualWriteClient(
+        bases=[{"id": base_id, "name": "Concurrent Base"}],
+        tables_by_base={base_id: [table_a, table_b]},
+        pages_by_table={
+            (base_id, tbl_a): [({"records": [{"id": "recA1", "fields": {"fldA": "v1"}}]}, t1)],
+            (base_id, tbl_b): [({"records": [{"id": "recB1", "fields": {"fldB": "v1"}}]}, t1)],
+        },
+    )
+    # Initial sync creates schema and both tables
+    assert run_sync_cycle(client, conn_setup, mode="incremental").status == "ok"
+    conn_setup.close()
+
+    # Now hold an active transaction reading/writing Table A while concurrently syncing Table B
+    # with an aggressive 500ms lock_timeout — must NOT fail with LockNotAvailable!
+    conn_a = psycopg2.connect(dsn, options="-c lock_timeout=500")
+    conn_b = psycopg2.connect(dsn, options="-c lock_timeout=500")
+    entered_a = threading.Event()
+    release_a = threading.Event()
+    errors: list[Any] = []
+
+    class SlowTableAClient(FakeDualWriteClient):
+        def list_records_page_with_meta(self, bid, tid, **kw):
+            if tid == tbl_a:
+                entered_a.set()
+                release_a.wait(timeout=5.0)
+            return super().list_records_page_with_meta(bid, tid, **kw)
+
+    slow_client = SlowTableAClient(
+        bases=client.bases,
+        tables_by_base=client.tables_by_base,
+        pages_by_table={
+            (base_id, tbl_a): [({"records": [{"id": "recA2", "fields": {"fldA": "v2"}}]}, t1)],
+            (base_id, tbl_b): [({"records": [{"id": "recB2", "fields": {"fldB": "v2"}}]}, t1)],
+        },
+    )
+
+    def _run_a():
+        try:
+            res = sync_table(
+                slow_client,
+                conn_a,
+                base_id=base_id,
+                base_name="Concurrent Base",
+                table_meta=table_a,
+                base_credential_ids=frozenset(),
+                target_schema="base_airtable_concurrent_base",
+                target_table="table_a",
+                write_typed=True,
+                mode="incremental",
+            )
+            if res.status != "ok":
+                errors.append(res)
+        except Exception as exc:
+            errors.append(exc)
+
+    th = threading.Thread(target=_run_a)
+    th.start()
+    assert entered_a.wait(timeout=5.0)
+    try:
+        res_b = sync_table(
+            slow_client,
+            conn_b,
+            base_id=base_id,
+            base_name="Concurrent Base",
+            table_meta=table_b,
+            base_credential_ids=frozenset(),
+            target_schema="base_airtable_concurrent_base",
+            target_table="table_b",
+            write_typed=True,
+            mode="reconcile",
+            confirm_deletes_via_api=False,
+        )
+        assert res_b.status == "ok", res_b
+    finally:
+        release_a.set()
+        th.join(timeout=5.0)
+        conn_a.close()
+        conn_b.close()
+
+    assert errors == []
+
+
+def test_gate1_hot_demotion_dlt_duplicate_guard_missing_base_and_per_base_isolation_real_postgres(
+    ephemeral_pg, monkeypatch,  # noqa: F811
+):
+    from orpheus_engine.defs.airtable_sync import (
+        engine as sync_engine,
+        run_hot_sync,
+        run_sync_cycle,
+        run_warm_cold_sync,
+    )
+
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_gate1_orchestration"))
+    t1 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+
+    base_a = "appSynthHotA0001"
+    base_b = "appSynthHotB0002"
+    base_dlt_1 = "appSynthCamp0001"
+    base_dlt_2 = "appSynthCamp0002"
+    tbl_a = "tblHotA0001"
+    tbl_b = "tblHotB0002"
+    tbl_d1 = "tblCamp0001"
+    tbl_d2 = "tblCamp0002"
+
+    def _one_tbl(tid: str) -> list[dict[str, Any]]:
+        return [{"id": tid, "name": "Rows", "fields": [{"id": "fldV", "name": "V", "type": "singleLineText"}]}]
+
+    client = FakeDualWriteClient(
+        bases=[
+            {"id": base_a, "name": "Alpha"},
+            {"id": base_b, "name": "Beta"},
+            {"id": base_dlt_1, "name": "Campfire"},
+            {"id": base_dlt_2, "name": "Campfire"},
+        ],
+        tables_by_base={
+            base_a: _one_tbl(tbl_a),
+            base_b: _one_tbl(tbl_b),
+            base_dlt_1: _one_tbl(tbl_d1),
+            base_dlt_2: _one_tbl(tbl_d2),
+        },
+        pages_by_table={
+            (base_a, tbl_a): [({"records": [{"id": "recA1", "fields": {"fldV": "a1"}}]}, t1)],
+            (base_b, tbl_b): [({"records": [{"id": "recB1", "fields": {"fldV": "b1"}}]}, t1)],
+            (base_dlt_1, tbl_d1): [({"records": [{"id": "recD1", "fields": {"fldV": "d1"}}]}, t1)],
+            (base_dlt_2, tbl_d2): [({"records": [{"id": "recD2", "fields": {"fldV": "d2"}}]}, t1)],
+        },
+    )
+
+    # 1) Two bases both named "Campfire" (dlt-managed): NEITHER bypasses dlt guard via disambiguation!
+    r_dlt = run_sync_cycle(client, conn, mode="incremental", base_ids=[base_dlt_1, base_dlt_2])
+    assert r_dlt.status == "ok"
+    assert r_dlt.bases_skipped_dlt_managed == 2
+    assert r_dlt.rows_written_typed == 0
+    assert r_dlt.rows_written_raw == 2
+
+    # 2) Hot base demotion: configure A and B hot, then remove B -> B demotes to warm and syncs in warm/cold!
+    monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", f"{base_a},{base_b}")
+    r_hot1 = run_hot_sync(client, conn)
+    assert r_hot1.status == "ok" and r_hot1.bases_synced == 2
+    tiers_1 = dict(_q(conn, "SELECT base_id, tier FROM ops.airtable_sync_state WHERE base_id = ANY(%s)", ([base_a, base_b],)))
+    assert tiers_1 == {base_a: "hot", base_b: "hot"}
+
+    # Remove base_b from AIRTABLE_SYNC_HOT_BASE_IDS
+    monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", base_a)
+    r_hot2 = run_hot_sync(client, conn)
+    assert r_hot2.status == "ok" and r_hot2.bases_synced == 1
+    tiers_2 = dict(_q(conn, "SELECT base_id, tier FROM ops.airtable_sync_state WHERE base_id = ANY(%s)", ([base_a, base_b],)))
+    assert tiers_2 == {base_a: "hot", base_b: "warm"}
+
+    # Warm/cold pass now picks up demoted base_b (and excludes still-hot base_a)
+    r_warm = run_warm_cold_sync(client, conn)
+    synced_warm_ids = {b.base_id for b in r_warm.base_results}
+    assert base_b in synced_warm_ids and base_a not in synced_warm_ids
+
+    # Ad-hoc `run-hot --base-id base_b` does NOT lock base_b back into tier='hot'
+    monkeypatch.delenv("AIRTABLE_SYNC_HOT_BASE_IDS", raising=False)
+    r_adhoc = run_hot_sync(client, conn, base_ids=[base_b])
+    assert r_adhoc.status == "ok"
+    assert _q(conn, "SELECT tier FROM ops.airtable_sync_state WHERE base_id = %s", (base_b,)) == [("warm",)]
+
+    # 3) Explicit unknown/inaccessible --base-id records an error (never silently returns "ok")
+    r_missing = run_sync_cycle(client, conn, mode="incremental", base_ids=["appDoesNotExist99"])
+    assert r_missing.status == "error"
+    assert len(r_missing.errors) == 1 and r_missing.errors[0]["base_id"] == "appDoesNotExist99"
+
+    # 4) Per-base error isolation: failing _upsert_raw_base on base_a does NOT abort base_b!
+    real_upsert = sync_engine._upsert_raw_base
+
+    def _boom_on_a(cur, bid, bname, tables, synced_at):
+        if bid == base_a:
+            raise RuntimeError("simulated metadata upsert failure")
+        return real_upsert(cur, bid, bname, tables, synced_at)
+
+    monkeypatch.setattr(sync_engine, "_upsert_raw_base", _boom_on_a)
+    r_iso = run_sync_cycle(client, conn, mode="incremental", base_ids=[base_a, base_b])
+    assert r_iso.status == "partial_error"
+    assert r_iso.bases_synced == 1
+    assert any(e["base_id"] == base_a for e in r_iso.errors)
+    assert any(b.base_id == base_b and b.status == "ok" for b in r_iso.base_results)
+    conn.close()

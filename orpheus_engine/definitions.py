@@ -73,7 +73,6 @@ def _build_definitions() -> dg.Definitions:
         schedules.defs,
         dg.Definitions(resources={
             "airtable_enterprise": AirtableEnterpriseResource(
-                api_key=dg.EnvVar("AIRTABLE_ENTERPRISE_PAT"),
                 enterprise_account_id=dg.EnvVar("AIRTABLE_ENTERPRISE_ACCOUNT_ID"),
             ),
             "zoom": ZoomResource(

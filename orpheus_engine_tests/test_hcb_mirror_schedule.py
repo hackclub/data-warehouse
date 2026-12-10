@@ -94,9 +94,10 @@ REVIEWED_OP_JOBS = {
     "dagster_storage_janitor_job",
     "warehouse_secret_column_purge_job",
 }
-# Sensors reviewed for which jobs they launch (orchard_data_sync_job writes only
-# base_orchard_* schemas and ops.orchard_*).
-REVIEWED_SENSORS = {"orchard_data_sync_sensor"}
+# Sensors reviewed for which jobs they launch:
+# - orchard_data_sync_sensor -> orchard_data_sync_job (writes only base_orchard_* and ops.orchard_*)
+# - airtable_hot_sync_sensor -> airtable_hot_sync_job (writes only base_airtable_* and ops.airtable_*)
+REVIEWED_SENSORS = {"orchard_data_sync_sensor", "airtable_hot_sync_sensor"}
 
 
 def test_no_other_job_in_the_code_location_selects_the_hcb_mirror():

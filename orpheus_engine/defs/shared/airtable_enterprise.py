@@ -1,3 +1,4 @@
+import os
 import random
 import time
 from contextlib import contextmanager
@@ -16,17 +17,27 @@ PAGE_DELAY = 0.5
 
 
 class AirtableEnterpriseResource(dg.ConfigurableResource):
-    api_key: str = dg.EnvVar("AIRTABLE_ENTERPRISE_PAT")
+    api_key: Optional[str] = None
     enterprise_account_id: str = dg.EnvVar("AIRTABLE_ENTERPRISE_ACCOUNT_ID")
 
     _session: Optional[requests.Session] = PrivateAttr(default=None)
+
+    def resolve_api_key(self) -> str:
+        token = (
+            (self.api_key or "").strip()
+            or (os.getenv("AIRTABLE_SYNC_PAT") or "").strip()
+            or (os.getenv("AIRTABLE_ENTERPRISE_PAT") or "").strip()
+        )
+        if not token:
+            raise ValueError("AIRTABLE_SYNC_PAT or AIRTABLE_ENTERPRISE_PAT environment variable is not set")
+        return token
 
     @contextmanager
     def yield_for_execution(
         self, context: dg.InitResourceContext
     ) -> Iterator["AirtableEnterpriseResource"]:
         session = requests.Session()
-        session.headers["Authorization"] = f"Bearer {self.api_key}"
+        session.headers["Authorization"] = f"Bearer {self.resolve_api_key()}"
         retry = Retry(total=3, status_forcelist=[500, 502, 503, 504], backoff_factor=1)
         session.mount("https://", HTTPAdapter(max_retries=retry))
         self._session = session

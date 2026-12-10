@@ -580,6 +580,47 @@ def _query_last_synced_for_bases(url: str, base_ids: tuple[str, ...]) -> dict[st
         conn.close()
 
 
+def _query_catalog_base_status(url: str, base_ids: tuple[str, ...]) -> dict[str, tuple[bool, bool]] | None:
+    """When ``ops.airtable_catalog_bases`` is populated, return ``{base_id: (accessible, has_tables)}``.
+
+    Returns ``None`` when the catalog table does not exist or has no rows yet, so
+    first-run syncs before catalog discovery are never suppressed.
+    """
+    if not base_ids:
+        return None
+    conn = psycopg2.connect(
+        url,
+        connect_timeout=10,
+        options="-c statement_timeout=30000 -c default_transaction_read_only=on",
+        application_name="orpheus airtable_hot_sync_sensor",
+    )
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('ops.airtable_catalog_bases') IS NOT NULL")
+            if not cur.fetchone()[0]:
+                return None
+            cur.execute("SELECT EXISTS (SELECT 1 FROM ops.airtable_catalog_bases LIMIT 1)")
+            if not cur.fetchone()[0]:
+                return None
+            cur.execute(
+                """
+                SELECT b.base_id,
+                       (b.pat_accessible AND b.removed_at IS NULL) AS accessible,
+                       EXISTS (
+                           SELECT 1
+                           FROM ops.airtable_catalog_tables t
+                           WHERE t.base_id = b.base_id AND t.removed_at IS NULL
+                       ) AS has_tables
+                FROM ops.airtable_catalog_bases b
+                WHERE b.base_id = ANY(%s)
+                """,
+                (list(base_ids),),
+            )
+            return {str(row[0]): (bool(row[1]), bool(row[2])) for row in cur.fetchall()}
+    finally:
+        conn.close()
+
+
 def compute_hot_sync_run_key(due: list[tuple[str, datetime | None]], last_run_id: str | None) -> str:
     parts = [
         f"{bid}@{synced.isoformat() if synced is not None else 'never'}"
@@ -652,33 +693,51 @@ def airtable_hot_sync_sensor(context: dg.SensorEvaluationContext):
 
     env_hot = parse_hot_base_ids()
     try:
-        db_hot = _query_hot_base_sync_times(settings.warehouse_url)
-        env_times = _query_last_synced_for_bases(settings.warehouse_url, env_hot) if env_hot else {}
+        if env_hot:
+            env_times = _query_last_synced_for_bases(settings.warehouse_url, env_hot)
+            hot_map: dict[str, datetime | None] = {bid: env_times.get(bid) for bid in env_hot}
+        else:
+            db_hot = _query_hot_base_sync_times(settings.warehouse_url)
+            hot_map = dict(db_hot) if db_hot else {}
+
+        never_synced = tuple(sorted(bid for bid, ts in hot_map.items() if ts is None))
+        catalog_status = (
+            _query_catalog_base_status(settings.warehouse_url, never_synced) if never_synced else None
+        )
     except Exception as exc:
         msg = redact_secrets(exc, settings.secrets, max_chars=300)
         context.log.warning(f"airtable_hot_sync_sensor could not read sync state: {msg}")
         return dg.SkipReason(f"Could not read Airtable sync state: {msg}")
-
-    hot_map: dict[str, datetime | None] = {}
-    if db_hot:
-        hot_map.update(db_hot)
-    for bid in env_hot:
-        hot_map.setdefault(bid, env_times.get(bid))
 
     if not hot_map:
         return dg.SkipReason("No hot Airtable bases configured (AIRTABLE_SYNC_HOT_BASE_IDS or tier='hot').")
 
     cutoff = now - timedelta(seconds=settings.hot_interval_s)
     due: list[tuple[str, datetime | None]] = []
+    skipped_inaccessible: list[str] = []
     for bid, last_synced in sorted(hot_map.items()):
         if last_synced is None:
+            if catalog_status is not None:
+                info = catalog_status.get(bid)
+                if info is None or not info[0] or not info[1]:
+                    skipped_inaccessible.append(bid)
+                    continue
             due.append((bid, None))
         else:
             ts = last_synced if last_synced.tzinfo else last_synced.replace(tzinfo=timezone.utc)
             if ts <= cutoff:
                 due.append((bid, ts))
 
+    if skipped_inaccessible:
+        context.log.warning(
+            f"airtable_hot_sync_sensor skipping inaccessible or empty hot base(s): {', '.join(skipped_inaccessible)}"
+        )
+
     if not due:
+        if skipped_inaccessible and len(skipped_inaccessible) == len(hot_map):
+            return dg.SkipReason(
+                f"Configured hot Airtable base(s) are inaccessible or have no catalog tables: {', '.join(skipped_inaccessible)}."
+            )
         return dg.SkipReason(f"No hot Airtable base is due ({len(hot_map)} configured).")
 
     return dg.RunRequest(

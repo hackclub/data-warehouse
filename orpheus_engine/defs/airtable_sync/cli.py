@@ -318,8 +318,13 @@ def build_parser() -> argparse.ArgumentParser:
     perms.add_argument("--workspace-id", action="append", help="Limit the sync (and revocations) to workspace id(s)")
     perms.add_argument("--allow-empty", action="store_true", help="Allow an empty snapshot to revoke every grant")
 
-    def _add_sync_flags(p: argparse.ArgumentParser) -> None:
-        p.add_argument("--base-id", action="append", help="Limit to specific base id(s)")
+    def _add_sync_flags(p: argparse.ArgumentParser, *, require_base_id: bool = False) -> None:
+        p.add_argument(
+            "--base-id",
+            action="append",
+            required=require_base_id,
+            help="Limit to specific base id(s)",
+        )
         p.add_argument(
             "--include-dlt-managed",
             action="store_true",
@@ -342,7 +347,7 @@ def build_parser() -> argparse.ArgumentParser:
     rec.add_argument("--no-confirm-deletes", action="store_true", help="Do not call single-record GET for 404 confirmation")
 
     once = sub.add_parser("run-once", help="Run one sync cycle for specific base id(s)")
-    _add_sync_flags(once)
+    _add_sync_flags(once, require_base_id=True)
     once_mode = once.add_mutually_exclusive_group()
     once_mode.add_argument("--full", action="store_true", help="Ignore stored cursor and do a full fetch")
     once_mode.add_argument("--reconcile", action="store_true", help="Full fetch with hard-delete reconciliation")

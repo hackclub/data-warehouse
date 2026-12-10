@@ -43,6 +43,7 @@ from .engine import (
     SyncCycleReport,
     TableSyncResult,
     build_incremental_formula,
+    canonical_base_schema_name,
     compute_fields_hash,
     ensure_raw_all_bases_schema,
     ensure_sync_state_schema,
@@ -57,6 +58,7 @@ from .engine import (
     run_sync_cycle,
     run_warm_cold_sync,
     sync_base,
+    sync_hot_tier_from_env,
     sync_table,
 )
 from .fields import (
@@ -127,6 +129,7 @@ __all__ = [
     "approved_request_field_ids",
     "attachment_field_ids",
     "build_incremental_formula",
+    "canonical_base_schema_name",
     "classify_table",
     "clean_field_value",
     "collect_airtable_permissions",
@@ -168,6 +171,7 @@ __all__ = [
     "sync_airtable_catalog",
     "sync_airtable_permissions",
     "sync_base",
+    "sync_hot_tier_from_env",
     "sync_table",
     "validate_redact_rule",
 ]

@@ -231,3 +231,69 @@ def test_hot_sync_sensor_skips_when_hot_base_recently_synced(monkeypatch):
     res = _eval_hot_sensor(_FakeInstance())
     assert isinstance(res, dg.SkipReason)
     assert "No hot Airtable base is due" in res.skip_message
+
+
+def test_hot_sync_sensor_uses_env_over_stale_db_hot_and_skips_inaccessible_catalog_bases(monkeypatch):
+    monkeypatch.setenv("AIRTABLE_SYNC_PAT", "patSynthetic12345.0123456789abcdef" * 2)
+    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgres://user:pass@localhost/wh")
+
+    # 1) When AIRTABLE_SYNC_HOT_BASE_IDS is set, stale DB tier='hot' bases are NOT treated as hot
+    monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", "appHotCurrent001")
+    monkeypatch.setattr(
+        at_defs,
+        "_query_hot_base_sync_times",
+        lambda _url: {"appStaleDemoted1": datetime.now(timezone.utc) - timedelta(hours=2)},
+    )
+    monkeypatch.setattr(
+        at_defs,
+        "_query_last_synced_for_bases",
+        lambda _url, _ids: {"appHotCurrent001": datetime.now(timezone.utc) - timedelta(seconds=5)},
+    )
+    res_demoted = _eval_hot_sensor(_FakeInstance())
+    assert isinstance(res_demoted, dg.SkipReason)
+    assert "No hot Airtable base is due" in res_demoted.skip_message
+
+    # 2) Inaccessible or empty hot base IDs in a populated catalog do not trigger infinite empty runs
+    monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", "appInaccessible1,appNoTables00001")
+    monkeypatch.setattr(at_defs, "_query_last_synced_for_bases", lambda _url, _ids: {})
+    monkeypatch.setattr(
+        at_defs,
+        "_query_catalog_base_status",
+        lambda _url, _ids: {
+            "appInaccessible1": (False, True),
+            "appNoTables00001": (True, False),
+        },
+    )
+    res_inaccessible = _eval_hot_sensor(_FakeInstance())
+    assert isinstance(res_inaccessible, dg.SkipReason)
+    assert "inaccessible or have no catalog tables" in res_inaccessible.skip_message
+
+
+def test_airtable_enterprise_resource_and_raw_all_bases_resolve_sync_pat(monkeypatch):
+    from orpheus_engine.defs.airtable_raw_all_bases.definitions import get_airtable_api
+    from orpheus_engine.defs.shared.airtable_enterprise import AirtableEnterpriseResource
+
+    for var in ("AIRTABLE_SYNC_PAT", "AIRTABLE_ENTERPRISE_PAT", "AIRTABLE_PERSONAL_ACCESS_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+
+    res = AirtableEnterpriseResource(enterprise_account_id="entSynth01")
+    with pytest.raises(ValueError, match="AIRTABLE_SYNC_PAT or AIRTABLE_ENTERPRISE_PAT"):
+        res.resolve_api_key()
+
+    # Fallback to AIRTABLE_ENTERPRISE_PAT when AIRTABLE_SYNC_PAT is unset
+    monkeypatch.setenv("AIRTABLE_ENTERPRISE_PAT", "patEntFallback123")
+    assert res.resolve_api_key() == "patEntFallback123"
+
+    # AIRTABLE_SYNC_PAT takes precedence over AIRTABLE_ENTERPRISE_PAT
+    monkeypatch.setenv("AIRTABLE_SYNC_PAT", "patUnifiedPrimary")
+    assert res.resolve_api_key() == "patUnifiedPrimary"
+
+    # Explicit api_key wins when provided
+    explicit = AirtableEnterpriseResource(api_key="patExplicit", enterprise_account_id="entSynth01")
+    assert explicit.resolve_api_key() == "patExplicit"
+
+    # Raw all bases get_airtable_api resolves AIRTABLE_SYNC_PAT first, then AIRTABLE_PERSONAL_ACCESS_TOKEN
+    monkeypatch.setenv("AIRTABLE_PERSONAL_ACCESS_TOKEN", "patLegacyRawAll")
+    assert get_airtable_api().api_key == "patUnifiedPrimary"
+    monkeypatch.delenv("AIRTABLE_SYNC_PAT", raising=False)
+    assert get_airtable_api().api_key == "patLegacyRawAll"

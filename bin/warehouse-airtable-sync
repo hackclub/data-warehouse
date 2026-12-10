@@ -4,6 +4,10 @@
     bin/warehouse-airtable-sync --elevated --reason "why" init-schema
     bin/warehouse-airtable-sync --elevated --reason "why" sync-catalog [--base-id app…] [--full]
     bin/warehouse-airtable-sync --elevated --reason "why" sync-permissions [--workspace-id wsp…]
+    bin/warehouse-airtable-sync --elevated --reason "why" run-hot [--base-id app…] [--include-dlt-managed] [--no-dual-write-raw-all-bases]
+    bin/warehouse-airtable-sync --elevated --reason "why" run-warm-cold [--base-id app…] [--include-dlt-managed] [--no-dual-write-raw-all-bases]
+    bin/warehouse-airtable-sync --elevated --reason "why" reconcile [--base-id app…] [--include-dlt-managed] [--no-dual-write-raw-all-bases]
+    bin/warehouse-airtable-sync --elevated --reason "why" run-once --base-id app… [--full | --reconcile] [--include-dlt-managed] [--no-dual-write-raw-all-bases]
     bin/warehouse-airtable-sync --elevated --reason "why" pending-reviews [--json]
     bin/warehouse-airtable-sync --elevated --reason "why" apply-approval --stdin < spec.json
     bin/warehouse-airtable-sync --elevated --reason "why" status
@@ -14,8 +18,9 @@ SSH to the host; the warehouse password never reaches this machine. Only with a
 written reason, and only for a runbook step that names it or a request that asks
 for the write: the private ops runbook.
 
-AIRTABLE_PERSONAL_ACCESS_TOKEN, AIRTABLE_ENTERPRISE_PAT and
-AIRTABLE_ENTERPRISE_ACCOUNT_ID come from this shell's environment, never from
+AIRTABLE_SYNC_PAT (or legacy AIRTABLE_PERSONAL_ACCESS_TOKEN /
+AIRTABLE_ENTERPRISE_PAT), AIRTABLE_ENTERPRISE_ACCOUNT_ID, and optional
+AIRTABLE_SYNC_HOT_BASE_IDS come from this shell's environment, never from
 argv. They travel to the container on stdin.
 """
 
