@@ -617,6 +617,12 @@ def apply_permission_snapshot(
         revoked = [g for k, g in existing.items() if k not in desired]
         changed: list[tuple[PermissionGrant, PermissionGrant]] = []
         meta_only: list[PermissionGrant] = []
+        # Metadata-only changes split by whether the warehouse schema moved: a new
+        # ``target_schema`` starts a new history interval (so point-in-time queries by
+        # schema name stay correct on both sides of the rename); display-only fields are
+        # corrected in place on the open interval. Neither writes events.
+        schema_moved: list[PermissionGrant] = []
+        display_only: list[PermissionGrant] = []
         for k, g in desired.items():
             old = existing.get(k)
             if old is None:
@@ -625,6 +631,10 @@ def apply_permission_snapshot(
                 changed.append((old, g))
             elif old.metadata() != g.metadata():
                 meta_only.append(g)
+                if old.target_schema != g.target_schema:
+                    schema_moved.append(g)
+                else:
+                    display_only.append(g)
 
         events: list[tuple[Any, ...]] = []
 
@@ -642,7 +652,7 @@ def apply_permission_snapshot(
             for g in revoked:
                 events.append(_event_row(run_id, observed_at, "revoked", g, g, None, {}))
 
-        closing = revoked + [old for old, _new in changed]
+        closing = revoked + [old for old, _new in changed] + schema_moved
         if closing:
             _close_history(cur, closing, observed_at, run_id)
 
@@ -686,6 +696,24 @@ def apply_permission_snapshot(
                 [_grant_values(g) for g in meta_only],
             )
 
+        if display_only:
+            execute_values(
+                cur,
+                f"""
+                UPDATE {HISTORY_TABLE} AS h SET
+                    principal_external_id = v.principal_external_id,
+                    resource_name = v.resource_name,
+                    org_id = v.org_id,
+                    org_slug = v.org_slug,
+                    project_slug = v.project_slug
+                FROM (VALUES %s) AS v({_GRANT_COLUMNS})
+                WHERE h.valid_to IS NULL AND h.source_system = v.source_system
+                  AND h.principal_email = v.principal_email
+                  AND h.resource_type = v.resource_type AND h.resource_id = v.resource_id
+                """,
+                [_grant_values(g) for g in display_only],
+            )
+
         if added:
             execute_values(
                 cur,
@@ -695,7 +723,7 @@ def apply_permission_snapshot(
             for g in added:
                 events.append(_event_row(run_id, observed_at, "granted", g, None, g, {}))
 
-        opening = added + [new for _old, new in changed]
+        opening = added + [new for _old, new in changed] + schema_moved
         if opening:
             execute_values(
                 cur,
@@ -838,7 +866,14 @@ def sync_orchard_permissions(
             pass
         report = PermissionSyncReport(sync_run_id=run_id, status="error", error=sanitize_error_message(exc))
         report.duration_ms = int((time.monotonic() - started) * 1000)
-        _finish_run(conn, report, collected)
+        try:
+            _finish_run(conn, report, collected)
+        except Exception as finish_exc:  # never mask the original failure
+            logger.warning(
+                "Could not record failed permission sync run %s: %s",
+                run_id,
+                sanitize_error_message(finish_exc),
+            )
         raise
     report.duration_ms = int((time.monotonic() - started) * 1000)
     report.stats = {

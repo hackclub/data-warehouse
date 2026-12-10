@@ -495,6 +495,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     perms.add_argument("--org-id", default=None, help="Limit the sync (and revocations) to one Orchard organization UUID")
     perms.add_argument(
+        "--orchard-api-url",
+        default=argparse.SUPPRESS,
+        help="Orchard REST API base URL (same as the top-level flag; either position works)",
+    )
+    perms.add_argument(
         "--allow-empty",
         action="store_true",
         help="Allow an empty Orchard snapshot to revoke every existing grant",

@@ -400,3 +400,152 @@ def test_keyless_cli_sync_permissions(ephemeral_pg, monkeypatch, capsys):  # noq
     assert _count(conn, "SELECT COUNT(*) FROM ops.permission_sync_runs") == 2
     assert _count(conn, "SELECT COUNT(*) FROM ops.permission_grant_events WHERE event_type <> 'granted'") == 0
     conn.close()
+
+
+def test_target_schema_move_starts_new_history_interval(ephemeral_pg):  # noqa: F811
+    """A 2nd ready DB renames base_orchard_app_two → base_orchard_app_two_main in grants AND history."""
+    dsn = _wh(ephemeral_pg, "perm_schema_move")
+    conn = psycopg2.connect(dsn)
+    world = _world()
+    client = FakeOrchardClient(world)
+    r1 = _sync(client, conn)
+    db3_grant = """
+        SELECT target_schema FROM ops.permission_grants
+        WHERE source_system='orchard' AND principal_email='guest@example.test'
+          AND resource_type='database' AND resource_id='db3'
+    """
+    with conn.cursor() as cur:
+        cur.execute(db3_grant)
+        assert cur.fetchone()[0] == "base_orchard_app_two"
+        cur.execute("SELECT observed_at FROM ops.permission_grant_events WHERE sync_run_id = %s LIMIT 1", (r1.sync_run_id,))
+        t1 = cur.fetchone()[0]
+    db3_holders = _count(
+        conn,
+        "SELECT COUNT(*) FROM ops.permission_grants WHERE resource_type='database' AND resource_id='db3'",
+    )
+    assert db3_holders > 0
+
+    world["databases"].append(
+        {"id": "db5", "name": "replica", "status": "ready", "project": {"id": "p2", "slug": "app-two", "organizationId": ORG_A}}
+    )
+    events_before = _count(conn, "SELECT COUNT(*) FROM ops.permission_grant_events")
+    r2 = _sync(client, conn)
+    assert r2.grants_changed == 0 and r2.grants_revoked == 0
+    assert r2.grants_added == db3_holders  # same principals gain db5
+    assert r2.metadata_updated == db3_holders
+    # Schema moves are metadata: only the db5 'granted' events are written.
+    assert _count(conn, "SELECT COUNT(*) FROM ops.permission_grant_events") == events_before + db3_holders
+    with conn.cursor() as cur:
+        cur.execute(db3_grant)
+        assert cur.fetchone()[0] == "base_orchard_app_two_main"
+        cur.execute(
+            """
+            SELECT target_schema, valid_to IS NULL, revoke_sync_run_id::text FROM ops.permission_grant_history
+            WHERE principal_email='guest@example.test' AND resource_type='database' AND resource_id='db3'
+            ORDER BY valid_from
+            """
+        )
+        rows = cur.fetchall()
+        assert rows == [
+            ("base_orchard_app_two", False, r2.sync_run_id),
+            ("base_orchard_app_two_main", True, None),
+        ]
+        cur.execute("SELECT observed_at FROM ops.permission_grant_events WHERE sync_run_id = %s LIMIT 1", (r2.sync_run_id,))
+        t2 = cur.fetchone()[0]
+
+    # Open history always agrees with the current grants table.
+    assert _count(
+        conn,
+        """
+        SELECT COUNT(*) FROM ops.permission_grants g
+        JOIN ops.permission_grant_history h ON h.valid_to IS NULL AND h.source_system = g.source_system
+          AND h.principal_email = g.principal_email AND h.resource_type = g.resource_type
+          AND h.resource_id = g.resource_id
+        WHERE g.target_schema IS DISTINCT FROM h.target_schema
+        """,
+    ) == 0
+
+    point_in_time = """
+        SELECT principal_email FROM ops.permission_grant_history
+        WHERE target_schema = %s AND valid_from <= %s AND (valid_to IS NULL OR valid_to > %s)
+        ORDER BY 1
+    """
+    with conn.cursor() as cur:
+        cur.execute(point_in_time, ("base_orchard_app_two", t1, t1))
+        old_before = [r[0] for r in cur.fetchall()]
+        cur.execute(point_in_time, ("base_orchard_app_two", t2, t2))
+        old_after = [r[0] for r in cur.fetchall()]
+        cur.execute(point_in_time, ("base_orchard_app_two_main", t1, t1))
+        new_before = [r[0] for r in cur.fetchall()]
+        cur.execute(point_in_time, ("base_orchard_app_two_main", t2, t2))
+        new_after = [r[0] for r in cur.fetchall()]
+    assert "guest@example.test" in old_before and old_after == []
+    assert new_before == [] and "guest@example.test" in new_after
+    assert sorted(old_before) == sorted(new_after)
+
+    # Display-only rename: open history updated in place, no new interval, no events.
+    world["projects"][1]["name"] = "App Two Renamed"
+    history_before = _count(conn, "SELECT COUNT(*) FROM ops.permission_grant_history")
+    events_before = _count(conn, "SELECT COUNT(*) FROM ops.permission_grant_events")
+    r3 = _sync(client, conn)
+    assert (r3.grants_added, r3.grants_revoked, r3.grants_changed) == (0, 0, 0)
+    assert r3.metadata_updated > 0
+    assert _count(conn, "SELECT COUNT(*) FROM ops.permission_grant_history") == history_before
+    assert _count(conn, "SELECT COUNT(*) FROM ops.permission_grant_events") == events_before
+    assert _count(
+        conn,
+        """
+        SELECT COUNT(*) FROM ops.permission_grants g
+        JOIN ops.permission_grant_history h ON h.valid_to IS NULL AND h.source_system = g.source_system
+          AND h.principal_email = g.principal_email AND h.resource_type = g.resource_type
+          AND h.resource_id = g.resource_id
+        WHERE (g.resource_name, g.target_schema, g.org_slug, g.project_slug)
+              IS DISTINCT FROM (h.resource_name, h.target_schema, h.org_slug, h.project_slug)
+        """,
+    ) == 0
+
+    # Steady state: nothing written to events or history.
+    with conn.cursor() as cur:
+        cur.execute("SELECT md5(string_agg(h::text, ',' ORDER BY h::text)) FROM ops.permission_grant_history h")
+        history_digest = cur.fetchone()[0]
+    r4 = _sync(client, conn)
+    assert (r4.grants_added, r4.grants_revoked, r4.grants_changed, r4.metadata_updated) == (0, 0, 0, 0)
+    assert _count(conn, "SELECT COUNT(*) FROM ops.permission_grant_events") == events_before
+    with conn.cursor() as cur:
+        cur.execute("SELECT md5(string_agg(h::text, ',' ORDER BY h::text)) FROM ops.permission_grant_history h")
+        assert cur.fetchone()[0] == history_digest
+    conn.close()
+
+
+def test_cli_sync_permissions_accepts_orchard_api_url_after_subcommand(ephemeral_pg, monkeypatch, capsys):  # noqa: F811
+    import runpy
+    import sys
+
+    dsn = _wh(ephemeral_pg, "perm_cli_url")
+    monkeypatch.delenv("ORCHARD_SYNC_ENCRYPTION_KEY", raising=False)
+    monkeypatch.setenv("ORCHARD_SYNC_WAREHOUSE_URL", dsn)
+    world = _world()
+    seen: list[str | None] = []
+
+    def fake_from_env(cls, *, api_url=None, **_kw):
+        seen.append(api_url)
+        return FakeOrchardClient(world)
+
+    monkeypatch.setattr(orchard_cli.OrchardApiClient, "from_env", classmethod(fake_from_env))
+
+    # Top-level parser keeps its default when the subcommand omits the flag.
+    parser = orchard_cli.build_parser()
+    assert parser.parse_args(["sync-permissions"]).orchard_api_url is None
+    assert parser.parse_args(["--orchard-api-url", "http://a.example.test", "sync-permissions"]).orchard_api_url == "http://a.example.test"
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "orchard_sync.py"
+    for argv in (
+        ["sync-permissions", "--orchard-api-url", "http://orchard.example.test"],
+        ["--orchard-api-url", "http://orchard.example.test", "sync-permissions"],
+    ):
+        monkeypatch.setattr(sys, "argv", [str(script), *argv])
+        with pytest.raises(SystemExit) as exc:
+            runpy.run_path(str(script), run_name="__main__")
+        assert exc.value.code == 0
+    assert seen == ["http://orchard.example.test", "http://orchard.example.test"]
+    assert '"status": "ok"' in capsys.readouterr().out
