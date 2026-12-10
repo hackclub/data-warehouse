@@ -3132,3 +3132,365 @@ def test_derived_fields_reading_approval_excluded_or_redacted_fields_are_exclude
     dec1 = classify_table(approval, live_cf1)
     assert {"Home Address", "Addr Copy", "Note Copy"} <= set(dec1.excluded_fields)
     assert set(dec1.redacted_fields) == {"Secret Note", "Note Redacted Copy"}
+
+
+def test_coerce_pg_value_hardening_all_edge_cases():
+    """Unit tests for strict ISO-8601 dates/timestamps, numeric safety, formula errors, and NUL stripping."""
+    from datetime import date
+    from decimal import Decimal
+
+    from orpheus_engine.defs.airtable_sync.engine import coerce_pg_value
+
+    # 1) date: valid ISO-8601 dates & datetimes
+    assert coerce_pg_value("2026-05-26", "date") == "2026-05-26"
+    assert coerce_pg_value("  2026-05-26  ", "DATE") == "2026-05-26"
+    assert coerce_pg_value("2026-05-26T14:30:00.000Z", "date") == "2026-05-26"
+    assert coerce_pg_value("2026-05-26 14:30:00+00:00", "date") == "2026-05-26"
+    assert coerce_pg_value("2024-02-29", "date") == "2024-02-29"
+    assert coerce_pg_value("0001-01-01", "date") == "0001-01-01"
+    assert coerce_pg_value("9999-12-31", "date") == "9999-12-31"
+    assert coerce_pg_value(date(2026, 5, 26), "date") == "2026-05-26"
+    assert coerce_pg_value(datetime(2026, 5, 26, 14, 30, tzinfo=timezone.utc), "date") == "2026-05-26"
+
+    # 1b) date: expanded years, negative years, impossible calendar dates, non-ASCII digits, errors -> None
+    for bad_date in (
+        "+020007-05-26",
+        "+020007-05-26T00:00:00.000Z",
+        "-000500-01-01",
+        "-2026-05-26",
+        "0000-01-01",
+        "2026-02-29",
+        "2026-04-31",
+        "2026-13-01",
+        "2026-00-10",
+        "2026-5-26",
+        "2026-05-260",
+        "2026-05-26 garbage",
+        "2026-05-26T99:99:99Z",
+        "2026-05-26T14:30:00+20:00",
+        "not-a-date",
+        "",
+        "٢٠٢٦-٠٥-٢٦",
+        {"error": "#ERROR!"},
+        {"specialValue": "NaN"},
+        True,
+        12345,
+    ):
+        assert coerce_pg_value(bad_date, "date") is None, f"expected None for date {bad_date!r}"
+
+    # 2) timestamptz / timestamp with time zone / timestamp
+    for ts_type in ("timestamptz", "timestamp with time zone", "TIMESTAMPTZ", "timestamp"):
+        assert coerce_pg_value("2026-05-26T14:30:00.000Z", ts_type) == "2026-05-26T14:30:00.000Z"
+        assert coerce_pg_value("2026-05-26T14:30:00Z", ts_type) == "2026-05-26T14:30:00Z"
+        assert coerce_pg_value("2026-05-26 14:30:00-05:00", ts_type) == "2026-05-26 14:30:00-05:00"
+        assert coerce_pg_value("2026-05-26T14:30Z", ts_type) == "2026-05-26T14:30Z"
+        assert coerce_pg_value("2024-02-29T12:00:00Z", ts_type) == "2024-02-29T12:00:00Z"
+        assert coerce_pg_value(datetime(2026, 5, 26, 14, 30, tzinfo=timezone.utc), ts_type) == "2026-05-26T14:30:00+00:00"
+        for bad_ts in (
+            "+020007-05-26T00:00:00.000Z",
+            "-000500-01-01T00:00:00.000Z",
+            "0000-01-01T00:00:00Z",
+            "2026-02-29T12:00:00Z",
+            "2026-05-26T25:00:00Z",
+            "2026-05-26T14:30:00+20:00",
+            "2026-05-26T14:30:00-16:00",
+            "2026-W22-2T12:00:00Z",
+            "not-a-timestamp",
+            "",
+            {"error": "#ERROR!"},
+            {"specialValue": "NaN"},
+            date(2026, 5, 26),
+        ):
+            assert coerce_pg_value(bad_ts, ts_type) is None, f"expected None for {ts_type} {bad_ts!r}"
+
+    # 3) Numeric types: bool rejected, NaN/Inf rejected, overflow rejected, formula error dicts rejected
+    assert coerce_pg_value(9223372036854775807, "bigint") == 9223372036854775807
+    assert coerce_pg_value(-9223372036854775808, "bigint") == -9223372036854775808
+    assert coerce_pg_value("9223372036854775807", "bigint") == 9223372036854775807
+    assert coerce_pg_value("-9223372036854775808", "bigint") == -9223372036854775808
+    assert coerce_pg_value("42.0", "bigint") == 42
+    assert coerce_pg_value(2147483647, "integer") == 2147483647
+    assert coerce_pg_value(-2147483648, "integer") == -2147483648
+    assert coerce_pg_value(2147483648, "integer") is None
+    assert coerce_pg_value(-2147483649, "integer") is None
+    assert coerce_pg_value(42, "double precision") == 42.0
+    assert coerce_pg_value("-12.5", "double precision") == -12.5
+    assert coerce_pg_value("12345678901234567890.25", "numeric") == Decimal("12345678901234567890.25")
+    assert coerce_pg_value(3.5, "numeric(10,2)") == Decimal("3.5")
+
+    for num_type in ("bigint", "integer", "smallint", "double precision", "numeric"):
+        for bad_num in (
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "inf",
+            "1e99999999",
+            "1_000",
+            "not-a-number",
+            "",
+            {"error": "#ERROR!"},
+            {"specialValue": "NaN"},
+            [1, 2],
+        ):
+            assert coerce_pg_value(bad_num, num_type) is None, f"expected None for {num_type} {bad_num!r}"
+
+    for bigint_overflow in (9223372036854775808, -9223372036854775809, 10**30, "9223372036854775808", float(2**63)):
+        assert coerce_pg_value(bigint_overflow, "bigint") is None
+    assert coerce_pg_value(10**400, "double precision") is None
+    assert coerce_pg_value("1e400", "double precision") is None
+    assert coerce_pg_value("1e200000", "numeric") is None
+
+    # 4) Formula error dicts in text / text[] / boolean
+    for scalar_type in ("text", "text[]", "boolean"):
+        assert coerce_pg_value({"error": "#ERROR!"}, scalar_type) is None
+        assert coerce_pg_value({"specialValue": "NaN"}, scalar_type) is None
+    assert coerce_pg_value(float("nan"), "boolean") is None
+    assert coerce_pg_value(float("inf"), "boolean") is None
+
+    # 5) NUL byte (\x00) safety across text, text[], and jsonb (and non-finite float safety in jsonb)
+    assert coerce_pg_value("hello\x00world", "text") == "helloworld"
+    assert coerce_pg_value(["a\x00", "b\x00c", None, {"error": "#ERROR!"}], "text[]") == ["a", "bc", None, None]
+    assert coerce_pg_value("solo\x00tag", "text[]") == ["solotag"]
+    jsonb_out = coerce_pg_value(
+        {"k\x00": "v\x00", "nested": ["x\x00", {"inner\x00": "y\x00"}], "nan": float("nan"), "inf": float("inf")},
+        "jsonb",
+    )
+    assert "\x00" not in jsonb_out and "\\u0000" not in jsonb_out
+    assert json.loads(jsonb_out) == {"k": "v", "nested": ["x", {"inner": "y"}], "nan": None, "inf": None}
+    # Literal backslash-u0000 text (not an actual NUL byte) stays valid JSON
+    lit_jsonb = coerce_pg_value({"path": "C:\\u0000\\file"}, "jsonb")
+    assert json.loads(lit_jsonb) == {"path": "C:\\u0000\\file"}
+
+
+def test_coercion_hardening_expanded_years_errors_overflow_and_nul_real_postgres(ephemeral_pg):  # noqa: F811
+    """End-to-end Postgres 18 sync verifies expanded 6-digit years, formula errors, overflows, and NUL bytes never crash."""
+    from datetime import date
+    from decimal import Decimal
+
+    from orpheus_engine.defs.airtable_sync import run_sync_cycle
+    from orpheus_engine.defs.airtable_sync.engine import _upsert_typed_batch
+
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_coercion_hardening"))
+    t1 = datetime(2026, 12, 10, 15, 0, 0, tzinfo=timezone.utc)
+    bid = "appSynthCoerce01"
+    tid = "tblSynthCoerce01"
+
+    fields_schema = [
+        {"id": "fldName", "name": "Name", "type": "singleLineText"},
+        {"id": "fldBday", "name": "Birthday", "type": "date"},
+        {"id": "fldWhen", "name": "Scheduled At", "type": "dateTime"},
+        {"id": "fldSeq", "name": "Sequence", "type": "autoNumber"},
+        {"id": "fldMetric", "name": "Metric", "type": "number"},
+        {
+            "id": "fldCalcNum",
+            "name": "Calc Number",
+            "type": "formula",
+            "options": {"result": {"type": "number"}},
+        },
+        {
+            "id": "fldCalcDate",
+            "name": "Calc Date",
+            "type": "formula",
+            "options": {"result": {"type": "date"}},
+        },
+        {
+            "id": "fldCalcText",
+            "name": "Calc Text",
+            "type": "formula",
+            "options": {"result": {"type": "singleLineText"}},
+        },
+        {"id": "fldMeta", "name": "Meta", "type": "multipleSelects"},
+    ]
+
+    records = [
+        {
+            # Reproduces exact live prod bug (+020007-05-26) + expanded timestamptz + bigint overflow + NaN + NULs
+            "id": "recEdge1",
+            "createdTime": "2026-05-26T10:00:00.000Z",
+            "fields": {
+                "fldName": "Alpha\x00Name",
+                "fldBday": "+020007-05-26",
+                "fldWhen": "+020007-05-26T00:00:00.000Z",
+                "fldSeq": 10**30,
+                "fldMetric": float("nan"),
+                "fldCalcNum": {"error": "#ERROR!"},
+                "fldCalcDate": {"error": "#ERROR!"},
+                "fldCalcText": {"specialValue": "NaN"},
+                "fldMeta": ["tag\x00one", {"nested\x00key": "val\x00ue"}],
+            },
+        },
+        {
+            # Valid ISO date & timestamptz + valid numbers + Infinity in metric
+            "id": "recValid2",
+            "createdTime": "2026-05-26T14:30:00.000Z",
+            "fields": {
+                "fldName": "Beta",
+                "fldBday": "2026-05-26",
+                "fldWhen": "2026-05-26T14:30:00.000Z",
+                "fldSeq": 42,
+                "fldMetric": 3.5,
+                "fldCalcNum": {"specialValue": "NaN"},
+                "fldCalcDate": "2026-05-26T14:30:00.000Z",
+                "fldCalcText": "ok\x00text",
+                "fldMeta": ["clean"],
+            },
+        },
+        {
+            # Negative expanded year, impossible Feb 29, float('inf'), bool in bigint/float, bad createdTime
+            "id": "recEdge3",
+            "createdTime": "+020007-05-26T00:00:00.000Z",
+            "fields": {
+                "fldName": "Gamma",
+                "fldBday": "-000500-01-01",
+                "fldWhen": "2026-02-29T12:00:00.000Z",
+                "fldSeq": True,
+                "fldMetric": float("inf"),
+                "fldCalcNum": True,
+                "fldCalcDate": "2026-02-29",
+                "fldCalcText": {"error": "#ERROR!"},
+                "fldMeta": [{"k": float("nan")}],
+            },
+        },
+    ]
+
+    client = FakeDualWriteClient(
+        bases=[{"id": bid, "name": "Coerce\x00Base"}],
+        tables_by_base={bid: [{"id": tid, "name": "People\x00Table", "fields": fields_schema}]},
+        pages_by_table={(bid, tid): [({"records": records}, t1)]},
+    )
+
+    rep = run_sync_cycle(client, conn, mode="incremental")
+    assert rep.status == "ok", f"expected ok, got {rep}"
+    assert rep.tables_errored == 0
+    assert rep.rows_written_typed == 3
+    assert rep.rows_written_raw == 3
+
+    typed_rows = {
+        r[0]: r[1:]
+        for r in _q(
+            conn,
+            "SELECT record_id, _created_time, name, birthday, scheduled_at, sequence, "
+            "metric, calc_number, calc_date, calc_text, meta "
+            "FROM base_airtable_coerce_base.people_table ORDER BY record_id",
+        )
+    }
+    # recEdge1: malformed date/timestamptz/overflow/NaN/error -> NULL; NULs stripped cleanly
+    assert typed_rows["recEdge1"] == (
+        datetime(2026, 5, 26, 10, 0, tzinfo=timezone.utc),
+        "AlphaName",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        ["tagone", {"nestedkey": "value"}],
+    )
+    # recValid2: valid date and timestamptz coerce accurately into real Postgres DATE & TIMESTAMPTZ
+    assert typed_rows["recValid2"] == (
+        datetime(2026, 5, 26, 14, 30, tzinfo=timezone.utc),
+        "Beta",
+        date(2026, 5, 26),
+        datetime(2026, 5, 26, 14, 30, tzinfo=timezone.utc),
+        42,
+        3.5,
+        None,
+        date(2026, 5, 26),
+        "oktext",
+        ["clean"],
+    )
+    # recEdge3: bad createdTime, negative year, non-leap Feb 29, bool in numeric, inf -> NULL
+    assert typed_rows["recEdge3"] == (
+        None,
+        "Gamma",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        [{"k": None}],
+    )
+
+    # Raw JSONB (base_airtable_raw_all_bases.records.fields) preserves raw malformed date/timestamptz/overflow
+    # (NUL-sanitized!) even when typed columns fell back to NULL
+    raw_rows = {
+        r[0]: r[1]
+        for r in _q(
+            conn,
+            "SELECT record_id, fields FROM base_airtable_raw_all_bases.records WHERE base_id = %s",
+            (bid,),
+        )
+    }
+    assert raw_rows["recEdge1"]["Birthday"] == "+020007-05-26"
+    assert raw_rows["recEdge1"]["Scheduled At"] == "+020007-05-26T00:00:00.000Z"
+    assert raw_rows["recEdge1"]["Sequence"] == 10**30
+    assert raw_rows["recEdge1"]["Name"] == "AlphaName"
+    assert raw_rows["recEdge1"]["Meta"] == ["tagone", {"nestedkey": "value"}]
+    assert raw_rows["recEdge3"]["Birthday"] == "-000500-01-01"
+    assert raw_rows["recEdge3"]["Scheduled At"] == "2026-02-29T12:00:00.000Z"
+
+    # Also verify pre-existing text[], integer, and numeric columns insert cleanly via _upsert_typed_batch
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            CREATE TABLE base_airtable_coerce_base.typed_extras (
+                record_id TEXT PRIMARY KEY,
+                _created_time TIMESTAMPTZ,
+                _synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                tags TEXT[],
+                small_n INTEGER,
+                exact_n NUMERIC
+            )
+            """
+        )
+        col_plan = {
+            "fldTags": ("tags", "text[]"),
+            "fldSmall": ("small_n", "integer"),
+            "fldExact": ("exact_n", "numeric"),
+        }
+        written = _upsert_typed_batch(
+            cur,
+            "base_airtable_coerce_base",
+            "typed_extras",
+            col_plan,
+            [
+                (
+                    "recEx1",
+                    "2026-05-26T00:00:00Z",
+                    {
+                        "fldTags": ["x\x00y", "z\x00", {"error": "#ERROR!"}],
+                        "fldSmall": 10**30,
+                        "fldExact": "12345.6789",
+                    },
+                ),
+                (
+                    "recEx2",
+                    None,
+                    {
+                        "fldTags": [],
+                        "fldSmall": True,
+                        "fldExact": float("nan"),
+                    },
+                ),
+            ],
+            t1,
+        )
+        assert written == 2
+    conn.commit()
+    extras = _q(
+        conn,
+        "SELECT record_id, tags, small_n, exact_n FROM base_airtable_coerce_base.typed_extras ORDER BY record_id",
+    )
+    assert extras == [
+        ("recEx1", ["xy", "z", None], None, Decimal("12345.6789")),
+        ("recEx2", [], None, None),
+    ]
+    conn.close()

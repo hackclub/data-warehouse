@@ -11,6 +11,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
@@ -251,7 +252,7 @@ _LINK_FIELD_TYPE = "multipleRecordLinks"
 
 
 def _jsonb_safe(value: Any) -> Any:
-    """Make every string Postgres jsonb can store: drop NULs and replace lone UTF-16 surrogates."""
+    """Make every value Postgres text/jsonb can store: drop NULs, replace lone UTF-16 surrogates, and clear non-finite floats."""
     if isinstance(value, str):
         value = value.replace("\x00", "")
         try:
@@ -259,16 +260,18 @@ def _jsonb_safe(value: Any) -> Any:
         except UnicodeEncodeError:
             value = value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
         return value
-    if isinstance(value, dict):
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Mapping):
         return {_jsonb_safe(k): _jsonb_safe(v) for k, v in value.items()}
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [_jsonb_safe(v) for v in value]
     return value
 
 
 def _clean_field_value(value: Any) -> Any:
     """Normalize an Airtable cell value for Postgres JSONB/scalar storage."""
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         if "specialValue" in value or "error" in value:
             return None
     return _jsonb_safe(value)

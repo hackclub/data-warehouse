@@ -24,11 +24,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -91,6 +93,26 @@ CONFIRM_DELETE_MAX_CANDIDATES = 25
 
 _NON_IDENT_RE = re.compile(r"[^a-z0-9]+")
 _FIELD_ID_COMMENT_RE = re.compile(r"airtable_field_id=(fld[A-Za-z0-9]+)")
+
+# Postgres integer/date/timestamptz safety limits for coerce_pg_value()
+_PG_SMALLINT_MIN = -32_768
+_PG_SMALLINT_MAX = 32_767
+_PG_INT_MIN = -2_147_483_648
+_PG_INT_MAX = 2_147_483_647
+_PG_BIGINT_MIN = -9_223_372_036_854_775_808
+_PG_BIGINT_MAX = 9_223_372_036_854_775_807
+_PG_NUMERIC_MAX_ADJUSTED = 131_071
+_PG_NUMERIC_MIN_EXPONENT = -16_383
+_PG_MAX_TZ_OFFSET = timedelta(hours=15, minutes=59, seconds=59)
+
+# Strict ASCII 4-digit year ISO-8601 patterns (rejects expanded years like +020007-05-26,
+# negative years like -000500-01-01, ISO week dates, and Unicode digits).
+_ISO_DATE_PREFIX_RE = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})(?:\Z|[Tt ])")
+_ISO_DATETIME_RE = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}"
+    r"(?::[0-9]{2}(?:\.[0-9]+)?)?"
+    r"(?:[Zz]|[+-][0-9]{2}(?::?[0-9]{2}(?::?[0-9]{2})?)?)?\Z"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -529,85 +551,261 @@ def airtable_type_to_pg(field_obj: Mapping[str, Any]) -> str:
 
 def _normalize_pg_type_name(pg_type: str) -> str:
     t = pg_type.strip().lower()
+    if t.startswith(("numeric(", "decimal(")):
+        return "numeric"
+    if t.startswith(("character varying(", "varchar(", "character(", "char(")):
+        return "text"
+    if t.startswith("timestamp(") and t.endswith("with time zone"):
+        return "timestamptz"
+    if t.startswith("timestamp(") and t.endswith("without time zone"):
+        return "timestamp"
     aliases = {
         "double precision": "double precision",
         "float8": "double precision",
+        "real": "double precision",
+        "float4": "double precision",
+        "numeric": "numeric",
+        "decimal": "numeric",
         "bigint": "bigint",
         "int8": "bigint",
+        "integer": "integer",
+        "int": "integer",
+        "int4": "integer",
+        "smallint": "smallint",
+        "int2": "smallint",
         "boolean": "boolean",
         "bool": "boolean",
         "timestamp with time zone": "timestamptz",
         "timestamptz": "timestamptz",
+        "timestamp without time zone": "timestamp",
+        "timestamp": "timestamp",
         "date": "date",
         "jsonb": "jsonb",
+        "json": "jsonb",
         "text": "text",
         "character varying": "text",
+        "varchar": "text",
+        "character": "text",
+        "char": "text",
+        "text[]": "text[]",
+        "_text": "text[]",
+        "character varying[]": "text[]",
+        "varchar[]": "text[]",
+        "_varchar": "text[]",
     }
     return aliases.get(t, t)
 
 
+def _is_airtable_error_or_special(value: Any) -> bool:
+    return isinstance(value, Mapping) and ("error" in value or "specialValue" in value)
+
+
+def _coerce_int(value: Any, min_val: int, max_val: int) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if min_val <= value <= max_val else None
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        n = int(value)
+        return n if min_val <= n <= max_val else None
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return None
+        if value < min_val or value > max_val:
+            return None
+        n = int(value)
+        return n if min_val <= n <= max_val else None
+    if isinstance(value, str):
+        text = value.replace("\x00", "").strip()
+        if not text or "_" in text:
+            return None
+        try:
+            n = int(text)
+            return n if min_val <= n <= max_val else None
+        except ValueError:
+            pass
+        try:
+            d = Decimal(text)
+        except InvalidOperation:
+            return None
+        if not d.is_finite() or d < min_val or d > max_val:
+            return None
+        n = int(d)
+        return n if min_val <= n <= max_val else None
+    return None
+
+
+def _coerce_float(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float, Decimal)):
+        try:
+            f = float(value)
+        except (OverflowError, ValueError):
+            return None
+        return f if math.isfinite(f) else None
+    if isinstance(value, str):
+        text = value.replace("\x00", "").strip()
+        if not text or "_" in text:
+            return None
+        try:
+            f = float(text)
+        except (OverflowError, ValueError):
+            return None
+        return f if math.isfinite(f) else None
+    return None
+
+
+def _coerce_numeric(value: Any) -> Decimal | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        d = Decimal(value)
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        d = Decimal(str(value))
+    elif isinstance(value, Decimal):
+        d = value
+    elif isinstance(value, str):
+        text = value.replace("\x00", "").strip()
+        if not text or "_" in text:
+            return None
+        try:
+            d = Decimal(text)
+        except InvalidOperation:
+            return None
+    else:
+        return None
+    if not d.is_finite():
+        return None
+    exp = d.as_tuple().exponent
+    if d.adjusted() > _PG_NUMERIC_MAX_ADJUSTED or (isinstance(exp, int) and exp < _PG_NUMERIC_MIN_EXPONENT):
+        return None
+    return d
+
+
+def _coerce_timestamptz(value: Any) -> str | None:
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            offset = value.utcoffset()
+            if offset is not None and abs(offset) > _PG_MAX_TZ_OFFSET:
+                return None
+        return value.isoformat()
+    if not isinstance(value, str):
+        return None
+    text = value.replace("\x00", "").strip()
+    if not _ISO_DATETIME_RE.match(text):
+        return None
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is not None:
+        offset = dt.utcoffset()
+        if offset is not None and abs(offset) > _PG_MAX_TZ_OFFSET:
+            return None
+    return text
+
+
+def _coerce_date(value: Any) -> str | None:
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if not isinstance(value, str):
+        return None
+    text = value.replace("\x00", "").strip()
+    match = _ISO_DATE_PREFIX_RE.match(text)
+    if not match:
+        return None
+    date_part = match.group(1)
+    try:
+        parsed = date.fromisoformat(date_part)
+    except ValueError:
+        return None
+    if len(text) > 10 and _coerce_timestamptz(text) is None:
+        return None
+    return parsed.isoformat()
+
+
 def coerce_pg_value(value: Any, pg_type: str) -> Any:
-    """Coerce a cleaned Airtable cell value to fit ``pg_type`` safely."""
+    """Coerce a cleaned Airtable cell value to fit ``pg_type`` safely.
+
+    Never lets malformed dates/timestamps (e.g. ISO-8601 expanded 6-digit years
+    like ``"+020007-05-26"``), numeric overflows / NaN / Infinity / booleans,
+    Airtable formula error objects, or embedded NUL bytes (``\\x00``) abort a
+    Postgres ``INSERT``. Uncoerceable scalar values fall back to ``None`` while
+    ``base_airtable_raw_all_bases.records.fields`` preserves NUL-sanitized raw values.
+    """
     if value is None:
         return None
     norm = _normalize_pg_type_name(pg_type)
     if norm == "jsonb":
-        return json.dumps(value, ensure_ascii=False)
+        return json.dumps(jsonb_safe(value), ensure_ascii=False, allow_nan=False)
+    if _is_airtable_error_or_special(value):
+        return None
     if norm == "text":
-        if isinstance(value, (dict, list)):
-            return json.dumps(value, ensure_ascii=False)
-        return str(value)
+        safe_val = jsonb_safe(value)
+        if safe_val is None:
+            return None
+        if isinstance(safe_val, (dict, list)):
+            return json.dumps(safe_val, ensure_ascii=False, allow_nan=False)
+        return jsonb_safe(str(safe_val))
+    if norm == "text[]":
+        if isinstance(value, (list, tuple)):
+            out: list[str | None] = []
+            for item in value:
+                if item is None or _is_airtable_error_or_special(item):
+                    out.append(None)
+                    continue
+                safe_item = jsonb_safe(item)
+                if safe_item is None:
+                    out.append(None)
+                elif isinstance(safe_item, (dict, list)):
+                    out.append(json.dumps(safe_item, ensure_ascii=False, allow_nan=False))
+                else:
+                    out.append(jsonb_safe(str(safe_item)))
+            return out
+        coerced_scalar = coerce_pg_value(value, "text")
+        return [coerced_scalar] if coerced_scalar is not None else None
     if norm == "boolean":
         if isinstance(value, bool):
             return value
         if isinstance(value, (int, float)):
+            if isinstance(value, float) and not math.isfinite(value):
+                return None
             return bool(value)
         if isinstance(value, str):
-            low = value.strip().lower()
+            low = value.replace("\x00", "").strip().lower()
             if low in ("true", "t", "1", "yes"):
                 return True
             if low in ("false", "f", "0", "no"):
                 return False
         return None
+    if norm == "smallint":
+        return _coerce_int(value, _PG_SMALLINT_MIN, _PG_SMALLINT_MAX)
+    if norm == "integer":
+        return _coerce_int(value, _PG_INT_MIN, _PG_INT_MAX)
     if norm == "bigint":
-        if isinstance(value, bool):
-            return int(value)
-        if isinstance(value, int):
-            return value
-        if isinstance(value, float):
-            return int(value)
-        if isinstance(value, str):
-            try:
-                return int(float(value.strip()))
-            except ValueError:
-                return None
-        return None
+        return _coerce_int(value, _PG_BIGINT_MIN, _PG_BIGINT_MAX)
     if norm == "double precision":
-        if isinstance(value, bool):
-            return float(int(value))
-        if isinstance(value, (int, float)):
-            return float(value)
-        if isinstance(value, str):
-            try:
-                return float(value.strip())
-            except ValueError:
-                return None
-        return None
+        return _coerce_float(value)
+    if norm == "numeric":
+        return _coerce_numeric(value)
     if norm == "date":
-        if isinstance(value, str):
-            text = value.strip()
-            return text[:10] if len(text) >= 10 else None
-        return None
-    if norm == "timestamptz":
-        if isinstance(value, str):
-            return value.strip() or None
-        return None
-    return value
+        return _coerce_date(value)
+    if norm in ("timestamptz", "timestamp"):
+        return _coerce_timestamptz(value)
+    return jsonb_safe(value)
 
 
 def compute_fields_hash(fields_by_name: Mapping[str, Any]) -> str:
     """Stable SHA-256 hex digest of a record's cleaned ``fields`` JSONB payload."""
-    canonical = json.dumps(fields_by_name, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    safe = jsonb_safe(fields_by_name)
+    canonical = json.dumps(safe, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -747,7 +945,7 @@ def _load_existing_columns(cur: Any, schema_name: str, table_name: str) -> dict[
     cur.execute(
         """
         SELECT c.column_name,
-               c.data_type,
+               CASE WHEN c.data_type = 'ARRAY' THEN c.udt_name ELSE c.data_type END AS resolved_type,
                pg_catalog.col_description(cls.oid, c.ordinal_position::int) AS col_comment
         FROM information_schema.columns c
         JOIN pg_catalog.pg_namespace n ON n.nspname = c.table_schema
@@ -856,7 +1054,7 @@ def handle_field_rename(
                         sql.Identifier(target_table),
                         sql.Identifier(dst_col),
                     ),
-                    (f"airtable_field_id={field_id}; name={new_name}",),
+                    (jsonb_safe(f"airtable_field_id={field_id}; name={new_name}"),),
                 )
                 renamed_column = True
             elif src_col and src_col in existing and src_col == dst_col and old_name != new_name:
@@ -866,7 +1064,7 @@ def handle_field_rename(
                         sql.Identifier(target_table),
                         sql.Identifier(src_col),
                     ),
-                    (f"airtable_field_id={field_id}; name={new_name}",),
+                    (jsonb_safe(f"airtable_field_id={field_id}; name={new_name}"),),
                 )
 
         if dual_write_raw_all_bases and old_name and new_name and old_name != new_name:
@@ -924,7 +1122,7 @@ def _ensure_typed_table(
     Returns ``(col_plan, dropped_old_field_names)`` where ``col_plan`` is
     ``{field_id: (pg_col_name, effective_pg_type)}``.
     """
-    desired_schema_comment = f"Airtable base {base_name} ({base_id}), synced by airtable_sync."
+    desired_schema_comment = jsonb_safe(f"Airtable base {base_name} ({base_id}), synced by airtable_sync.")
     cur.execute(
         "SELECT pg_catalog.obj_description(oid, 'pg_namespace') "
         "FROM pg_catalog.pg_namespace WHERE nspname = %s",
@@ -943,7 +1141,7 @@ def _ensure_typed_table(
             (desired_schema_comment,),
         )
 
-    desired_table_comment = f"Airtable table {table_name} ({table_id}) in base {base_name} ({base_id})."
+    desired_table_comment = jsonb_safe(f"Airtable table {table_name} ({table_id}) in base {base_name} ({base_id}).")
     cur.execute(
         """
         SELECT pg_catalog.obj_description(c.oid, 'pg_class')
@@ -1088,7 +1286,7 @@ def _ensure_typed_table(
                     sql.Identifier(target_table),
                     sql.Identifier(desired_col),
                 ),
-                (f"airtable_field_id={fid}; name={fname}",),
+                (jsonb_safe(f"airtable_field_id={fid}; name={fname}"),),
             )
             existing[desired_col] = (desired_norm, fid, fname)
             col_plan[fid] = (desired_col, desired_norm)
@@ -1114,7 +1312,7 @@ def _ensure_typed_table(
                         sql.Identifier(target_table),
                         sql.Identifier(desired_col),
                     ),
-                    (f"airtable_field_id={fid}; name={fname}",),
+                    (jsonb_safe(f"airtable_field_id={fid}; name={fname}"),),
                 )
             col_plan[fid] = (desired_col, effective_type)
 
@@ -1149,13 +1347,23 @@ def _upsert_typed_batch(
             template_parts.append("%s::jsonb")
         elif pg_type == "timestamptz":
             template_parts.append("%s::timestamptz")
+        elif pg_type == "timestamp":
+            template_parts.append("%s::timestamp")
         elif pg_type == "date":
             template_parts.append("%s::date")
+        elif pg_type == "text[]":
+            template_parts.append("%s::text[]")
+        elif pg_type == "numeric":
+            template_parts.append("%s::numeric")
         else:
             template_parts.append("%s")
 
     for rec_id, created_time, clean_by_id in rows:
-        row_vals: list[Any] = [rec_id, created_time, synced_at]
+        row_vals: list[Any] = [
+            jsonb_safe(str(rec_id)),
+            coerce_pg_value(created_time, "timestamptz"),
+            synced_at,
+        ]
         for fid in ordered_fids:
             pg_type = col_plan[fid][1]
             row_vals.append(coerce_pg_value(clean_by_id.get(fid), pg_type))
@@ -1228,7 +1436,7 @@ def _upsert_raw_base(cur: Any, base_id: str, base_name: str, tables_schema: list
             schema = EXCLUDED.schema,
             _synced_at = EXCLUDED._synced_at
         """,
-        (base_id, jsonb_safe(base_name), json.dumps(schema_payload, ensure_ascii=False), synced_at),
+        (base_id, jsonb_safe(base_name), json.dumps(schema_payload, ensure_ascii=False, allow_nan=False), synced_at),
     )
 
 
@@ -1242,17 +1450,21 @@ def _upsert_raw_records_batch(
     """Upsert sanitized records into ``base_airtable_raw_all_bases.records`` skipping unchanged rows."""
     if not rows:
         return 0
-    values = [
-        (
-            base_id,
-            table_id,
-            rec_id,
-            json.dumps(clean_by_name, ensure_ascii=False),
-            compute_fields_hash(clean_by_name),
-            synced_at,
+    values: list[tuple[Any, ...]] = []
+    safe_base_id = jsonb_safe(base_id)
+    safe_table_id = jsonb_safe(table_id)
+    for rec_id, clean_by_name in rows:
+        safe_fields = jsonb_safe(clean_by_name)
+        values.append(
+            (
+                safe_base_id,
+                safe_table_id,
+                jsonb_safe(rec_id),
+                json.dumps(safe_fields, ensure_ascii=False, allow_nan=False),
+                compute_fields_hash(safe_fields),
+                synced_at,
+            )
         )
-        for rec_id, clean_by_name in rows
-    ]
     execute_values(
         cur,
         f"""
@@ -1343,6 +1555,9 @@ def _record_table_error(
     error_message: str,
 ) -> None:
     """Increment ``consecutive_errors`` without ever advancing ``last_cursor_ts``."""
+    safe_err = jsonb_safe(error_message)[:1000]
+    safe_base_name = jsonb_safe(base_name) if base_name is not None else None
+    safe_table_name = jsonb_safe(table_name) if table_name is not None else None
     with conn.cursor() as cur:
         cur.execute(
             f"""
@@ -1356,7 +1571,7 @@ def _record_table_error(
                 target_table = COALESCE(EXCLUDED.target_table, {SYNC_STATE_TABLE}.target_table),
                 updated_at = NOW()
             """,
-            (base_id, table_id, tier, error_message[:1000], target_schema, target_table),
+            (base_id, table_id, tier, safe_err, target_schema, target_table),
         )
         cur.execute("SELECT to_regclass(%s) IS NOT NULL", (TABLE_STATUS_TABLE,))
         if cur.fetchone()[0]:
@@ -1381,10 +1596,10 @@ def _record_table_error(
                 (
                     base_id,
                     table_id,
-                    base_name,
-                    table_name,
+                    safe_base_name,
+                    safe_table_name,
                     STATUS_ERROR,
-                    error_message[:1000],
+                    safe_err,
                     STATUS_DRIFT_PAUSED,
                     STATUS_DRIFT_PAUSED,
                 ),
@@ -1594,14 +1809,14 @@ def _upsert_engine_table_status(
         (
             base_id,
             table_id,
-            base_name,
-            table_name,
+            jsonb_safe(base_name) if base_name is not None else None,
+            jsonb_safe(table_name) if table_name is not None else None,
             STATUS_SYNCING,
             status_reason,
             live_fp,
             approval.table_schema_fingerprint if has_include_approval else None,
-            excluded_names,
-            redacted_names,
+            [jsonb_safe(n) for n in excluded_names],
+            [jsonb_safe(n) for n in redacted_names],
             approval.approval_id if has_include_approval else None,
             approval.version if has_include_approval else None,
             approval.ops_run_ref if has_include_approval else None,
