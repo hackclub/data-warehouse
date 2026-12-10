@@ -26,7 +26,9 @@ from orpheus_engine.defs.orchard_sync.approvals import (
     STATUS_SYNCING,
     TABLE_STATUS_TABLE,
     ApprovalValidationError,
+    TableApproval,
     apply_approval_spec,
+    apply_approval_to_metadata,
     compute_drift_diff,
     ensure_approvals_schema,
     load_current_approvals,
@@ -45,18 +47,29 @@ from orpheus_engine.defs.orchard_sync.catalog import (
     record_removed_databases,
     sync_orchard_catalog,
 )
-from orpheus_engine.defs.orchard_sync.cli import main as cli_main, sample_source_table
+from orpheus_engine.defs.orchard_sync.cli import (
+    _extract_excluded_columns_for_table,
+    main as cli_main,
+    sample_source_table,
+)
 from orpheus_engine.defs.orchard_sync.config import (
     OrchardSyncTarget,
     SyncSettings,
     generate_encryption_key,
 )
-from orpheus_engine.defs.orchard_sync.engine import DRIFT_BANNER_PREFIX, sync_target
+from orpheus_engine.defs.orchard_sync.engine import (
+    DRIFT_BANNER_PREFIX,
+    PENDING_REVIEW_BANNER_PREFIX,
+    sync_target,
+)
 from orpheus_engine.defs.orchard_sync.introspect import (
     CatalogColumn,
+    ColumnSpec,
+    TableMetadata,
     compute_database_schema_fingerprint,
     compute_table_schema_fingerprint,
     introspect_database_columns,
+    probe_source_stats,
 )
 from orpheus_engine.defs.orchard_sync.state import ensure_orchard_sync_schema, upsert_sync_target
 
@@ -745,6 +758,648 @@ def test_source_side_redaction_drift_pause_reapproval_and_cli(pg18, tmp_path, ca
         sch_comment2 = cur.fetchone()[0]
         assert "syncing=2" in sch_comment2
         assert "drift_paused=0" in sch_comment2
+    wh.commit()
+
+    src.close()
+    wh.close()
+
+
+def test_apply_approval_to_metadata_clears_pk_when_pk_column_redacted():
+    now = datetime(2026, 12, 10, 14, 0, 0, tzinfo=timezone.utc)
+    meta = TableMetadata(
+        schema_name="public",
+        table_name="tokens",
+        columns=(
+            ColumnSpec("id", "text", "text", False, False, 1),
+            ColumnSpec("sub_id", "integer", "integer", False, False, 2),
+            ColumnSpec("note", "text", "text", False, True, 3),
+        ),
+        excluded_columns={},
+        pk_columns=("id", "sub_id"),
+        indexed_leading_columns=frozenset({"id"}),
+        schema_hash="abc",
+        table_schema_fingerprint="fp",
+    )
+    # Redacting a PK column must force keyless mode (pk_columns == ())
+    app_redacted_pk = TableApproval(
+        approval_id="a1",
+        database_id="db-pk",
+        target_schema="base_orchard_pk",
+        source_schema="public",
+        table_name="tokens",
+        version=1,
+        is_current=True,
+        approved_at=now,
+        approved_by="test",
+        ops_run_ref="runs/test",
+        db_action="include",
+        table_action="include",
+        table_schema_fingerprint="fp",
+        column_rules={
+            "id": {
+                "action": "redact_regex",
+                "pg_type": "text",
+                "rules": [{"pattern": ".*", "replacement": "X", "flags": "g"}],
+            },
+            "sub_id": {"action": "include", "pg_type": "integer"},
+            "note": {"action": "include", "pg_type": "text"},
+        },
+        rationale="test",
+    )
+    out_pk_redacted = apply_approval_to_metadata(meta, app_redacted_pk)
+    assert out_pk_redacted.pk_columns == ()
+    assert out_pk_redacted.redacted_columns == ("id",)
+
+    # Redacting only a non-PK column preserves pk_columns
+    app_redacted_note = TableApproval(
+        approval_id="a2",
+        database_id="db-pk",
+        target_schema="base_orchard_pk",
+        source_schema="public",
+        table_name="tokens",
+        version=2,
+        is_current=True,
+        approved_at=now,
+        approved_by="test",
+        ops_run_ref="runs/test",
+        db_action="include",
+        table_action="include",
+        table_schema_fingerprint="fp",
+        column_rules={
+            "id": {"action": "include", "pg_type": "text"},
+            "sub_id": {"action": "include", "pg_type": "integer"},
+            "note": {
+                "action": "redact_regex",
+                "pg_type": "text",
+                "rules": [{"pattern": "secret", "replacement": "[X]", "flags": "g"}],
+            },
+        },
+        rationale="test",
+    )
+    out_note_redacted = apply_approval_to_metadata(meta, app_redacted_note)
+    assert out_note_redacted.pk_columns == ("id", "sub_id")
+    assert out_note_redacted.redacted_columns == ("note",)
+
+
+def _make_target(
+    pg18: dict,
+    *,
+    db_name: str,
+    database_id: str,
+    project_slug: str,
+    target_schema: str,
+) -> OrchardSyncTarget:
+    return OrchardSyncTarget(
+        database_id=database_id,
+        project_id=f"proj-{project_slug}",
+        project_slug=project_slug,
+        db_name=db_name,
+        target_schema=target_schema,
+        internal_host="127.0.0.1",
+        port=pg18["port"],
+        reader_user="postgres",
+        password=pg18["password"],
+    )
+
+
+def _make_settings(wh_dsn: str) -> SyncSettings:
+    return SyncSettings(
+        warehouse_url=wh_dsn,
+        encryption_key=generate_encryption_key(),
+        source_sslmode="disable",
+    )
+
+
+def test_steady_state_sync_runs_zero_comment_on_schema_ddl(pg18, monkeypatch):
+    from orpheus_engine.defs.orchard_sync import engine as engine_mod
+
+    src_dsn, wh_dsn = _create_db_pair(pg18, "zero_ddl")
+    src = psycopg2.connect(src_dsn)
+    wh = psycopg2.connect(wh_dsn)
+    with src.cursor() as cur:
+        cur.execute("CREATE TABLE items (id SERIAL PRIMARY KEY, name TEXT)")
+        cur.execute("INSERT INTO items (name) VALUES ('one')")
+    src.commit()
+
+    target = _make_target(
+        pg18,
+        db_name="zero_ddl_src",
+        database_id="db-zero-ddl",
+        project_slug="zero-ddl",
+        target_schema="base_orchard_zero_ddl",
+    )
+    settings = _make_settings(wh_dsn)
+    cols = introspect_database_columns(src)
+    apply_database_catalog_snapshot(
+        wh,
+        CatalogDatabaseInfo(
+            target.database_id, target.project_id, target.project_slug, target.db_name, target.target_schema
+        ),
+        cols,
+    )
+    apply_approval_spec(
+        wh,
+        {
+            "schema_version": 1,
+            "database_id": target.database_id,
+            "target_schema": target.target_schema,
+            "ops_run_ref": "runs/zero-ddl@1",
+            "approved_by": "agent:test",
+            "db_action": "include",
+            "tables": {
+                "public.items": {
+                    "table_action": "include",
+                    "table_schema_fingerprint": compute_table_schema_fingerprint(cols),
+                    "columns": {
+                        "id": {"action": "include"},
+                        "name": {"action": "include"},
+                    },
+                }
+            },
+        },
+    )
+
+    t0 = datetime(2026, 12, 10, 15, 0, 0, tzinfo=timezone.utc)
+    rep1 = sync_target(target, settings, now=t0)
+    assert rep1.status == "ok"
+
+    executed_sql: list[str] = []
+    real_connect_wh = engine_mod._connect_warehouse
+
+    class _TracingCursor:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, query, vars=None):
+            rendered = query.as_string(self._inner.connection) if hasattr(query, "as_string") else str(query)
+            executed_sql.append(rendered)
+            return self._inner.execute(query, vars)
+
+        def __getattr__(self, item):
+            return getattr(self._inner, item)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+    class _TracingConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def cursor(self, *args, **kwargs):
+            return _TracingCursor(self._inner.cursor(*args, **kwargs))
+
+        def __getattr__(self, item):
+            return getattr(self._inner, item)
+
+    monkeypatch.setattr(engine_mod, "_connect_warehouse", lambda s: _TracingConn(real_connect_wh(s)))
+
+    t1 = t0 + timedelta(seconds=30)
+    rep2 = sync_target(target, settings, now=t1)
+    assert rep2.status == "ok"
+    comment_ddls = [q for q in executed_sql if "COMMENT ON SCHEMA" in q.upper()]
+    assert comment_ddls == [], f"Expected zero COMMENT ON SCHEMA in steady state, got: {comment_ddls}"
+
+    src.close()
+    wh.close()
+
+
+def test_catalog_sync_followed_by_sync_target_does_not_duplicate_drift_events(pg18):
+    src_dsn, wh_dsn = _create_db_pair(pg18, "dedup")
+    src = psycopg2.connect(src_dsn)
+    wh = psycopg2.connect(wh_dsn)
+    with src.cursor() as cur:
+        cur.execute("CREATE TABLE metrics (id SERIAL PRIMARY KEY, amount INTEGER)")
+        cur.execute("INSERT INTO metrics (amount) VALUES (42)")
+    src.commit()
+
+    target = _make_target(
+        pg18,
+        db_name="dedup_src",
+        database_id="db-dedup",
+        project_slug="dedup",
+        target_schema="base_orchard_dedup",
+    )
+    settings = _make_settings(wh_dsn)
+    db_info = CatalogDatabaseInfo(
+        target.database_id, target.project_id, target.project_slug, target.db_name, target.target_schema
+    )
+    cols_v1 = introspect_database_columns(src)
+    apply_database_catalog_snapshot(wh, db_info, cols_v1)
+    apply_approval_spec(
+        wh,
+        {
+            "schema_version": 1,
+            "database_id": target.database_id,
+            "target_schema": target.target_schema,
+            "ops_run_ref": "runs/dedup@1",
+            "approved_by": "agent:test",
+            "db_action": "include",
+            "tables": {
+                "public.metrics": {
+                    "table_action": "include",
+                    "table_schema_fingerprint": compute_table_schema_fingerprint(cols_v1),
+                    "columns": {
+                        "id": {"action": "include"},
+                        "amount": {"action": "include"},
+                    },
+                }
+            },
+        },
+    )
+    t0 = datetime(2026, 12, 10, 15, 0, 0, tzinfo=timezone.utc)
+    assert sync_target(target, settings, now=t0).status == "ok"
+
+    # Drift: add a column AND change amount from integer -> numeric(10,2)
+    with src.cursor() as cur:
+        cur.execute("ALTER TABLE metrics ADD COLUMN currency TEXT")
+        cur.execute("ALTER TABLE metrics ALTER COLUMN amount TYPE NUMERIC(10,2)")
+    src.commit()
+
+    # Catalog sync records column_added and column_type_changed (with is_nullable/ordinal_position)
+    cols_v2 = introspect_database_columns(src)
+    apply_database_catalog_snapshot(wh, db_info, cols_v2)
+
+    # sync_target detects drift and calls record_drift_events_if_missing -> must NOT duplicate!
+    rep_drift = sync_target(target, settings, now=t0 + timedelta(minutes=1))
+    assert rep_drift.status == "ok"
+    assert rep_drift.table_results[0].action == "drift_paused"
+
+    with wh.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT event_type, column_name, COUNT(*)
+            FROM {CATALOG_EVENTS_TABLE}
+            WHERE database_id = %s AND table_name = 'metrics'
+              AND event_type IN ('column_added', 'column_type_changed')
+              AND column_name IN ('currency', 'amount')
+            GROUP BY event_type, column_name
+            ORDER BY event_type, column_name
+            """,
+            (target.database_id,),
+        )
+        counts = cur.fetchall()
+    wh.commit()
+    assert counts == [
+        ("column_added", "amount", 1),
+        ("column_added", "currency", 1),
+        ("column_type_changed", "amount", 1),
+    ]
+
+    src.close()
+    wh.close()
+
+
+def test_exclude_after_sync_drops_table_and_pending_review_banners_legacy_table(pg18):
+    src_dsn, wh_dsn = _create_db_pair(pg18, "excl_drop")
+    src = psycopg2.connect(src_dsn)
+    wh = psycopg2.connect(wh_dsn)
+    with src.cursor() as cur:
+        cur.execute("CREATE TABLE accounts (id SERIAL PRIMARY KEY, handle TEXT)")
+        cur.execute("CREATE TABLE legacy_unreviewed (id SERIAL PRIMARY KEY, note TEXT)")
+        cur.execute("CREATE TABLE will_drop_src (id SERIAL PRIMARY KEY, v TEXT)")
+        cur.execute("INSERT INTO accounts (handle) VALUES ('alice')")
+        cur.execute("INSERT INTO legacy_unreviewed (note) VALUES ('old')")
+        cur.execute("INSERT INTO will_drop_src (v) VALUES ('bye')")
+    src.commit()
+
+    target = _make_target(
+        pg18,
+        db_name="excl_drop_src",
+        database_id="db-excl-drop",
+        project_slug="excl-drop",
+        target_schema="base_orchard_excl_drop",
+    )
+    settings = _make_settings(wh_dsn)
+    db_info = CatalogDatabaseInfo(
+        target.database_id, target.project_id, target.project_slug, target.db_name, target.target_schema
+    )
+    cols = introspect_database_columns(src)
+    apply_database_catalog_snapshot(wh, db_info, cols)
+
+    # Pre-create a legacy warehouse table for legacy_unreviewed AND will_drop_src (simulating pre-cutover state)
+    with wh.cursor() as cur:
+        cur.execute("CREATE SCHEMA IF NOT EXISTS base_orchard_excl_drop")
+        cur.execute("CREATE TABLE base_orchard_excl_drop.legacy_unreviewed (id INT, note TEXT)")
+        cur.execute("CREATE TABLE base_orchard_excl_drop.will_drop_src (id INT, v TEXT)")
+    wh.commit()
+
+    acct_cols = [c for c in cols if c.table_name == "accounts"]
+    apply_approval_spec(
+        wh,
+        {
+            "schema_version": 1,
+            "database_id": target.database_id,
+            "target_schema": target.target_schema,
+            "ops_run_ref": "runs/excl@1",
+            "approved_by": "agent:test",
+            "db_action": "include",
+            "tables": {
+                "public.accounts": {
+                    "table_action": "include",
+                    "table_schema_fingerprint": compute_table_schema_fingerprint(acct_cols),
+                    "columns": {
+                        "id": {"action": "include"},
+                        "handle": {"action": "include"},
+                    },
+                }
+            },
+        },
+    )
+
+    t0 = datetime(2026, 12, 10, 15, 0, 0, tzinfo=timezone.utc)
+    rep1 = sync_target(target, settings, now=t0)
+    assert rep1.status == "ok"
+    with wh.cursor() as cur:
+        cur.execute("SELECT to_regclass('base_orchard_excl_drop.accounts')")
+        assert cur.fetchone()[0] is not None
+        # legacy_unreviewed was unapproved -> must carry [PENDING INITIAL REVIEW] banner
+        cur.execute("SELECT obj_description('base_orchard_excl_drop.legacy_unreviewed'::regclass, 'pg_class')")
+        pending_comment = cur.fetchone()[0]
+        assert pending_comment is not None and pending_comment.startswith(PENDING_REVIEW_BANNER_PREFIX)
+    wh.commit()
+
+    # Now re-approve accounts as exclude, and drop will_drop_src at source (whose prev_state was STRATEGY_SKIPPED!)
+    apply_approval_spec(
+        wh,
+        {
+            "schema_version": 1,
+            "database_id": target.database_id,
+            "target_schema": target.target_schema,
+            "ops_run_ref": "runs/excl@2",
+            "approved_by": "agent:test",
+            "db_action": "include",
+            "tables": {
+                "public.accounts": {
+                    "table_action": "exclude",
+                    "rationale": "Revoked after sync",
+                }
+            },
+        },
+    )
+    with src.cursor() as cur:
+        cur.execute("DROP TABLE will_drop_src")
+    src.commit()
+
+    rep2 = sync_target(target, settings, now=t0 + timedelta(minutes=1))
+    assert rep2.status == "ok"
+    with wh.cursor() as cur:
+        # accounts MUST be dropped after exclude-after-sync
+        cur.execute("SELECT to_regclass('base_orchard_excl_drop.accounts')")
+        assert cur.fetchone()[0] is None
+        # will_drop_src MUST also be dropped even though prev_state.strategy was STRATEGY_SKIPPED
+        cur.execute("SELECT to_regclass('base_orchard_excl_drop.will_drop_src')")
+        assert cur.fetchone()[0] is None
+    wh.commit()
+
+    statuses = load_table_statuses(wh, target.database_id)
+    assert statuses[("public", "accounts")].sync_status == STATUS_EXCLUDED
+
+    # Approving legacy_unreviewed and syncing must clear the [PENDING INITIAL REVIEW] banner
+    legacy_cols = [c for c in cols if c.table_name == "legacy_unreviewed"]
+    apply_approval_spec(
+        wh,
+        {
+            "schema_version": 1,
+            "database_id": target.database_id,
+            "target_schema": target.target_schema,
+            "ops_run_ref": "runs/excl@3",
+            "approved_by": "agent:test",
+            "db_action": "include",
+            "tables": {
+                "public.legacy_unreviewed": {
+                    "table_action": "include",
+                    "table_schema_fingerprint": compute_table_schema_fingerprint(legacy_cols),
+                    "columns": {
+                        "id": {"action": "include"},
+                        "note": {"action": "include"},
+                    },
+                }
+            },
+        },
+    )
+    rep3 = sync_target(target, settings, now=t0 + timedelta(minutes=2))
+    assert rep3.status == "ok"
+    with wh.cursor() as cur:
+        cur.execute("SELECT obj_description('base_orchard_excl_drop.legacy_unreviewed'::regclass, 'pg_class')")
+        assert cur.fetchone()[0] is None
+    wh.commit()
+
+    src.close()
+    wh.close()
+
+
+def test_target_schema_validation_and_exclude_db_closes_prior_approvals(pg18):
+    _, wh_dsn = _create_db_pair(pg18, "val_excl_db")
+    wh = psycopg2.connect(wh_dsn)
+    db_info = CatalogDatabaseInfo("db-val-1", "proj-v", "val-app", "appdb", "base_orchard_val_app")
+    cols = [
+        CatalogColumn("public", "alpha", "id", "integer", False, 1),
+        CatalogColumn("public", "beta", "id", "integer", False, 1),
+    ]
+    apply_database_catalog_snapshot(wh, db_info, cols)
+
+    # 1. Wrong target_schema must be rejected
+    with pytest.raises(ApprovalValidationError, match="target_schema"):
+        apply_approval_spec(
+            wh,
+            {
+                "schema_version": 1,
+                "database_id": "db-val-1",
+                "target_schema": "base_orchard_wrong_name",
+                "ops_run_ref": "runs/val@1",
+                "approved_by": "agent:test",
+                "db_action": "include",
+                "tables": {
+                    "public.alpha": {
+                        "table_action": "include",
+                        "table_schema_fingerprint": compute_table_schema_fingerprint([cols[0]]),
+                        "columns": {"id": {"action": "include"}},
+                    }
+                },
+            },
+        )
+
+    # 2. Include alpha
+    apply_approval_spec(
+        wh,
+        {
+            "schema_version": 1,
+            "database_id": "db-val-1",
+            "target_schema": "base_orchard_val_app",
+            "ops_run_ref": "runs/val@2",
+            "approved_by": "agent:test",
+            "db_action": "include",
+            "tables": {
+                "public.alpha": {
+                    "table_action": "include",
+                    "table_schema_fingerprint": compute_table_schema_fingerprint([cols[0]]),
+                    "columns": {"id": {"action": "include"}},
+                }
+            },
+        },
+    )
+    _, tbl_apps_before = load_current_approvals(wh, "db-val-1")
+    assert ("public", "alpha") in tbl_apps_before
+
+    # 3. exclude_db closes alpha's current approval (preserving history immutably)
+    apply_approval_spec(
+        wh,
+        {
+            "schema_version": 1,
+            "database_id": "db-val-1",
+            "target_schema": "base_orchard_val_app",
+            "ops_run_ref": "runs/val@3",
+            "approved_by": "agent:test",
+            "db_action": "exclude_db",
+            "db_rationale": "Temporarily excluded",
+        },
+    )
+    db_app_excl, tbl_apps_excl = load_current_approvals(wh, "db-val-1")
+    assert db_app_excl is not None and db_app_excl.db_action == "exclude_db"
+    assert tbl_apps_excl == {}
+
+    # 4. Re-include DB approving ONLY beta -> alpha must remain closed (not silently reactivated!)
+    apply_approval_spec(
+        wh,
+        {
+            "schema_version": 1,
+            "database_id": "db-val-1",
+            "target_schema": "base_orchard_val_app",
+            "ops_run_ref": "runs/val@4",
+            "approved_by": "agent:test",
+            "db_action": "include",
+            "tables": {
+                "public.beta": {
+                    "table_action": "include",
+                    "table_schema_fingerprint": compute_table_schema_fingerprint([cols[1]]),
+                    "columns": {"id": {"action": "include"}},
+                }
+            },
+        },
+    )
+    db_app_re, tbl_apps_re = load_current_approvals(wh, "db-val-1")
+    assert db_app_re is not None and db_app_re.db_action == "include"
+    assert set(tbl_apps_re.keys()) == {("public", "beta")}
+
+    # Prior alpha approval row is still preserved in audit table with is_current = FALSE
+    with wh.cursor() as cur:
+        cur.execute(
+            f"SELECT version, is_current FROM {APPROVALS_TABLE} WHERE database_id = %s AND table_name = 'alpha'",
+            ("db-val-1",),
+        )
+        assert cur.fetchall() == [(1, False)]
+    wh.commit()
+    wh.close()
+
+
+def test_catalog_bookkeeping_partitions_and_sample_excluded_masking(pg18, monkeypatch, tmp_path):
+    from orpheus_engine.defs.orchard_sync import catalog as catalog_mod
+
+    src_dsn, wh_dsn = _create_db_pair(pg18, "misc_fixes")
+    src = psycopg2.connect(src_dsn)
+    wh = psycopg2.connect(wh_dsn)
+    with src.cursor() as cur:
+        cur.execute(
+            "CREATE TABLE partitioned_events (id INT NOT NULL, created_at DATE NOT NULL) "
+            "PARTITION BY RANGE (created_at)"
+        )
+        cur.execute(
+            "CREATE TABLE partitioned_events_2026 PARTITION OF partitioned_events "
+            "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')"
+        )
+        cur.execute("CREATE TABLE secrets_tbl (id SERIAL PRIMARY KEY, public_name TEXT, api_secret TEXT)")
+        cur.execute("INSERT INTO secrets_tbl (public_name, api_secret) VALUES ('demo', 'super_secret_value_123')")
+    src.commit()
+
+    # 1. probe_source_stats must filter out child partition tables (relispartition=true)
+    probe = probe_source_stats(src)
+    assert ("public", "partitioned_events_2026") not in probe.tables
+    assert ("public", "secrets_tbl") in probe.tables
+
+    # 2. sample-table with excluded columns masks them as "[EXCLUDED]"
+    spec_data = {
+        "schema_version": 1,
+        "tables": {
+            "public.secrets_tbl": {
+                "table_action": "include",
+                "columns": {
+                    "id": {"action": "include"},
+                    "public_name": {"action": "include"},
+                    "api_secret": {"action": "exclude", "reason": "secret"},
+                },
+            }
+        },
+    }
+    excluded_cols = _extract_excluded_columns_for_table(spec_data, "public", "secrets_tbl")
+    assert excluded_cols == {"api_secret"}
+    sample = sample_source_table(
+        src,
+        "public",
+        "secrets_tbl",
+        excluded_columns=excluded_cols,
+    )
+    assert sample["rows"][0]["public_name"] == "demo"
+    assert sample["rows"][0]["api_secret"] == "[EXCLUDED]"
+    assert "super_secret_value_123" not in json.dumps(sample)
+    assert sample["redact_dry_run"]["excluded_columns"] == ["api_secret"]
+
+    # 3. sync_orchard_catalog: non-ready DB in API must NOT be marked db_removed,
+    #    and skipped_locked DB must NOT increment databases_scanned.
+    db_ready = CatalogDatabaseInfo("db-ready-1", "p1", "ready-app", "misc_fixes_src", "base_orchard_ready_app")
+    db_restarting = CatalogDatabaseInfo("db-restart-2", "p2", "restart-app", "appdb", "base_orchard_restart_app")
+    apply_database_catalog_snapshot(wh, db_ready, [CatalogColumn("public", "secrets_tbl", "id", "integer", False, 1)])
+    apply_database_catalog_snapshot(wh, db_restarting, [CatalogColumn("public", "t", "id", "integer", False, 1)])
+
+    class _FakeClient:
+        def list_databases(self, org_id=None):
+            return [
+                {"id": "db-ready-1", "status": "ready", "project": {"slug": "ready-app"}},
+                {"id": "db-restart-2", "status": "restarting", "project": {"slug": "restart-app"}},
+            ]
+
+        def get_database(self, db_id, fast=True):
+            return {
+                "id": db_id,
+                "projectId": "p1",
+                "project": {"slug": "ready-app"},
+                "name": "main",
+                "internalHost": f"127.0.0.1:{pg18['port']}",
+                "dbName": "misc_fixes_src",
+                "dbUser": "postgres",
+                "dbPassword": pg18["password"],
+                "status": "ready",
+            }
+
+        def get_database_connection(self, db_id):
+            return {"password": pg18["password"]}
+
+    cat_file = tmp_path / "warehouse_catalog.json"
+    cat_file.write_text(json.dumps({"schemas": []}), encoding="utf-8")
+
+    # Simulate skipped_locked on db-ready-1
+    monkeypatch.setattr(
+        catalog_mod,
+        "apply_database_catalog_snapshot",
+        lambda *a, **kw: {"status": "skipped_locked", "events_written": 0, "tables": 0, "columns": 0},
+    )
+    report = sync_orchard_catalog(
+        _FakeClient(),
+        wh,
+        catalog_path=cat_file,
+        source_sslmode="disable",
+    )
+    assert report.databases_scanned == 0
+
+    # db-restart-2 was returned by Orchard API (status=restarting) so it MUST NOT be removed!
+    with wh.cursor() as cur:
+        cur.execute(f"SELECT database_id FROM {CATALOG_DATABASES_TABLE} ORDER BY database_id")
+        assert [r[0] for r in cur.fetchall()] == ["db-ready-1", "db-restart-2"]
+        cur.execute(f"SELECT COUNT(*) FROM {CATALOG_EVENTS_TABLE} WHERE event_type = 'db_removed'")
+        assert cur.fetchone()[0] == 0
     wh.commit()
 
     src.close()

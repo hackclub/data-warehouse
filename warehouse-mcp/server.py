@@ -500,10 +500,18 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
             offset = arguments.get("offset", 0)
             limit = arguments.get("limit", 100)
             
-            columns, total = await db.list_columns(schema_name, table_name, offset, limit)
+            result = await db.list_columns(schema_name, table_name, offset, limit)
+            columns, total = result
+            orchard_status = getattr(result, "orchard_status", None)
             row_count = len(columns)
             
             if not columns:
+                if orchard_status:
+                    status_block = db._format_orchard_status_lines(orchard_status).rstrip()
+                    return [TextContent(
+                        type="text",
+                        text=f"No materialized columns for {schema_name}.{table_name}.\n{status_block}"
+                    )]
                 return [TextContent(
                     type="text",
                     text=f"No columns found for {schema_name}.{table_name}"
@@ -512,10 +520,14 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
             # Format as a table
             lines = [
                 f"Columns for {schema_name}.{table_name} ({offset + 1}-{offset + len(columns)} of {total}):",
+            ]
+            if orchard_status:
+                lines.append(db._format_orchard_status_lines(orchard_status).rstrip())
+            lines.extend([
                 "",
                 "| Column | Type | Nullable | Default |",
                 "|--------|------|----------|---------|"
-            ]
+            ])
             
             for col in columns:
                 col_name = col['column_name']

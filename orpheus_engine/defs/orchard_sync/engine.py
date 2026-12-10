@@ -92,6 +92,7 @@ _NON_COMPARABLE_PG_TYPES = frozenset({"json", "xml"})
 DEFAULT_HEARTBEAT_FILE = "/tmp/orchard_sync_heartbeat"
 _HEARTBEAT_SLEEP_CHUNK_S = 30.0
 DRIFT_BANNER_PREFIX = "[DRIFT PAUSED"
+PENDING_REVIEW_BANNER_PREFIX = "[PENDING INITIAL REVIEW"
 
 
 @dataclass(frozen=True)
@@ -650,8 +651,43 @@ def _set_table_drift_comment(
         logger.warning("Cannot set drift comment on %s.%s: not its owner", target_schema, tgt_table)
 
 
-def _clear_table_drift_comment(wh_conn: Any, target_schema: str, tgt_table: str) -> None:
-    """Remove any ``[DRIFT PAUSED ...]`` banner from a warehouse table after successful sync."""
+def _warehouse_table_exists(wh_conn: Any, target_schema: str, tgt_table: str) -> bool:
+    """Return True when ``target_schema.tgt_table`` exists in the warehouse."""
+    with wh_conn.cursor() as cur:
+        cur.execute(
+            "SELECT to_regclass(format('%%I.%%I', %s, %s)) IS NOT NULL",
+            (target_schema, tgt_table),
+        )
+        row = cur.fetchone()
+        return bool(row and row[0])
+
+
+def _drop_warehouse_table_if_exists(wh_conn: Any, target_schema: str, tgt_table: str) -> bool:
+    """Drop ``target_schema.tgt_table`` if present; zero-DDL when already absent."""
+    if not _warehouse_table_exists(wh_conn, target_schema, tgt_table):
+        return False
+    with wh_conn.cursor() as cur:
+        cur.execute(
+            sql.SQL("DROP TABLE IF EXISTS {}.{} CASCADE").format(
+                sql.Identifier(target_schema),
+                sql.Identifier(tgt_table),
+            )
+        )
+    wh_conn.commit()
+    return True
+
+
+def _set_table_pending_review_comment(
+    wh_conn: Any,
+    target_schema: str,
+    tgt_table: str,
+) -> None:
+    """Set a ``[PENDING INITIAL REVIEW]`` banner on a pre-existing unreviewed warehouse table."""
+    banner = (
+        f"{PENDING_REVIEW_BANNER_PREFIX}] "
+        "This warehouse table predates fail-closed Orchard approval and is not being synced "
+        "pending initial schema review."
+    )
     with wh_conn.cursor() as cur:
         cur.execute(
             """
@@ -663,7 +699,44 @@ def _clear_table_drift_comment(wh_conn: Any, target_schema: str, tgt_table: str)
             (target_schema, tgt_table),
         )
         row = cur.fetchone()
-        if row is None or not row[0] or not str(row[0]).startswith(DRIFT_BANNER_PREFIX):
+        if row is None or row[0] == banner:
+            return
+    try:
+        with wh_conn.cursor() as cur:
+            cur.execute(
+                sql.SQL("COMMENT ON TABLE {}.{} IS %s").format(
+                    sql.Identifier(target_schema),
+                    sql.Identifier(tgt_table),
+                ),
+                (banner,),
+            )
+        wh_conn.commit()
+    except pg_errors.InsufficientPrivilege:
+        wh_conn.rollback()
+        logger.warning("Cannot set pending-review comment on %s.%s: not its owner", target_schema, tgt_table)
+
+
+def _clear_table_drift_comment(wh_conn: Any, target_schema: str, tgt_table: str) -> None:
+    """Remove any ``[DRIFT PAUSED ...]`` or ``[PENDING INITIAL REVIEW]`` banner after successful sync."""
+    with wh_conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT pg_catalog.obj_description(c.oid, 'pg_class')
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p')
+            """,
+            (target_schema, tgt_table),
+        )
+        row = cur.fetchone()
+        if (
+            row is None
+            or not row[0]
+            or not (
+                str(row[0]).startswith(DRIFT_BANNER_PREFIX)
+                or str(row[0]).startswith(PENDING_REVIEW_BANNER_PREFIX)
+            )
+        ):
             return
     try:
         with wh_conn.cursor() as cur:
@@ -1051,6 +1124,7 @@ def _sync_one_table(
     # 1. Database-level exclusion
     if db_approval is not None and db_approval.db_action == "exclude_db":
         reason = db_approval.rationale or "Database excluded by approval"
+        _drop_warehouse_table_if_exists(wh_conn, target.target_schema, tgt_table)
         upsert_table_status(
             wh_conn,
             TableStatusRecord(
@@ -1108,6 +1182,7 @@ def _sync_one_table(
 
     # 2. Fail-closed: no approval -> pending_initial_review (never create or write table)
     if approval is None:
+        _set_table_pending_review_comment(wh_conn, target.target_schema, tgt_table)
         upsert_table_status(
             wh_conn,
             TableStatusRecord(
@@ -1164,6 +1239,7 @@ def _sync_one_table(
     # 3. Table-level exclusion
     if approval.table_action == "exclude":
         reason = approval.rationale or "Excluded by approval"
+        _drop_warehouse_table_if_exists(wh_conn, target.target_schema, tgt_table)
         upsert_table_status(
             wh_conn,
             TableStatusRecord(
@@ -1321,6 +1397,7 @@ def _sync_one_table(
         stats_reliable=stats_reliable,
     )
     if plan.strategy == STRATEGY_SKIPPED:
+        _drop_warehouse_table_if_exists(wh_conn, target.target_schema, tgt_table)
         upsert_table_status(
             wh_conn,
             TableStatusRecord(
@@ -1682,9 +1759,7 @@ def sync_target(
             )
         )
         if has_any_approved_include:
-            _ensure_target_schema_exists(
-                wh_conn, target.target_schema, orchard_schema_comment(target)
-            )
+            _ensure_target_schema_exists(wh_conn, target.target_schema, comment=None)
 
         results: list[TableSyncResult] = []
         table_errors: list[str] = []
@@ -1712,15 +1787,7 @@ def sync_target(
                 continue
             tgt_table = target_table_name(key[0], key[1])
             try:
-                if prev_state.strategy != STRATEGY_SKIPPED:
-                    with wh_conn.cursor() as cur:
-                        cur.execute(
-                            sql.SQL("DROP TABLE IF EXISTS {}.{}").format(
-                                sql.Identifier(target.target_schema),
-                                sql.Identifier(tgt_table),
-                            )
-                        )
-                    wh_conn.commit()
+                _drop_warehouse_table_if_exists(wh_conn, target.target_schema, tgt_table)
                 delete_table_state(wh_conn, target.database_id, key[0], key[1])
                 delete_table_status(wh_conn, target.database_id, key[0], key[1])
                 results.append(

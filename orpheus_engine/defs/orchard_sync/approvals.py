@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ from .introspect import (
 
 APPROVALS_TABLE = "ops.orchard_sync_approvals"
 TABLE_STATUS_TABLE = "ops.orchard_sync_table_status"
+_CATALOG_DATABASES_TABLE = "ops.orchard_catalog_databases"
 _CATALOG_COLUMNS_TABLE = "ops.orchard_catalog_columns"
 
 VALID_DB_ACTIONS = frozenset({"include", "exclude_db"})
@@ -419,9 +421,11 @@ def apply_approval_to_metadata(meta: TableMetadata, approval: TableApproval) -> 
         excluded[col.name] = f"invalid_action:{action}"
 
     included_names = {c.name for c in included}
+    redacted_names = set(redacted)
     pk_columns = (
         tuple(meta.pk_columns)
-        if meta.pk_columns and all(c in included_names for c in meta.pk_columns)
+        if meta.pk_columns
+        and all(c in included_names and c not in redacted_names for c in meta.pk_columns)
         else ()
     )
     schema_hash = compute_schema_hash(tuple(included), pk_columns)
@@ -538,6 +542,12 @@ def _insert_approval_version(
     return approval_id, next_version
 
 
+def _approval_lock_key(database_id: str) -> int:
+    """Deterministic per-database advisory lock key matching ``catalog.catalog_lock_key``."""
+    digest = hashlib.sha256(f"orchard_catalog:{database_id}".encode("utf-8")).digest()[:8]
+    return int.from_bytes(digest, byteorder="big", signed=True)
+
+
 def apply_approval_spec(conn: Any, spec: dict[str, Any]) -> dict[str, Any]:
     """Validate and apply an immutable versioned approval JSON spec (schema_version == 1).
 
@@ -572,6 +582,23 @@ def apply_approval_spec(conn: Any, spec: dict[str, Any]) -> dict[str, Any]:
     applied_records: list[dict[str, Any]] = []
     try:
         with conn.cursor() as cur:
+            # Serialize concurrent approvals and catalog snapshots for this database.
+            cur.execute("SELECT pg_advisory_xact_lock(%s)", (_approval_lock_key(database_id),))
+
+            # Validate target_schema against ops.orchard_catalog_databases when cataloged.
+            cur.execute("SELECT to_regclass(%s) IS NOT NULL", (_CATALOG_DATABASES_TABLE,))
+            if cur.fetchone()[0]:
+                cur.execute(
+                    f"SELECT target_schema FROM {_CATALOG_DATABASES_TABLE} WHERE database_id = %s",
+                    (database_id,),
+                )
+                cat_db_row = cur.fetchone()
+                if cat_db_row is not None and cat_db_row[0] != target_schema:
+                    raise ApprovalValidationError(
+                        f"target_schema {target_schema!r} does not match cataloged target_schema "
+                        f"{cat_db_row[0]!r} for database {database_id!r}"
+                    )
+
             # Load current catalog columns for this database (if catalog table exists).
             catalog_by_table: dict[tuple[str, str], dict[str, str]] = {}
             cur.execute("SELECT to_regclass(%s) IS NOT NULL", (_CATALOG_COLUMNS_TABLE,))
@@ -600,6 +627,18 @@ def apply_approval_spec(conn: Any, spec: dict[str, Any]) -> dict[str, Any]:
             existing_last_synced = {(r[0], r[1]): r[2] for r in cur.fetchall()}
 
             if db_action == "exclude_db":
+                # Close all current per-table approvals (preserving prior rows immutably for audit
+                # history) so re-including the DB later never silently reactivates stale approvals.
+                cur.execute(
+                    f"""
+                    UPDATE {APPROVALS_TABLE}
+                    SET is_current = FALSE
+                    WHERE database_id = %s
+                      AND NOT (source_schema = '*' AND table_name = '*')
+                      AND is_current = TRUE
+                    """,
+                    (database_id,),
+                )
                 approval_id, version = _insert_approval_version(
                     cur,
                     database_id=database_id,
@@ -902,9 +941,11 @@ def refresh_database_table_statuses(
     live_columns_by_table: Mapping[tuple[str, str], Mapping[str, str]],
     *,
     now: datetime | None = None,
+    commit: bool = True,
 ) -> dict[str, int]:
     """Reconcile ``ops.orchard_sync_table_status`` against live catalog columns and current approvals."""
-    ensure_approvals_schema(conn)
+    if commit:
+        ensure_approvals_schema(conn)
     run_now = now or datetime.now(timezone.utc)
     db_approval, table_approvals = load_current_approvals(conn, database_id)
     existing_statuses = load_table_statuses(conn, database_id)
@@ -1051,5 +1092,6 @@ def refresh_database_table_statuses(
             _upsert_table_status_cur(cur, rec)
             counts[rec.sync_status] = counts.get(rec.sync_status, 0) + 1
 
-    conn.commit()
+    if commit:
+        conn.commit()
     return counts

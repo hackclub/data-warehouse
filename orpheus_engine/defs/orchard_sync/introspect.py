@@ -282,6 +282,7 @@ def probe_source_stats(conn: Any) -> SourceProbeResult:
                 )::bigint
             FROM pg_stat_user_tables s
             LEFT JOIN pg_catalog.pg_class c ON c.oid = s.relid
+            WHERE NOT COALESCE(c.relispartition, false)
             ORDER BY s.schemaname, s.relname
             """
         )

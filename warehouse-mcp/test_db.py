@@ -729,3 +729,100 @@ def test_describe_schema_surfaces_orchard_sync_table_status(server, monkeypatch)
     assert "# Schema: base_orchard_unmaterialized" in unmat
     assert "## Unmaterialized Orchard Source Tables" in unmat
     assert "public.events (status: pending_initial_review) — Awaiting initial approval" in unmat
+
+
+def test_list_schemas_and_list_columns_surface_orchard_status(server, monkeypatch):
+    """list_schemas surfaces unmaterialized base_orchard_* schemas and list_columns surfaces sync status."""
+    import server as mcp_server
+
+    async def use(database):
+        schemas = await database.list_schemas()
+        users_cols = await database.list_columns("base_orchard_demo", "users")
+        orders_cols = await database.list_columns("base_orchard_demo", "orders")
+        pending_cols = await database.list_columns("base_orchard_demo", "new_feature")
+        excluded_cols = await database.list_columns("base_orchard_demo", "sessions")
+
+        monkeypatch.setattr(mcp_server, "get_database", lambda: database)
+        mcp_users = await mcp_server.call_tool(
+            "list_columns", {"schema_name": "base_orchard_demo", "table_name": "users"}
+        )
+        mcp_orders = await mcp_server.call_tool(
+            "list_columns", {"schema_name": "base_orchard_demo", "table_name": "orders"}
+        )
+        mcp_pending = await mcp_server.call_tool(
+            "list_columns", {"schema_name": "base_orchard_demo", "table_name": "new_feature"}
+        )
+        mcp_excluded = await mcp_server.call_tool(
+            "list_columns", {"schema_name": "base_orchard_demo", "table_name": "sessions"}
+        )
+        return {
+            "schemas": schemas,
+            "users_cols": users_cols,
+            "orders_cols": orders_cols,
+            "pending_cols": pending_cols,
+            "excluded_cols": excluded_cols,
+            "mcp_users": mcp_users[0].text,
+            "mcp_orders": mcp_orders[0].text,
+            "mcp_pending": mcp_pending[0].text,
+            "mcp_excluded": mcp_excluded[0].text,
+        }
+
+    out = _on_database(server.mcp_url(), monkeypatch, use)
+
+    # list_schemas: materialized base_orchard_demo appears plainly; unmaterialized appears with status counts
+    assert "base_orchard_demo" in out["schemas"]
+    assert any(
+        s.startswith("base_orchard_unmaterialized (unmaterialized;") and "pending_initial_review=1" in s
+        for s in out["schemas"]
+    )
+
+    # list_columns: syncing table with excluded/redacted columns
+    cols, total = out["users_cols"]
+    assert total == 2 and len(cols) == 2
+    st_users = out["users_cols"].orchard_status
+    assert st_users["sync_status"] == "syncing"
+    assert st_users["excluded_columns"] == ["password_digest"]
+    assert st_users["redacted_columns"] == ["bio"]
+    assert st_users["last_synced_at"] is not None
+    assert "Orchard sync status: syncing" in out["mcp_users"]
+    assert "Excluded columns: password_digest" in out["mcp_users"]
+    assert "Redacted columns: bio" in out["mcp_users"]
+
+    # list_columns: drift_paused table
+    _, total_orders = out["orders_cols"]
+    assert total_orders == 2
+    st_orders = out["orders_cols"].orchard_status
+    assert st_orders["sync_status"] == "drift_paused"
+    assert st_orders["drift_detected_at"] is not None
+    assert "coupon_code" in st_orders["status_reason"]
+    assert "Orchard sync status: drift_paused" in out["mcp_orders"]
+    assert "drift_detected_at=" in out["mcp_orders"]
+
+    # list_columns: unmaterialized pending_initial_review & excluded tables
+    assert out["pending_cols"] == ([], 0)
+    assert out["pending_cols"].orchard_status["sync_status"] == "pending_initial_review"
+    assert "Orchard sync status: pending_initial_review" in out["mcp_pending"]
+    assert "Awaiting initial approval" in out["mcp_pending"]
+
+    assert out["excluded_cols"] == ([], 0)
+    assert out["excluded_cols"].orchard_status["sync_status"] == "excluded"
+    assert "Orchard sync status: excluded" in out["mcp_excluded"]
+    assert "Contains session tokens" in out["mcp_excluded"]
+
+
+def test_list_schemas_and_list_columns_fallback_when_status_table_absent(server, monkeypatch):
+    """list_schemas and list_columns degrade cleanly when ops.orchard_sync_table_status does not exist."""
+    with server.admin() as conn, conn.cursor() as cur:
+        cur.execute("DROP TABLE IF EXISTS ops.orchard_sync_table_status")
+
+    async def use(database):
+        schemas = await database.list_schemas()
+        cols = await database.list_columns("base_orchard_legacy", "items")
+        return schemas, cols
+
+    schemas, cols = _on_database(server.mcp_url(), monkeypatch, use)
+    assert "base_orchard_legacy" in schemas
+    assert not any("unmaterialized" in s for s in schemas)
+    col_list, total = cols
+    assert total == 2 and len(col_list) == 2
+    assert cols.orchard_status is None

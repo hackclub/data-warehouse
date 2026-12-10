@@ -465,22 +465,43 @@ def _cmd_pending_reviews(args: argparse.Namespace) -> int:
     return 0
 
 
+def _extract_table_column_rules(
+    spec_data: Any,
+    source_schema: str,
+    table_name: str,
+) -> dict[str, Any]:
+    if not isinstance(spec_data, dict):
+        raise ValueError("Redact spec must be a JSON object")
+    if isinstance(spec_data.get("tables"), dict):
+        table_key = f"{source_schema}.{table_name}"
+        table_spec = spec_data["tables"].get(table_key) or {}
+        return table_spec.get("columns") or {}
+    if isinstance(spec_data.get("columns"), dict):
+        return spec_data["columns"]
+    return spec_data
+
+
+def _extract_excluded_columns_for_table(
+    spec_data: Any,
+    source_schema: str,
+    table_name: str,
+) -> set[str]:
+    """Extract column names marked ``action == 'exclude'`` for ``sample-table`` masking."""
+    col_rules = _extract_table_column_rules(spec_data, source_schema, table_name)
+    return {
+        col_name
+        for col_name, rule_spec in col_rules.items()
+        if isinstance(rule_spec, dict) and rule_spec.get("action") == "exclude"
+    }
+
+
 def _extract_redact_rules_for_table(
     spec_data: Any,
     source_schema: str,
     table_name: str,
 ) -> dict[str, list[dict[str, str]]]:
     """Accept full approval JSON, table-level spec, or column-rules mapping for sample-table dry-run."""
-    if not isinstance(spec_data, dict):
-        raise ValueError("Redact spec must be a JSON object")
-    if isinstance(spec_data.get("tables"), dict):
-        table_key = f"{source_schema}.{table_name}"
-        table_spec = spec_data["tables"].get(table_key) or {}
-        col_rules = table_spec.get("columns") or {}
-    elif isinstance(spec_data.get("columns"), dict):
-        col_rules = spec_data["columns"]
-    else:
-        col_rules = spec_data
+    col_rules = _extract_table_column_rules(spec_data, source_schema, table_name)
 
     out: dict[str, list[dict[str, str]]] = {}
     for col_name, rule_spec in col_rules.items():
@@ -512,6 +533,7 @@ def sample_source_table(
     limit: int = 10,
     max_chars: int = 300,
     redact_rules_by_col: dict[str, list[dict[str, str]]] | None = None,
+    excluded_columns: set[str] | frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Strictly read-only bounded sample (with optional regex redaction dry-run) of a source table."""
     if is_internal_pg_schema(source_schema):
@@ -524,9 +546,18 @@ def sample_source_table(
         raise ValueError(f"Table {source_schema}.{table_name} not found or has no readable columns")
 
     redact_map = redact_rules_by_col or {}
+    excluded_set = set(excluded_columns or ())
     col_names = [c.name for c in meta.columns]
     select_exprs: list[sql.Composable] = []
     for col in meta.columns:
+        if col.name in excluded_set:
+            select_exprs.append(
+                sql.SQL("{} AS {}").format(
+                    sql.Literal("[EXCLUDED]"),
+                    sql.Identifier(col.name),
+                )
+            )
+            continue
         expr: sql.Composable = sql.SQL("{}::text").format(sql.Identifier(col.name))
         if col.name in redact_map:
             for r in redact_map[col.name]:
@@ -589,9 +620,10 @@ def sample_source_table(
         "row_count": len(rows),
         "rows": rows,
     }
-    if redact_map:
+    if redact_map or excluded_set:
         result["redact_dry_run"] = {
             "redacted_columns": sorted(redact_map.keys()),
+            "excluded_columns": sorted(excluded_set & set(col_names)),
             "match_counts": match_counts,
         }
     return result
@@ -617,13 +649,20 @@ def _resolve_target_for_sample(args: argparse.Namespace) -> OrchardSyncTarget:
 def _cmd_sample_table(args: argparse.Namespace) -> int:
     """Strictly read-only bounded sample of a source Orchard table with optional regex dry-run."""
     redact_rules: dict[str, list[dict[str, str]]] | None = None
+    excluded_cols: set[str] | None = None
     if args.redact_spec_file:
         if args.redact_spec_file == "-":
             raw_spec = sys.stdin.read()
         else:
             raw_spec = Path(args.redact_spec_file).read_text(encoding="utf-8")
+        spec_obj = json.loads(raw_spec)
         redact_rules = _extract_redact_rules_for_table(
-            json.loads(raw_spec),
+            spec_obj,
+            args.schema,
+            args.table,
+        )
+        excluded_cols = _extract_excluded_columns_for_table(
+            spec_obj,
             args.schema,
             args.table,
         )
@@ -660,6 +699,7 @@ def _cmd_sample_table(args: argparse.Namespace) -> int:
                         limit=args.limit,
                         max_chars=args.max_chars,
                         redact_rules_by_col=redact_rules,
+                        excluded_columns=excluded_cols,
                     )
                 finally:
                     src_conn.close()
@@ -683,6 +723,7 @@ def _cmd_sample_table(args: argparse.Namespace) -> int:
                     limit=args.limit,
                     max_chars=args.max_chars,
                     redact_rules_by_col=redact_rules,
+                    excluded_columns=excluded_cols,
                 )
             finally:
                 src_conn.close()

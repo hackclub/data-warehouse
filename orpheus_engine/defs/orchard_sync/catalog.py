@@ -618,9 +618,8 @@ def apply_database_catalog_snapshot(
             ),
         )
 
-    wh_conn.commit()
-
-    # Immediately refresh ops.orchard_sync_table_status for this database.
+    # Refresh ops.orchard_sync_table_status inside the SAME transaction so
+    # catalog snapshot + status refresh are atomic.
     live_cols_by_table = {
         key: {c.column_name: c.pg_type for c in cols}
         for key, cols in grouped.items()
@@ -631,7 +630,9 @@ def apply_database_catalog_snapshot(
         db_info.target_schema,
         live_cols_by_table,
         now=observed_at,
+        commit=False,
     )
+    wh_conn.commit()
     return {
         "status": "ok",
         "database_id": db_info.database_id,
@@ -743,7 +744,23 @@ def record_drift_events_if_missing(
             row = cur.fetchone()
             if not row:
                 return False
-            return row[0] == event_type and (after_obj is None or row[1] == after_obj)
+            prev_event_type, prev_after = row[0], row[1]
+            if prev_event_type != event_type:
+                return False
+            if after_obj is None:
+                return True
+            if isinstance(prev_after, str):
+                prev_after = json.loads(prev_after)
+            if (
+                event_type in ("column_added", "column_type_changed")
+                and isinstance(prev_after, dict)
+                and isinstance(after_obj, dict)
+            ):
+                return (
+                    normalize_pg_type_for_fingerprint(str(prev_after.get("pg_type") or ""))
+                    == normalize_pg_type_for_fingerprint(str(after_obj.get("pg_type") or ""))
+                )
+            return prev_after == after_obj
 
         for item in drift_diff.get("added") or []:
             col_name = str(item["column"])
@@ -870,6 +887,7 @@ def sync_orchard_catalog(
     connect_fn = connect_source_fn or _default_connect_source
 
     try:
+        all_api_db_ids: set[str] = set()
         if database_ids:
             target_ids = list(dict.fromkeys(database_ids))
             summary_slug_counts: dict[str, int] = {}
@@ -880,6 +898,8 @@ def sync_orchard_catalog(
             target_ids = []
             status_by_id = {}
             for row in summaries:
+                if row.get("id"):
+                    all_api_db_ids.add(str(row["id"]))
                 status = str(row.get("status") or "").lower()
                 if status and status not in READY_DB_STATUSES:
                     continue
@@ -955,10 +975,11 @@ def sync_orchard_catalog(
                     orchard_status=status_by_id.get(target.database_id, str(payload.get("status") or "ready")),
                 )
                 res = apply_database_catalog_snapshot(wh_conn, db_info, cols, sync_run_id=run_id)
-                report.databases_scanned += 1
-                report.tables_scanned += int(res.get("tables", 0))
-                report.columns_scanned += int(res.get("columns", 0))
-                report.events_written += int(res.get("events_written", 0))
+                if res.get("status") != "skipped_locked":
+                    report.databases_scanned += 1
+                    report.tables_scanned += int(res.get("tables", 0))
+                    report.columns_scanned += int(res.get("columns", 0))
+                    report.events_written += int(res.get("events_written", 0))
             except Exception as exc:
                 wh_conn.rollback()
                 err_msg = sanitize_error_message(exc, secrets_to_redact=redact)
@@ -974,9 +995,10 @@ def sync_orchard_catalog(
                 except Exception:
                     wh_conn.rollback()
 
-        if not database_ids and not org_id and not report.database_errors and seen_db_ids:
+        seen_all_ids = seen_db_ids | all_api_db_ids
+        if not database_ids and not org_id and not report.database_errors and seen_all_ids:
             report.events_written += record_removed_databases(
-                wh_conn, seen_db_ids, sync_run_id=run_id
+                wh_conn, seen_all_ids, sync_run_id=run_id
             )
 
         if report.database_errors:

@@ -588,6 +588,23 @@ async def reset_session(conn: psycopg.AsyncConnection) -> None:
     await conn.execute("SELECT pg_catalog.pg_advisory_unlock_all()")
 
 
+class ColumnListResult(tuple):
+    """2-tuple ``(columns, total)`` carrying optional Orchard table status metadata."""
+
+    orchard_status: Optional[Dict[str, Any]]
+
+    def __new__(
+        cls,
+        columns: list[dict],
+        total: int,
+        *,
+        orchard_status: Optional[Dict[str, Any]] = None,
+    ) -> "ColumnListResult":
+        obj = super().__new__(cls, (columns, total))
+        obj.orchard_status = orchard_status
+        return obj
+
+
 class Database:
     """PostgreSQL database connection pool with read-only enforcement."""
 
@@ -749,8 +766,53 @@ class Database:
         # Unreachable: the loop either returns or raises.
         raise RuntimeError("query retry loop exited without a result")
 
+    async def _fetch_unmaterialized_orchard_schemas(
+        self,
+        materialized_schemas: set[str],
+    ) -> List[str]:
+        """Return formatted labels for unmaterialized ``base_orchard_*`` schemas in ``ops.orchard_sync_table_status``."""
+        status_sql = """
+            SELECT target_schema, sync_status, COUNT(*) AS cnt
+            FROM ops.orchard_sync_table_status
+            WHERE target_schema LIKE 'base_orchard_%'
+            GROUP BY target_schema, sync_status
+            ORDER BY target_schema, sync_status
+        """
+        try:
+            rows, _ = await self.execute_query(status_sql)
+        except (
+            psycopg.errors.UndefinedTable,
+            psycopg.errors.InvalidSchemaName,
+            psycopg.errors.InsufficientPrivilege,
+        ):
+            return []
+
+        counts_by_schema: dict[str, dict[str, int]] = {}
+        for row in rows:
+            schema = row["target_schema"]
+            if schema in materialized_schemas or is_hidden_schema(schema):
+                continue
+            counts_by_schema.setdefault(schema, {})[row["sync_status"]] = int(row["cnt"])
+
+        ordered_statuses = (
+            "syncing",
+            "drift_paused",
+            "pending_initial_review",
+            "excluded",
+            "error",
+        )
+        labels: List[str] = []
+        for schema in sorted(counts_by_schema):
+            counts = counts_by_schema[schema]
+            parts = [f"{st}={counts[st]}" for st in ordered_statuses if st in counts]
+            for st in sorted(counts):
+                if st not in ordered_statuses:
+                    parts.append(f"{st}={counts[st]}")
+            labels.append(f"{schema} (unmaterialized; {', '.join(parts)})")
+        return labels
+
     async def list_schemas(self) -> List[str]:
-        """List all non-system schemas in the database, except the hidden internal ones."""
+        """List all non-system schemas in the database, plus unmaterialized Orchard target schemas."""
         sql = """
             SELECT schema_name
             FROM information_schema.schemata
@@ -760,7 +822,46 @@ class Database:
             ORDER BY schema_name;
         """
         rows, _ = await self.execute_query(sql)
-        return [row['schema_name'] for row in rows if not is_hidden_schema(row['schema_name'])]
+        materialized = [row['schema_name'] for row in rows if not is_hidden_schema(row['schema_name'])]
+        unmaterialized = await self._fetch_unmaterialized_orchard_schemas(set(materialized))
+        if not unmaterialized:
+            return materialized
+        return sorted(materialized + unmaterialized)
+
+    async def _fetch_orchard_table_status(
+        self,
+        schema_name: str,
+        table_name: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Query ``ops.orchard_sync_table_status`` for one table, degrading cleanly if absent."""
+        status_sql = """
+            SELECT source_schema,
+                   table_name,
+                   warehouse_table_name,
+                   sync_status,
+                   status_reason,
+                   drift_detected_at,
+                   last_synced_at,
+                   excluded_columns,
+                   redacted_columns
+            FROM ops.orchard_sync_table_status
+            WHERE target_schema = %s
+              AND (warehouse_table_name = %s OR table_name = %s)
+            ORDER BY (warehouse_table_name = %s) DESC, source_schema, table_name
+            LIMIT 1
+        """
+        try:
+            rows, _ = await self.execute_query_with_params(
+                status_sql,
+                (schema_name, table_name, table_name, table_name),
+            )
+            return rows[0] if rows else None
+        except (
+            psycopg.errors.UndefinedTable,
+            psycopg.errors.InvalidSchemaName,
+            psycopg.errors.InsufficientPrivilege,
+        ):
+            return None
 
     async def _fetch_orchard_table_statuses(self, schema_name: str) -> list[dict[str, Any]]:
         """Query ``ops.orchard_sync_table_status`` for ``schema_name``, degrading cleanly if absent."""
@@ -1013,7 +1114,7 @@ class Database:
         if not re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', table_name):
             raise ValueError(f"Invalid table name: {table_name}")
         if is_hidden_schema(schema_name):
-            return [], 0
+            return ColumnListResult([], 0)
 
         # Get total count
         count_sql = """
@@ -1042,7 +1143,8 @@ class Database:
             (schema_name, table_name, limit, offset)
         )
 
-        return columns, total
+        orchard_status = await self._fetch_orchard_table_status(schema_name, table_name)
+        return ColumnListResult(columns, total, orchard_status=orchard_status)
 
 
 # Global database instance
