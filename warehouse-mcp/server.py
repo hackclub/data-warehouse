@@ -35,7 +35,7 @@ from auth_store import digest
 from oauth import OAuth
 
 import psycopg
-from db import get_database, init_database, close_database, SQLValidationError
+from db import get_database, init_database, close_database, SQLValidationError, group_schemas
 from cache import get_cache
 
 # Load environment variables
@@ -153,6 +153,137 @@ FRESHNESS_HINT = (
     "marts_ops.asset_freshness (one row per asset). It shows sync "
     "time only: incremental mirrors may keep rows deleted at the source."
 )
+
+# list_schemas: a filtered call returns at most LIST_SCHEMAS_DEFAULT_LIMIT names
+# unless the caller sets limit, and never more than LIST_SCHEMAS_MAX_LIMIT.
+LIST_SCHEMAS_DEFAULT_LIMIT = 100
+LIST_SCHEMAS_MAX_LIMIT = 500
+
+# Airtable schemas named in the unfiltered overview, when they exist.
+FEATURED_AIRTABLE_SCHEMAS = (
+    "base_airtable_raw_all_bases",
+    "base_airtable_unified_ysws_projects_db",
+)
+
+
+def _normalize_filter(value: Any) -> Any:
+    """Treat a missing, empty or whitespace-only string filter as no filter."""
+    if isinstance(value, str):
+        value = value.strip()
+        return value or None
+    return value
+
+
+def _describe_filters(prefix: str | None, search: str | None) -> str:
+    parts = []
+    if prefix is not None:
+        parts.append(f"prefix={prefix!r}")
+    if search is not None:
+        parts.append(f"search={search!r}")
+    return ", ".join(parts)
+
+
+def format_schema_overview(schemas: list[str]) -> str:
+    """Unfiltered list_schemas reply: core schemas in full, per-base namespaces counted."""
+    groups = group_schemas(schemas)
+    orchard = groups["base_orchard_"]
+    airtable = groups["base_airtable_"]
+    lines = [
+        f"Available schemas: {len(schemas)} total. "
+        f"The {len(orchard)} base_orchard_* and {len(airtable)} base_airtable_* "
+        "schemas are counted, not listed.",
+    ]
+    sections = (
+        ("marts", "Modelled tables (marts_*, prefer these)"),
+        ("base", "Raw source data (base_*)"),
+        ("other", "Other schemas"),
+    )
+    for key, title in sections:
+        names = groups[key]
+        if not names:
+            continue
+        lines.append("")
+        lines.append(f"{title}, {len(names)}:")
+        lines.extend(f"  - {name}" for name in names)
+
+    lines.append("")
+    lines.append(
+        f"Orchard program databases (base_orchard_<program>): {len(orchard)} schemas."
+    )
+    if orchard:
+        lines.append(
+            "  Browse with list_schemas(prefix='base_orchard_', search='<program>')."
+        )
+
+    lines.append("")
+    lines.append(f"Airtable bases (base_airtable_<base>): {len(airtable)} schemas.")
+    if airtable:
+        present = set(airtable)
+        featured = [name for name in FEATURED_AIRTABLE_SCHEMAS if name in present]
+        if featured:
+            lines.append(f"  Key schemas: {', '.join(featured)}")
+        lines.append(
+            "  Browse with list_schemas(prefix='base_airtable_', search='<base name>')."
+        )
+        if "base_airtable_raw_all_bases" in present:
+            lines.append(
+                "  To find a base by its Airtable name or ID, query "
+                "base_airtable_raw_all_bases.bases (base_id, base_name)."
+            )
+
+    lines.append("")
+    lines.append("Use describe_schema(schema_name='...') to see tables and columns.")
+    lines.append(FRESHNESS_HINT)
+    return "\n".join(lines)
+
+
+def format_schema_matches(
+    matches: list[str],
+    prefix: str | None,
+    search: str | None,
+    limit: int,
+    limit_capped: bool,
+) -> str:
+    """Filtered list_schemas reply: matching names, with a 'showing N of M' hint when cut."""
+    total = len(matches)
+    shown = matches[:limit]
+    filters = _describe_filters(prefix, search)
+    where = f" matching {filters}" if filters else ""
+
+    if total == 0:
+        return (
+            f"No schemas{where}.\n\n"
+            "Call list_schemas() with no arguments for an overview of every namespace."
+        )
+
+    truncated = len(shown) < total
+    if truncated:
+        header = f"Schemas{where} (showing {len(shown)} of {total}):"
+    else:
+        header = f"Schemas{where} ({total}):"
+    lines = [header]
+    lines.extend(f"  - {name}" for name in shown)
+
+    if truncated:
+        advice = [f"Showing {len(shown)} of {total}."]
+        advice.append(
+            "Narrow with search='...' or "
+            + ("a longer prefix" if prefix else "prefix='...'")
+            + (
+                f", or raise limit (up to {LIST_SCHEMAS_MAX_LIMIT})."
+                if len(shown) < LIST_SCHEMAS_MAX_LIMIT
+                else "."
+            )
+        )
+        if limit_capped:
+            advice.append(f"limit is capped at {LIST_SCHEMAS_MAX_LIMIT}.")
+        lines.append("")
+        lines.append(" ".join(advice))
+
+    lines.append("")
+    lines.append("Use describe_schema(schema_name='...') to see tables and columns.")
+    return "\n".join(lines)
+
 
 # Create MCP server
 mcp = Server("warehouse-mcp", instructions=FRESHNESS_HINT)
@@ -297,10 +428,17 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="list_schemas",
             description=(
-                "List all available schemas in the data warehouse.\n\n"
+                "List the schemas in the data warehouse.\n\n"
                 "Schemas are named by layer: base_<source> (raw source data), "
                 "base_orchard_<program> (Orchard program databases), base_airtable_<base> "
                 "(Airtable), marts_<subject> (modelled tables; prefer these).\n\n"
+                "With no arguments it returns an overview: every marts_* and other "
+                "schema in full, and only counts for the many base_orchard_* "
+                "and base_airtable_* schemas. To browse those, pass prefix and/or "
+                "search, e.g. list_schemas(prefix='base_airtable_', search='ysws'). "
+                f"Filtered calls return up to {LIST_SCHEMAS_DEFAULT_LIMIT} names "
+                f"(limit raises this, up to {LIST_SCHEMAS_MAX_LIMIT}) and say "
+                "'showing N of M' when there are more.\n\n"
                 "Key schemas:\n"
                 "- marts_ops: Sync freshness (mirror_freshness per schema, asset_freshness per asset)\n"
                 "- base_airtable_unified_ysws_projects_db: Shipped projects and NPS on programs\n"
@@ -321,7 +459,10 @@ async def list_tools() -> list[Tool]:
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Optional maximum number of schemas to return"
+                        "description": (
+                            "Optional maximum number of schemas to return "
+                            f"(default {LIST_SCHEMAS_DEFAULT_LIMIT}, max {LIST_SCHEMAS_MAX_LIMIT})"
+                        )
                     }
                 },
                 "required": []
@@ -489,20 +630,30 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
             return [TextContent(type="text", text=response)]
         
         elif name == "list_schemas":
-            prefix = arguments.get("prefix")
-            search = arguments.get("search")
+            prefix = _normalize_filter(arguments.get("prefix"))
+            search = _normalize_filter(arguments.get("search"))
             limit = arguments.get("limit")
-            schemas = await db.list_schemas(prefix=prefix, search=search, limit=limit)
-            row_count = len(schemas)
-            
-            response = "Available schemas:\n"
-            for schema in schemas:
-                response += f"  - {schema}\n"
-            response += (
-                "\nUse describe_schema(schema_name='...') to see tables and columns.\n"
-                + FRESHNESS_HINT
+            if limit is not None and (
+                isinstance(limit, bool) or not isinstance(limit, int) or limit < 0
+            ):
+                raise ValueError("limit must be a non-negative integer")
+
+            if prefix is None and search is None and limit is None:
+                schemas = await db.list_schemas()
+                row_count = len(schemas)
+                return [TextContent(type="text", text=format_schema_overview(schemas))]
+
+            # Fetch every match (no limit) so the reply can say how many were cut.
+            matches = await db.list_schemas(prefix=prefix, search=search)
+            if limit is None:
+                effective_limit, limit_capped = LIST_SCHEMAS_DEFAULT_LIMIT, False
+            else:
+                effective_limit = min(limit, LIST_SCHEMAS_MAX_LIMIT)
+                limit_capped = limit > LIST_SCHEMAS_MAX_LIMIT
+            row_count = min(len(matches), effective_limit)
+            response = format_schema_matches(
+                matches, prefix, search, effective_limit, limit_capped
             )
-            
             return [TextContent(type="text", text=response)]
         
         elif name == "describe_schema":
