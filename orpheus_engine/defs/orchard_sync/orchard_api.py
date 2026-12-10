@@ -155,3 +155,15 @@ class OrchardApiClient:
         if not isinstance(data, list):
             raise OrchardApiError(f"Expected a list from GET /apiv1/organizations/{org_id}/members")
         return data
+
+    def list_projects(self, *, org_id: str | None = None) -> list[dict[str, Any]]:
+        """List projects visible to the API token (optionally filtered to one organization).
+
+        Each project carries ``organization`` (``id``/``name``/``slug``) and its
+        explicit ``members`` (with ``role`` and ``user``).
+        """
+        params = {"orgId": org_id} if org_id else None
+        data = self._get_json("projects", params=params)
+        if not isinstance(data, list):
+            raise OrchardApiError("Expected a list from GET /apiv1/projects")
+        return data

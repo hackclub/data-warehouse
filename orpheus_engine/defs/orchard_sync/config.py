@@ -11,6 +11,8 @@ from cryptography.fernet import Fernet, InvalidToken
 
 MAX_PG_IDENTIFIER_BYTES = 63
 ORCHARD_TARGET_PREFIX = "base_orchard_"
+# Orchard database statuses that discovery enrolls (and counts for schema disambiguation).
+READY_DB_STATUSES = frozenset({"ready", "running", "healthy", "active"})
 _NON_IDENT_RE = re.compile(r"[^a-z0-9]+")
 _VALID_SCHEMA_RE = re.compile(r"^base_orchard_[a-z0-9][a-z0-9_]*$")
 

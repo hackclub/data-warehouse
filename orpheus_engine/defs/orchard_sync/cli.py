@@ -13,6 +13,7 @@ from urllib.parse import unquote, urlsplit
 import psycopg2
 
 from .config import (
+    READY_DB_STATUSES,
     OrchardSyncTarget,
     SyncSettings,
     default_warehouse_session_options,
@@ -22,6 +23,7 @@ from .config import (
 )
 from .engine import run_cycle, run_daemon, sanitize_error_message
 from .orchard_api import OrchardApiClient
+from .permissions import sync_orchard_permissions
 from .state import (
     ensure_orchard_sync_schema,
     load_all_db_states,
@@ -32,7 +34,7 @@ from .tunnel import resolve_ssh_relay_command
 
 logger = logging.getLogger(__name__)
 
-_READY_DB_STATUSES = frozenset({"ready", "running", "healthy", "active"})
+_READY_DB_STATUSES = READY_DB_STATUSES
 
 
 def discover_and_upsert_targets(
@@ -304,6 +306,24 @@ def _cmd_run_once(args: argparse.Namespace) -> int:
     return 0 if cycle.error_count == 0 else 1
 
 
+def _cmd_sync_permissions(args: argparse.Namespace) -> int:
+    """Keyless: needs only ORCHARD_API_TOKEN and a warehouse URL, never the encryption key."""
+    warehouse_url = resolve_warehouse_url(args.warehouse_url)
+    conn = psycopg2.connect(warehouse_url, options=default_warehouse_session_options())
+    try:
+        with OrchardApiClient.from_env(api_url=args.orchard_api_url) as client:
+            report = sync_orchard_permissions(
+                client,
+                conn,
+                org_id=args.org_id,
+                allow_empty=args.allow_empty,
+            )
+    finally:
+        conn.close()
+    print(json.dumps(report.as_dict(), indent=2, default=str))
+    return 0 if report.status in {"ok", "skipped_locked"} else 1
+
+
 def _cmd_daemon(args: argparse.Namespace) -> int:
     settings = SyncSettings.from_env(
         warehouse_url=args.warehouse_url,
@@ -314,9 +334,10 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     before_cycle = None
     if args.auto_discover:
         last_discovered = [0.0]
+        last_permissions = [0.0]
         interval_s = max(60.0, float(args.discovery_interval_s))
 
-        def _maybe_discover() -> None:
+        def _discover() -> None:
             now_mono = time.monotonic()
             if last_discovered[0] and (now_mono - last_discovered[0]) < interval_s:
                 return
@@ -338,6 +359,36 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
                     last_discovered[0] = now_mono
             finally:
                 conn.close()
+
+        def _sync_permissions() -> None:
+            """Same cadence as discovery, fully isolated: failures never block DB syncing."""
+            now_mono = time.monotonic()
+            if last_permissions[0] and (now_mono - last_permissions[0]) < interval_s:
+                return
+            last_permissions[0] = now_mono
+            try:
+                conn = psycopg2.connect(settings.warehouse_url, options=settings.warehouse_session_options)
+                try:
+                    with OrchardApiClient.from_env(api_url=args.orchard_api_url) as client:
+                        perm = sync_orchard_permissions(client, conn, org_id=args.org_id)
+                finally:
+                    conn.close()
+                logger.info(
+                    "Orchard permissions sync: status=%s active=%d added=%d revoked=%d changed=%d",
+                    perm.status,
+                    perm.active_grants,
+                    perm.grants_added,
+                    perm.grants_revoked,
+                    perm.grants_changed,
+                )
+            except Exception as exc:
+                logger.warning("Orchard permissions sync failed: %s", sanitize_error_message(exc))
+
+        def _maybe_discover() -> None:
+            try:
+                _discover()
+            finally:
+                _sync_permissions()
 
         before_cycle = _maybe_discover
 
@@ -438,6 +489,17 @@ def build_parser() -> argparse.ArgumentParser:
     daemon.add_argument("--discovery-interval-s", type=float, default=900.0, help="Seconds between Orchard API discovery passes")
     daemon.add_argument("--org-id", default=None, help="Limit auto-discovery to one Orchard organization UUID")
 
+    perms = sub.add_parser(
+        "sync-permissions",
+        help="Sync Orchard org/project/database access into ops.permission_* (needs ORCHARD_API_TOKEN only)",
+    )
+    perms.add_argument("--org-id", default=None, help="Limit the sync (and revocations) to one Orchard organization UUID")
+    perms.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="Allow an empty Orchard snapshot to revoke every existing grant",
+    )
+
     sub.add_parser("status", help="Show ops.orchard_sync_state and per-table strategies")
     return parser
 
@@ -455,6 +517,7 @@ def main(argv: list[str] | None = None) -> int:
         "discover-targets": _cmd_discover_targets,
         "run-once": _cmd_run_once,
         "daemon": _cmd_daemon,
+        "sync-permissions": _cmd_sync_permissions,
         "status": _cmd_status,
     }
     return dispatch[args.command](args)
