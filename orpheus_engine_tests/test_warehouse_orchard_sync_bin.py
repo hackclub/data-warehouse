@@ -195,7 +195,7 @@ def test_requires_elevated_and_a_reason_before_touching_the_host(host):
 def test_refuses_other_commands(host, command):
     result = host.run("--elevated", "--reason", "x", command)
     assert result.returncode == 2
-    assert "--elevated runs only discover-targets, init-schema, run-once, status" in result.stderr
+    assert "--elevated runs only discover-targets, init-schema, run-once, status, sync-permissions" in result.stderr
     assert host.logged() == ""
 
 
@@ -215,7 +215,7 @@ def test_refuses_other_commands(host, command):
     ],
 )
 def test_refuses_secret_and_connection_flags_on_argv(host, flag):
-    for command in ("discover-targets", "run-once"):
+    for command in ("discover-targets", "run-once", "sync-permissions"):
         result = host.run("--elevated", "--reason", "x", command, flag, "value")
         assert result.returncode == 2, result.stderr
         assert "is not allowed here" in result.stderr
@@ -280,6 +280,62 @@ def test_commands_get_only_the_secrets_they_need(host):
     report = _report(result)
     assert report["key_ok"] and not report["has_token"]
     assert report["rest"] == ["--verbose", "run-once", "--force-all"]
+
+
+def test_sync_permissions_runs_keylessly_with_token_only(host):
+    result = host.run(
+        "--elevated",
+        "--reason",
+        "refresh orchard grants",
+        "sync-permissions",
+        "--org-id",
+        "00000000-0000-0000-0000-000000000002",
+        ORCHARD_SYNC_ENCRYPTION_KEY=None,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = _report(result)
+    assert report["command"] == "sync-permissions"
+    assert report["rest"] == [
+        "--verbose",
+        "sync-permissions",
+        "--org-id",
+        "00000000-0000-0000-0000-000000000002",
+    ]
+    assert report["token_ok"] and report["has_token"]
+    assert not report["has_key"]
+    assert report["api_url"] is None
+    _assert_no_secrets(host, result.stdout, result.stderr)
+    assert list(host.container_tmp.iterdir()) == []
+
+    # Optional ORCHARD_API_URL is forwarded when set, still without encryption key.
+    result_with_url = host.run(
+        "--elevated",
+        "--reason",
+        "refresh orchard grants",
+        "sync-permissions",
+        ORCHARD_SYNC_ENCRYPTION_KEY=None,
+        ORCHARD_API_URL=FAKE_API_URL,
+    )
+    assert result_with_url.returncode == 0, result_with_url.stdout + result_with_url.stderr
+    report_with_url = _report(result_with_url)
+    assert report_with_url["token_ok"] and not report_with_url["has_key"]
+    assert report_with_url["api_url"] == FAKE_API_URL
+    _assert_no_secrets(host, result_with_url.stdout, result_with_url.stderr)
+
+
+def test_sync_permissions_fails_closed_without_api_token(host):
+    result = host.run(
+        "--elevated",
+        "--reason",
+        "refresh orchard grants",
+        "sync-permissions",
+        ORCHARD_API_TOKEN=None,
+        ORCHARD_SYNC_ENCRYPTION_KEY=None,
+    )
+    assert result.returncode == 2
+    assert "sync-permissions needs ORCHARD_API_TOKEN" in result.stderr
+    _assert_no_secrets(host, result.stdout, result.stderr)
+    assert host.logged() == ""
 
 
 def test_passes_the_exit_code_and_cleans_up_on_failure(host):

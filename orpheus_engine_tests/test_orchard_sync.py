@@ -42,15 +42,18 @@ from orpheus_engine.defs.orchard_sync.config import (
     sanitize_target_schema,
 )
 from orpheus_engine.defs.orchard_sync.engine import (
+    CycleReport,
     _ensure_target_schema_exists,
     compute_activity_tier,
     is_reconcile_due,
     is_target_due,
     orchard_schema_comment,
     run_cycle,
+    run_daemon,
     sanitize_error_message,
     sync_target,
     target_table_name,
+    write_heartbeat,
 )
 from orpheus_engine.defs.orchard_sync.introspect import (
     STRATEGY_FULL_COPY,
@@ -262,6 +265,8 @@ def test_orchard_sync_has_zero_pdw_dependency():
     pkg_dir = repo_root / "orpheus_engine" / "defs" / "orchard_sync"
     extra_files = [
         repo_root / "scripts" / "orchard_sync.py",
+        repo_root / "scripts" / "start_orchard_sync.sh",
+        repo_root / "docker_deploy" / "Dockerfile.orchard-sync",
         repo_root / "bin" / "warehouse-orchard-sync",
         repo_root / "bin" / "_warehouse_orchard_sync_container.py",
     ]
@@ -1208,3 +1213,248 @@ def test_end_to_end_real_postgres_sync_and_rls(ephemeral_pg):
 
     src.close()
     wh.close()
+
+
+# ---------------------------------------------------------------------------
+# Daemon heartbeat, healthcheck CLI, and independent permissions interval
+# ---------------------------------------------------------------------------
+
+
+def _fake_settings() -> SyncSettings:
+    return SyncSettings(
+        warehouse_url="postgres://synthetic:synthetic@127.0.0.1:5432/warehouse",
+        encryption_key=generate_encryption_key(),
+    )
+
+
+def test_run_daemon_writes_atomic_heartbeat_and_recovers_from_errors(tmp_path, monkeypatch):
+    hb = tmp_path / "orchard_sync_heartbeat"
+    now = datetime.now(timezone.utc)
+    fake_report = CycleReport(
+        started_at=now,
+        finished_at=now,
+        targets_total=3,
+        targets_due=1,
+        reports=(),
+    )
+    monkeypatch.setattr(
+        "orpheus_engine.defs.orchard_sync.engine.run_cycle",
+        lambda *_args, **_kwargs: fake_report,
+    )
+
+    run_daemon(_fake_settings(), max_cycles=1, poll_sleep_s=0.0, heartbeat_file=hb)
+
+    data = json.loads(hb.read_text(encoding="utf-8"))
+    assert data["status"] == "ok"
+    assert data["cycle"] == 1
+    assert data["pid"] == os.getpid()
+    assert data["targets_total"] == 3
+    assert data["targets_due"] == 1
+    assert data["errors"] == 0
+    assert abs(time.time() - data["updated_at"]) < 10.0
+    assert data["iso_utc"].endswith("+00:00")
+
+    # When run_cycle raises, daemon logs and records status="error" without crashing.
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("synthetic transient error")
+
+    monkeypatch.setattr("orpheus_engine.defs.orchard_sync.engine.run_cycle", _boom)
+    run_daemon(_fake_settings(), max_cycles=1, poll_sleep_s=0.0, heartbeat_file=hb)
+    err_data = json.loads(hb.read_text(encoding="utf-8"))
+    assert err_data["status"] == "error"
+    assert err_data["cycle"] == 1
+
+
+def test_run_daemon_heartbeat_disabled_and_os_error_non_fatal(tmp_path, monkeypatch):
+    now = datetime.now(timezone.utc)
+    fake_report = CycleReport(
+        started_at=now,
+        finished_at=now,
+        targets_total=0,
+        targets_due=0,
+        reports=(),
+    )
+    monkeypatch.setattr(
+        "orpheus_engine.defs.orchard_sync.engine.run_cycle",
+        lambda *_args, **_kwargs: fake_report,
+    )
+
+    # Empty string / None disables heartbeat cleanly.
+    run_daemon(_fake_settings(), max_cycles=1, poll_sleep_s=0.0, heartbeat_file="")
+    run_daemon(_fake_settings(), max_cycles=1, poll_sleep_s=0.0, heartbeat_file=None)
+
+    # Transient OS error while writing heartbeat never crashes the daemon.
+    bad_parent = tmp_path / "not_a_dir"
+    bad_parent.write_text("file-blocking-dir", encoding="utf-8")
+    run_daemon(
+        _fake_settings(),
+        max_cycles=1,
+        poll_sleep_s=0.0,
+        heartbeat_file=bad_parent / "heartbeat",
+    )
+
+
+def test_healthcheck_cli_fresh_missing_malformed_and_stale(tmp_path, monkeypatch, capsys):
+    # Ensure healthcheck requires NO DB credentials, encryption key, or API token.
+    for var in (
+        "WAREHOUSE_COOLIFY_URL",
+        "ORCHARD_SYNC_WAREHOUSE_URL",
+        "ORCHARD_SYNC_ENCRYPTION_KEY",
+        "ORCHARD_API_TOKEN",
+        "ORCHARD_SYNC_HEARTBEAT_FILE",
+        "ORCHARD_SYNC_HEALTHCHECK_MAX_AGE_S",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    hb = tmp_path / "hb.json"
+
+    # Missing file -> exit 1
+    assert cli_main(["healthcheck", "--heartbeat-file", str(hb)]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["healthy"] is False and out["reason"] == "missing"
+
+    # Fresh heartbeat -> exit 0
+    write_heartbeat(hb, status="ok", cycle=4)
+    assert cli_main(["healthcheck", "--heartbeat-file", str(hb), "--max-age-s", "60"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["healthy"] is True and out["status"] == "ok" and out["cycle"] == 4
+
+    # Env vars respected when flags are omitted
+    monkeypatch.setenv("ORCHARD_SYNC_HEARTBEAT_FILE", str(hb))
+    monkeypatch.setenv("ORCHARD_SYNC_HEALTHCHECK_MAX_AGE_S", "60")
+    assert cli_main(["healthcheck"]) == 0
+    assert json.loads(capsys.readouterr().out)["healthy"] is True
+
+    # Stale heartbeat -> exit 1
+    stale_payload = {"updated_at": time.time() - 900.0, "status": "ok", "cycle": 4}
+    hb.write_text(json.dumps(stale_payload), encoding="utf-8")
+    assert cli_main(["healthcheck", "--heartbeat-file", str(hb), "--max-age-s", "600"]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["healthy"] is False and out["reason"] == "stale"
+
+    # Future timestamp -> exit 1
+    future_payload = {"updated_at": time.time() + 300.0, "status": "ok", "cycle": 4}
+    hb.write_text(json.dumps(future_payload), encoding="utf-8")
+    assert cli_main(["healthcheck", "--heartbeat-file", str(hb), "--max-age-s", "600"]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["healthy"] is False and out["reason"] == "future_timestamp"
+
+    # Malformed JSON -> exit 1
+    hb.write_text("{not-json", encoding="utf-8")
+    assert cli_main(["healthcheck", "--heartbeat-file", str(hb)]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["healthy"] is False and out["reason"] == "malformed"
+
+    # Malformed timestamp (boolean / huge integer overflow) -> exit 1
+    hb.write_text(json.dumps({"updated_at": True}), encoding="utf-8")
+    assert cli_main(["healthcheck", "--heartbeat-file", str(hb)]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["healthy"] is False and out["reason"] == "malformed_timestamp"
+
+    hb.write_text('{"updated_at": ' + ("9" * 400) + "}", encoding="utf-8")
+    assert cli_main(["healthcheck", "--heartbeat-file", str(hb)]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["healthy"] is False and out["reason"] == "malformed_timestamp"
+
+    # Empty ORCHARD_SYNC_HEARTBEAT_FILE env var falls back to DEFAULT_HEARTBEAT_FILE
+    # (consistent with start_orchard_sync.sh), rather than reporting heartbeat_disabled.
+    monkeypatch.setenv("ORCHARD_SYNC_HEARTBEAT_FILE", "")
+    monkeypatch.setattr("orpheus_engine.defs.orchard_sync.cli.DEFAULT_HEARTBEAT_FILE", str(hb))
+    write_heartbeat(hb, status="ok", cycle=5)
+    assert cli_main(["healthcheck"]) == 0
+    assert json.loads(capsys.readouterr().out)["healthy"] is True
+
+
+def test_daemon_independent_permissions_interval_and_sling_guard(tmp_path, monkeypatch):
+    key = generate_encryption_key()
+    hb = tmp_path / "daemon_hb.json"
+    monkeypatch.setenv("ORCHARD_SYNC_WAREHOUSE_URL", "postgres://synthetic:synthetic@127.0.0.1:5432/warehouse")
+    monkeypatch.setenv("ORCHARD_SYNC_ENCRYPTION_KEY", key)
+    monkeypatch.setenv("ORCHARD_SYNC_POLL_SLEEP_S", "0")
+    monkeypatch.setenv("ORCHARD_SYNC_HEARTBEAT_FILE", str(hb))
+
+    clock = [1000.0]
+    monkeypatch.setattr("orpheus_engine.defs.orchard_sync.cli.time.monotonic", lambda: clock[0])
+
+    class _DummyConn:
+        def close(self):
+            pass
+
+    class _DummyClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    monkeypatch.setattr(
+        "orpheus_engine.defs.orchard_sync.cli.psycopg2.connect",
+        lambda *_args, **_kwargs: _DummyConn(),
+    )
+    monkeypatch.setattr(
+        "orpheus_engine.defs.orchard_sync.cli.OrchardApiClient.from_env",
+        lambda **_kwargs: _DummyClient(),
+    )
+
+    discover_calls: list[dict] = []
+    perm_calls: list[dict] = []
+
+    def _fake_discover(client, conn, encryption_key, **kwargs):
+        discover_calls.append(kwargs)
+        return {"enrolled": [], "skipped": [], "errors": []}
+
+    class _FakePermReport:
+        status = "ok"
+        active_grants = 0
+        grants_added = 0
+        grants_revoked = 0
+        grants_changed = 0
+
+    def _fake_sync_perms(client, conn, **kwargs):
+        perm_calls.append(kwargs)
+        return _FakePermReport()
+
+    monkeypatch.setattr("orpheus_engine.defs.orchard_sync.cli.discover_and_upsert_targets", _fake_discover)
+    monkeypatch.setattr("orpheus_engine.defs.orchard_sync.cli.sync_orchard_permissions", _fake_sync_perms)
+
+    captured_run_daemon: dict = {}
+
+    def _fake_run_daemon(settings, **kwargs):
+        captured_run_daemon.update(kwargs)
+        before = kwargs["before_cycle"]
+        # Cycle 1 at t=1000 -> both discovery and permissions run.
+        before()
+        # Cycle 2 at t=1070 (+70s) -> permissions (>=60s) runs again, discovery (300s) does NOT.
+        clock[0] += 70.0
+        before()
+        # Cycle 3 at t=1310 (+240s, +310s total) -> both run again.
+        clock[0] += 240.0
+        before()
+
+    monkeypatch.setattr("orpheus_engine.defs.orchard_sync.cli.run_daemon", _fake_run_daemon)
+
+    rc = cli_main([
+        "daemon",
+        "--auto-discover",
+        "--discovery-interval-s",
+        "300",
+        "--permissions-interval-s",
+        "60",
+        "--max-cycles",
+        "3",
+    ])
+    assert rc == 0
+    assert len(discover_calls) == 2
+    assert len(perm_calls) == 3
+    # Sling coexistence guard stays ON (include_sling_managed is never passed as True).
+    assert all(not call.get("include_sling_managed", False) for call in discover_calls)
+    assert captured_run_daemon["poll_sleep_s"] == 0.0
+    assert captured_run_daemon["heartbeat_file"] == str(hb)
+
+    # Non-finite or negative daemon intervals are rejected.
+    with pytest.raises(ValueError, match="poll_sleep_s"):
+        cli_main(["daemon", "--poll-sleep-s", "inf"])
+    with pytest.raises(ValueError, match="poll_sleep_s"):
+        cli_main(["daemon", "--poll-sleep-s", "-1"])
+    with pytest.raises(ValueError, match="discovery_interval_s"):
+        cli_main(["daemon", "--discovery-interval-s", "nan"])

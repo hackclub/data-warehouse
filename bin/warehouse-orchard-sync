@@ -4,6 +4,7 @@
     bin/warehouse-orchard-sync --elevated --reason "why" init-schema
     bin/warehouse-orchard-sync --elevated --reason "why" discover-targets --database-id <uuid>
     bin/warehouse-orchard-sync --elevated --reason "why" run-once --database-id <uuid>
+    bin/warehouse-orchard-sync --elevated --reason "why" sync-permissions
     bin/warehouse-orchard-sync --elevated --reason "why" status
 
 Runs this checkout's orpheus_engine/defs/orchard_sync/ and warehouse_catalog.json,
@@ -46,9 +47,13 @@ ELEVATED_COMMANDS: dict[str, tuple[str, ...]] = {
     "init-schema": (),
     "discover-targets": ("ORCHARD_SYNC_ENCRYPTION_KEY", "ORCHARD_API_TOKEN"),
     "run-once": ("ORCHARD_SYNC_ENCRYPTION_KEY",),
+    "sync-permissions": ("ORCHARD_API_TOKEN",),
     "status": (),
 }
-OPTIONAL_ENV: dict[str, tuple[str, ...]] = {"discover-targets": ("ORCHARD_API_URL",)}
+OPTIONAL_ENV: dict[str, tuple[str, ...]] = {
+    "discover-targets": ("ORCHARD_API_URL",),
+    "sync-permissions": ("ORCHARD_API_URL",),
+}
 # Secrets and connection targets come from the environment, and the container
 # reaches Orchard directly, so none of these may be passed on argv.
 REFUSED_FLAGS = (

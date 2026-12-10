@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import os
 import re
 import secrets
 import signal
@@ -13,6 +15,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 import psycopg2
@@ -65,6 +68,8 @@ _PASSWORD_KV_RE = re.compile(
     re.IGNORECASE,
 )
 _NON_COMPARABLE_PG_TYPES = frozenset({"json", "xml"})
+DEFAULT_HEARTBEAT_FILE = "/tmp/orchard_sync_heartbeat"
+_HEARTBEAT_SLEEP_CHUNK_S = 30.0
 
 
 @dataclass(frozen=True)
@@ -1670,6 +1675,52 @@ def run_cycle(
     )
 
 
+def write_heartbeat(
+    heartbeat_file: str | Path | None,
+    *,
+    status: str,
+    cycle: int,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    """Atomically write the daemon heartbeat JSON file; never raises on OS errors."""
+    if heartbeat_file is None:
+        return
+    path_str = str(heartbeat_file).strip()
+    if not path_str:
+        return
+    path = Path(path_str)
+    now_epoch = time.time()
+    payload: dict[str, Any] = {
+        "updated_at": now_epoch,
+        "iso_utc": datetime.fromtimestamp(now_epoch, tz=timezone.utc).isoformat(),
+        "pid": os.getpid(),
+        "cycle": cycle,
+        "status": status,
+    }
+    if extra:
+        payload.update(extra)
+    tmp_path: str | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+            handle.write("\n")
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except Exception as exc:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        logger.warning(
+            "Failed to write orchard-sync heartbeat to %s: %s",
+            path_str,
+            sanitize_error_message(exc),
+        )
+
+
 def run_daemon(
     settings: SyncSettings,
     *,
@@ -1678,6 +1729,7 @@ def run_daemon(
     poll_sleep_s: float = 10.0,
     max_cycles: int | None = None,
     before_cycle: Callable[[], None] | None = None,
+    heartbeat_file: str | Path | None = DEFAULT_HEARTBEAT_FILE,
 ) -> None:
     """Continuously run adaptive Orchard sync cycles until SIGINT/SIGTERM."""
     stop = threading.Event()
@@ -1694,8 +1746,10 @@ def run_daemon(
 
     cycles = 0
     try:
+        write_heartbeat(heartbeat_file, status="starting", cycle=0)
         while not stop.is_set():
             cycles += 1
+            write_heartbeat(heartbeat_file, status="running", cycle=cycles)
             if before_cycle is not None:
                 try:
                     before_cycle()
@@ -1704,6 +1758,7 @@ def run_daemon(
                         "Orchard sync daemon pre-cycle hook failed (continuing sync): %s",
                         sanitize_error_message(exc),
                     )
+            cycle_status = "ok"
             try:
                 report = run_cycle(
                     settings,
@@ -1719,15 +1774,34 @@ def run_daemon(
                         report.error_count,
                         sum(r.rows_synced for r in report.reports),
                     )
+                write_heartbeat(
+                    heartbeat_file,
+                    status="ok",
+                    cycle=cycles,
+                    extra={
+                        "targets_total": report.targets_total,
+                        "targets_due": report.targets_due,
+                        "errors": report.error_count,
+                    },
+                )
             except Exception as exc:
+                cycle_status = "error"
                 logger.warning(
                     "Orchard sync daemon cycle %d failed (will retry): %s",
                     cycles,
                     sanitize_error_message(exc),
                 )
+                write_heartbeat(heartbeat_file, status="error", cycle=cycles)
             if max_cycles is not None and cycles >= max_cycles:
                 break
-            stop.wait(poll_sleep_s)
+            remaining = max(0.0, float(poll_sleep_s))
+            while remaining > 0.0 and not stop.is_set():
+                chunk = min(remaining, _HEARTBEAT_SLEEP_CHUNK_S)
+                if stop.wait(chunk):
+                    break
+                remaining -= chunk
+                if remaining > 0.0:
+                    write_heartbeat(heartbeat_file, status=cycle_status, cycle=cycles)
     finally:
         if threading.current_thread() is threading.main_thread():
             signal.signal(signal.SIGINT, prev_int)
