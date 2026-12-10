@@ -468,3 +468,67 @@ def test_data_assets_wire_max_workers_and_conn_factory_under_advisory_lock(
     assert events[0].startswith("lock_acquired:")
     assert events[1:3] == ["runner_started", "runner_finished"]
     assert events[3].startswith("lock_released:")
+
+
+def test_metadata_assets_accept_real_report_dataclasses(monkeypatch):
+    """Ensure catalog and permissions assets read only real fields of their report dataclasses."""
+    from orpheus_engine.defs.airtable_sync.permissions import PermissionSyncReport
+    from orpheus_engine.defs.airtable_sync.schema_history import CatalogSyncReport
+
+    monkeypatch.setenv("AIRTABLE_SYNC_PAT", "patSynthetic12345.0123456789abcdef" * 2)
+    monkeypatch.setenv("AIRTABLE_ENTERPRISE_ACCOUNT_ID", "entSynthetic00001")
+    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgres://user:pass@localhost/wh")
+
+    class _DummyConn:
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(at_defs, "_connect_warehouse", lambda _url: _DummyConn())
+    monkeypatch.setattr(
+        at_defs,
+        "_table_status_counts",
+        lambda _conn: {status: 0 for status in at_defs._TABLE_STATUSES},
+    )
+    monkeypatch.setattr(
+        at_defs,
+        "sync_airtable_catalog",
+        lambda *_a, **_kw: CatalogSyncReport(
+            sync_run_id="run-cat-1",
+            status="ok",
+            bases_listed=3,
+            bases_introspected=2,
+            tables_scanned=10,
+            fields_scanned=50,
+            events_written=4,
+            pat_access_missing=1,
+            bases_removed=0,
+            bases_skipped_locked=0,
+            duration_ms=123,
+        ),
+    )
+    monkeypatch.setattr(
+        at_defs,
+        "sync_airtable_permissions",
+        lambda *_a, **_kw: PermissionSyncReport(
+            sync_run_id="run-perm-1",
+            status="ok",
+            active_grants=42,
+            grants_added=2,
+            grants_revoked=1,
+            grants_changed=0,
+            grants_unchanged=39,
+            metadata_updated=0,
+            duration_ms=456,
+        ),
+    )
+
+    cat_res = at_defs.airtable_catalog_sync(dg.build_asset_context())
+    assert isinstance(cat_res, dg.MaterializeResult)
+    assert cat_res.metadata["sync_run_id"] == "run-cat-1"
+    assert cat_res.metadata["pat_access_missing"] == 1
+    assert cat_res.metadata["bases_removed"] == 0
+
+    perm_res = at_defs.airtable_permissions_sync(dg.build_asset_context())
+    assert isinstance(perm_res, dg.MaterializeResult)
+    assert perm_res.metadata["sync_run_id"] == "run-perm-1"
+    assert perm_res.metadata["active_grants"] == 42
