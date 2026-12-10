@@ -94,6 +94,9 @@ REVIEWED_OP_JOBS = {
     "dagster_storage_janitor_job",
     "warehouse_secret_column_purge_job",
 }
+# Sensors reviewed for which jobs they launch (orchard_data_sync_job writes only
+# base_orchard_* schemas and ops.orchard_*).
+REVIEWED_SENSORS = {"orchard_data_sync_sensor"}
 
 
 def test_no_other_job_in_the_code_location_selects_the_hcb_mirror():
@@ -110,8 +113,13 @@ def test_no_other_job_in_the_code_location_selects_the_hcb_mirror():
     assert selecting == {"materialize_hcb_mirror_job"}
     # A new op job must be reviewed for writes to `hcb` and added above.
     assert op_jobs == REVIEWED_OP_JOBS
-    # No sensor can launch runs (of the mirror or anything else).
-    assert not list(defs_mod.defs.sensors or [])
+    # A new sensor must be reviewed and added here; none may launch a job that
+    # selects the mirror.
+    sensors = list(defs_mod.defs.sensors or [])
+    assert {s.name for s in sensors} == REVIEWED_SENSORS
+    for sensor in sensors:
+        for job in sensor.jobs:
+            assert HCB_KEY not in job.selection.resolve(graph, allow_missing=True), sensor.name
     # The all-assets job lost it in the same change, so the two never overlap.
     assert HCB_KEY not in schedules.materialize_all_assets_job.selection.resolve(
         graph, allow_missing=True

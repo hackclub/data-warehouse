@@ -379,6 +379,8 @@ def test_upload_holds_only_the_sync_package_and_its_needs():
         "scripts/orchard_sync.py",
         "warehouse_catalog.json",
     } <= names
+    # The Dagster wiring needs Dagster and orpheus_engine.schedules; the CLI never imports it.
+    assert "orpheus_engine/defs/orchard_sync/definitions.py" not in names
     for name in names:
         assert "__pycache__" not in name and not name.endswith(".pyc")
         assert name.startswith(("orpheus_engine/defs/orchard_sync/", "orpheus_engine/", "scripts/", "warehouse_catalog"))

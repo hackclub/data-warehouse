@@ -20,6 +20,7 @@ import orpheus_engine.defs.zoom.definitions as zoom_defs
 import orpheus_engine.defs.highway_github.definitions as highway_github_defs
 import orpheus_engine.defs.fillout.definitions as fillout_defs
 import orpheus_engine.defs.freshness.definitions as freshness_defs
+import orpheus_engine.defs.orchard_sync.definitions as orchard_sync_defs
 import orpheus_engine.defs.quickbooks_online.definitions as quickbooks_defs
 import orpheus_engine.defs.janitor.definitions as janitor_defs
 import orpheus_engine.defs.secret_columns.definitions as secret_columns_defs
@@ -66,6 +67,7 @@ def _build_definitions() -> dg.Definitions:
         janitor_defs.defs,
         secret_columns_defs.defs,
         ysws_true_spend_site_defs.defs,
+        orchard_sync_defs.defs,
         schedules.defs,
         dg.Definitions(resources={
             "airtable_enterprise": AirtableEnterpriseResource(

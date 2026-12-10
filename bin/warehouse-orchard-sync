@@ -88,6 +88,9 @@ UPLOAD_GLOBS = (
     "scripts/orchard_sync.py",
     "warehouse_catalog.json",
 )
+# The Dagster wiring imports orpheus_engine.schedules and Dagster itself; the CLI
+# never imports it, so it stays out of the upload.
+UPLOAD_EXCLUDE = frozenset({"orpheus_engine/defs/orchard_sync/definitions.py"})
 EMPTY_PACKAGES = (
     "orpheus_engine/__init__.py",
     "orpheus_engine/defs/__init__.py",
@@ -133,7 +136,9 @@ def upload_files(repo_root: Path = REPO_ROOT) -> dict[str, bytes]:
         if not matches:
             raise Refused(f"nothing to upload at {pattern}")
         for path in matches:
-            files[path.relative_to(repo_root).as_posix()] = path.read_bytes()
+            name = path.relative_to(repo_root).as_posix()
+            if name not in UPLOAD_EXCLUDE:
+                files[name] = path.read_bytes()
     return files
 
 

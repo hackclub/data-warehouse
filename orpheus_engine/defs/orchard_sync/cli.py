@@ -5,10 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import math
 import os
 import sys
-import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -41,7 +39,7 @@ from .config import (
     resolve_warehouse_url,
     sanitize_target_schema,
 )
-from .engine import DEFAULT_HEARTBEAT_FILE, run_cycle, run_daemon, sanitize_error_message
+from .engine import run_cycle, sanitize_error_message
 from .introspect import introspect_table, is_internal_pg_schema
 from .orchard_api import OrchardApiClient
 from .permissions import sync_orchard_permissions
@@ -766,263 +764,6 @@ def _cmd_apply_approval(args: argparse.Namespace) -> int:
     return 0
 
 
-def _env_float(name: str, default: float) -> float:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    return float(raw.strip())
-
-
-def _resolve_heartbeat_file(explicit: str | None) -> str | None:
-    if explicit is not None:
-        return explicit.strip() or None
-    env_val = os.environ.get("ORCHARD_SYNC_HEARTBEAT_FILE")
-    if env_val is None or not env_val.strip():
-        return DEFAULT_HEARTBEAT_FILE
-    return env_val.strip()
-
-
-def _cmd_healthcheck(args: argparse.Namespace) -> int:
-    """Verify the daemon heartbeat file exists, is valid JSON, and is fresh.
-
-    Needs no DB credentials, encryption key, or API token.
-    """
-    heartbeat_file = _resolve_heartbeat_file(args.heartbeat_file)
-    if not heartbeat_file:
-        print(json.dumps({"healthy": False, "reason": "heartbeat_disabled"}))
-        return 1
-
-    try:
-        max_age_s = (
-            float(args.max_age_s)
-            if args.max_age_s is not None
-            else _env_float("ORCHARD_SYNC_HEALTHCHECK_MAX_AGE_S", 1800.0)
-        )
-    except ValueError:
-        print(json.dumps({"healthy": False, "reason": "invalid_max_age_s"}))
-        return 1
-
-    if not math.isfinite(max_age_s) or max_age_s <= 0:
-        print(json.dumps({"healthy": False, "reason": "invalid_max_age_s", "max_age_s": max_age_s}))
-        return 1
-
-    path = Path(heartbeat_file)
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except OSError:
-        print(json.dumps({"healthy": False, "reason": "missing", "heartbeat_file": heartbeat_file}))
-        return 1
-
-    try:
-        data = json.loads(raw)
-    except (json.JSONDecodeError, ValueError):
-        print(json.dumps({"healthy": False, "reason": "malformed", "heartbeat_file": heartbeat_file}))
-        return 1
-
-    if not isinstance(data, dict):
-        print(json.dumps({"healthy": False, "reason": "malformed", "heartbeat_file": heartbeat_file}))
-        return 1
-
-    updated_at = data.get("updated_at")
-    try:
-        is_valid_ts = (
-            not isinstance(updated_at, bool)
-            and isinstance(updated_at, (int, float))
-            and math.isfinite(updated_at)
-        )
-        updated_at_f = float(updated_at) if is_valid_ts else None
-    except OverflowError:
-        is_valid_ts = False
-        updated_at_f = None
-    if not is_valid_ts or updated_at_f is None:
-        print(json.dumps({"healthy": False, "reason": "malformed_timestamp", "heartbeat_file": heartbeat_file}))
-        return 1
-
-    age_s = time.time() - updated_at_f
-    if age_s < -60.0:
-        print(
-            json.dumps({
-                "healthy": False,
-                "reason": "future_timestamp",
-                "age_s": round(age_s, 3),
-                "max_age_s": max_age_s,
-            })
-        )
-        return 1
-
-    if age_s > max_age_s:
-        print(
-            json.dumps({
-                "healthy": False,
-                "reason": "stale",
-                "age_s": round(age_s, 3),
-                "max_age_s": max_age_s,
-                "status": data.get("status"),
-                "cycle": data.get("cycle"),
-            })
-        )
-        return 1
-
-    print(
-        json.dumps({
-            "healthy": True,
-            "age_s": round(age_s, 3),
-            "max_age_s": max_age_s,
-            "status": data.get("status"),
-            "cycle": data.get("cycle"),
-            "pid": data.get("pid"),
-        })
-    )
-    return 0
-
-
-def _cmd_daemon(args: argparse.Namespace) -> int:
-    settings = SyncSettings.from_env(
-        warehouse_url=args.warehouse_url,
-        encryption_key=args.encryption_key,
-        source_sslmode=args.source_sslmode,
-    )
-    relay_cmd = resolve_ssh_relay_command(args.ssh_relay_cmd) if args.ssh_relay else None
-    poll_sleep_s = (
-        float(args.poll_sleep_s)
-        if args.poll_sleep_s is not None
-        else _env_float("ORCHARD_SYNC_POLL_SLEEP_S", 10.0)
-    )
-    raw_discovery_interval_s = float(
-        args.discovery_interval_s
-        if args.discovery_interval_s is not None
-        else _env_float("ORCHARD_SYNC_DISCOVERY_INTERVAL_S", 900.0)
-    )
-    raw_permissions_interval_s = float(
-        args.permissions_interval_s
-        if args.permissions_interval_s is not None
-        else _env_float("ORCHARD_SYNC_PERMISSIONS_INTERVAL_S", raw_discovery_interval_s)
-    )
-    raw_catalog_interval_s = float(
-        args.catalog_interval_s
-        if args.catalog_interval_s is not None
-        else _env_float("ORCHARD_SYNC_CATALOG_INTERVAL_S", raw_discovery_interval_s)
-    )
-    for flag_name, value in (
-        ("poll_sleep_s", poll_sleep_s),
-        ("discovery_interval_s", raw_discovery_interval_s),
-        ("permissions_interval_s", raw_permissions_interval_s),
-        ("catalog_interval_s", raw_catalog_interval_s),
-    ):
-        if not math.isfinite(value) or value < 0:
-            raise ValueError(f"{flag_name} must be a finite non-negative number, got {value!r}")
-    discovery_interval_s = max(60.0, raw_discovery_interval_s)
-    permissions_interval_s = max(60.0, raw_permissions_interval_s)
-    catalog_interval_s = max(60.0, raw_catalog_interval_s)
-    heartbeat_file = _resolve_heartbeat_file(args.heartbeat_file)
-
-    before_cycle = None
-    if args.auto_discover:
-        last_discovered = [0.0]
-        last_permissions = [0.0]
-        last_catalog = [0.0]
-
-        def _discover() -> None:
-            now_mono = time.monotonic()
-            if last_discovered[0] and (now_mono - last_discovered[0]) < discovery_interval_s:
-                return
-            conn = psycopg2.connect(settings.warehouse_url, options=settings.warehouse_session_options)
-            try:
-                with OrchardApiClient.from_env(api_url=args.orchard_api_url) as client:
-                    summary = discover_and_upsert_targets(
-                        client,
-                        conn,
-                        settings.encryption_key,
-                        org_id=args.org_id,
-                    )
-                    logger.info(
-                        "Orchard auto-discovery: enrolled=%d skipped=%d errors=%d",
-                        len(summary["enrolled"]),
-                        len(summary["skipped"]),
-                        len(summary["errors"]),
-                    )
-                    last_discovered[0] = now_mono
-            finally:
-                conn.close()
-
-        def _sync_permissions() -> None:
-            """Independent cadence, fully isolated: failures never block DB syncing."""
-            now_mono = time.monotonic()
-            if last_permissions[0] and (now_mono - last_permissions[0]) < permissions_interval_s:
-                return
-            last_permissions[0] = now_mono
-            try:
-                conn = psycopg2.connect(settings.warehouse_url, options=settings.warehouse_session_options)
-                try:
-                    with OrchardApiClient.from_env(api_url=args.orchard_api_url) as client:
-                        perm = sync_orchard_permissions(client, conn, org_id=args.org_id)
-                finally:
-                    conn.close()
-                logger.info(
-                    "Orchard permissions sync: status=%s active=%d added=%d revoked=%d changed=%d",
-                    perm.status,
-                    perm.active_grants,
-                    perm.grants_added,
-                    perm.grants_revoked,
-                    perm.grants_changed,
-                )
-            except Exception as exc:
-                logger.warning("Orchard permissions sync failed: %s", sanitize_error_message(exc))
-
-        def _sync_catalog() -> None:
-            """Independent cadence, fully isolated: metadata-only catalog + history sync."""
-            now_mono = time.monotonic()
-            if last_catalog[0] and (now_mono - last_catalog[0]) < catalog_interval_s:
-                return
-            last_catalog[0] = now_mono
-            try:
-                conn = psycopg2.connect(settings.warehouse_url, options=settings.warehouse_session_options)
-                try:
-                    with OrchardApiClient.from_env(api_url=args.orchard_api_url) as client:
-                        cat = sync_orchard_catalog(
-                            client,
-                            conn,
-                            org_id=args.org_id,
-                            source_sslmode=settings.source_sslmode,
-                            use_ssh_relay=args.ssh_relay,
-                            relay_command=relay_cmd,
-                        )
-                finally:
-                    conn.close()
-                logger.info(
-                    "Orchard catalog sync: status=%s dbs=%d tables=%d cols=%d events=%d",
-                    cat.status,
-                    cat.databases_scanned,
-                    cat.tables_scanned,
-                    cat.columns_scanned,
-                    cat.events_written,
-                )
-            except Exception as exc:
-                logger.warning("Orchard catalog sync failed: %s", sanitize_error_message(exc))
-
-        def _maybe_discover() -> None:
-            try:
-                _discover()
-            finally:
-                try:
-                    _sync_catalog()
-                finally:
-                    _sync_permissions()
-
-        before_cycle = _maybe_discover
-
-    run_daemon(
-        settings,
-        use_ssh_relay=args.ssh_relay,
-        relay_command=relay_cmd,
-        poll_sleep_s=poll_sleep_s,
-        max_cycles=args.max_cycles,
-        before_cycle=before_cycle,
-        heartbeat_file=heartbeat_file,
-    )
-    return 0
-
-
 def _cmd_status(args: argparse.Namespace) -> int:
     warehouse_url = resolve_warehouse_url(args.warehouse_url)
     conn = psycopg2.connect(warehouse_url, options=default_warehouse_session_options())
@@ -1104,58 +845,6 @@ def build_parser() -> argparse.ArgumentParser:
     run_once.add_argument("--force-reconcile", action="store_true", help="Force full deterministic reconciliation")
     run_once.add_argument("--ssh-relay", action="store_true", help="Connect to private Orchard DBs via WAREHOUSE_SSH_RELAY")
     run_once.add_argument("--ssh-relay-cmd", default=None, help="Override WAREHOUSE_SSH_RELAY command")
-
-    daemon = sub.add_parser("daemon", help="Run continuous adaptive sync loop")
-    daemon.add_argument("--ssh-relay", action="store_true", help="Connect to private Orchard DBs via WAREHOUSE_SSH_RELAY")
-    daemon.add_argument("--ssh-relay-cmd", default=None, help="Override WAREHOUSE_SSH_RELAY command")
-    daemon.add_argument(
-        "--poll-sleep-s",
-        type=float,
-        default=None,
-        help="Seconds between due-target checks (default: ORCHARD_SYNC_POLL_SLEEP_S or 10.0)",
-    )
-    daemon.add_argument("--max-cycles", type=int, default=None, help="Stop after N cycles (useful for testing)")
-    daemon.add_argument("--auto-discover", action="store_true", help="Periodically discover new Orchard DBs via ORCHARD_API_TOKEN")
-    daemon.add_argument(
-        "--discovery-interval-s",
-        type=float,
-        default=None,
-        help="Seconds between Orchard API discovery passes (default: ORCHARD_SYNC_DISCOVERY_INTERVAL_S or 900.0)",
-    )
-    daemon.add_argument(
-        "--permissions-interval-s",
-        type=float,
-        default=None,
-        help="Seconds between Orchard permissions sync passes (default: ORCHARD_SYNC_PERMISSIONS_INTERVAL_S or --discovery-interval-s)",
-    )
-    daemon.add_argument(
-        "--catalog-interval-s",
-        type=float,
-        default=None,
-        help="Seconds between Orchard metadata-only catalog sync passes (default: ORCHARD_SYNC_CATALOG_INTERVAL_S or --discovery-interval-s)",
-    )
-    daemon.add_argument(
-        "--heartbeat-file",
-        default=None,
-        help=f"Heartbeat JSON file path, or empty string to disable (default: ORCHARD_SYNC_HEARTBEAT_FILE or {DEFAULT_HEARTBEAT_FILE})",
-    )
-    daemon.add_argument("--org-id", default=None, help="Limit auto-discovery to one Orchard organization UUID")
-
-    hc = sub.add_parser(
-        "healthcheck",
-        help="Check daemon heartbeat freshness (exit 0 if healthy, 1 if missing/malformed/stale)",
-    )
-    hc.add_argument(
-        "--heartbeat-file",
-        default=None,
-        help=f"Heartbeat JSON file path (default: ORCHARD_SYNC_HEARTBEAT_FILE or {DEFAULT_HEARTBEAT_FILE})",
-    )
-    hc.add_argument(
-        "--max-age-s",
-        type=float,
-        default=None,
-        help="Max allowed heartbeat age in seconds (default: ORCHARD_SYNC_HEALTHCHECK_MAX_AGE_S or 1800)",
-    )
 
     perms = sub.add_parser(
         "sync-permissions",
@@ -1240,8 +929,6 @@ def main(argv: list[str] | None = None) -> int:
         "sample-table": _cmd_sample_table,
         "apply-approval": _cmd_apply_approval,
         "run-once": _cmd_run_once,
-        "daemon": _cmd_daemon,
-        "healthcheck": _cmd_healthcheck,
         "sync-permissions": _cmd_sync_permissions,
         "status": _cmd_status,
     }

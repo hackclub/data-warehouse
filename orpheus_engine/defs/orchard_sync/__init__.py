@@ -55,7 +55,6 @@ from .engine import (
     is_reconcile_due,
     is_target_due,
     run_cycle,
-    run_daemon,
     sync_target,
 )
 from .introspect import (
@@ -185,7 +184,6 @@ __all__ = [
     "resolve_read_replica_host",
     "resolve_source_host",
     "run_cycle",
-    "run_daemon",
     "sanitize_target_schema",
     "save_db_state",
     "save_table_state",

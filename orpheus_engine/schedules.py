@@ -13,6 +13,15 @@ EXCLUDED_FROM_MAIN_JOB: set[dg.AssetKey] = {
     dg.AssetKey("warehouse_row_hashes"),
     dg.AssetKey("ducklake_sync"),
     dg.AssetKey("warehouse_mirror_freshness"),
+    # Orchard Postgres sync (orpheus_engine/defs/orchard_sync/definitions.py) runs on
+    # its own jobs: orchard_metadata_sync_job every 15 minutes (orchard_metadata_schedule)
+    # and orchard_data_sync_job whenever orchard_data_sync_sensor finds an approved
+    # target due (as often as every 2 minutes). Running them again inside the 6-hourly
+    # all-assets job would only overlap those runs.
+    dg.AssetKey("orchard_target_discovery"),
+    dg.AssetKey("orchard_catalog_sync"),
+    dg.AssetKey("orchard_permissions_sync"),
+    dg.AssetKey("orchard_data_sync"),
 }
 
 # Run statuses that count as "still in flight" for the skip-if-running schedules.
