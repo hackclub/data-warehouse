@@ -60,6 +60,8 @@ dependencies = [
     # cache-poisoning via weak hash.  meteorjson[orjson] is a patched fork with
     # an import hook that redirects transitive `import orjson` from dagster-dbt
     # and dlt.  See https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/
+    # orjson itself is excluded in [tool.uv] below. Trail of Bits supports
+    # meteorjson until 2027-05-31, so move off it before then.
     "meteorjson[orjson]>=3.12,<4",
 ]
 
@@ -78,6 +80,11 @@ build-backend = "setuptools.build_meta"
 [tool.dagster]
 module_name = "orpheus_engine.definitions"
 code_location_name = "orpheus_engine"
+
+[tool.uv]
+# Never install the vulnerable orjson; meteorjson[orjson] serves its imports.
+# orpheus_engine_tests/test_no_orjson.py checks this stays true.
+exclude-dependencies = ["orjson"]
 
 [tool.setuptools.packages.find]
 exclude=["orpheus_engine_tests", "work", "work.*"]
