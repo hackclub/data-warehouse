@@ -356,6 +356,48 @@ def _create_table_sql(
     )
 
 
+def _spool_source_copy(
+    src_conn: Any,
+    select_query: sql.Composable,
+    buf: Any,
+    *,
+    copy_timeout_ms: int | None = None,
+) -> None:
+    """Copy a source query into ``buf`` without holding a warehouse transaction open."""
+    copy_out = sql.SQL("COPY ({}) TO STDOUT WITH (FORMAT csv)").format(select_query)
+    with src_conn.cursor() as src_cur:
+        if copy_timeout_ms is not None and src_conn.autocommit:
+            # Raise statement_timeout at session level in autocommit mode (never
+            # inside an explicit BEGIN transaction: once Postgres flushes COPY
+            # into TCP buffers, an explicit tx becomes idle-in-transaction while
+            # the client drains the stream and would be killed by
+            # idle_in_transaction_session_timeout).
+            src_cur.execute("SELECT set_config('statement_timeout', %s, false)", (str(copy_timeout_ms),))
+            try:
+                src_cur.copy_expert(copy_out.as_string(src_conn), buf)
+            finally:
+                if not src_conn.closed:
+                    try:
+                        src_cur.execute("RESET statement_timeout")
+                    except Exception:
+                        pass
+        else:
+            src_cur.copy_expert(copy_out.as_string(src_conn), buf)
+    buf.seek(0)
+
+
+def _copy_buf_to_warehouse(
+    wh_cur: Any,
+    dest_table: sql.Composable,
+    dest_columns: tuple[str, ...],
+    buf: Any,
+) -> int:
+    col_list = sql.SQL(", ").join(sql.Identifier(c) for c in dest_columns)
+    copy_in = sql.SQL("COPY {} ({}) FROM STDIN WITH (FORMAT csv)").format(dest_table, col_list)
+    wh_cur.copy_expert(copy_in.as_string(wh_cur.connection), buf)
+    return max(0, wh_cur.rowcount)
+
+
 def _stream_copy_query(
     src_conn: Any,
     wh_cur: Any,
@@ -366,32 +408,9 @@ def _stream_copy_query(
     copy_timeout_ms: int | None = None,
 ) -> int:
     """Stream rows via CSV COPY through a bounded SpooledTemporaryFile."""
-    col_list = sql.SQL(", ").join(sql.Identifier(c) for c in dest_columns)
-    copy_out = sql.SQL("COPY ({}) TO STDOUT WITH (FORMAT csv)").format(select_query)
-    copy_in = sql.SQL("COPY {} ({}) FROM STDIN WITH (FORMAT csv)").format(dest_table, col_list)
-
     with tempfile.SpooledTemporaryFile(max_size=_SPOOLED_MAX_BYTES, mode="w+b") as buf:
-        with src_conn.cursor() as src_cur:
-            if copy_timeout_ms is not None and src_conn.autocommit:
-                # Raise statement_timeout at session level in autocommit mode (never
-                # inside an explicit BEGIN transaction: once Postgres flushes COPY
-                # into TCP buffers, an explicit tx becomes idle-in-transaction while
-                # the client drains the stream and would be killed by
-                # idle_in_transaction_session_timeout).
-                src_cur.execute("SELECT set_config('statement_timeout', %s, false)", (str(copy_timeout_ms),))
-                try:
-                    src_cur.copy_expert(copy_out.as_string(src_conn), buf)
-                finally:
-                    if not src_conn.closed:
-                        try:
-                            src_cur.execute("RESET statement_timeout")
-                        except Exception:
-                            pass
-            else:
-                src_cur.copy_expert(copy_out.as_string(src_conn), buf)
-        buf.seek(0)
-        wh_cur.copy_expert(copy_in.as_string(wh_cur.connection), buf)
-        return max(0, wh_cur.rowcount)
+        _spool_source_copy(src_conn, select_query, buf, copy_timeout_ms=copy_timeout_ms)
+        return _copy_buf_to_warehouse(wh_cur, dest_table, dest_columns, buf)
 
 
 def _distinct_expr(alias: str, col: ColumnSpec) -> sql.Composable:
@@ -576,54 +595,59 @@ def _rebuild_via_ops_staging(
         sql.Identifier(meta.table_name),
     )
     dest_cols = tuple(c.name for c in meta.columns)
-    with wh_conn.cursor() as cur:
-        cur.execute(
-            "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = %s",
-            (target_schema,),
-        )
-        if cur.fetchone() is None:
-            cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(target_schema)))
-        cur.execute(_create_table_sql("ops", stage_name, meta, temp=False, include_pk=True))
-        copied = _stream_copy_query(
-            src_conn,
-            cur,
-            src_select,
-            sql.SQL("ops.{}").format(sql.Identifier(stage_name)),
-            dest_cols,
-            copy_timeout_ms=copy_timeout_ms,
-        )
-        # Drop the old table BEFORE moving the staged table into target_schema
-        # (inside the same transaction, so atomic to readers) so PK index names
-        # never collide across repeated schema-change rebuilds.
-        cur.execute(
-            sql.SQL("DROP TABLE IF EXISTS {}.{}").format(
-                sql.Identifier(target_schema),
-                sql.Identifier(tgt_table),
-            )
-        )
-        cur.execute(
-            sql.SQL("ALTER TABLE ops.{} SET SCHEMA {}").format(
-                sql.Identifier(stage_name),
-                sql.Identifier(target_schema),
-            )
-        )
-        cur.execute(
-            sql.SQL("ALTER TABLE {}.{} RENAME TO {}").format(
-                sql.Identifier(target_schema),
-                sql.Identifier(stage_name),
-                sql.Identifier(tgt_table),
-            )
-        )
-        if meta.pk_columns:
-            desired_pkey = truncate_pg_identifier(tgt_table, suffix="_pkey")
+    # Release any read transaction and spool from source BEFORE opening the
+    # warehouse write transaction so slow source reads cannot trip Postgres
+    # idle_in_transaction_session_timeout.
+    if not getattr(wh_conn, "autocommit", False):
+        wh_conn.rollback()
+    with tempfile.SpooledTemporaryFile(max_size=_SPOOLED_MAX_BYTES, mode="w+b") as buf:
+        _spool_source_copy(src_conn, src_select, buf, copy_timeout_ms=copy_timeout_ms)
+        with wh_conn.cursor() as cur:
             cur.execute(
-                sql.SQL("ALTER TABLE {}.{} RENAME CONSTRAINT {} TO {}").format(
+                "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = %s",
+                (target_schema,),
+            )
+            if cur.fetchone() is None:
+                cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(target_schema)))
+            cur.execute(_create_table_sql("ops", stage_name, meta, temp=False, include_pk=True))
+            copied = _copy_buf_to_warehouse(
+                cur,
+                sql.SQL("ops.{}").format(sql.Identifier(stage_name)),
+                dest_cols,
+                buf,
+            )
+            # Drop the old table BEFORE moving the staged table into target_schema
+            # (inside the same transaction, so atomic to readers) so PK index names
+            # never collide across repeated schema-change rebuilds.
+            cur.execute(
+                sql.SQL("DROP TABLE IF EXISTS {}.{}").format(
                     sql.Identifier(target_schema),
                     sql.Identifier(tgt_table),
-                    sql.Identifier(f"{stage_name}_pkey"),
-                    sql.Identifier(desired_pkey),
                 )
             )
+            cur.execute(
+                sql.SQL("ALTER TABLE ops.{} SET SCHEMA {}").format(
+                    sql.Identifier(stage_name),
+                    sql.Identifier(target_schema),
+                )
+            )
+            cur.execute(
+                sql.SQL("ALTER TABLE {}.{} RENAME TO {}").format(
+                    sql.Identifier(target_schema),
+                    sql.Identifier(stage_name),
+                    sql.Identifier(tgt_table),
+                )
+            )
+            if meta.pk_columns:
+                desired_pkey = truncate_pg_identifier(tgt_table, suffix="_pkey")
+                cur.execute(
+                    sql.SQL("ALTER TABLE {}.{} RENAME CONSTRAINT {} TO {}").format(
+                        sql.Identifier(target_schema),
+                        sql.Identifier(tgt_table),
+                        sql.Identifier(f"{stage_name}_pkey"),
+                        sql.Identifier(desired_pkey),
+                    )
+                )
     wh_conn.commit()
     return copied
 
@@ -707,52 +731,49 @@ def _sync_full_in_place(
         sql.Identifier(meta.table_name),
     )
     dest_cols = tuple(c.name for c in meta.columns)
-    with wh_conn.cursor() as cur:
-        cur.execute(_create_table_sql(None, temp_name, meta, temp=True, include_pk=False))
-        copied = _stream_copy_query(
-            src_conn,
-            cur,
-            src_select,
-            sql.Identifier(temp_name),
-            dest_cols,
-            copy_timeout_ms=copy_timeout_ms,
-        )
-        if meta.pk_columns:
-            upserted = _upsert_from_temp(cur, target_schema, tgt_table, temp_name, meta)
-            pk_idx_cols = sql.SQL(", ").join(sql.Identifier(c) for c in meta.pk_columns)
-            cur.execute(sql.SQL("CREATE INDEX ON {} ({})").format(sql.Identifier(temp_name), pk_idx_cols))
-            join_cond = sql.SQL(" AND ").join(
-                sql.SQL("t.{} = s.{}").format(sql.Identifier(c), sql.Identifier(c))
-                for c in meta.pk_columns
-            )
-            cur.execute(
-                sql.SQL("DELETE FROM {}.{} AS t WHERE NOT EXISTS (SELECT 1 FROM {} AS s WHERE {})").format(
-                    sql.Identifier(target_schema),
-                    sql.Identifier(tgt_table),
-                    sql.Identifier(temp_name),
-                    join_cond,
+    if not getattr(wh_conn, "autocommit", False):
+        wh_conn.rollback()
+    with tempfile.SpooledTemporaryFile(max_size=_SPOOLED_MAX_BYTES, mode="w+b") as buf:
+        _spool_source_copy(src_conn, src_select, buf, copy_timeout_ms=copy_timeout_ms)
+        with wh_conn.cursor() as cur:
+            cur.execute(_create_table_sql(None, temp_name, meta, temp=True, include_pk=False))
+            copied = _copy_buf_to_warehouse(cur, sql.Identifier(temp_name), dest_cols, buf)
+            if meta.pk_columns:
+                upserted = _upsert_from_temp(cur, target_schema, tgt_table, temp_name, meta)
+                pk_idx_cols = sql.SQL(", ").join(sql.Identifier(c) for c in meta.pk_columns)
+                cur.execute(sql.SQL("CREATE INDEX ON {} ({})").format(sql.Identifier(temp_name), pk_idx_cols))
+                join_cond = sql.SQL(" AND ").join(
+                    sql.SQL("t.{} = s.{}").format(sql.Identifier(c), sql.Identifier(c))
+                    for c in meta.pk_columns
                 )
-            )
-            deleted = max(0, cur.rowcount)
-        else:
-            cur.execute(
-                sql.SQL("DELETE FROM {}.{}").format(
-                    sql.Identifier(target_schema),
-                    sql.Identifier(tgt_table),
+                cur.execute(
+                    sql.SQL("DELETE FROM {}.{} AS t WHERE NOT EXISTS (SELECT 1 FROM {} AS s WHERE {})").format(
+                        sql.Identifier(target_schema),
+                        sql.Identifier(tgt_table),
+                        sql.Identifier(temp_name),
+                        join_cond,
+                    )
                 )
-            )
-            col_idents = sql.SQL(", ").join(sql.Identifier(c.name) for c in meta.columns)
-            cur.execute(
-                sql.SQL("INSERT INTO {}.{} ({}) SELECT {} FROM {}").format(
-                    sql.Identifier(target_schema),
-                    sql.Identifier(tgt_table),
-                    col_idents,
-                    col_idents,
-                    sql.Identifier(temp_name),
+                deleted = max(0, cur.rowcount)
+            else:
+                cur.execute(
+                    sql.SQL("DELETE FROM {}.{}").format(
+                        sql.Identifier(target_schema),
+                        sql.Identifier(tgt_table),
+                    )
                 )
-            )
-            upserted = copied
-            deleted = 0
+                col_idents = sql.SQL(", ").join(sql.Identifier(c.name) for c in meta.columns)
+                cur.execute(
+                    sql.SQL("INSERT INTO {}.{} ({}) SELECT {} FROM {}").format(
+                        sql.Identifier(target_schema),
+                        sql.Identifier(tgt_table),
+                        col_idents,
+                        col_idents,
+                        sql.Identifier(temp_name),
+                    )
+                )
+                upserted = copied
+                deleted = 0
     wh_conn.commit()
     return upserted, deleted
 
