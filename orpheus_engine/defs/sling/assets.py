@@ -679,11 +679,13 @@ hcer_public_github_data_replication_config = {
 # public_activity. The mirror's login cannot read most of the admin-queue tables
 # themselves (governance_admin_transfer_approval_attempts,
 # organizer_position_deletion_requests, g_suite_accounts, fee_reimbursements,
-# lost_receipt_statements, admin_ledger_audits, admin_ledger_audit_tasks,
 # payroll_invoices, payroll_positions, w9s, tax_forms), but it can read
 # `versions`, so `base_hcb.admin_workflow_versions` copies the versions of these
 # models only. If HCB grants one of those tables later, add it as its own
 # stream with an allowlisted `select`, as check_deposits below.
+# (lost_receipt_statements, admin_ledger_audits, admin_ledger_audit_tasks and
+# sponsors were granted column by column on 2026-12-09 and are their own
+# streams below.)
 #
 # `versions` holds full before/after snapshots, including bank details, addresses,
 # names, emails, free text and ciphertext. Neither `object` nor the raw
@@ -862,6 +864,30 @@ hcb_replication_config = {
                 "fee_reimbursement_id", "created_at", "updated_at",
             ],
         },
+        # Which organization each invoice sponsor belongs to
+        # (invoices.sponsor_id -> sponsors.event_id). HCB grants SELECT on
+        # these two columns only; the sponsor's name, contact email, address,
+        # slug and Stripe customer id stay on HCB. With no updated_at to
+        # follow, the stream reloads this small two-integer-column table
+        # each run, so an edited event_id or a deleted sponsor is never stale.
+        "public.sponsors": {
+            "mode": "full-refresh",
+            "select": ["id", "event_id"],
+        },
+
+        # --- Admin ledger audits ---
+        # HCB's ledger reviews: an audit (with its `start` date) and its
+        # tasks, each a transaction (hcb_code or ledger item) with a reviewer
+        # and a status. HCB grants SELECT on these columns only.
+        "public.admin_ledger_audits": {
+            "select": ["id", "start", "created_at", "updated_at"],
+        },
+        "public.admin_ledger_audit_tasks": {
+            "select": [
+                "id", "admin_ledger_audit_id", "hcb_code_id", "ledger_item_id",
+                "reviewer_id", "status", "created_at", "updated_at",
+            ],
+        },
 
         # --- Admin workflow history ---
         # See HCB_VERSION_ITEM_TYPES. PaperTrail rows are written once, so the
@@ -937,6 +963,15 @@ hcb_replication_config = {
                 "extracted_merchant_zip_code", "extracted_currency",
                 "textual_content_source", "created_at", "updated_at"
             ],  # Excludes *_ciphertext and *_bidx columns
+        },
+        # A user's signed statement standing in for a lost receipt. HCB grants
+        # SELECT on these columns only; merchant, date, purpose and the
+        # signer's name stay on HCB.
+        "public.lost_receipt_statements": {
+            "select": [
+                "id", "receipt_id", "submitter_id", "total_amount_cents",
+                "confirmed_at", "created_at", "updated_at",
+            ],
         },
     }
 }

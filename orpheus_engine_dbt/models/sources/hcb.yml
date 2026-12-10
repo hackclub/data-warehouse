@@ -76,6 +76,16 @@ sources:
       - name: invoices
         description: "Invoices to sponsors: status, amounts, creator, who marked it paid, archived or voided it. No free text, links or payer card/bank details."
         meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
+      - name: sponsors
+        description: "Invoice sponsors: id and the organization (event_id) only, to join invoices.sponsor_id to an org. No name, contact email, address, slug or Stripe id. Reloaded in full each run."
+        meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
+      # Admin ledger audits
+      - name: admin_ledger_audits
+        description: "Admin ledger reviews: id, start date, timestamps."
+        meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
+      - name: admin_ledger_audit_tasks
+        description: "One task per transaction (hcb_code_id or ledger_item_id) in an admin ledger audit: reviewer_id, status, timestamps."
+        meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
       # Admin workflow history
       - name: admin_workflow_versions
         description: >
@@ -127,6 +137,9 @@ sources:
       # Receipts
       - name: receipts
         description: "Receipt attachments with AI-extracted merchant names, amounts, and memos."
+        meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
+      - name: lost_receipt_statements
+        description: "Signed statements standing in for a lost receipt: receipt, submitter, total amount, when confirmed. No merchant, date, purpose or signer name."
         meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
       # Raw Stripe card transactions (stripe_transaction jsonb carries
       # merchant_data, card id, and — on pending — authorization_method/wallet)
