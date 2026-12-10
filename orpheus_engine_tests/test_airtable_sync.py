@@ -368,9 +368,17 @@ def test_settings_repr_redacts_tokens_and_dsn():
 
 
 def test_sensitive_field_names():
-    for name in ("Password", "API Key", "apiKey", "Slack Token", "Client Secret", "SSN", "Recovery codes"):
+    for name in (
+        "Password", "API Key", "apiKey", "Slack Token", "Client Secret", "SSN", "Recovery codes",
+        "Cookie", "Cookies", "Session Cookie", "Set-Cookie", "Response - Set Cookie (Full)",
+        "Auth Cookie", "Cookie Header", "Authorization Header",
+    ):
         assert is_sensitive_field_name(name), name
-    for name in ("Name", "Token count", "Tokens earned", "Keynote", "Email", "Session date", "Passport country"):
+    for name in (
+        "Name", "Token count", "Tokens earned", "Keynote", "Email", "Session date", "Passport country",
+        "Picture of Cookie Cutter", "Favorite Cookie", "Cookie Recipe", "Cookie Count",
+        "Parental Authorization", "Section Header",
+    ):
         assert not is_sensitive_field_name(name), name
 
 
@@ -3856,3 +3864,324 @@ def test_cli_wires_max_workers_and_conn_factory(monkeypatch, capsys):
     assert cli.main(["run-once", "--base-id", "appSynth00000001", "--max-workers", "33"]) == 1
     capsys.readouterr()
     assert all(c.closed for c in created_conns)
+
+
+def test_http_cookie_and_auth_header_credential_filter_zero_false_positives():
+    from orpheus_engine.defs.airtable_sync import credential_field_ids, is_credential_field_name
+
+    excluded_names = (
+        "Cookie",
+        "cookie",
+        "Cookies",
+        "Session Cookie",
+        "session_cookie",
+        "sessionCookie",
+        "Session Cookies",
+        "Response - Set Cookie (Full)",
+        "response_set_cookie_full",
+        "Set-Cookie",
+        "SetCookie",
+        "Auth Cookie",
+        "User Auth Cookie",
+        "Cookie Header",
+        "Request Cookie Header",
+        "Authorization Header",
+        "Request Authorization Headers",
+    )
+    for name in excluded_names:
+        assert is_credential_field_name(name, "singleLineText") is True, name
+        assert is_credential_field_name(name, "multilineText") is True, name
+
+    included_names = (
+        ("Picture of Cookie Cutter", "multipleAttachments"),
+        ("Picture of Cookie Cutter", "singleLineText"),
+        ("Favorite Cookie", "singleLineText"),
+        ("Favorite Cookies", "singleLineText"),
+        ("Cookie Recipe", "multilineText"),
+        ("Cookie Count", "singleLineText"),
+        ("Cookie Count", "number"),
+        ("Cookies", "number"),
+        ("Cookie Consent", "singleLineText"),
+        ("Session Cookie Expires At", "dateTime"),
+        ("Session Cookie Expires At", "singleLineText"),
+        ("Section Header", "singleLineText"),
+        ("Parental Authorization", "singleLineText"),
+        ("Authorization Status", "singleLineText"),
+    )
+    for name, ftype in included_names:
+        assert is_credential_field_name(name, ftype) is False, (name, ftype)
+
+    live_fields = {
+        "fldPath": _cf("fldPath", "Path", "singleLineText"),
+        "fldCookie": _cf("fldCookie", "Cookie", "singleLineText"),
+        "fldSess": _cf("fldSess", "Session Cookie", "multilineText"),
+        "fldSetCookie": _cf("fldSetCookie", "Response - Set Cookie (Full)", "multilineText"),
+        "fldSetDash": _cf("fldSetDash", "Set-Cookie", "singleLineText"),
+        "fldAuthHdr": _cf("fldAuthHdr", "Authorization Header", "singleLineText"),
+        "fldDerived": _cf(
+            "fldDerived",
+            "Debug Summary",
+            "formula",
+            {"formula": "{fldSess}", "referencedFieldIds": ["fldSess"], "result": {"type": "singleLineText"}},
+        ),
+        "fldCutter": _cf("fldCutter", "Picture of Cookie Cutter", "singleLineText"),
+        "fldFav": _cf("fldFav", "Favorite Cookie", "singleLineText"),
+        "fldRecipe": _cf("fldRecipe", "Cookie Recipe", "multilineText"),
+    }
+    cred_ids = credential_field_ids(live_fields)
+    assert cred_ids == {"fldCookie", "fldSess", "fldSetCookie", "fldSetDash", "fldAuthHdr", "fldDerived"}
+
+    decision = classify_table(None, live_fields)
+    assert decision.sync_status == "syncing"
+    assert decision.excluded_fields == [
+        "Authorization Header",
+        "Cookie",
+        "Debug Summary",
+        "Response - Set Cookie (Full)",
+        "Session Cookie",
+        "Set-Cookie",
+    ]
+
+
+def test_newly_excluded_http_cookie_columns_dropped_from_typed_and_scrubbed_from_raw(ephemeral_pg):  # noqa: F811
+    """Real Postgres 18: re-sync drops newly excluded cookie columns from typed table and scrubs raw JSONB even on 0-row incremental sync."""
+    from orpheus_engine.defs.airtable_sync import (
+        compute_fields_hash,
+        ensure_approvals_schema,
+        ensure_raw_all_bases_schema,
+        ensure_sync_state_schema,
+        run_sync_cycle,
+    )
+
+    dsn = _wh(ephemeral_pg, "at_cookie_cleanup")
+    conn = psycopg2.connect(dsn)
+    t0 = datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 6, 1, 11, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+
+    base_id = "appSynthHttp0001"
+    table_id = "tblSynthReq00001"
+    target_schema = "base_airtable_synthetic_http_app"
+    target_table = "requests"
+
+    table_meta = {
+        "id": table_id,
+        "name": "Requests",
+        "fields": [
+            {"id": "fldPath", "name": "Path", "type": "singleLineText"},
+            {"id": "fldCutter", "name": "Picture of Cookie Cutter", "type": "singleLineText"},
+            {"id": "fldFav", "name": "Favorite Cookie", "type": "singleLineText"},
+            {"id": "fldRecipe", "name": "Cookie Recipe", "type": "multilineText"},
+            {"id": "fldCookie", "name": "Cookie", "type": "singleLineText"},
+            {"id": "fldSessCookie", "name": "Session Cookie", "type": "multilineText"},
+            {"id": "fldSetCookie", "name": "Response - Set Cookie (Full)", "type": "multilineText"},
+        ],
+    }
+
+    try:
+        ensure_approvals_schema(conn)
+        ensure_sync_state_schema(conn)
+        ensure_raw_all_bases_schema(conn)
+
+        # Seed a previously-synced table that had the cookie columns before the filter update.
+        initial_raw_fields = {
+            "Path": "/api/items",
+            "Picture of Cookie Cutter": "star-shaped",
+            "Favorite Cookie": "oatmeal",
+            "Cookie Recipe": "flour and oats",
+            "Cookie": "sid=placeholder-cookie-value",
+            "Session Cookie": "session=placeholder-session-value",
+            "Response - Set Cookie (Full)": "session=placeholder-set-cookie; HttpOnly",
+        }
+        initial_hash = compute_fields_hash(initial_raw_fields)
+        with conn.cursor() as cur:
+            cur.execute(f"CREATE SCHEMA {target_schema}")
+            cur.execute(
+                f"""
+                CREATE TABLE {target_schema}.{target_table} (
+                    record_id TEXT PRIMARY KEY,
+                    _created_time TIMESTAMPTZ,
+                    _synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    path TEXT,
+                    picture_of_cookie_cutter TEXT,
+                    favorite_cookie TEXT,
+                    cookie_recipe TEXT,
+                    cookie TEXT,
+                    session_cookie TEXT,
+                    response_set_cookie_full TEXT
+                )
+                """
+            )
+            for col, fid, fname in (
+                ("path", "fldPath", "Path"),
+                ("picture_of_cookie_cutter", "fldCutter", "Picture of Cookie Cutter"),
+                ("favorite_cookie", "fldFav", "Favorite Cookie"),
+                ("cookie_recipe", "fldRecipe", "Cookie Recipe"),
+                ("cookie", "fldCookie", "Cookie"),
+                ("session_cookie", "fldSessCookie", "Session Cookie"),
+                ("response_set_cookie_full", "fldSetCookie", "Response - Set Cookie (Full)"),
+            ):
+                cur.execute(
+                    f"COMMENT ON COLUMN {target_schema}.{target_table}.{col} IS %s",
+                    (f"airtable_field_id={fid}; name={fname}",),
+                )
+            cur.execute(
+                f"""
+                INSERT INTO {target_schema}.{target_table} (
+                    record_id, _created_time, _synced_at,
+                    path, picture_of_cookie_cutter, favorite_cookie, cookie_recipe,
+                    cookie, session_cookie, response_set_cookie_full
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    "recHttp1", t0, t0,
+                    "/api/items", "star-shaped", "oatmeal", "flour and oats",
+                    "sid=placeholder-cookie-value",
+                    "session=placeholder-session-value",
+                    "session=placeholder-set-cookie; HttpOnly",
+                ),
+            )
+            cur.execute(
+                """
+                INSERT INTO base_airtable_raw_all_bases.records
+                    (base_id, table_id, record_id, fields, fields_hash, _synced_at)
+                VALUES (%s, %s, %s, %s::jsonb, %s, %s)
+                """,
+                (base_id, table_id, "recHttp1", json.dumps(initial_raw_fields), initial_hash, t0),
+            )
+            cur.execute(
+                """
+                INSERT INTO ops.airtable_sync_state
+                    (base_id, table_id, last_cursor_ts, last_synced_at, target_schema, target_table, row_count)
+                VALUES (%s, %s, %s, %s, %s, %s, 1)
+                """,
+                (base_id, table_id, t0, t0, target_schema, target_table),
+            )
+        conn.commit()
+
+        # 1) Incremental re-sync returning ZERO modified records from Airtable (unchanged fields_hash).
+        inc_client = FakeDualWriteClient(
+            bases=[{"id": base_id, "name": "Synthetic HTTP App"}],
+            tables_by_base={base_id: [table_meta]},
+            pages_by_table={(base_id, table_id): [({"records": []}, t1)]},
+        )
+        inc_report = run_sync_cycle(inc_client, conn, mode="incremental")
+        assert inc_report.status == "ok"
+        assert inc_report.rows_fetched == 0
+        assert len(inc_client.list_calls) == 1
+        requested_fids = set(inc_client.list_calls[0]["field_ids"])
+        assert requested_fids == {"fldPath", "fldCutter", "fldFav", "fldRecipe"}
+
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT column_name FROM information_schema.columns
+                WHERE table_schema = %s AND table_name = %s
+                ORDER BY column_name
+                """,
+                (target_schema, target_table),
+            )
+            cols = [r[0] for r in cur.fetchall()]
+            assert "cookie" not in cols
+            assert "session_cookie" not in cols
+            assert "response_set_cookie_full" not in cols
+            assert {"path", "picture_of_cookie_cutter", "favorite_cookie", "cookie_recipe"} <= set(cols)
+
+            cur.execute(
+                f"SELECT path, picture_of_cookie_cutter, favorite_cookie, cookie_recipe "
+                f"FROM {target_schema}.{target_table} WHERE record_id = 'recHttp1'"
+            )
+            assert cur.fetchone() == ("/api/items", "star-shaped", "oatmeal", "flour and oats")
+
+            cur.execute(
+                """
+                SELECT fields, fields_hash
+                FROM base_airtable_raw_all_bases.records
+                WHERE base_id = %s AND table_id = %s AND record_id = 'recHttp1'
+                """,
+                (base_id, table_id),
+            )
+            raw_fields, raw_hash = cur.fetchone()
+            assert raw_fields == {
+                "Path": "/api/items",
+                "Picture of Cookie Cutter": "star-shaped",
+                "Favorite Cookie": "oatmeal",
+                "Cookie Recipe": "flour and oats",
+            }
+            assert raw_hash is None
+
+            cur.execute(
+                """
+                SELECT excluded_fields FROM ops.airtable_sync_table_status
+                WHERE base_id = %s AND table_id = %s
+                """,
+                (base_id, table_id),
+            )
+            assert cur.fetchone()[0] == ["Cookie", "Response - Set Cookie (Full)", "Session Cookie"]
+
+        # 2) Full re-sync with both existing and new records (even if Airtable payload contains cookie keys).
+        full_client = FakeDualWriteClient(
+            bases=[{"id": base_id, "name": "Synthetic HTTP App"}],
+            tables_by_base={base_id: [table_meta]},
+            pages_by_table={
+                (base_id, table_id): [
+                    (
+                        {
+                            "records": [
+                                {
+                                    "id": "recHttp1",
+                                    "createdTime": t0.isoformat(),
+                                    "fields": {
+                                        "fldPath": "/api/items",
+                                        "fldCutter": "star-shaped",
+                                        "fldFav": "oatmeal",
+                                        "fldRecipe": "flour and oats",
+                                        "fldCookie": "sid=should-never-land",
+                                        "fldSessCookie": "session=should-never-land",
+                                        "fldSetCookie": "session=should-never-land; HttpOnly",
+                                    },
+                                },
+                                {
+                                    "id": "recHttp2",
+                                    "createdTime": t2.isoformat(),
+                                    "fields": {
+                                        "fldPath": "/api/health",
+                                        "fldCutter": "heart-shaped",
+                                        "fldFav": "chocolate chip",
+                                        "fldRecipe": "butter and cocoa",
+                                        "fldCookie": "sid=should-never-land-2",
+                                        "fldSessCookie": "session=should-never-land-2",
+                                    },
+                                },
+                            ]
+                        },
+                        t2,
+                    )
+                ]
+            },
+        )
+        full_report = run_sync_cycle(full_client, conn, mode="full")
+        assert full_report.status == "ok"
+        assert full_report.rows_fetched == 2
+
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT record_id, fields, fields_hash
+                FROM base_airtable_raw_all_bases.records
+                WHERE base_id = %s AND table_id = %s
+                ORDER BY record_id
+                """,
+                (base_id, table_id),
+            )
+            rows = cur.fetchall()
+            assert len(rows) == 2
+            for rid, fjson, fhash in rows:
+                assert "Cookie" not in fjson
+                assert "Session Cookie" not in fjson
+                assert "Response - Set Cookie (Full)" not in fjson
+                assert fhash == compute_fields_hash(fjson)
+            assert rows[1][1]["Favorite Cookie"] == "chocolate chip"
+            assert rows[1][1]["Picture of Cookie Cutter"] == "heart-shaped"
+    finally:
+        conn.close()

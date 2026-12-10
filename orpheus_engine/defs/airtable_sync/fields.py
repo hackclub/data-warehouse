@@ -129,10 +129,13 @@ _SENSITIVE_WORDS = frozenset({
     "password", "passwd", "passcode", "passphrase", "secret", "credential", "credentials",
     "apikey", "ssn", "otp", "totp", "privatekey", "jwt",
 })
+_SENSITIVE_WHOLE_NAMES = frozenset({"cookie"})
 _SENSITIVE_PAIRS = (
     ("api", "key"), ("access", "key"), ("secret", "key"), ("private", "key"),
     ("auth", "code"), ("recovery", "code"), ("backup", "code"), ("social", "security"),
     ("card", "number"), ("account", "number"), ("routing", "number"), ("tax", "id"),
+    ("session", "cookie"), ("set", "cookie"), ("auth", "cookie"),
+    ("cookie", "header"), ("authorization", "header"),
 )
 _TOKEN_COUNTING_WORDS = frozenset({
     "count", "earned", "balance", "usage", "used", "amount", "total", "spent", "limit",
@@ -141,7 +144,12 @@ _TOKEN_COUNTING_WORDS = frozenset({
 })
 
 
-_VOCABULARY = _SENSITIVE_WORDS | {w for pair in _SENSITIVE_PAIRS for w in pair} | {"token"}
+_VOCABULARY = (
+    _SENSITIVE_WORDS
+    | _SENSITIVE_WHOLE_NAMES
+    | {w for pair in _SENSITIVE_PAIRS for w in pair}
+    | {"token"}
+)
 
 
 def _words(name: str) -> list[str]:
@@ -173,6 +181,8 @@ def is_sensitive_field_name(name: str) -> bool:
         return False
     joined = "".join(words)
     if any(w in _SENSITIVE_WORDS for w in words) or joined in _SENSITIVE_WORDS:
+        return True
+    if joined in _SENSITIVE_WHOLE_NAMES:
         return True
     for a, b in _SENSITIVE_PAIRS:
         if a in words and b in words[words.index(a) + 1:]:
@@ -207,7 +217,7 @@ _CREDENTIAL_WORDS = frozenset({
     "otp", "totp", "2fa", "mfa", "jwt", "credential", "apikey", "accesstoken",
     "refreshtoken", "authtoken", "sessiontoken", "bearer",
 })
-_CREDENTIAL_WHOLE_NAMES = frozenset({"secret", "webhook"})
+_CREDENTIAL_WHOLE_NAMES = frozenset({"secret", "webhook", "cookie"})
 _AUTH_WORD = "auth"
 _AUTH_NOT_CREDENTIAL_WORDS = frozenset({
     "id", "email", "flow", "status", "provider", "method", "started",
@@ -220,6 +230,8 @@ _CREDENTIAL_PAIRS = frozenset({
     ("magic", "link"), ("login", "link"), ("reset", "link"), ("auth", "link"),
     ("oauth", "state"),
     ("webhook", "url"),
+    ("session", "cookie"), ("set", "cookie"), ("auth", "cookie"),
+    ("cookie", "header"), ("authorization", "header"),
 })
 _KEY_QUALIFIERS = frozenset({
     "api", "access", "secret", "private", "auth", "voter", "license", "stream",
@@ -244,6 +256,7 @@ _SINGULAR = {
     "passkeys": "passkey", "passes": "pass", "secrets": "secret",
     "credentials": "credential", "apikeys": "apikey",
     "keys": "key", "codes": "code", "links": "link", "tokens": "token",
+    "cookies": "cookie", "headers": "header",
     "otps": "otp", "jwts": "jwt", "counts": "count", "totals": "total",
     "limits": "limit", "costs": "cost", "rewards": "reward", "awards": "award",
 }

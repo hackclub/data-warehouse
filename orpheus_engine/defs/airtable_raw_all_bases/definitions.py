@@ -173,9 +173,9 @@ _CREDENTIAL_WORDS = frozenset({
     "otp", "totp", "2fa", "mfa", "jwt", "credential", "apikey", "accesstoken",
     "refreshtoken", "authtoken", "sessiontoken", "bearer",
 })
-# A name that is only one of these words marks a credential ("Secret"), but
-# the word inside a longer name does not ("Secret Shop").
-_CREDENTIAL_WHOLE_NAMES = frozenset({"secret", "webhook"})
+# A name that is only one of these words marks a credential ("Secret", "Cookie"),
+# but the word inside a longer name does not ("Secret Shop", "Favorite Cookie").
+_CREDENTIAL_WHOLE_NAMES = frozenset({"secret", "webhook", "cookie"})
 # "auth" marks a credential ("ShipStation Auth", "magic_auth_link") unless the
 # name is about an account or a step of signing in, not the credential.
 _AUTH_WORD = "auth"
@@ -193,6 +193,9 @@ _CREDENTIAL_PAIRS = frozenset({
     ("oauth", "state"),
     # An incoming-webhook URL carries its own secret.
     ("webhook", "url"),
+    # HTTP session cookies and authorization headers.
+    ("session", "cookie"), ("set", "cookie"), ("auth", "cookie"),
+    ("cookie", "header"), ("authorization", "header"),
 })
 # "<qualifier> ... key(s)" marks a credential: an API, access or service key.
 # A key named for anything else ("Primary Key", "Survey Key") does not.
@@ -224,6 +227,7 @@ _SINGULAR = {
     "passkeys": "passkey", "passes": "pass", "secrets": "secret",
     "credentials": "credential", "apikeys": "apikey",
     "keys": "key", "codes": "code", "links": "link", "tokens": "token",
+    "cookies": "cookie", "headers": "header",
     "otps": "otp", "jwts": "jwt", "counts": "count", "totals": "total",
     "limits": "limit", "costs": "cost", "rewards": "reward", "awards": "award",
 }

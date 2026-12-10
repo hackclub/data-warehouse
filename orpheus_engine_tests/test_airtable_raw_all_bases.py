@@ -196,6 +196,9 @@ def test_bad_row_does_not_drop_other_bases_rows(monkeypatch, pg_socket_dir):
         "Registration Passphrase", "API Key", "Host API Secret", "Secret",
         "Secret Code", "Voter Key", "auth_key", "Login Code", "Login Link",
         "magic_link", "summerCampMagicLink", "Verification Code", "sessionToken",
+        "Cookie", "cookie", "Cookies", "Session Cookie", "session_cookie",
+        "Set-Cookie", "Response - Set Cookie (Full)", "response_set_cookie_full",
+        "Auth Cookie", "User Auth Cookie", "Cookie Header", "Authorization Header",
     ],
 )
 def test_credential_field_names_are_matched(name):
@@ -211,6 +214,8 @@ def test_credential_field_names_are_matched(name):
         "shop_otp_expires_at", "OTPAttempts", "token_type", "Slack Token Scopes",
         "Automation - User clicked magic link via slack",
         "Keyboard", "Monkey", "Passage", "Tokyo",
+        "Picture of Cookie Cutter", "Favorite Cookie", "Cookie Recipe",
+        "Cookie Count", "Section Header", "Parental Authorization",
     ],
 )
 def test_non_credential_field_names_are_kept(name):
