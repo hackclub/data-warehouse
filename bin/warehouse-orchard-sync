@@ -3,6 +3,10 @@
 
     bin/warehouse-orchard-sync --elevated --reason "why" init-schema
     bin/warehouse-orchard-sync --elevated --reason "why" discover-targets --database-id <uuid>
+    bin/warehouse-orchard-sync --elevated --reason "why" sync-catalog [--database-id <uuid>]
+    bin/warehouse-orchard-sync --elevated --reason "why" pending-reviews [--json]
+    bin/warehouse-orchard-sync --elevated --reason "why" sample-table --database-id <uuid> --schema public --table users
+    bin/warehouse-orchard-sync --elevated --reason "why" apply-approval --stdin < spec.json
     bin/warehouse-orchard-sync --elevated --reason "why" run-once --database-id <uuid>
     bin/warehouse-orchard-sync --elevated --reason "why" sync-permissions
     bin/warehouse-orchard-sync --elevated --reason "why" status
@@ -46,12 +50,18 @@ from _warehouse_relay import (  # noqa: E402
 ELEVATED_COMMANDS: dict[str, tuple[str, ...]] = {
     "init-schema": (),
     "discover-targets": ("ORCHARD_SYNC_ENCRYPTION_KEY", "ORCHARD_API_TOKEN"),
+    "sync-catalog": ("ORCHARD_API_TOKEN",),
+    "pending-reviews": (),
+    "sample-table": ("ORCHARD_SYNC_ENCRYPTION_KEY",),
+    "apply-approval": (),
     "run-once": ("ORCHARD_SYNC_ENCRYPTION_KEY",),
     "sync-permissions": ("ORCHARD_API_TOKEN",),
     "status": (),
 }
 OPTIONAL_ENV: dict[str, tuple[str, ...]] = {
     "discover-targets": ("ORCHARD_API_URL",),
+    "sync-catalog": ("ORCHARD_API_URL",),
+    "sample-table": ("ORCHARD_API_TOKEN", "ORCHARD_API_URL"),
     "sync-permissions": ("ORCHARD_API_URL",),
 }
 # Secrets and connection targets come from the environment, and the container
@@ -139,8 +149,67 @@ def tree_tar_b64(files: dict[str, bytes]) -> str:
     return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
-def build_program(command: str, sync_args: list[str], reason: str, env: dict[str, str]) -> str:
-    payload = json.dumps({"command": command, "args": sync_args, "reason": reason, "env": env})
+def _prepare_stdin_payload(command: str, sync_args: list[str]) -> tuple[list[str], str | None]:
+    """Read local stdin/file payloads for commands that accept JSON input and forward via stdin."""
+    if command == "apply-approval":
+        rewritten: list[str] = []
+        stdin_data: str | None = None
+        i = 0
+        while i < len(sync_args):
+            arg = sync_args[i]
+            if arg == "--stdin":
+                stdin_data = sys.stdin.read()
+                rewritten.append("--stdin")
+                i += 1
+            elif arg == "--file" and i + 1 < len(sync_args):
+                stdin_data = Path(sync_args[i + 1]).read_text(encoding="utf-8")
+                rewritten.append("--stdin")
+                i += 2
+            elif arg.startswith("--file="):
+                stdin_data = Path(arg.split("=", 1)[1]).read_text(encoding="utf-8")
+                rewritten.append("--stdin")
+                i += 1
+            else:
+                rewritten.append(arg)
+                i += 1
+        return rewritten, stdin_data
+
+    if command == "sample-table":
+        rewritten = []
+        stdin_data = None
+        i = 0
+        while i < len(sync_args):
+            arg = sync_args[i]
+            if arg == "--redact-spec-file" and i + 1 < len(sync_args):
+                spec_path = sync_args[i + 1]
+                stdin_data = sys.stdin.read() if spec_path == "-" else Path(spec_path).read_text(encoding="utf-8")
+                rewritten.extend(["--redact-spec-file", "-"])
+                i += 2
+            elif arg.startswith("--redact-spec-file="):
+                spec_path = arg.split("=", 1)[1]
+                stdin_data = sys.stdin.read() if spec_path == "-" else Path(spec_path).read_text(encoding="utf-8")
+                rewritten.extend(["--redact-spec-file", "-"])
+                i += 1
+            else:
+                rewritten.append(arg)
+                i += 1
+        return rewritten, stdin_data
+
+    return list(sync_args), None
+
+
+def build_program(
+    command: str,
+    sync_args: list[str],
+    reason: str,
+    env: dict[str, str],
+    *,
+    stdin_data: str | None = None,
+) -> str:
+    body: dict[str, object] = {"command": command, "args": sync_args, "reason": reason, "env": env}
+    if stdin_data is not None:
+        body["stdin_data"] = stdin_data
+    payload = json.dumps(body)
     payload_b64 = base64.b64encode(payload.encode()).decode("ascii")
     source = (BIN_DIR / "_warehouse_orchard_sync_container.py").read_text()
     tree_b64 = tree_tar_b64(upload_files())
@@ -173,7 +242,8 @@ def run_elevated(command: str, sync_args: list[str], reason: str) -> int:
         )
     refuse_secret_flags(sync_args)
     env = secrets_from_env(command)
-    program = build_program(command, sync_args, reason, env)
+    forwarded_args, stdin_data = _prepare_stdin_payload(command, sync_args)
+    program = build_program(command, forwarded_args, reason, env, stdin_data=stdin_data)
     name = find_container(APP_CONTAINER_VAR)
     remote = relay_argv(["docker", "exec", "-i", name, f"{container.APP_ROOT}/.venv/bin/python", "-"])
     print(

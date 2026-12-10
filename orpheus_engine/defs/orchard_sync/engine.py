@@ -21,12 +21,30 @@ from typing import Any, Callable
 import psycopg2
 from psycopg2 import errors as pg_errors, sql
 
-from .classifier import classify_table, normalize_pg_base_type
+from .approvals import (
+    STATUS_DRIFT_PAUSED,
+    STATUS_ERROR,
+    STATUS_EXCLUDED,
+    STATUS_PENDING_INITIAL_REVIEW,
+    STATUS_SYNCING,
+    TableApproval,
+    TableStatusRecord,
+    apply_approval_to_metadata,
+    compute_drift_diff,
+    delete_table_status,
+    ensure_approvals_schema,
+    format_drift_summary,
+    load_current_approvals,
+    load_table_statuses,
+    upsert_table_status,
+)
+from .catalog import ensure_catalog_schema, record_drift_events_if_missing
 from .config import (
     OrchardSyncTarget,
     SyncSettings,
     resolve_probe_host,
     resolve_read_replica_host,
+    target_table_name,
     truncate_pg_identifier,
 )
 from .introspect import (
@@ -40,7 +58,10 @@ from .introspect import (
     TableMetadata,
     TableStats,
     choose_table_strategy,
+    compute_table_schema_fingerprint,
+    introspect_database_columns,
     introspect_table,
+    normalize_pg_base_type,
     probe_source_stats,
 )
 from .state import (
@@ -70,6 +91,7 @@ _PASSWORD_KV_RE = re.compile(
 _NON_COMPARABLE_PG_TYPES = frozenset({"json", "xml"})
 DEFAULT_HEARTBEAT_FILE = "/tmp/orchard_sync_heartbeat"
 _HEARTBEAT_SLEEP_CHUNK_S = 30.0
+DRIFT_BANNER_PREFIX = "[DRIFT PAUSED"
 
 
 @dataclass(frozen=True)
@@ -134,12 +156,6 @@ def sanitize_error_message(
     msg = _SECRET_URL_RE.sub(r"\1[REDACTED]\2", msg)
     msg = _PASSWORD_KV_RE.sub(r"\1[REDACTED]", msg)
     return msg[:500]
-
-
-def target_table_name(source_schema: str, table_name: str) -> str:
-    """Map a source ``(schema, table)`` into a safe table name inside ``base_orchard_*``."""
-    raw = table_name if source_schema == "public" else f"{source_schema}__{table_name}"
-    return truncate_pg_identifier(raw)
 
 
 def compute_activity_tier(
@@ -276,6 +292,16 @@ def _try_connect_caught_up_replica(
 
 def _select_expr(col: ColumnSpec) -> sql.Composable:
     ident = sql.Identifier(col.name)
+    if col.redact_rules:
+        expr: sql.Composable = sql.SQL("{}::text").format(ident)
+        for rule in col.redact_rules:
+            expr = sql.SQL("regexp_replace({}, {}, {}, {})").format(
+                expr,
+                sql.Literal(rule.pattern),
+                sql.Literal(rule.replacement),
+                sql.Literal(rule.flags),
+            )
+        return expr
     if not col.needs_text_cast:
         return ident
     if col.target_type == "text[]":
@@ -532,17 +558,125 @@ def _fetch_max_watermark(wh_cur: Any, target_schema: str, tgt_table: str, col_na
 _COMMENT_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
 
 
-def orchard_schema_comment(target: OrchardSyncTarget) -> str:
+def orchard_schema_comment(
+    target: OrchardSyncTarget,
+    status_counts: dict[str, int] | None = None,
+) -> str:
     """The ``COMMENT ON SCHEMA`` text for a schema orchard_sync owns.
 
-    Names only the Orchard project slug and database ID: never a host, login or password.
+    Names only the Orchard project slug, database ID, and optional status counts:
+    never a host, login or password.
     """
     slug = _COMMENT_TOKEN_RE.sub("-", target.project_slug or "").strip("-") or "unknown"
     database_id = _COMMENT_TOKEN_RE.sub("-", target.database_id or "").strip("-") or "unknown"
-    return (
+    base = (
         f"Orchard project {slug}: near-real-time mirror of the program's Orchard Postgres "
         f"database, managed by orchard_sync (Orchard database {database_id})."
     )
+    if status_counts is not None:
+        ordered_keys = (
+            STATUS_SYNCING,
+            STATUS_DRIFT_PAUSED,
+            STATUS_PENDING_INITIAL_REVIEW,
+            STATUS_EXCLUDED,
+        )
+        parts = [f"{k}={status_counts.get(k, 0)}" for k in ordered_keys]
+        if status_counts.get(STATUS_ERROR, 0) > 0:
+            parts.append(f"{STATUS_ERROR}={status_counts[STATUS_ERROR]}")
+        return f"{base} Status: {', '.join(parts)}."
+    return base
+
+
+def _update_existing_schema_comment(wh_conn: Any, target_schema: str, comment: str) -> None:
+    """Update ``COMMENT ON SCHEMA`` if the schema exists and its comment differs."""
+    with wh_conn.cursor() as cur:
+        cur.execute(
+            "SELECT pg_catalog.obj_description(oid, 'pg_namespace') "
+            "FROM pg_catalog.pg_namespace WHERE nspname = %s",
+            (target_schema,),
+        )
+        row = cur.fetchone()
+        if row is None or row[0] == comment:
+            return
+    try:
+        with wh_conn.cursor() as cur:
+            cur.execute(
+                sql.SQL("COMMENT ON SCHEMA {} IS %s").format(sql.Identifier(target_schema)),
+                (comment,),
+            )
+        wh_conn.commit()
+    except pg_errors.InsufficientPrivilege:
+        wh_conn.rollback()
+        logger.warning("Cannot set the comment on schema %s: not its owner", target_schema)
+
+
+def _set_table_drift_comment(
+    wh_conn: Any,
+    target_schema: str,
+    tgt_table: str,
+    drift_detected_at: datetime,
+    drift_summary: str,
+) -> None:
+    """Set a ``[DRIFT PAUSED ...]`` comment on an existing warehouse table."""
+    banner = (
+        f"{DRIFT_BANNER_PREFIX} since {drift_detected_at.isoformat()}] "
+        f"Schema drift detected ({drift_summary}). Sync paused pending re-approval."
+    )
+    with wh_conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT pg_catalog.obj_description(c.oid, 'pg_class')
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p')
+            """,
+            (target_schema, tgt_table),
+        )
+        row = cur.fetchone()
+        if row is None or row[0] == banner:
+            return
+    try:
+        with wh_conn.cursor() as cur:
+            cur.execute(
+                sql.SQL("COMMENT ON TABLE {}.{} IS %s").format(
+                    sql.Identifier(target_schema),
+                    sql.Identifier(tgt_table),
+                ),
+                (banner,),
+            )
+        wh_conn.commit()
+    except pg_errors.InsufficientPrivilege:
+        wh_conn.rollback()
+        logger.warning("Cannot set drift comment on %s.%s: not its owner", target_schema, tgt_table)
+
+
+def _clear_table_drift_comment(wh_conn: Any, target_schema: str, tgt_table: str) -> None:
+    """Remove any ``[DRIFT PAUSED ...]`` banner from a warehouse table after successful sync."""
+    with wh_conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT pg_catalog.obj_description(c.oid, 'pg_class')
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p')
+            """,
+            (target_schema, tgt_table),
+        )
+        row = cur.fetchone()
+        if row is None or not row[0] or not str(row[0]).startswith(DRIFT_BANNER_PREFIX):
+            return
+    try:
+        with wh_conn.cursor() as cur:
+            cur.execute(
+                sql.SQL("COMMENT ON TABLE {}.{} IS NULL").format(
+                    sql.Identifier(target_schema),
+                    sql.Identifier(tgt_table),
+                )
+            )
+        wh_conn.commit()
+    except pg_errors.InsufficientPrivilege:
+        wh_conn.rollback()
+        logger.warning("Cannot clear drift comment on %s.%s: not its owner", target_schema, tgt_table)
 
 
 def _ensure_target_schema_exists(
@@ -902,10 +1036,43 @@ def _sync_one_table(
     stats_reset_changed: bool,
     stats_reliable: bool = True,
     copy_conn: Any | None = None,
+    db_approval: TableApproval | None = None,
+    approval: TableApproval | None = None,
+    live_columns: dict[str, str] | None = None,
+    existing_status: TableStatusRecord | None = None,
 ) -> TableSyncResult:
     tgt_table = target_table_name(stats.schema_name, stats.table_name)
-    decision = classify_table(stats.schema_name, stats.table_name)
-    if not decision.include:
+    live_fp = (
+        compute_table_schema_fingerprint(live_columns.items())
+        if live_columns is not None
+        else None
+    )
+
+    # 1. Database-level exclusion
+    if db_approval is not None and db_approval.db_action == "exclude_db":
+        reason = db_approval.rationale or "Database excluded by approval"
+        upsert_table_status(
+            wh_conn,
+            TableStatusRecord(
+                database_id=target.database_id,
+                target_schema=target.target_schema,
+                source_schema=stats.schema_name,
+                table_name=stats.table_name,
+                warehouse_table_name=tgt_table,
+                sync_status=STATUS_EXCLUDED,
+                status_reason=reason,
+                live_schema_fingerprint=live_fp,
+                approved_schema_fingerprint=None,
+                drift_detected_at=None,
+                drift_diff_json=None,
+                excluded_columns=(),
+                redacted_columns=(),
+                last_synced_at=existing_status.last_synced_at if existing_status else (prev.last_synced_at if prev else None),
+                approval_id=db_approval.approval_id,
+                approval_version=db_approval.version,
+                ops_run_ref=db_approval.ops_run_ref,
+            ),
+        )
         save_table_state(
             wh_conn,
             TableSyncState(
@@ -922,7 +1089,64 @@ def _sync_one_table(
                 last_live_tup=stats.n_live_tup,
                 schema_hash=None,
                 excluded_columns={},
-                excluded_reason=decision.reason,
+                excluded_reason=reason,
+                last_synced_at=prev.last_synced_at if prev else None,
+                last_reconciled_at=prev.last_reconciled_at if prev else None,
+                rows_synced_last_run=0,
+                approval_id=db_approval.approval_id,
+                approval_version=db_approval.version,
+            ),
+        )
+        return TableSyncResult(
+            source_schema=stats.schema_name,
+            table_name=stats.table_name,
+            target_table=tgt_table,
+            action="skipped_excluded",
+            strategy=STRATEGY_SKIPPED,
+            reason=reason,
+        )
+
+    # 2. Fail-closed: no approval -> pending_initial_review (never create or write table)
+    if approval is None:
+        upsert_table_status(
+            wh_conn,
+            TableStatusRecord(
+                database_id=target.database_id,
+                target_schema=target.target_schema,
+                source_schema=stats.schema_name,
+                table_name=stats.table_name,
+                warehouse_table_name=tgt_table,
+                sync_status=STATUS_PENDING_INITIAL_REVIEW,
+                status_reason="Awaiting initial approval",
+                live_schema_fingerprint=live_fp,
+                approved_schema_fingerprint=None,
+                drift_detected_at=None,
+                drift_diff_json=None,
+                excluded_columns=(),
+                redacted_columns=(),
+                last_synced_at=existing_status.last_synced_at if existing_status else (prev.last_synced_at if prev else None),
+                approval_id=None,
+                approval_version=None,
+                ops_run_ref=None,
+            ),
+        )
+        save_table_state(
+            wh_conn,
+            TableSyncState(
+                database_id=target.database_id,
+                source_schema=stats.schema_name,
+                table_name=stats.table_name,
+                strategy=STRATEGY_SKIPPED,
+                pk_columns=(),
+                watermark_column=None,
+                last_watermark=None,
+                last_n_tup_ins=stats.n_tup_ins,
+                last_n_tup_upd=stats.n_tup_upd,
+                last_n_tup_del=stats.n_tup_del,
+                last_live_tup=stats.n_live_tup,
+                schema_hash=None,
+                excluded_columns={},
+                excluded_reason=STATUS_PENDING_INITIAL_REVIEW,
                 last_synced_at=prev.last_synced_at if prev else None,
                 last_reconciled_at=prev.last_reconciled_at if prev else None,
                 rows_synced_last_run=0,
@@ -932,13 +1156,152 @@ def _sync_one_table(
             source_schema=stats.schema_name,
             table_name=stats.table_name,
             target_table=tgt_table,
-            action="skipped_excluded",
+            action="skipped_pending_review",
             strategy=STRATEGY_SKIPPED,
-            reason=decision.reason,
+            reason=STATUS_PENDING_INITIAL_REVIEW,
         )
 
+    # 3. Table-level exclusion
+    if approval.table_action == "exclude":
+        reason = approval.rationale or "Excluded by approval"
+        upsert_table_status(
+            wh_conn,
+            TableStatusRecord(
+                database_id=target.database_id,
+                target_schema=target.target_schema,
+                source_schema=stats.schema_name,
+                table_name=stats.table_name,
+                warehouse_table_name=tgt_table,
+                sync_status=STATUS_EXCLUDED,
+                status_reason=reason,
+                live_schema_fingerprint=live_fp,
+                approved_schema_fingerprint=approval.table_schema_fingerprint,
+                drift_detected_at=None,
+                drift_diff_json=None,
+                excluded_columns=(),
+                redacted_columns=(),
+                last_synced_at=existing_status.last_synced_at if existing_status else (prev.last_synced_at if prev else None),
+                approval_id=approval.approval_id,
+                approval_version=approval.version,
+                ops_run_ref=approval.ops_run_ref,
+            ),
+        )
+        save_table_state(
+            wh_conn,
+            TableSyncState(
+                database_id=target.database_id,
+                source_schema=stats.schema_name,
+                table_name=stats.table_name,
+                strategy=STRATEGY_SKIPPED,
+                pk_columns=(),
+                watermark_column=None,
+                last_watermark=None,
+                last_n_tup_ins=stats.n_tup_ins,
+                last_n_tup_upd=stats.n_tup_upd,
+                last_n_tup_del=stats.n_tup_del,
+                last_live_tup=stats.n_live_tup,
+                schema_hash=None,
+                excluded_columns={},
+                excluded_reason=reason,
+                last_synced_at=prev.last_synced_at if prev else None,
+                last_reconciled_at=prev.last_reconciled_at if prev else None,
+                rows_synced_last_run=0,
+                approval_id=approval.approval_id,
+                approval_version=approval.version,
+            ),
+        )
+        return TableSyncResult(
+            source_schema=stats.schema_name,
+            table_name=stats.table_name,
+            target_table=tgt_table,
+            action="skipped_excluded",
+            strategy=STRATEGY_SKIPPED,
+            reason=reason,
+        )
+
+    # 4. Approved (table_action == 'include'): check schema drift BEFORE counter-skip!
+    raw_meta: TableMetadata | None = None
+    if live_columns is None or live_fp is None:
+        raw_meta = introspect_table(src_conn, stats.schema_name, stats.table_name)
+        live_columns = {c.name: c.pg_type for c in raw_meta.columns}
+        live_fp = raw_meta.table_schema_fingerprint
+
+    if live_fp != approval.table_schema_fingerprint:
+        drift_diff = compute_drift_diff(approval.column_rules, live_columns)
+        drift_summary = format_drift_summary(drift_diff)
+        drift_ts = (
+            existing_status.drift_detected_at
+            if (existing_status and existing_status.sync_status == STATUS_DRIFT_PAUSED and existing_status.drift_detected_at)
+            else now
+        )
+        record_drift_events_if_missing(
+            wh_conn,
+            database_id=target.database_id,
+            target_schema=target.target_schema,
+            source_schema=stats.schema_name,
+            table_name=stats.table_name,
+            drift_diff=drift_diff,
+            now=now,
+        )
+        _set_table_drift_comment(
+            wh_conn,
+            target.target_schema,
+            tgt_table,
+            drift_ts,
+            drift_summary,
+        )
+        excluded_col_names = tuple(
+            sorted(c for c, r in approval.column_rules.items() if r.get("action") == "exclude")
+        )
+        redacted_col_names = tuple(
+            sorted(c for c, r in approval.column_rules.items() if r.get("action") == "redact_regex")
+        )
+        upsert_table_status(
+            wh_conn,
+            TableStatusRecord(
+                database_id=target.database_id,
+                target_schema=target.target_schema,
+                source_schema=stats.schema_name,
+                table_name=stats.table_name,
+                warehouse_table_name=tgt_table,
+                sync_status=STATUS_DRIFT_PAUSED,
+                status_reason=f"Schema drift detected: {drift_summary}",
+                live_schema_fingerprint=live_fp,
+                approved_schema_fingerprint=approval.table_schema_fingerprint,
+                drift_detected_at=drift_ts,
+                drift_diff_json=drift_diff,
+                excluded_columns=excluded_col_names,
+                redacted_columns=redacted_col_names,
+                last_synced_at=existing_status.last_synced_at if existing_status else (prev.last_synced_at if prev else None),
+                approval_id=approval.approval_id,
+                approval_version=approval.version,
+                ops_run_ref=approval.ops_run_ref,
+            ),
+        )
+        return TableSyncResult(
+            source_schema=stats.schema_name,
+            table_name=stats.table_name,
+            target_table=tgt_table,
+            action="drift_paused",
+            strategy=STRATEGY_SKIPPED,
+            reason=f"schema_drift: {drift_summary}",
+        )
+
+    approval_changed = (
+        prev is None
+        or prev.strategy == STRATEGY_SKIPPED
+        or prev.approval_id != approval.approval_id
+        or prev.approval_version != approval.version
+        or (existing_status is not None and existing_status.sync_status in (STATUS_DRIFT_PAUSED, STATUS_ERROR))
+    )
     counters_dirty = (not stats_reliable) or table_counters_changed(prev, stats)
-    if prev is not None and not counters_dirty and not reconcile_due and not stats_reset_changed:
+    if (
+        prev is not None
+        and not approval_changed
+        and not counters_dirty
+        and not reconcile_due
+        and not stats_reset_changed
+    ):
         return TableSyncResult(
             source_schema=stats.schema_name,
             table_name=stats.table_name,
@@ -948,7 +1311,9 @@ def _sync_one_table(
             excluded_columns=prev.excluded_columns,
         )
 
-    meta = introspect_table(src_conn, stats.schema_name, stats.table_name)
+    if raw_meta is None:
+        raw_meta = introspect_table(src_conn, stats.schema_name, stats.table_name)
+    meta = apply_approval_to_metadata(raw_meta, approval)
     plan: StrategyPlan = choose_table_strategy(
         meta,
         stats,
@@ -956,6 +1321,28 @@ def _sync_one_table(
         stats_reliable=stats_reliable,
     )
     if plan.strategy == STRATEGY_SKIPPED:
+        upsert_table_status(
+            wh_conn,
+            TableStatusRecord(
+                database_id=target.database_id,
+                target_schema=target.target_schema,
+                source_schema=stats.schema_name,
+                table_name=stats.table_name,
+                warehouse_table_name=tgt_table,
+                sync_status=STATUS_EXCLUDED,
+                status_reason=plan.reason,
+                live_schema_fingerprint=live_fp,
+                approved_schema_fingerprint=approval.table_schema_fingerprint,
+                drift_detected_at=None,
+                drift_diff_json=None,
+                excluded_columns=tuple(sorted(meta.excluded_columns.keys())),
+                redacted_columns=meta.redacted_columns,
+                last_synced_at=prev.last_synced_at if prev else None,
+                approval_id=approval.approval_id,
+                approval_version=approval.version,
+                ops_run_ref=approval.ops_run_ref,
+            ),
+        )
         save_table_state(
             wh_conn,
             TableSyncState(
@@ -976,6 +1363,8 @@ def _sync_one_table(
                 last_synced_at=prev.last_synced_at if prev else None,
                 last_reconciled_at=prev.last_reconciled_at if prev else None,
                 rows_synced_last_run=0,
+                approval_id=approval.approval_id,
+                approval_version=approval.version,
             ),
         )
         return TableSyncResult(
@@ -988,11 +1377,12 @@ def _sync_one_table(
             reason=plan.reason,
         )
 
-    # Throttle large unindexed mutable tables unless a reconcile is due.
+    # Throttle large unindexed mutable tables unless a reconcile or re-approval is due.
     if (
         plan.is_large_unindexed
         and prev is not None
         and prev.last_synced_at is not None
+        and not approval_changed
         and not reconcile_due
         and not stats_reset_changed
         and (now - prev.last_synced_at).total_seconds() < settings.large_unindexed_interval_s
@@ -1031,7 +1421,7 @@ def _sync_one_table(
                 new_watermark = _fetch_max_watermark(
                     cur, target.target_schema, tgt_table, plan.watermark_column
                 )
-    elif reconcile_due or stats_reset_changed or prev is None or prev.schema_hash != meta.schema_hash:
+    elif reconcile_due or stats_reset_changed or prev is None or prev.schema_hash != meta.schema_hash or approval_changed:
         rows_synced, rows_deleted = _sync_full_in_place(
             read_conn,
             wh_conn,
@@ -1094,6 +1484,7 @@ def _sync_one_table(
                     cur, target.target_schema, tgt_table, plan.watermark_column
                 )
 
+    _clear_table_drift_comment(wh_conn, target.target_schema, tgt_table)
     save_table_state(
         wh_conn,
         TableSyncState(
@@ -1114,6 +1505,30 @@ def _sync_one_table(
             last_synced_at=now,
             last_reconciled_at=now if did_full_reconcile else (prev.last_reconciled_at if prev else None),
             rows_synced_last_run=rows_synced,
+            approval_id=approval.approval_id,
+            approval_version=approval.version,
+        ),
+    )
+    upsert_table_status(
+        wh_conn,
+        TableStatusRecord(
+            database_id=target.database_id,
+            target_schema=target.target_schema,
+            source_schema=stats.schema_name,
+            table_name=stats.table_name,
+            warehouse_table_name=tgt_table,
+            sync_status=STATUS_SYNCING,
+            status_reason=None,
+            live_schema_fingerprint=live_fp,
+            approved_schema_fingerprint=approval.table_schema_fingerprint,
+            drift_detected_at=None,
+            drift_diff_json=None,
+            excluded_columns=tuple(sorted(meta.excluded_columns.keys())),
+            redacted_columns=meta.redacted_columns,
+            last_synced_at=now,
+            approval_id=approval.approval_id,
+            approval_version=approval.version,
+            ops_run_ref=approval.ops_run_ref,
         ),
     )
     return TableSyncResult(
@@ -1133,15 +1548,27 @@ def _needs_data_copy(
     source_tables: dict[tuple[str, str], TableStats],
     prev_tables: dict[tuple[str, str], TableSyncState],
     *,
+    db_approval: TableApproval | None,
+    table_approvals: dict[tuple[str, str], TableApproval],
     reconcile_due: bool,
     stats_reset_changed: bool,
     stats_reliable: bool,
 ) -> bool:
+    if db_approval is not None and db_approval.db_action == "exclude_db":
+        return False
     for key, stats in source_tables.items():
-        if not classify_table(stats.schema_name, stats.table_name).include:
+        approval = table_approvals.get(key)
+        if approval is None or approval.table_action != "include":
             continue
         prev = prev_tables.get(key)
-        if prev is None or reconcile_due or stats_reset_changed or not stats_reliable:
+        if (
+            prev is None
+            or prev.approval_id != approval.approval_id
+            or prev.approval_version != approval.version
+            or reconcile_due
+            or stats_reset_changed
+            or not stats_reliable
+        ):
             return True
         if table_counters_changed(prev, stats):
             return True
@@ -1157,7 +1584,7 @@ def sync_target(
     source_host_override: str | None = None,
     source_port_override: int | None = None,
 ) -> TargetSyncReport:
-    """Run one complete probe + deterministic sync pass for a single Orchard database."""
+    """Run one complete probe + fail-closed approval-only sync pass for a single Orchard database."""
     started = time.monotonic()
     run_now = now or datetime.now(timezone.utc)
     wh_conn = None
@@ -1170,6 +1597,8 @@ def sync_target(
     try:
         wh_conn = _connect_warehouse(settings)
         ensure_orchard_sync_schema(wh_conn)
+        ensure_catalog_schema(wh_conn)
+        ensure_approvals_schema(wh_conn)
         if not try_advisory_lock_database(wh_conn, target.database_id):
             duration_ms = int((time.monotonic() - started) * 1000)
             logger.info("Skipping %s (%s): another sync holds the advisory lock", target.target_schema, target.database_id)
@@ -1192,6 +1621,8 @@ def sync_target(
 
         prev_db_state = load_db_state(wh_conn, target.database_id)
         prev_tables = load_table_states(wh_conn, target.database_id)
+        db_approval, table_approvals = load_current_approvals(wh_conn, target.database_id)
+        existing_statuses = load_table_statuses(wh_conn, target.database_id)
 
         src_conn = _connect_source(
             target,
@@ -1212,6 +1643,11 @@ def sync_target(
                 target.database_id,
             )
 
+        # Single fast metadata-only pg_catalog pass for live schema fingerprints across all tables.
+        live_cols_by_table: dict[tuple[str, str], dict[str, str]] = {}
+        for col in introspect_database_columns(src_conn):
+            live_cols_by_table.setdefault((col.source_schema, col.table_name), {})[col.column_name] = col.pg_type
+
         stats_reset_changed = (
             prev_db_state is not None
             and stats_reset is not None
@@ -1229,6 +1665,8 @@ def sync_target(
             and _needs_data_copy(
                 source_tables,
                 prev_tables,
+                db_approval=db_approval,
+                table_approvals=table_approvals,
                 reconcile_due=reconcile_due,
                 stats_reset_changed=stats_reset_changed,
                 stats_reliable=stats_reliable,
@@ -1236,18 +1674,31 @@ def sync_target(
         ):
             ro_conn = _try_connect_caught_up_replica(target, settings, probe.wal_lsn)
 
-        _ensure_target_schema_exists(
-            wh_conn, target.target_schema, orchard_schema_comment(target)
+        has_any_approved_include = (
+            (db_approval is None or db_approval.db_action != "exclude_db")
+            and any(
+                table_approvals.get(key) is not None and table_approvals[key].table_action == "include"
+                for key in source_tables
+            )
         )
+        if has_any_approved_include:
+            _ensure_target_schema_exists(
+                wh_conn, target.target_schema, orchard_schema_comment(target)
+            )
 
         results: list[TableSyncResult] = []
         table_errors: list[str] = []
 
-        # Detect target table name collisions before writing (e.g. public.a__b vs a.b).
+        # Detect target table name collisions among approved include tables before writing.
         seen_target_names: dict[str, tuple[str, str]] = {}
         colliding_keys: set[tuple[str, str]] = set()
         for key in source_tables:
-            if not classify_table(key[0], key[1]).include:
+            app = table_approvals.get(key)
+            if (
+                (db_approval is not None and db_approval.db_action == "exclude_db")
+                or app is None
+                or app.table_action != "include"
+            ):
                 continue
             tgt_name = target_table_name(key[0], key[1])
             if tgt_name in seen_target_names:
@@ -1271,6 +1722,7 @@ def sync_target(
                         )
                     wh_conn.commit()
                 delete_table_state(wh_conn, target.database_id, key[0], key[1])
+                delete_table_status(wh_conn, target.database_id, key[0], key[1])
                 results.append(
                     TableSyncResult(
                         source_schema=key[0],
@@ -1325,6 +1777,9 @@ def sync_target(
             prev_state = prev_tables.get(key)
             if prev_state is None or not stats_reliable or table_counters_changed(prev_state, stats):
                 any_change = True
+            table_app = table_approvals.get(key)
+            live_cols = live_cols_by_table.get(key)
+            existing_st = existing_statuses.get(key)
             try:
                 res = _sync_one_table(
                     src_conn,
@@ -1338,6 +1793,10 @@ def sync_target(
                     stats_reset_changed=stats_reset_changed,
                     stats_reliable=stats_reliable,
                     copy_conn=ro_conn,
+                    db_approval=db_approval,
+                    approval=table_app,
+                    live_columns=live_cols,
+                    existing_status=existing_st,
                 )
                 results.append(res)
             except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
@@ -1382,6 +1841,10 @@ def sync_target(
                             stats_reset_changed=stats_reset_changed,
                             stats_reliable=stats_reliable,
                             copy_conn=ro_conn,
+                            db_approval=db_approval,
+                            approval=table_app,
+                            live_columns=live_cols,
+                            existing_status=existing_st,
                         )
                         results.append(res)
                         continue
@@ -1398,6 +1861,26 @@ def sync_target(
                     target.target_schema,
                     tgt_table,
                     err_msg,
+                )
+                upsert_table_status(
+                    wh_conn,
+                    TableStatusRecord(
+                        database_id=target.database_id,
+                        target_schema=target.target_schema,
+                        source_schema=stats.schema_name,
+                        table_name=stats.table_name,
+                        warehouse_table_name=tgt_table,
+                        sync_status=STATUS_ERROR,
+                        status_reason=err_msg,
+                        live_schema_fingerprint=(
+                            compute_table_schema_fingerprint(live_cols.items()) if live_cols else None
+                        ),
+                        approved_schema_fingerprint=table_app.table_schema_fingerprint if table_app else None,
+                        last_synced_at=existing_st.last_synced_at if existing_st else (prev_state.last_synced_at if prev_state else None),
+                        approval_id=table_app.approval_id if table_app else None,
+                        approval_version=table_app.version if table_app else None,
+                        ops_run_ref=table_app.ops_run_ref if table_app else None,
+                    ),
                 )
                 results.append(
                     TableSyncResult(
@@ -1422,6 +1905,26 @@ def sync_target(
                     tgt_table,
                     err_msg,
                 )
+                upsert_table_status(
+                    wh_conn,
+                    TableStatusRecord(
+                        database_id=target.database_id,
+                        target_schema=target.target_schema,
+                        source_schema=stats.schema_name,
+                        table_name=stats.table_name,
+                        warehouse_table_name=tgt_table,
+                        sync_status=STATUS_ERROR,
+                        status_reason=err_msg,
+                        live_schema_fingerprint=(
+                            compute_table_schema_fingerprint(live_cols.items()) if live_cols else None
+                        ),
+                        approved_schema_fingerprint=table_app.table_schema_fingerprint if table_app else None,
+                        last_synced_at=existing_st.last_synced_at if existing_st else (prev_state.last_synced_at if prev_state else None),
+                        approval_id=table_app.approval_id if table_app else None,
+                        approval_version=table_app.version if table_app else None,
+                        ops_run_ref=table_app.ops_run_ref if table_app else None,
+                    ),
+                )
                 results.append(
                     TableSyncResult(
                         source_schema=stats.schema_name,
@@ -1433,9 +1936,22 @@ def sync_target(
                     )
                 )
 
+        # Refresh COMMENT ON SCHEMA with live status counts whenever the target schema exists.
+        final_statuses = load_table_statuses(wh_conn, target.database_id)
+        status_counts: dict[str, int] = {}
+        for st in final_statuses.values():
+            status_counts[st.sync_status] = status_counts.get(st.sync_status, 0) + 1
+        _update_existing_schema_comment(
+            wh_conn,
+            target.target_schema,
+            orchard_schema_comment(target, status_counts=status_counts),
+        )
+
         tables_synced = sum(1 for r in results if r.action == "synced")
         tables_unchanged = sum(1 for r in results if r.action == "skipped_unchanged")
-        tables_skipped = sum(1 for r in results if r.action == "skipped_excluded")
+        tables_skipped = sum(
+            1 for r in results if r.action in ("skipped_excluded", "skipped_pending_review", "drift_paused")
+        )
         tables_dropped = sum(1 for r in results if r.action == "dropped")
         rows_synced = sum(r.rows_synced for r in results)
         rows_deleted = sum(r.rows_deleted for r in results)

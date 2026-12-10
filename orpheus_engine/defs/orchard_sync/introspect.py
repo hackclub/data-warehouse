@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
-
-from .classifier import classify_column, normalize_pg_base_type
+from typing import Any, Iterable
 
 STRATEGY_INCREMENTAL_UPDATED_AT = "incremental_updated_at"
 STRATEGY_INCREMENTAL_APPEND_ID = "incremental_append_id"
@@ -21,6 +20,26 @@ _TIMESTAMP_TYPES = frozenset({
     "timestamp without time zone",
     "timestamp with time zone",
 })
+
+_INTERNAL_PG_SCHEMAS = frozenset({
+    "pg_catalog",
+    "information_schema",
+    "pg_toast",
+    "_orchard",
+    "repack",
+    "pgbouncer",
+    "pg_partman",
+})
+
+_INTERNAL_PG_SCHEMA_PREFIXES = (
+    "pg_temp_",
+    "pg_toast_",
+    "__orchard_stage_",
+)
+
+_STAGING_TABLE_PREFIX = "__orchard_stage_"
+
+_TYPE_MOD_RE = re.compile(r"\([^)]*\)")
 
 # Built-in Postgres types that exist identically on every warehouse database.
 _BUILTIN_PG_BASE_TYPES = frozenset({
@@ -62,6 +81,44 @@ _BUILTIN_PG_BASE_TYPES = frozenset({
 })
 
 
+def is_internal_pg_schema(schema_name: str) -> bool:
+    """Return True for technical Postgres/CNPG internal schemas that are never user data."""
+    schema_lower = (schema_name or "").lower()
+    return schema_lower in _INTERNAL_PG_SCHEMAS or schema_lower.startswith(_INTERNAL_PG_SCHEMA_PREFIXES)
+
+
+def is_internal_staging_table(table_name: str) -> bool:
+    """Return True for orchard_sync temporary staging tables."""
+    return (table_name or "").lower().startswith(_STAGING_TABLE_PREFIX)
+
+
+def normalize_pg_base_type(pg_type: str) -> str:
+    """Strip parenthesized modifiers while preserving multi-word Postgres type names."""
+    return " ".join(_TYPE_MOD_RE.sub("", pg_type).split()).lower()
+
+
+def normalize_pg_type_for_fingerprint(pg_type: str) -> str:
+    """Canonicalize a Postgres formatted type while keeping modifiers (e.g. numeric(10,2))."""
+    return " ".join((pg_type or "").strip().split()).lower()
+
+
+@dataclass(frozen=True)
+class RedactRule:
+    pattern: str
+    replacement: str
+    flags: str = "g"
+
+
+@dataclass(frozen=True)
+class CatalogColumn:
+    source_schema: str
+    table_name: str
+    column_name: str
+    pg_type: str
+    is_nullable: bool
+    ordinal_position: int
+
+
 @dataclass(frozen=True)
 class TableStats:
     schema_name: str
@@ -80,6 +137,7 @@ class ColumnSpec:
     needs_text_cast: bool
     nullable: bool
     ordinal: int
+    redact_rules: tuple[RedactRule, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -91,6 +149,8 @@ class TableMetadata:
     pk_columns: tuple[str, ...]
     indexed_leading_columns: frozenset[str]
     schema_hash: str
+    table_schema_fingerprint: str = ""
+    redacted_columns: tuple[str, ...] = ()
 
     @property
     def column_map(self) -> dict[str, ColumnSpec]:
@@ -112,6 +172,33 @@ class SourceProbeResult:
     tables: dict[tuple[str, str], TableStats]
     in_recovery: bool = False
     wal_lsn: str | None = None
+
+
+def compute_table_schema_fingerprint(
+    columns: Iterable[tuple[str, str] | CatalogColumn | ColumnSpec],
+) -> str:
+    """Deterministic SHA-256 hex digest over sorted ``(column_name, normalized_pg_type)`` pairs."""
+    pairs: list[tuple[str, str]] = []
+    for item in columns:
+        if isinstance(item, CatalogColumn):
+            pairs.append((item.column_name, normalize_pg_type_for_fingerprint(item.pg_type)))
+        elif isinstance(item, ColumnSpec):
+            pairs.append((item.name, normalize_pg_type_for_fingerprint(item.pg_type)))
+        else:
+            col_name, pg_type = item
+            pairs.append((str(col_name), normalize_pg_type_for_fingerprint(str(pg_type))))
+    pairs.sort()
+    payload = json.dumps(pairs, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def compute_database_schema_fingerprint(
+    table_fingerprints: Iterable[tuple[str, str, str]],
+) -> str:
+    """Deterministic SHA-256 hex digest over sorted ``(source_schema, table_name, table_fp)``."""
+    items = sorted((str(s), str(t), str(fp)) for s, t, fp in table_fingerprints)
+    payload = json.dumps(items, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def map_source_type_to_warehouse(
@@ -149,7 +236,14 @@ def compute_schema_hash(
     pk_columns: tuple[str, ...],
 ) -> str:
     payload = {
-        "columns": [(c.name, c.target_type) for c in columns],
+        "columns": [
+            (
+                c.name,
+                c.target_type,
+                [(r.pattern, r.replacement, r.flags) for r in c.redact_rules],
+            )
+            for c in columns
+        ],
         "pk": list(pk_columns),
     }
     return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
@@ -193,6 +287,8 @@ def probe_source_stats(conn: Any) -> SourceProbeResult:
         )
         tables: dict[tuple[str, str], TableStats] = {}
         for schemaname, relname, ins, upd, dels, live in cur.fetchall():
+            if is_internal_pg_schema(schemaname) or is_internal_staging_table(relname):
+                continue
             tables[(schemaname, relname)] = TableStats(
                 schema_name=schemaname,
                 table_name=relname,
@@ -209,8 +305,54 @@ def probe_source_stats(conn: Any) -> SourceProbeResult:
     )
 
 
+def introspect_database_columns(conn: Any) -> list[CatalogColumn]:
+    """Metadata-only introspection of all user table columns via ``pg_catalog`` (never reads row data)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT
+                n.nspname AS source_schema,
+                c.relname AS table_name,
+                a.attname AS column_name,
+                pg_catalog.format_type(a.atttypid, a.atttypmod) AS pg_type,
+                NOT a.attnotnull AS is_nullable,
+                ROW_NUMBER() OVER (PARTITION BY c.oid ORDER BY a.attnum)::int AS ordinal_position
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+            WHERE c.relkind IN ('r', 'p')
+              AND NOT c.relispartition
+              AND a.attnum > 0
+              AND NOT a.attisdropped
+              AND a.attgenerated IN ('', 's')
+            ORDER BY n.nspname, c.relname, a.attnum
+            """
+        )
+        rows = cur.fetchall()
+
+    out: list[CatalogColumn] = []
+    for source_schema, table_name, column_name, pg_type, is_nullable, ordinal_position in rows:
+        if is_internal_pg_schema(source_schema) or is_internal_staging_table(table_name):
+            continue
+        out.append(
+            CatalogColumn(
+                source_schema=source_schema,
+                table_name=table_name,
+                column_name=column_name,
+                pg_type=pg_type,
+                is_nullable=bool(is_nullable),
+                ordinal_position=int(ordinal_position),
+            )
+        )
+    return out
+
+
 def introspect_table(conn: Any, schema_name: str, table_name: str) -> TableMetadata:
-    """Inspect columns, primary key, and leading indexed columns of one source table."""
+    """Inspect all columns, primary key, and leading indexed columns of one source table.
+
+    Performs zero heuristic filtering: column inclusion/exclusion/redaction is
+    governed exclusively by explicit versioned approvals.
+    """
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -276,20 +418,15 @@ def introspect_table(conn: Any, schema_name: str, table_name: str) -> TableMetad
         )
         indexed_leading = frozenset(r[0] for r in cur.fetchall())
 
-    included: list[ColumnSpec] = []
-    excluded: dict[str, str] = {}
+    all_cols: list[ColumnSpec] = []
     for idx, (col_name, pg_type, typtype, elem_typtype, type_ns, nullable, _attnum) in enumerate(raw_cols, start=1):
-        decision = classify_column(table_name, col_name, pg_type)
-        if not decision.include:
-            excluded[col_name] = decision.reason or "excluded"
-            continue
         target_type, needs_cast = map_source_type_to_warehouse(
             pg_type,
             typtype=typtype,
             elem_typtype=elem_typtype,
             type_namespace=type_ns,
         )
-        included.append(
+        all_cols.append(
             ColumnSpec(
                 name=col_name,
                 pg_type=pg_type,
@@ -300,18 +437,20 @@ def introspect_table(conn: Any, schema_name: str, table_name: str) -> TableMetad
             )
         )
 
-    included_names = {c.name for c in included}
-    # If any PK column was excluded as a credential, treat table as keyless.
-    pk_columns = tuple(pk_columns_raw) if pk_columns_raw and all(c in included_names for c in pk_columns_raw) else ()
-    schema_hash = compute_schema_hash(tuple(included), pk_columns)
+    col_names = {c.name for c in all_cols}
+    pk_columns = tuple(pk_columns_raw) if pk_columns_raw and all(c in col_names for c in pk_columns_raw) else ()
+    schema_hash = compute_schema_hash(tuple(all_cols), pk_columns)
+    table_fp = compute_table_schema_fingerprint(all_cols)
     return TableMetadata(
         schema_name=schema_name,
         table_name=table_name,
-        columns=tuple(included),
-        excluded_columns=excluded,
+        columns=tuple(all_cols),
+        excluded_columns={},
         pk_columns=pk_columns,
-        indexed_leading_columns=indexed_leading & included_names,
+        indexed_leading_columns=indexed_leading & col_names,
         schema_hash=schema_hash,
+        table_schema_fingerprint=table_fp,
+        redacted_columns=(),
     )
 
 
@@ -329,7 +468,7 @@ def choose_table_strategy(
             watermark_column=None,
             pk_columns=(),
             is_large_unindexed=False,
-            reason="no_safe_columns",
+            reason="no_approved_columns",
         )
 
     col_map = meta.column_map
@@ -339,6 +478,7 @@ def choose_table_strategy(
                 col.name.lower() in _UPDATED_AT_CANDIDATES
                 and not col.nullable
                 and col.name in meta.indexed_leading_columns
+                and not col.redact_rules
                 and normalize_pg_base_type(col.pg_type) in _TIMESTAMP_TYPES
             ):
                 return StrategyPlan(
@@ -354,6 +494,7 @@ def choose_table_strategy(
             and len(meta.pk_columns) == 1
             and stats.n_tup_upd == 0
             and stats.n_tup_del == 0
+            and not col_map[meta.pk_columns[0]].redact_rules
             and normalize_pg_base_type(col_map[meta.pk_columns[0]].pg_type) in _INTEGER_PK_TYPES
         ):
             pk = meta.pk_columns[0]

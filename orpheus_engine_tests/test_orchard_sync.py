@@ -16,10 +16,17 @@ import time
 import psycopg2
 import pytest
 
-from orpheus_engine.defs.orchard_sync.classifier import (
-    classify_column,
-    classify_table,
-    normalize_pg_base_type,
+from orpheus_engine.defs.orchard_sync.approvals import (
+    STATUS_DRIFT_PAUSED,
+    STATUS_EXCLUDED,
+    STATUS_PENDING_INITIAL_REVIEW,
+    STATUS_SYNCING,
+    apply_approval_spec,
+    load_table_statuses,
+)
+from orpheus_engine.defs.orchard_sync.catalog import (
+    CatalogDatabaseInfo,
+    apply_database_catalog_snapshot,
 )
 from orpheus_engine.defs.orchard_sync.cli import (
     DEFAULT_CATALOG_PATH,
@@ -40,6 +47,7 @@ from orpheus_engine.defs.orchard_sync.config import (
     resolve_read_replica_host,
     resolve_source_host,
     sanitize_target_schema,
+    target_table_name,
 )
 from orpheus_engine.defs.orchard_sync.engine import (
     CycleReport,
@@ -52,7 +60,6 @@ from orpheus_engine.defs.orchard_sync.engine import (
     run_daemon,
     sanitize_error_message,
     sync_target,
-    target_table_name,
     write_heartbeat,
 )
 from orpheus_engine.defs.orchard_sync.introspect import (
@@ -65,7 +72,11 @@ from orpheus_engine.defs.orchard_sync.introspect import (
     TableStats,
     choose_table_strategy,
     compute_schema_hash,
+    compute_table_schema_fingerprint,
+    introspect_database_columns,
+    is_internal_pg_schema,
     map_source_type_to_warehouse,
+    normalize_pg_base_type,
 )
 from orpheus_engine.defs.orchard_sync.state import (
     DbSyncState,
@@ -78,7 +89,6 @@ from orpheus_engine.defs.orchard_sync.state import (
     upsert_sync_target,
 )
 from orpheus_engine.defs.orchard_sync.tunnel import build_relay_argv
-from orpheus_engine.defs.secret_columns.inventory import HIDE_ROWS, SECRET_COLUMNS
 
 
 # --- Config & encryption -------------------------------------------------------
@@ -582,98 +592,28 @@ def test_build_relay_argv_single_and_multi_hop():
         build_relay_argv(["true"], relay_command=["echo", "not-ssh"])
 
 
-# --- Classifier ----------------------------------------------------------------
+# --- Internal PG schema filter -------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    ("schema", "table", "expected"),
+    ("schema", "expected_internal"),
     [
-        ("public", "users", True),
-        ("public", "projects", True),
-        ("analytics", "events", True),
-        ("pg_catalog", "pg_class", False),
-        ("information_schema", "tables", False),
-        ("_orchard", "checkpoints", False),
-        ("public", "schema_migrations", False),
-        ("public", "ar_internal_metadata", False),
-        ("public", "_prisma_migrations", False),
-        ("public", "solid_queue_jobs", False),
-        ("public", "good_job_executions", False),
-        ("public", "sessions", False),
-        ("public", "oauth_access_tokens", False),
-        ("public", "api_keys", False),
-        ("public", "verification_tokens", False),
-        ("public", "verification", False),
-        ("public", "one_time_passwords", False),
+        ("public", False),
+        ("analytics", False),
+        ("pg_catalog", True),
+        ("information_schema", True),
+        ("pg_toast", True),
+        ("pg_temp_1", True),
+        ("pg_toast_temp_1", True),
+        ("_orchard", True),
+        ("repack", True),
+        ("pgbouncer", True),
+        ("pg_partman", True),
+        ("__orchard_stage_tmp", True),
     ],
 )
-def test_classify_table(schema: str, table: str, expected: bool):
-    assert classify_table(schema, table).include is expected
-
-
-@pytest.mark.parametrize(
-    ("table", "col", "pg_type", "expected"),
-    [
-        ("users", "id", "bigint", True),
-        ("users", "email", "text", True),
-        ("users", "created_at", "timestamp with time zone", True),
-        ("users", "auth_provider", "text", True),
-        ("users", "token_balance", "integer", True),
-        ("users", "tokens_used", "bigint", True),
-        ("users", "token_expires_at", "timestamp with time zone", True),
-        ("users", "token_created", "timestamp(6) without time zone", True),
-        ("users", "has_password", "boolean", True),
-        ("users", "password_changed", "boolean", True),
-        ("users", "password_reset_sent_at", "timestamp(6) without time zone", True),
-        ("users", "api_key_prefix", "text", True),
-        ("users", "primary_key", "text", True),
-        ("users", "password", "text", False),
-        ("users", "pass_code", "text", False),
-        ("users", "pass_phrase", "text", False),
-        ("users", "sent_password", "text", False),
-        ("users", "verified_token", "text", False),
-        ("users", "password_digest", "character varying", False),
-        ("users", "encrypted_password", "text", False),
-        ("users", "api_key", "text", False),
-        ("users", "github_access_token", "text", False),
-        ("users", "refresh_token", "text", False),
-        ("users", "session_token", "text", False),
-        ("users", "magic_link_token", "text", False),
-        ("users", "otp_secret", "text", False),
-        ("users", "client_secret", "text", False),
-        ("users", "two_factor_secret", "text", False),
-        ("users", "stripe_secret", "text", False),
-        ("users", "hcb_secret", "text", False),
-        ("users", "oauth_secret", "text", False),
-        ("users", "signing_secret", "text", False),
-        ("users", "app_secret", "text", False),
-        ("users", "shared_secret", "text", False),
-        ("users", "hmac_secret", "text", False),
-        ("users", "secret_value", "text", False),
-        ("users", "webhook_url", "text", False),
-        ("users", "private_key", "text", False),
-        ("users", "cookie", "text", False),
-        ("users", "code_verifier", "text", False),
-        ("custom_sessions", "sid", "text", False),
-        ("verification", "value", "text", False),
-        ("users__otp", "value", "text", False),
-    ],
-)
-def test_classify_column(table: str, col: str, pg_type: str, expected: bool):
-    assert classify_column(table, col, pg_type).include is expected
-
-
-def test_classifier_catches_every_secret_columns_inventory_entry():
-    """Every non-HIDE_ROWS entry in secret_columns/inventory.py must be excluded."""
-    misses = []
-    for entry in SECRET_COLUMNS:
-        if entry.treatment == HIDE_ROWS:
-            continue
-        table_ok = classify_table("public", entry.table).include
-        col_ok = classify_column(entry.table, entry.column, "text").include
-        if table_ok and col_ok:
-            misses.append(entry.qualified)
-    assert misses == [], f"classifier missed inventory secrets: {misses}"
+def test_is_internal_pg_schema(schema: str, expected_internal: bool):
+    assert is_internal_pg_schema(schema) is expected_internal
 
 
 # --- Type mapping & strategy ---------------------------------------------------
@@ -988,6 +928,82 @@ def test_end_to_end_real_postgres_sync_and_rls(ephemeral_pg):
         assert cur.fetchone()[0] == 0
     agent_conn.close()
 
+    # --- Cycle 0: Fail-closed before any approvals ---
+    t_pre = datetime(2026, 12, 9, 11, 55, 0, tzinfo=timezone.utc)
+    cycle0 = run_cycle(settings, force_all=True, now=t_pre)
+    assert cycle0.ok_count == 1 and cycle0.error_count == 0
+    assert cycle0.reports[0].tables_synced == 0
+    assert cycle0.reports[0].tables_skipped == 9
+    statuses0 = load_table_statuses(wh, "demo-db-1")
+    assert all(st.sync_status == STATUS_PENDING_INITIAL_REVIEW for st in statuses0.values())
+    with wh.cursor() as cur:
+        cur.execute("SELECT to_regnamespace('base_orchard_demo_app')")
+        assert cur.fetchone()[0] is None
+    wh.commit()
+
+    def _sync_catalog_and_approve(
+        *,
+        exclude_tables: set[str] = frozenset({"sessions", "solid_queue_jobs"}),
+        exclude_cols_by_table: dict[str, set[str]] | None = None,
+        only_tables: set[str] | None = None,
+        run_ref: str = "runs/2026-12-09-1200-review.md@deadbeef",
+    ) -> None:
+        exclude_cols = exclude_cols_by_table or {
+            "users": {"password_digest", "api_key", "oauth_access_token"}
+        }
+        cols = introspect_database_columns(src)
+        db_info = CatalogDatabaseInfo(
+            database_id=target.database_id,
+            project_id=target.project_id,
+            project_slug=target.project_slug,
+            db_name=target.db_name,
+            target_schema=target.target_schema,
+        )
+        apply_database_catalog_snapshot(wh, db_info, cols)
+        by_tbl: dict[tuple[str, str], list] = {}
+        for c in cols:
+            by_tbl.setdefault((c.source_schema, c.table_name), []).append(c)
+        tables_spec: dict[str, dict] = {}
+        for (s_schema, t_name), t_cols in by_tbl.items():
+            if only_tables is not None and t_name not in only_tables:
+                continue
+            key = f"{s_schema}.{t_name}"
+            if t_name in exclude_tables:
+                tables_spec[key] = {
+                    "table_action": "exclude",
+                    "rationale": f"Excluded {t_name}",
+                }
+            else:
+                excl_set = exclude_cols.get(t_name, set())
+                tables_spec[key] = {
+                    "table_action": "include",
+                    "table_schema_fingerprint": compute_table_schema_fingerprint(t_cols),
+                    "rationale": f"Approved {t_name}",
+                    "columns": {
+                        c.column_name: (
+                            {"action": "exclude", "reason": "credential_column"}
+                            if c.column_name in excl_set
+                            else {"action": "include"}
+                        )
+                        for c in t_cols
+                    },
+                }
+        apply_approval_spec(
+            wh,
+            {
+                "schema_version": 1,
+                "database_id": target.database_id,
+                "target_schema": target.target_schema,
+                "ops_run_ref": run_ref,
+                "approved_by": "agent:data-warehouse-ops",
+                "db_action": "include",
+                "db_rationale": "Initial review",
+                "tables": tables_spec,
+            },
+        )
+
+    _sync_catalog_and_approve()
+
     # --- Cycle 1: Initial full sync ---
     t0 = datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc)
     cycle1 = run_cycle(settings, force_all=True, now=t0)
@@ -999,7 +1015,10 @@ def test_end_to_end_real_postgres_sync_and_rls(ephemeral_pg):
 
     with wh.cursor() as cur:
         cur.execute("SELECT obj_description('base_orchard_demo_app'::regnamespace, 'pg_namespace')")
-        assert cur.fetchone()[0] == orchard_schema_comment(target)
+        schema_comment = cur.fetchone()[0]
+        assert schema_comment.startswith(orchard_schema_comment(target))
+        assert "syncing=7" in schema_comment
+        assert "excluded=2" in schema_comment
     wh.commit()
 
     with wh.cursor() as cur:
@@ -1063,8 +1082,8 @@ def test_end_to_end_real_postgres_sync_and_rls(ephemeral_pg):
     assert tstates[("public", "articles")].strategy == STRATEGY_INCREMENTAL_UPDATED_AT
     assert tstates[("public", "hash_only_ts")].strategy != STRATEGY_INCREMENTAL_UPDATED_AT
     assert tstates[("public", "users")].excluded_columns == {
-        "password_digest": "password_column",
-        "api_key": "credential_word",
+        "password_digest": "credential_column",
+        "api_key": "credential_column",
     }
     assert tstates[("public", "events")].strategy == STRATEGY_INCREMENTAL_APPEND_ID
     assert tstates[("public", "sessions")].strategy == STRATEGY_SKIPPED
@@ -1128,6 +1147,7 @@ def test_end_to_end_real_postgres_sync_and_rls(ephemeral_pg):
     wh.commit()
 
     # --- Cycle 4: Additive DDL + TWO consecutive incompatible rebuilds on PK table `articles` ---
+    # First: DDL without re-approval triggers table-level drift pause!
     with src.cursor() as cur:
         cur.execute("ALTER TABLE users ADD COLUMN display_name TEXT, ADD COLUMN oauth_access_token TEXT")
         cur.execute("UPDATE users SET display_name = 'Alpha', oauth_access_token = 'tok-999', updated_at = '2026-12-09T12:05:00Z' WHERE id = 1")
@@ -1138,7 +1158,15 @@ def test_end_to_end_real_postgres_sync_and_rls(ephemeral_pg):
     time.sleep(0.3)
 
     t3 = t2 + timedelta(minutes=2)
-    rep4 = sync_target(target, settings, now=t3)
+    rep4_paused = sync_target(target, settings, now=t3)
+    assert rep4_paused.status == "ok"
+    by_tbl4p = {r.table_name: r for r in rep4_paused.table_results}
+    assert by_tbl4p["users"].action == "drift_paused"
+    assert by_tbl4p["articles"].action == "drift_paused"
+
+    # Re-approve users + articles with updated fingerprints -> resumes sync cleanly!
+    _sync_catalog_and_approve(only_tables={"users", "articles"}, run_ref="runs/2026-12-09-1206-review.md@cafebabe")
+    rep4 = sync_target(target, settings, now=t3 + timedelta(seconds=30))
     assert rep4.status == "ok"
 
     # Second incompatible rebuild (type change) on the SAME PK table must NOT hit DuplicateTable on *_pkey!
@@ -1149,6 +1177,7 @@ def test_end_to_end_real_postgres_sync_and_rls(ephemeral_pg):
     src.commit()
     time.sleep(0.3)
 
+    _sync_catalog_and_approve(only_tables={"articles"}, run_ref="runs/2026-12-09-1208-review.md@feedface")
     t4 = t3 + timedelta(minutes=2)
     rep5 = sync_target(target, settings, now=t4)
     assert rep5.status == "ok"
@@ -1189,6 +1218,7 @@ def test_end_to_end_real_postgres_sync_and_rls(ephemeral_pg):
     src.commit()
     time.sleep(0.3)
 
+    _sync_catalog_and_approve(only_tables={"articles"}, run_ref="runs/2026-12-09-1210-review.md@baddcafe")
     rep_partial = sync_target(target, settings, now=t4 + timedelta(minutes=3))
     assert rep_partial.status == "error"
     by_table_p = {r.table_name: r for r in rep_partial.table_results}
@@ -1398,6 +1428,7 @@ def test_daemon_independent_permissions_interval_and_sling_guard(tmp_path, monke
 
     discover_calls: list[dict] = []
     perm_calls: list[dict] = []
+    catalog_calls: list[dict] = []
 
     def _fake_discover(client, conn, encryption_key, **kwargs):
         discover_calls.append(kwargs)
@@ -1414,8 +1445,20 @@ def test_daemon_independent_permissions_interval_and_sling_guard(tmp_path, monke
         perm_calls.append(kwargs)
         return _FakePermReport()
 
+    class _FakeCatReport:
+        status = "ok"
+        databases_scanned = 0
+        tables_scanned = 0
+        columns_scanned = 0
+        events_written = 0
+
+    def _fake_sync_catalog(client, conn, **kwargs):
+        catalog_calls.append(kwargs)
+        return _FakeCatReport()
+
     monkeypatch.setattr("orpheus_engine.defs.orchard_sync.cli.discover_and_upsert_targets", _fake_discover)
     monkeypatch.setattr("orpheus_engine.defs.orchard_sync.cli.sync_orchard_permissions", _fake_sync_perms)
+    monkeypatch.setattr("orpheus_engine.defs.orchard_sync.cli.sync_orchard_catalog", _fake_sync_catalog)
 
     captured_run_daemon: dict = {}
 
@@ -1446,6 +1489,7 @@ def test_daemon_independent_permissions_interval_and_sling_guard(tmp_path, monke
     assert rc == 0
     assert len(discover_calls) == 2
     assert len(perm_calls) == 3
+    assert len(catalog_calls) == 2
     # Sling coexistence guard stays ON (include_sling_managed is never passed as True).
     assert all(not call.get("include_sling_managed", False) for call in discover_calls)
     assert captured_run_daemon["poll_sleep_s"] == 0.0

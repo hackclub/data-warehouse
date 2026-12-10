@@ -71,6 +71,15 @@ def container_main(payload_b64, tree_b64):
             print("warehouse-orchard-sync: the upload has no " + SCRIPT, file=sys.stderr)
             return 2
         env = sync_env(os.environ, work_dir, payload["reason"], payload.get("env"))
+        stdin_data = payload.get("stdin_data")
+        if stdin_data is not None:
+            return subprocess.run(
+                sync_argv(work_dir, payload["command"], payload["args"]),
+                cwd=work_dir,
+                env=env,
+                input=stdin_data,
+                text=True,
+            ).returncode
         return subprocess.run(
             sync_argv(work_dir, payload["command"], payload["args"]),
             cwd=work_dir,

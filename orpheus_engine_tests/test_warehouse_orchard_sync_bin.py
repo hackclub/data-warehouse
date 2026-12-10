@@ -147,13 +147,14 @@ class Host:
         path.write_text(content)
         path.chmod(0o755)
 
-    def run(self, *args: str, **env) -> subprocess.CompletedProcess:
+    def run(self, *args: str, stdin_input: str | None = None, **env) -> subprocess.CompletedProcess:
         merged = {**self.env, **env}
         merged = {k: v for k, v in merged.items() if v is not None}
         return subprocess.run(
             [str(TOOL), *args],
             env=merged,
             cwd=self.root,
+            input=stdin_input,
             capture_output=True,
             text=True,
             timeout=120,
@@ -195,7 +196,10 @@ def test_requires_elevated_and_a_reason_before_touching_the_host(host):
 def test_refuses_other_commands(host, command):
     result = host.run("--elevated", "--reason", "x", command)
     assert result.returncode == 2
-    assert "--elevated runs only discover-targets, init-schema, run-once, status, sync-permissions" in result.stderr
+    assert (
+        "--elevated runs only apply-approval, discover-targets, init-schema, "
+        "pending-reviews, run-once, sample-table, status, sync-catalog, sync-permissions"
+    ) in result.stderr
     assert host.logged() == ""
 
 
@@ -417,3 +421,75 @@ def test_container_program_is_standard_library_only():
         elif isinstance(node, ast.ImportFrom):
             imported.add((node.module or "").split(".")[0])
     assert imported <= set(sys.stdlib_module_names)
+
+
+def test_new_catalog_review_sample_and_approval_commands_in_container(host, tmp_path):
+    # sync-catalog needs ORCHARD_API_TOKEN only
+    res_cat = host.run(
+        "--elevated", "--reason", "catalog-sync",
+        "sync-catalog", "--database-id", "00000000-0000-0000-0000-000000000001",
+        ORCHARD_SYNC_ENCRYPTION_KEY=None,
+    )
+    assert res_cat.returncode == 0, res_cat.stderr
+    rep_cat = _report(res_cat)
+    assert rep_cat["command"] == "sync-catalog"
+    assert rep_cat["token_ok"] is True
+    assert rep_cat["has_key"] is False
+
+    # pending-reviews is completely keyless
+    res_pend = host.run(
+        "--elevated", "--reason", "check-pending",
+        "pending-reviews", "--json",
+        ORCHARD_SYNC_ENCRYPTION_KEY=None,
+        ORCHARD_API_TOKEN=None,
+    )
+    assert res_pend.returncode == 0, res_pend.stderr
+    rep_pend = _report(res_pend)
+    assert rep_pend["command"] == "pending-reviews"
+    assert rep_pend["has_key"] is False
+    assert rep_pend["has_token"] is False
+
+    # apply-approval --stdin forwards stdin JSON into the container
+    spec_json = json.dumps({"schema_version": 1, "database_id": "db-1"})
+    res_app = host.run(
+        "--elevated", "--reason", "apply-v1",
+        "apply-approval", "--stdin",
+        stdin_input=spec_json,
+        ORCHARD_SYNC_ENCRYPTION_KEY=None,
+        ORCHARD_API_TOKEN=None,
+    )
+    assert res_app.returncode == 0, res_app.stderr
+    rep_app = _report(res_app)
+    assert rep_app["command"] == "apply-approval"
+    assert rep_app["rest"] == ["--verbose", "apply-approval", "--stdin"]
+    assert rep_app["stdin"] == spec_json
+
+    # apply-approval --file reads local file and forwards it over stdin as --stdin
+    spec_file = tmp_path / "approval.json"
+    spec_file.write_text(spec_json, encoding="utf-8")
+    res_file = host.run(
+        "--elevated", "--reason", "apply-file",
+        "apply-approval", "--file", str(spec_file),
+        ORCHARD_SYNC_ENCRYPTION_KEY=None,
+        ORCHARD_API_TOKEN=None,
+    )
+    assert res_file.returncode == 0, res_file.stderr
+    rep_file = _report(res_file)
+    assert rep_file["command"] == "apply-approval"
+    assert rep_file["rest"] == ["--verbose", "apply-approval", "--stdin"]
+    assert rep_file["stdin"] == spec_json
+
+    # sample-table forwards --redact-spec-file locally via stdin as '-'
+    redact_file = tmp_path / "redact.json"
+    redact_file.write_text('{"bio": {"action": "redact_regex", "rules": []}}', encoding="utf-8")
+    res_sample = host.run(
+        "--elevated", "--reason", "sample-users",
+        "sample-table", "--database-id", "db-1", "--schema", "public", "--table", "users",
+        "--redact-spec-file", str(redact_file),
+    )
+    assert res_sample.returncode == 0, res_sample.stderr
+    rep_sample = _report(res_sample)
+    assert rep_sample["command"] == "sample-table"
+    assert rep_sample["key_ok"] is True
+    assert "--redact-spec-file" in rep_sample["rest"] and "-" in rep_sample["rest"]
+    assert rep_sample["stdin"] == '{"bio": {"action": "redact_regex", "rules": []}}'

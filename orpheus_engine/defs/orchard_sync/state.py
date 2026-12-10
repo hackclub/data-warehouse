@@ -54,6 +54,8 @@ class TableSyncState:
     last_synced_at: datetime | None
     last_reconciled_at: datetime | None
     rows_synced_last_run: int
+    approval_id: str | None = None
+    approval_version: int | None = None
 
 
 def ensure_orchard_sync_schema(conn: Any) -> None:
@@ -78,6 +80,24 @@ def ensure_orchard_sync_schema(conn: Any) -> None:
         if has_targets and has_db_state and has_tbl_state:
             # Read-only check unless RLS is somehow off; raises on FORCE or stray policy.
             ensure_row_security(cur, "private", "orchard_sync_targets")
+            cur.execute(
+                """
+                SELECT count(*)
+                FROM pg_catalog.pg_attribute
+                WHERE attrelid = to_regclass(%s)
+                  AND attname IN ('approval_id', 'approval_version')
+                  AND NOT attisdropped
+                """,
+                (TABLE_STATE_TABLE,),
+            )
+            if int(cur.fetchone()[0]) < 2:
+                cur.execute(
+                    f"""
+                    ALTER TABLE {TABLE_STATE_TABLE}
+                        ADD COLUMN IF NOT EXISTS approval_id UUID,
+                        ADD COLUMN IF NOT EXISTS approval_version INTEGER
+                    """
+                )
             conn.commit()
             return
 
@@ -152,6 +172,8 @@ def ensure_orchard_sync_schema(conn: Any) -> None:
                 last_synced_at TIMESTAMPTZ,
                 last_reconciled_at TIMESTAMPTZ,
                 rows_synced_last_run BIGINT NOT NULL DEFAULT 0,
+                approval_id UUID,
+                approval_version INTEGER,
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 PRIMARY KEY (database_id, source_schema, table_name)
             )
@@ -413,7 +435,8 @@ def load_table_states(conn: Any, database_id: str) -> dict[tuple[str, str], Tabl
                 database_id, source_schema, table_name, strategy, pk_columns,
                 watermark_column, last_watermark, last_n_tup_ins, last_n_tup_upd,
                 last_n_tup_del, last_live_tup, schema_hash, excluded_columns,
-                excluded_reason, last_synced_at, last_reconciled_at, rows_synced_last_run
+                excluded_reason, last_synced_at, last_reconciled_at, rows_synced_last_run,
+                approval_id, approval_version
             FROM {TABLE_STATE_TABLE}
             WHERE database_id = %s
             """,
@@ -441,6 +464,8 @@ def load_table_states(conn: Any, database_id: str) -> dict[tuple[str, str], Tabl
             last_synced_at=row[14],
             last_reconciled_at=row[15],
             rows_synced_last_run=int(row[16]),
+            approval_id=str(row[17]) if row[17] is not None else None,
+            approval_version=int(row[18]) if row[18] is not None else None,
         )
     return result
 
@@ -454,13 +479,13 @@ def save_table_state(conn: Any, state: TableSyncState) -> None:
                 watermark_column, last_watermark, last_n_tup_ins, last_n_tup_upd,
                 last_n_tup_del, last_live_tup, schema_hash, excluded_columns,
                 excluded_reason, last_synced_at, last_reconciled_at,
-                rows_synced_last_run, updated_at
+                rows_synced_last_run, approval_id, approval_version, updated_at
             ) VALUES (
                 %s, %s, %s, %s, %s,
                 %s, %s, %s, %s,
                 %s, %s, %s, %s::jsonb,
                 %s, %s, %s,
-                %s, NOW()
+                %s, %s::uuid, %s, NOW()
             )
             ON CONFLICT (database_id, source_schema, table_name) DO UPDATE SET
                 strategy = EXCLUDED.strategy,
@@ -477,6 +502,8 @@ def save_table_state(conn: Any, state: TableSyncState) -> None:
                 last_synced_at = EXCLUDED.last_synced_at,
                 last_reconciled_at = EXCLUDED.last_reconciled_at,
                 rows_synced_last_run = EXCLUDED.rows_synced_last_run,
+                approval_id = EXCLUDED.approval_id,
+                approval_version = EXCLUDED.approval_version,
                 updated_at = NOW()
             """,
             (
@@ -497,6 +524,8 @@ def save_table_state(conn: Any, state: TableSyncState) -> None:
                 state.last_synced_at,
                 state.last_reconciled_at,
                 state.rows_synced_last_run,
+                state.approval_id,
+                state.approval_version,
             ),
         )
     conn.commit()

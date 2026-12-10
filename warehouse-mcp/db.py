@@ -762,6 +762,51 @@ class Database:
         rows, _ = await self.execute_query(sql)
         return [row['schema_name'] for row in rows if not is_hidden_schema(row['schema_name'])]
 
+    async def _fetch_orchard_table_statuses(self, schema_name: str) -> list[dict[str, Any]]:
+        """Query ``ops.orchard_sync_table_status`` for ``schema_name``, degrading cleanly if absent."""
+        status_sql = """
+            SELECT source_schema,
+                   table_name,
+                   warehouse_table_name,
+                   sync_status,
+                   status_reason,
+                   drift_detected_at,
+                   last_synced_at,
+                   excluded_columns,
+                   redacted_columns
+            FROM ops.orchard_sync_table_status
+            WHERE target_schema = %s
+            ORDER BY source_schema, table_name
+        """
+        try:
+            rows, _ = await self.execute_query_with_params(status_sql, (schema_name,))
+            return rows
+        except (
+            psycopg.errors.UndefinedTable,
+            psycopg.errors.InvalidSchemaName,
+            psycopg.errors.InsufficientPrivilege,
+        ):
+            return []
+
+    @staticmethod
+    def _format_orchard_status_lines(status_row: dict[str, Any]) -> str:
+        """Render Orchard sync status metadata for a materialized table."""
+        parts = [f"Orchard sync status: {status_row['sync_status']}"]
+        if status_row.get("last_synced_at") is not None:
+            parts.append(f"last_synced_at={status_row['last_synced_at']}")
+        if status_row.get("drift_detected_at") is not None:
+            parts.append(f"drift_detected_at={status_row['drift_detected_at']}")
+        lines = ["; ".join(parts)]
+        if status_row.get("status_reason"):
+            lines.append(f"Status reason: {status_row['status_reason']}")
+        excluded = status_row.get("excluded_columns") or []
+        if excluded:
+            lines.append(f"Excluded columns: {', '.join(excluded)}")
+        redacted = status_row.get("redacted_columns") or []
+        if redacted:
+            lines.append(f"Redacted columns: {', '.join(redacted)}")
+        return "\n".join(lines) + "\n"
+
     async def describe_schema(
         self,
         schema_name: str,
@@ -808,13 +853,18 @@ class Database:
             ORDER BY t.table_name
         """
         tables, _ = await self.execute_query_with_params(tables_sql, (schema_name,))
+        orchard_statuses = await self._fetch_orchard_table_statuses(schema_name)
+        status_by_wh_table = {
+            row["warehouse_table_name"]: row for row in orchard_statuses
+        }
 
-        if not tables:
+        if not tables and not orchard_statuses:
             return f"Schema '{schema_name}' not found or has no tables."
 
         output_parts = [f"# Schema: {schema_name}\n"]
         current_size = len(output_parts[0])
         budget_exceeded = False
+        materialized_names = {t["table_name"] for t in tables}
 
         for table_row in tables:
             table_name = table_row['table_name']
@@ -844,6 +894,8 @@ class Database:
             table_block += "\n"
             if table_row['table_comment']:
                 table_block += f"{table_row['table_comment']}\n"
+            if table_name in status_by_wh_table:
+                table_block += self._format_orchard_status_lines(status_by_wh_table[table_name])
             table_block += f"Columns ({total_columns} total)"
             if total_columns > max_columns:
                 table_block += f" - showing first {max_columns}"
@@ -911,6 +963,23 @@ class Database:
 
             output_parts.append(table_block)
             current_size += block_size
+
+        unmaterialized = [
+            row for row in orchard_statuses if row["warehouse_table_name"] not in materialized_names
+        ]
+        if unmaterialized and not budget_exceeded:
+            lines = ["\n## Unmaterialized Orchard Source Tables\n"]
+            for row in unmaterialized:
+                src_label = f"{row['source_schema']}.{row['table_name']}"
+                line = f"- {src_label} (status: {row['sync_status']})"
+                if row.get("status_reason"):
+                    line += f" — {row['status_reason']}"
+                if row.get("drift_detected_at") is not None:
+                    line += f" [drift_detected_at={row['drift_detected_at']}]"
+                lines.append(line + "\n")
+            block = "".join(lines)
+            if current_size + len(block.encode("utf-8")) <= max_output_bytes:
+                output_parts.append(block)
 
         return "".join(output_parts)
 

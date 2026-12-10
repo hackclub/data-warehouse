@@ -623,3 +623,109 @@ def test_hidden_internal_schemas_are_not_listed_or_described(server, monkeypatch
         for schema, text in answers["describe"].items():
             assert "not found" in text and "hidden_probe" not in text, schema
         assert answers["columns"] == ([], 0)
+
+
+def test_describe_schema_gracefully_handles_missing_orchard_status_table(server, monkeypatch):
+    """Older databases without ops.orchard_sync_table_status still describe base_orchard_* cleanly."""
+    with server.admin() as conn, conn.cursor() as cur:
+        cur.execute("DROP TABLE IF EXISTS ops.orchard_sync_table_status")
+        cur.execute("CREATE SCHEMA IF NOT EXISTS base_orchard_legacy")
+        cur.execute("CREATE TABLE IF NOT EXISTS base_orchard_legacy.items (id int, name text)")
+
+    async def use(database):
+        return await database.describe_schema("base_orchard_legacy")
+
+    text = _on_database(server.mcp_url(), monkeypatch, use)
+    assert "# Schema: base_orchard_legacy" in text
+    assert "## base_orchard_legacy.items" in text
+    assert "Unmaterialized Orchard Source Tables" not in text
+
+
+def test_describe_schema_surfaces_orchard_sync_table_status(server, monkeypatch):
+    """describe_schema shows syncing, drift_paused, excluded_columns, redacted_columns, and unmaterialized tables."""
+    with server.admin() as conn, conn.cursor() as cur:
+        cur.execute("CREATE SCHEMA IF NOT EXISTS ops")
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ops.orchard_sync_table_status (
+                database_id TEXT NOT NULL,
+                target_schema TEXT NOT NULL,
+                source_schema TEXT NOT NULL,
+                table_name TEXT NOT NULL,
+                warehouse_table_name TEXT NOT NULL,
+                sync_status TEXT NOT NULL,
+                status_reason TEXT,
+                live_schema_fingerprint TEXT,
+                approved_schema_fingerprint TEXT,
+                drift_detected_at TIMESTAMPTZ,
+                drift_diff_json JSONB,
+                excluded_columns TEXT[] NOT NULL DEFAULT '{}',
+                redacted_columns TEXT[] NOT NULL DEFAULT '{}',
+                last_synced_at TIMESTAMPTZ,
+                approval_id UUID,
+                approval_version INTEGER,
+                ops_run_ref TEXT,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (database_id, source_schema, table_name)
+            )
+            """
+        )
+        cur.execute("CREATE SCHEMA IF NOT EXISTS base_orchard_demo")
+        cur.execute("CREATE TABLE IF NOT EXISTS base_orchard_demo.users (id int, handle text)")
+        cur.execute("CREATE TABLE IF NOT EXISTS base_orchard_demo.orders (id int, amount int)")
+        cur.execute("DELETE FROM ops.orchard_sync_table_status WHERE database_id IN ('db-demo', 'db-unmat')")
+        cur.execute(
+            """
+            INSERT INTO ops.orchard_sync_table_status (
+                database_id, target_schema, source_schema, table_name, warehouse_table_name,
+                sync_status, status_reason, drift_detected_at, excluded_columns, redacted_columns, last_synced_at
+            ) VALUES
+                (
+                    'db-demo', 'base_orchard_demo', 'public', 'users', 'users',
+                    'syncing', NULL, NULL, ARRAY['password_digest'], ARRAY['bio'], '2026-12-10T12:00:00Z'
+                ),
+                (
+                    'db-demo', 'base_orchard_demo', 'public', 'orders', 'orders',
+                    'drift_paused', 'Schema drift detected: added: coupon_code', '2026-12-10T12:05:00Z',
+                    ARRAY[]::text[], ARRAY[]::text[], '2026-12-10T11:00:00Z'
+                ),
+                (
+                    'db-demo', 'base_orchard_demo', 'public', 'new_feature', 'new_feature',
+                    'pending_initial_review', 'Awaiting initial approval', NULL,
+                    ARRAY[]::text[], ARRAY[]::text[], NULL
+                ),
+                (
+                    'db-demo', 'base_orchard_demo', 'public', 'sessions', 'sessions',
+                    'excluded', 'Contains session tokens', NULL,
+                    ARRAY[]::text[], ARRAY[]::text[], NULL
+                ),
+                (
+                    'db-unmat', 'base_orchard_unmaterialized', 'public', 'events', 'events',
+                    'pending_initial_review', 'Awaiting initial approval', NULL,
+                    ARRAY[]::text[], ARRAY[]::text[], NULL
+                )
+            """
+        )
+
+    async def use(database):
+        return {
+            "demo": await database.describe_schema("base_orchard_demo"),
+            "unmat": await database.describe_schema("base_orchard_unmaterialized"),
+        }
+
+    out = _on_database(server.mcp_url(), monkeypatch, use)
+    demo = out["demo"]
+    assert "Orchard sync status: syncing" in demo
+    assert "Excluded columns: password_digest" in demo
+    assert "Redacted columns: bio" in demo
+    assert "Orchard sync status: drift_paused" in demo
+    assert "drift_detected_at=" in demo
+    assert "Schema drift detected: added: coupon_code" in demo
+    assert "## Unmaterialized Orchard Source Tables" in demo
+    assert "public.new_feature (status: pending_initial_review) — Awaiting initial approval" in demo
+    assert "public.sessions (status: excluded) — Contains session tokens" in demo
+
+    unmat = out["unmat"]
+    assert "# Schema: base_orchard_unmaterialized" in unmat
+    assert "## Unmaterialized Orchard Source Tables" in unmat
+    assert "public.events (status: pending_initial_review) — Awaiting initial approval" in unmat

@@ -4,6 +4,7 @@ set -eu
 POLL_SLEEP_S="${ORCHARD_SYNC_POLL_SLEEP_S:-10}"
 DISCOVERY_INTERVAL_S="${ORCHARD_SYNC_DISCOVERY_INTERVAL_S:-900}"
 PERMISSIONS_INTERVAL_S="${ORCHARD_SYNC_PERMISSIONS_INTERVAL_S:-$DISCOVERY_INTERVAL_S}"
+CATALOG_INTERVAL_S="${ORCHARD_SYNC_CATALOG_INTERVAL_S:-$DISCOVERY_INTERVAL_S}"
 HEARTBEAT_FILE="${ORCHARD_SYNC_HEARTBEAT_FILE:-/tmp/orchard_sync_heartbeat}"
 
 if [ -x /app/.venv/bin/python ]; then
@@ -19,6 +20,7 @@ set -- "$PYTHON_BIN" /app/scripts/orchard_sync.py --verbose daemon \
     --poll-sleep-s "$POLL_SLEEP_S" \
     --discovery-interval-s "$DISCOVERY_INTERVAL_S" \
     --permissions-interval-s "$PERMISSIONS_INTERVAL_S" \
+    --catalog-interval-s "$CATALOG_INTERVAL_S" \
     --heartbeat-file "$HEARTBEAT_FILE"
 
 if [ -n "${ORCHARD_SYNC_ORG_ID:-}" ]; then

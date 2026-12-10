@@ -205,6 +205,12 @@ def truncate_pg_identifier(name: str, *, suffix: str = "", hash_len: int = 8) ->
     return f"{prefix}{tail}"
 
 
+def target_table_name(source_schema: str, table_name: str) -> str:
+    """Map a source ``(schema, table)`` into a safe table name inside ``base_orchard_*``."""
+    raw = table_name if source_schema == "public" else f"{source_schema}__{table_name}"
+    return truncate_pg_identifier(raw)
+
+
 def _env_int(name: str, default: int) -> int:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
