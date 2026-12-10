@@ -359,22 +359,39 @@ def test_legacy_airtable_raw_all_bases_and_dual_writer_are_mutually_exclusive(mo
         assert out.metadata["skipped"].value is True
     monkeypatch.delenv(schedules.AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR, raising=False)
 
-    # 3) When an airtable_sync schedule/sensor is RUNNING in Dagster, legacy schedule yields.
+    # 3) Verify mutual-exclusion constants match the real Dagster definitions (no name drift!),
+    #    and when an airtable_sync schedule/sensor is RUNNING in Dagster, legacy schedule yields.
+    assert schedules.AIRTABLE_DUAL_WRITER_INSTIGATORS == {
+        ad.airtable_warm_cold_schedule.name,
+        ad.airtable_daily_reconcile_schedule.name,
+        ad.airtable_hot_sync_sensor.name,
+    }
+    assert set(schedules.AIRTABLE_DUAL_WRITER_JOBS) == {
+        ad.airtable_hot_sync_job.name,
+        ad.airtable_warm_cold_sync_job.name,
+        ad.airtable_daily_reconcile_job.name,
+    }
     fake_running_inst = SimpleNamespace(
         all_instigator_state=lambda: [
-            SimpleNamespace(name="airtable_warm_cold_sync_schedule", status=SimpleNamespace(value="RUNNING"))
+            SimpleNamespace(name=ad.airtable_warm_cold_schedule.name, status=SimpleNamespace(value="RUNNING"))
         ],
         get_runs=lambda **kw: [],
     )
-    assert schedules.airtable_dual_writer_active_reason(fake_running_inst) == "airtable_warm_cold_sync_schedule is RUNNING"
+    assert (
+        schedules.airtable_dual_writer_active_reason(fake_running_inst)
+        == f"{ad.airtable_warm_cold_schedule.name} is RUNNING"
+    )
 
     fake_sensor_inst = SimpleNamespace(
         all_instigator_state=lambda: [
-            SimpleNamespace(name="airtable_hot_sync_sensor", status=SimpleNamespace(value="RUNNING"))
+            SimpleNamespace(name=ad.airtable_hot_sync_sensor.name, status=SimpleNamespace(value="RUNNING"))
         ],
         get_runs=lambda **kw: [],
     )
-    assert schedules.airtable_dual_writer_active_reason(fake_sensor_inst) == "airtable_hot_sync_sensor is RUNNING"
+    assert (
+        schedules.airtable_dual_writer_active_reason(fake_sensor_inst)
+        == f"{ad.airtable_hot_sync_sensor.name} is RUNNING"
+    )
 
     # 4) While a legacy materialize_airtable_raw_all_bases_job run is draining in-flight,
     #    airtable_sync data assets skip cleanly instead of writing concurrently.

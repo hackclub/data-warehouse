@@ -246,7 +246,7 @@ _SINGULAR = {
     "otps": "otp", "jwts": "jwt", "counts": "count", "totals": "total",
     "limits": "limit", "costs": "cost", "rewards": "reward", "awards": "award",
 }
-_DERIVED_FIELD_TYPES = frozenset({"multipleLookupValues", "lookup", "rollup", "formula"})
+_DERIVED_FIELD_TYPES = frozenset({"multipleLookupValues", "lookup", "rollup", "formula", "aiText"})
 _LINK_FIELD_TYPE = "multipleRecordLinks"
 
 

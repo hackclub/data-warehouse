@@ -1533,17 +1533,20 @@ def _upsert_engine_table_status(
             table_name = COALESCE(EXCLUDED.table_name, {TABLE_STATUS_TABLE}.table_name),
             sync_status = CASE
                 WHEN {TABLE_STATUS_TABLE}.sync_status = %s
-                     AND {TABLE_STATUS_TABLE}.approval_id IS NOT DISTINCT FROM EXCLUDED.approval_id
+                     AND EXCLUDED.approval_id IS NOT NULL
+                     AND {TABLE_STATUS_TABLE}.approval_id = EXCLUDED.approval_id
                 THEN {TABLE_STATUS_TABLE}.sync_status
                 ELSE EXCLUDED.sync_status
             END,
             status_reason = CASE
                 WHEN {TABLE_STATUS_TABLE}.sync_status = %s
-                     AND {TABLE_STATUS_TABLE}.approval_id IS NOT DISTINCT FROM EXCLUDED.approval_id
+                     AND EXCLUDED.approval_id IS NOT NULL
+                     AND {TABLE_STATUS_TABLE}.approval_id = EXCLUDED.approval_id
                 THEN {TABLE_STATUS_TABLE}.status_reason
                 WHEN {TABLE_STATUS_TABLE}.sync_status = %s
                      AND {TABLE_STATUS_TABLE}.pending_new_fields_count > 0
-                     AND {TABLE_STATUS_TABLE}.approval_id IS NOT DISTINCT FROM EXCLUDED.approval_id
+                     AND EXCLUDED.approval_id IS NOT NULL
+                     AND {TABLE_STATUS_TABLE}.approval_id = EXCLUDED.approval_id
                      AND {TABLE_STATUS_TABLE}.status_reason IS NOT NULL
                 THEN {TABLE_STATUS_TABLE}.status_reason
                 ELSE EXCLUDED.status_reason
@@ -1551,29 +1554,31 @@ def _upsert_engine_table_status(
             live_schema_fingerprint = COALESCE(EXCLUDED.live_schema_fingerprint, {TABLE_STATUS_TABLE}.live_schema_fingerprint),
             approved_schema_fingerprint = EXCLUDED.approved_schema_fingerprint,
             pending_new_fields_count = CASE
-                WHEN {TABLE_STATUS_TABLE}.approval_id IS NOT DISTINCT FROM EXCLUDED.approval_id
-                     AND EXCLUDED.approval_id IS NOT NULL
+                WHEN EXCLUDED.approval_id IS NOT NULL
+                     AND {TABLE_STATUS_TABLE}.approval_id = EXCLUDED.approval_id
                 THEN {TABLE_STATUS_TABLE}.pending_new_fields_count
                 ELSE 0
             END,
             pending_new_fields = CASE
-                WHEN {TABLE_STATUS_TABLE}.approval_id IS NOT DISTINCT FROM EXCLUDED.approval_id
-                     AND EXCLUDED.approval_id IS NOT NULL
+                WHEN EXCLUDED.approval_id IS NOT NULL
+                     AND {TABLE_STATUS_TABLE}.approval_id = EXCLUDED.approval_id
                 THEN {TABLE_STATUS_TABLE}.pending_new_fields
                 ELSE '{{}}'::text[]
             END,
             drift_detected_at = CASE
                 WHEN {TABLE_STATUS_TABLE}.sync_status = %s
-                     AND {TABLE_STATUS_TABLE}.approval_id IS NOT DISTINCT FROM EXCLUDED.approval_id
+                     AND EXCLUDED.approval_id IS NOT NULL
+                     AND {TABLE_STATUS_TABLE}.approval_id = EXCLUDED.approval_id
                 THEN {TABLE_STATUS_TABLE}.drift_detected_at
                 ELSE NULL
             END,
             drift_diff_json = CASE
                 WHEN {TABLE_STATUS_TABLE}.sync_status = %s
-                     AND {TABLE_STATUS_TABLE}.approval_id IS NOT DISTINCT FROM EXCLUDED.approval_id
-                THEN {TABLE_STATUS_TABLE}.drift_diff_json
-                WHEN {TABLE_STATUS_TABLE}.approval_id IS NOT DISTINCT FROM EXCLUDED.approval_id
                      AND EXCLUDED.approval_id IS NOT NULL
+                     AND {TABLE_STATUS_TABLE}.approval_id = EXCLUDED.approval_id
+                THEN {TABLE_STATUS_TABLE}.drift_diff_json
+                WHEN EXCLUDED.approval_id IS NOT NULL
+                     AND {TABLE_STATUS_TABLE}.approval_id = EXCLUDED.approval_id
                 THEN {TABLE_STATUS_TABLE}.drift_diff_json
                 ELSE NULL
             END,
@@ -1883,8 +1888,14 @@ def sync_table(
                         approval=approval,
                     )
                 conn.commit()
-            except Exception:
+            except Exception as exc:
                 conn.rollback()
+                logger.warning(
+                    "Failed recording drift_paused status for %s/%s: %s",
+                    base_id,
+                    table_id,
+                    redact_secrets(f"{type(exc).__name__}: {exc}", secrets, max_chars=200),
+                )
             return TableSyncResult(
                 base_id=base_id,
                 table_id=table_id,

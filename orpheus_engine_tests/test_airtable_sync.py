@@ -3042,6 +3042,12 @@ def test_derived_fields_reading_approval_excluded_or_redacted_fields_are_exclude
             "type": "formula",
             "options": {"formula": "{fldNote}", "referencedFieldIds": ["fldNote"]},
         },
+        {
+            "id": "fldAiAddrSummary",
+            "name": "AI Address Summary",
+            "type": "aiText",
+            "options": {"referencedFieldIds": ["fldAddr"]},
+        },
     ]
     t2_fields = [
         {"id": "fldTitle", "name": "Title", "type": "singleLineText"},
@@ -3079,9 +3085,9 @@ def test_derived_fields_reading_approval_excluded_or_redacted_fields_are_exclude
         },
     )
 
-    # Single-table: build_table_filter_plan must drop fldAddr, fldAddrCopy, AND fldNoteLeak, while keeping redacted fldNote & fldNoteRedactedCopy!
+    # Single-table: build_table_filter_plan must drop fldAddr, fldAddrCopy, fldNoteLeak, AND fldAiAddrSummary, while keeping redacted fldNote & fldNoteRedactedCopy!
     plan1 = build_table_filter_plan(t1_fields, frozenset(), approval=approval)
-    assert {"fldAddr", "fldAddrCopy", "fldNoteLeak"} <= plan1.excluded_field_ids
+    assert {"fldAddr", "fldAddrCopy", "fldNoteLeak", "fldAiAddrSummary"} <= plan1.excluded_field_ids
     assert "fldName" not in plan1.excluded_field_ids
     assert "fldNote" not in plan1.excluded_field_ids
     assert "fldNoteRedactedCopy" not in plan1.excluded_field_ids

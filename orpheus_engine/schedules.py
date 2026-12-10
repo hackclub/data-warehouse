@@ -429,7 +429,7 @@ materialize_airtable_raw_all_bases_job = dg.define_asset_job(
 # exclusions or redactions written by the dual-writer.
 AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR = "AIRTABLE_SYNC_OWNS_RAW_ALL_BASES"
 AIRTABLE_DUAL_WRITER_INSTIGATORS: frozenset[str] = frozenset({
-    "airtable_warm_cold_sync_schedule",
+    "airtable_warm_cold_schedule",
     "airtable_daily_reconcile_schedule",
     "airtable_hot_sync_sensor",
 })
