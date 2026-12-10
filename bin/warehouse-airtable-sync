@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Run the airtable_sync CLI in the app container, as the login the syncs use.
+
+    bin/warehouse-airtable-sync --elevated --reason "why" init-schema
+    bin/warehouse-airtable-sync --elevated --reason "why" sync-catalog [--base-id app…] [--full]
+    bin/warehouse-airtable-sync --elevated --reason "why" sync-permissions [--workspace-id wsp…]
+    bin/warehouse-airtable-sync --elevated --reason "why" pending-reviews [--json]
+    bin/warehouse-airtable-sync --elevated --reason "why" apply-approval --stdin < spec.json
+    bin/warehouse-airtable-sync --elevated --reason "why" status
+
+Runs this checkout's orpheus_engine/defs/airtable_sync/ and
+orpheus_engine/permission_grants.py, so a branch is tried before any merge. Uses
+SSH to the host; the warehouse password never reaches this machine. Only with a
+written reason, and only for a runbook step that names it or a request that asks
+for the write: the private ops runbook.
+
+AIRTABLE_PERSONAL_ACCESS_TOKEN, AIRTABLE_ENTERPRISE_PAT and
+AIRTABLE_ENTERPRISE_ACCOUNT_ID come from this shell's environment, never from
+argv. They travel to the container on stdin.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import io
+import json
+import os
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+BIN_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN_DIR))
+
+import _warehouse_airtable_sync_container as container  # noqa: E402
+from _warehouse_relay import (  # noqa: E402
+    APP_CONTAINER_VAR,
+    REPO_ROOT,
+    Refused,
+    clean_reason,
+    fail,
+    find_container,
+    relay_argv,
+)
+
+# Each command, and the secrets it needs from the caller's environment.
+ELEVATED_COMMANDS: dict[str, tuple[str, ...]] = {
+    "init-schema": (),
+    "sync-catalog": ("AIRTABLE_PERSONAL_ACCESS_TOKEN",),
+    "sync-permissions": ("AIRTABLE_ENTERPRISE_PAT", "AIRTABLE_ENTERPRISE_ACCOUNT_ID"),
+    "pending-reviews": (),
+    "apply-approval": (),
+    "status": (),
+}
+OPTIONAL_ENV: dict[str, tuple[str, ...]] = {
+    # Enterprise workspace discovery flags bases the PAT cannot read.
+    "sync-catalog": ("AIRTABLE_ENTERPRISE_PAT", "AIRTABLE_ENTERPRISE_ACCOUNT_ID"),
+}
+# Secrets and connection targets come from the environment, and the container
+# reaches Airtable directly, so none of these may be passed on argv.
+REFUSED_FLAGS = (
+    "--warehouse-url",
+    "--token",
+    "--pat",
+    "--api-token",
+    "--api-key",
+    "--enterprise-pat",
+    "--password",
+    "--ssh-relay",
+    "--ssh-relay-cmd",
+)
+
+# Paths under the repo root, uploaded so orpheus_engine.defs.airtable_sync imports
+# on its own, without the rest of orpheus_engine and its Dagster assets.
+UPLOAD_GLOBS = (
+    "orpheus_engine/defs/airtable_sync/*.py",
+    "orpheus_engine/permission_grants.py",
+    "scripts/airtable_sync.py",
+)
+EMPTY_PACKAGES = (
+    "orpheus_engine/__init__.py",
+    "orpheus_engine/defs/__init__.py",
+)
+
+
+def refuse_secret_flags(sync_args: list[str]) -> None:
+    for arg in sync_args:
+        if not arg.startswith("--"):
+            continue
+        name = arg.split("=", 1)[0]
+        # argparse accepts any unambiguous prefix, so refuse those too.
+        if len(name) > 2 and any(flag.startswith(name) for flag in REFUSED_FLAGS):
+            raise Refused(
+                f"{name} is not allowed here: secrets come from the environment "
+                "and the container reaches Airtable directly"
+            )
+
+
+def secrets_from_env(command: str) -> dict[str, str]:
+    supplied: dict[str, str] = {}
+    missing = []
+    for name in ELEVATED_COMMANDS[command]:
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            supplied[name] = value
+        else:
+            missing.append(name)
+    if missing:
+        raise Refused(f"{command} needs {', '.join(missing)} in this shell's environment")
+    for name in OPTIONAL_ENV.get(command, ()):
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            supplied[name] = value
+    return supplied
+
+
+def upload_files(repo_root: Path = REPO_ROOT) -> dict[str, bytes]:
+    files: dict[str, bytes] = {name: b"" for name in EMPTY_PACKAGES}
+    for pattern in UPLOAD_GLOBS:
+        matches = sorted(repo_root.glob(pattern))
+        if not matches:
+            raise Refused(f"nothing to upload at {pattern}")
+        for path in matches:
+            files[path.relative_to(repo_root).as_posix()] = path.read_bytes()
+    return files
+
+
+def tree_tar_b64(files: dict[str, bytes]) -> str:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        for name in sorted(files):
+            data = files[name]
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = 0o644
+            tar.addfile(info, io.BytesIO(data))
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def _prepare_stdin_payload(command: str, sync_args: list[str]) -> tuple[list[str], str | None]:
+    """apply-approval reads its spec here (--stdin or --file) and forwards it on stdin."""
+    if command != "apply-approval":
+        return list(sync_args), None
+    rewritten: list[str] = []
+    stdin_data: str | None = None
+    i = 0
+    while i < len(sync_args):
+        arg = sync_args[i]
+        if arg == "--stdin":
+            stdin_data = sys.stdin.read()
+            rewritten.append("--stdin")
+            i += 1
+        elif arg == "--file" and i + 1 < len(sync_args):
+            stdin_data = Path(sync_args[i + 1]).read_text(encoding="utf-8")
+            rewritten.append("--stdin")
+            i += 2
+        elif arg.startswith("--file="):
+            stdin_data = Path(arg.split("=", 1)[1]).read_text(encoding="utf-8")
+            rewritten.append("--stdin")
+            i += 1
+        else:
+            rewritten.append(arg)
+            i += 1
+    return rewritten, stdin_data
+
+
+def build_program(
+    command: str,
+    sync_args: list[str],
+    reason: str,
+    env: dict[str, str],
+    *,
+    stdin_data: str | None = None,
+) -> str:
+    body: dict[str, object] = {"command": command, "args": sync_args, "reason": reason, "env": env}
+    if stdin_data is not None:
+        body["stdin_data"] = stdin_data
+    payload_b64 = base64.b64encode(json.dumps(body).encode()).decode("ascii")
+    source = (BIN_DIR / "_warehouse_airtable_sync_container.py").read_text()
+    tree_b64 = tree_tar_b64(upload_files())
+    return f"{source}\n\nsys.exit(container_main({payload_b64!r}, {tree_b64!r}))\n"
+
+
+def _describe_checkout() -> str:
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(REPO_ROOT), *args], capture_output=True, text=True)
+
+    commit = git("rev-parse", "--short", "HEAD")
+    if commit.returncode != 0:
+        return "not a git checkout"
+    changed = git(
+        "status", "--porcelain", "--",
+        "orpheus_engine/defs/airtable_sync",
+        "orpheus_engine/permission_grants.py",
+        "scripts/airtable_sync.py",
+    ).stdout.strip()
+    return f"commit {commit.stdout.strip()}, {'uncommitted changes' if changed else 'clean'}"
+
+
+def run_elevated(command: str, sync_args: list[str], reason: str) -> int:
+    if command not in ELEVATED_COMMANDS:
+        raise Refused(f"--elevated runs only {', '.join(sorted(ELEVATED_COMMANDS))}, not `{command}`")
+    refuse_secret_flags(sync_args)
+    env = secrets_from_env(command)
+    forwarded_args, stdin_data = _prepare_stdin_payload(command, sync_args)
+    program = build_program(command, forwarded_args, reason, env, stdin_data=stdin_data)
+    name = find_container(APP_CONTAINER_VAR)
+    remote = relay_argv(["docker", "exec", "-i", name, f"{container.APP_ROOT}/.venv/bin/python", "-"])
+    print(
+        f"warehouse-airtable-sync: elevated airtable_sync {command} from {_describe_checkout()}; "
+        f"reason: {reason}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return subprocess.run(remote, input=program, text=True).returncode
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Run airtable_sync in the app container.",
+        usage='warehouse-airtable-sync --elevated --reason "<why>" <command> [args]',
+    )
+    parser.add_argument("--elevated", action="store_true")
+    parser.add_argument("--reason")
+    parser.add_argument("command")
+    parser.add_argument("sync_args", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+
+    try:
+        refuse_secret_flags(args.sync_args)
+        if not args.elevated:
+            raise Refused(
+                "airtable_sync writes to the warehouse, so this tool runs only with "
+                f'--elevated --reason "<why>" {args.command} ...'
+            )
+        return run_elevated(args.command, args.sync_args, clean_reason(args.reason))
+    except (Refused, ValueError, OSError) as error:
+        return fail(str(error))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

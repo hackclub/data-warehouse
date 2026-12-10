@@ -1,0 +1,1512 @@
+"""Unit and real-Postgres tests for orpheus_engine.defs.airtable_sync (Phase 1).
+
+Strictly synthetic fixtures (public repo): example.test emails, made-up ids.
+"""
+
+from __future__ import annotations
+
+import ast
+import copy
+import json
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import psycopg2
+import pytest
+
+from orpheus_engine.defs.airtable_sync import (
+    AirtableApiError,
+    AirtableApprovalError,
+    AirtableClient,
+    AirtableSyncSettings,
+    BaseInfo,
+    CatalogField,
+    DualRateLimiter,
+    InvalidRedactRule,
+    apply_airtable_approval_spec,
+    apply_base_catalog_snapshot,
+    apply_redact_rules,
+    approved_request_field_ids,
+    attachment_field_ids,
+    classify_table,
+    compile_linear,
+    compute_table_schema_fingerprint,
+    extract_base_id,
+    is_sensitive_field_name,
+    list_pending_airtable_reviews,
+    parse_retry_after,
+    record_pat_access_missing,
+    redact_secrets,
+    resolve_airtable_grants,
+    sanitize_attachments,
+    sync_airtable_catalog,
+    sync_airtable_permissions,
+    validate_redact_rule,
+)
+from orpheus_engine.defs.airtable_sync.approvals import AirtableApproval
+from orpheus_engine.defs.orchard_sync.permissions import sync_orchard_permissions
+from orpheus_engine.permission_grants import ensure_permission_schema
+from orpheus_engine_tests.test_orchard_permissions import FakeOrchardClient, _world
+from orpheus_engine_tests.test_orchard_sync import ephemeral_pg  # noqa: F401  (pytest fixture)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+FAKE_PAT = "pat" + "A1b2C3d4E5f6G7" + "." + "0123456789abcdef" * 4
+BASE = "appSynthBase00001"
+BASE2 = "appSynthBase00002"
+TBL = "tblSynthTable0001"
+TBL2 = "tblSynthTable0002"
+
+
+# --- Fakes --------------------------------------------------------------------------------
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.slept: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+class FakeResponse:
+    def __init__(self, status: int, body: Any = None, headers: dict[str, str] | None = None):
+        self.status_code = status
+        self._body = body if body is not None else {}
+        self.headers = headers or {}
+        self.text = json.dumps(self._body)
+        self.content = self.text.encode()
+
+    def json(self) -> Any:
+        return self._body
+
+
+class FakeSession:
+    def __init__(self, responses: list[FakeResponse] | None = None, default: FakeResponse | None = None):
+        self.responses = list(responses or [])
+        self.default = default or FakeResponse(200, {"ok": True})
+        self.calls: list[dict[str, Any]] = []
+
+    def request(self, method, url, params=None, json=None, headers=None, timeout=None):
+        self.calls.append({"method": method, "url": url, "params": params, "json": json, "headers": headers})
+        return self.responses.pop(0) if self.responses else self.default
+
+
+def _settings(**kw: Any) -> AirtableSyncSettings:
+    base = dict(
+        global_rate_per_s=4.0, global_burst=4, per_base_rate_per_s=2.0, per_base_burst=2,
+        backoff_base_s=0.5, backoff_max_s=8.0, recovery_successes=3, max_retries=4,
+    )
+    base.update(kw)
+    return AirtableSyncSettings(**base)
+
+
+def _client(session: FakeSession, clock: FakeClock, **kw: Any) -> AirtableClient:
+    settings = _settings(**kw)
+    limiter = DualRateLimiter(settings, clock=clock, sleep=clock.sleep)
+    import random
+
+    return AirtableClient(FAKE_PAT, settings, session=session, limiter=limiter, sleep=clock.sleep, rng=random.Random(7))
+
+
+# --- Rate limiter & HTTP ------------------------------------------------------------------
+
+def test_extract_base_id_matches_email_tools_patterns():
+    assert extract_base_id(f"/v0/meta/bases/{BASE}/tables") == BASE
+    assert extract_base_id(f"/v0/meta/bases/{BASE}") == BASE
+    assert extract_base_id(f"/v0/bases/{BASE}/webhooks/achX") == BASE
+    assert extract_base_id(f"/v0/{BASE}/{TBL}?fields[]=fldA") == BASE
+    assert extract_base_id(f"https://api.airtable.com/v0/{BASE}/{TBL}/listRecords") == BASE
+    assert extract_base_id("/v0/meta/bases") is None
+    assert extract_base_id("/v0/meta/enterpriseAccounts/entX/users") is None
+    assert extract_base_id("/v0/meta/workspaces/wspX") is None
+
+
+def test_dual_token_bucket_global_and_per_base():
+    clock = FakeClock()
+    limiter = DualRateLimiter(_settings(), clock=clock, sleep=clock.sleep)
+    # Per-base burst is 2: the third request on the same base waits 1/rate = 0.5s.
+    assert limiter.acquire(BASE) == 0 and limiter.acquire(BASE) == 0
+    assert limiter.acquire(BASE) == pytest.approx(0.5)
+    # Each base has its own bucket, but the global bucket (burst 4, 4/s) is shared:
+    # four different bases go at once, the fifth waits 1/4 s for a global token.
+    fresh_clock = FakeClock()
+    shared = DualRateLimiter(_settings(), clock=fresh_clock, sleep=fresh_clock.sleep)
+    assert [shared.acquire(f"appSynthMany{i:05d}") for i in range(4)] == [0, 0, 0, 0]
+    assert shared.acquire("appSynthMany00004") == pytest.approx(0.25)
+    # Requests that name no base (meta/enterprise endpoints) use only the global bucket.
+    assert shared.acquire(None) == pytest.approx(0.25)
+    # Over a long run the per-base rate holds: 20 requests on one base take ~10s at 2 req/s.
+    clock2 = FakeClock()
+    lim2 = DualRateLimiter(_settings(global_rate_per_s=50.0, global_burst=50), clock=clock2, sleep=clock2.sleep)
+    start = clock2.now
+    for _ in range(20):
+        lim2.acquire(BASE)
+    assert clock2.now - start == pytest.approx((20 - 2) / 2.0)
+
+
+def test_429_status_honours_retry_after_and_throttles_the_base_adaptively():
+    clock = FakeClock()
+    session = FakeSession([
+        FakeResponse(429, {"errors": [{"error": "RATE_LIMIT_REACHED"}]}, {"Retry-After": "3"}),
+        FakeResponse(200, {"records": []}),
+    ])
+    client = _client(session, clock)
+    assert client.request("GET", f"/v0/{BASE}/{TBL}") == {"records": []}
+    assert client.stats["retries_429"] == 1 and len(session.calls) == 2
+    assert sum(clock.slept) >= 3.0  # waited at least Retry-After
+    rate = client.limiter.base_rate(BASE)
+    assert 0.5 <= rate <= 1.0
+    # Another 429 halves again, never below the floor.
+    session.responses = [FakeResponse(429, {}, {}), FakeResponse(429, {}, {}), FakeResponse(200, {})]
+    client.request("GET", f"/v0/{BASE}/{TBL}")
+    assert client.limiter.base_rate(BASE) == pytest.approx(0.5)
+    # Gradual recovery: every `recovery_successes` successes multiply the rate by 1.25.
+    for _ in range(3):
+        client.request("GET", f"/v0/{BASE}/{TBL}")
+    assert client.limiter.base_rate(BASE) == pytest.approx(0.625)
+    for _ in range(60):
+        client.request("GET", f"/v0/{BASE}/{TBL}")
+    assert client.limiter.base_rate(BASE) == pytest.approx(2.0)
+    # Other bases were never throttled.
+    assert client.limiter.base_rate(BASE2) == pytest.approx(2.0)
+
+
+def test_429_text_in_an_error_body_does_not_trigger_backoff():
+    clock = FakeClock()
+    session = FakeSession([
+        FakeResponse(422, {"error": {"type": "INVALID_REQUEST", "message": "value 429 is invalid (HTTP 429?)"}}),
+    ])
+    client = _client(session, clock)
+    with pytest.raises(AirtableApiError) as info:
+        client.request("GET", f"/v0/{BASE}/{TBL}")
+    assert info.value.status_code == 422 and info.value.error_type == "INVALID_REQUEST"
+    assert client.stats["retries_429"] == 0 and len(session.calls) == 1
+    assert sum(clock.slept) == 0
+    assert client.limiter.base_rate(BASE) == pytest.approx(2.0)
+    # A 200 whose body mentions 429 is just data.
+    session.responses = [FakeResponse(200, {"records": [{"id": "rec429", "fields": {"n": "429"}}]})]
+    assert client.request("GET", f"/v0/{BASE}/{TBL}")["records"][0]["id"] == "rec429"
+    assert client.stats["retries_429"] == 0
+
+
+def test_429_retries_exhausted_and_5xx_retry():
+    clock = FakeClock()
+    session = FakeSession(default=FakeResponse(429, {}, {"Retry-After": "1"}))
+    client = _client(session, clock, max_retries=2)
+    with pytest.raises(AirtableApiError) as info:
+        client.request("GET", "/v0/meta/bases")
+    assert info.value.status_code == 429 and len(session.calls) == 3
+    session2 = FakeSession([FakeResponse(503, {}), FakeResponse(200, {"bases": []})])
+    client2 = _client(session2, FakeClock())
+    assert client2.request("GET", "/v0/meta/bases") == {"bases": []}
+    assert client2.stats["retries_5xx"] == 1
+
+
+def test_parse_retry_after_seconds_and_http_date():
+    now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+    assert parse_retry_after("30") == 30.0
+    assert parse_retry_after("1.5") == 1.5
+    assert parse_retry_after("Thu, 10 Dec 2026 12:00:10 GMT", now=now) == pytest.approx(10.0)
+    assert parse_retry_after("garbage") is None and parse_retry_after(None) is None
+    assert parse_retry_after("-4") == 0.0
+    assert parse_retry_after("99999") == 300.0
+
+
+def test_error_messages_never_carry_the_token():
+    session = FakeSession([FakeResponse(403, {"error": {"type": "NOT_AUTHORIZED", "message": f"bad token {FAKE_PAT}"}})])
+    client = _client(session, FakeClock())
+    with pytest.raises(AirtableApiError) as info:
+        client.request("GET", f"/v0/meta/bases/{BASE}/tables")
+    assert FAKE_PAT not in str(info.value)
+    assert "Authorization" not in repr(client) and FAKE_PAT not in repr(client)
+    assert session.calls[0]["headers"]["Authorization"] == f"Bearer {FAKE_PAT}"
+
+
+def test_list_records_falls_back_to_post_for_long_field_lists():
+    session = FakeSession(default=FakeResponse(200, {"records": [], "offset": None}))
+    client = _client(session, FakeClock())
+    short = [f"fld{i:014d}" for i in range(5)]
+    client.list_records_page(BASE, TBL, field_ids=short)
+    call = session.calls[-1]
+    assert call["method"] == "GET" and call["url"].endswith(f"/v0/{BASE}/{TBL}")
+    assert [v for k, v in call["params"] if k == "fields[]"] == short
+    assert ("returnFieldsByFieldId", "true") in call["params"]
+
+    many = [f"fld{i:014d}" for i in range(400)]  # ~10 KB of fields[] query string
+    method, path, params, body = client.list_records_request(BASE, TBL, field_ids=many, offset="itrX/recY")
+    assert (method, path, params) == ("POST", f"/v0/{BASE}/{TBL}/listRecords", None)
+    assert body["fields"] == many and body["offset"] == "itrX/recY" and body["returnFieldsByFieldId"] is True
+    client.list_records_page(BASE, TBL, field_ids=many)
+    call = session.calls[-1]
+    assert call["method"] == "POST" and call["url"].endswith("/listRecords") and call["json"]["fields"] == many
+    assert client.stats["post_list_records"] == 1
+    # The POST counts against the same base bucket.
+    assert extract_base_id(f"/v0/{BASE}/{TBL}/listRecords") == BASE
+
+
+def test_iter_records_follows_offsets():
+    session = FakeSession([
+        FakeResponse(200, {"records": [{"id": "rec1"}], "offset": "o1"}),
+        FakeResponse(200, {"records": [{"id": "rec2"}]}),
+    ])
+    client = _client(session, FakeClock())
+    assert [r["id"] for r in client.iter_records(BASE, TBL)] == ["rec1", "rec2"]
+    assert ("offset", "o1") in session.calls[1]["params"]
+
+
+# --- Attachments ------------------------------------------------------------------------
+
+SCHEMA_FIELDS = [
+    {"id": "fldName", "name": "Name", "type": "singleLineText"},
+    {"id": "fldFiles", "name": "Files", "type": "multipleAttachments"},
+    {"id": "fldLink", "name": "Website", "type": "url"},
+    {"id": "fldButton", "name": "Open", "type": "button"},
+    {"id": "fldLookupFiles", "name": "Linked files", "type": "multipleLookupValues",
+     "options": {"result": {"type": "multipleAttachments"}, "recordLinkFieldId": "fldLinkRec",
+                 "fieldIdInLinkedTable": "fldOtherFiles"}},
+    {"id": "fldLookupText", "name": "Linked text", "type": "multipleLookupValues",
+     "options": {"result": {"type": "singleLineText"}}},
+]
+
+
+def test_attachment_sanitizer_strips_signed_urls_only_on_attachment_fields():
+    attachment = {
+        "id": "attX", "url": "https://v5.airtableusercontent.example.test/signed", "filename": "a.png",
+        "size": 10, "type": "image/png", "width": 2, "height": 3,
+        "thumbnails": {"small": {"url": "https://signed.example.test/s", "width": 1, "height": 1}},
+    }
+    fields = {
+        "fldName": "Example",
+        "fldFiles": [attachment],
+        "fldLink": "https://example.test/page",
+        "fldButton": {"label": "Open", "url": "https://example.test/button"},
+        "fldLookupFiles": [attachment],
+        "fldLookupText": [{"url": "https://example.test/not-an-attachment"}],
+    }
+    ids = attachment_field_ids(SCHEMA_FIELDS)
+    assert ids == {"fldFiles", "fldLookupFiles"}
+    out = sanitize_attachments(fields, ids)
+    expected = {"id": "attX", "filename": "a.png", "size": 10, "type": "image/png", "width": 2, "height": 3}
+    assert out["fldFiles"] == [expected] and out["fldLookupFiles"] == [expected]
+    # Generic url keys elsewhere are preserved untouched.
+    assert out["fldLink"] == "https://example.test/page"
+    assert out["fldButton"] == {"label": "Open", "url": "https://example.test/button"}
+    assert out["fldLookupText"] == [{"url": "https://example.test/not-an-attachment"}]
+    assert fields["fldFiles"][0]["url"]  # input not mutated
+
+
+# --- Redaction ----------------------------------------------------------------------------
+
+def test_secret_redaction():
+    text = (
+        f"Authorization: Bearer {FAKE_PAT} dsn=postgres://sync:s3cr3t-value@db.example.test/wh "
+        "password=hunter2&x=1 legacy keyAAAAAAAAAAAAAA"
+    )
+    out = redact_secrets(text, ("extra-secret",))
+    for secret in (FAKE_PAT, "s3cr3t-value", "hunter2", "keyAAAAAAAAAAAAAA"):
+        assert secret not in out
+    assert "db.example.test" in out
+    assert redact_secrets("only extra-secret here", ("extra-secret",)) == "only [REDACTED] here"
+
+
+def test_redaction_is_linear_time_and_redos_resistant():
+    evil = compile_linear("(a+)+$")
+    payload = "a" * 200_000 + "!"
+    start = time.perf_counter()
+    assert evil.search(payload) is None
+    rule = validate_redact_rule({"pattern": "(x+x+)+y", "replacement": "-", "flags": "g"})
+    assert apply_redact_rules("x" * 100_000, [rule]) == "x" * 100_000
+    assert redact_secrets("a" * 200_000 + "password=" + "b" * 50_000)
+    assert time.perf_counter() - start < 1.0  # milliseconds in practice; a backtracking engine takes forever
+
+
+def test_redact_rule_validation_and_application():
+    rules = [validate_redact_rule({"pattern": r"\d{3}-(\d{4})", "replacement": r"***-\1", "flags": "g"})]
+    assert apply_redact_rules("Call 555-1234 or 555-9999", rules) == "Call ***-1234 or ***-9999"
+    assert apply_redact_rules(["a 555-1234", 7], rules) == ["a ***-1234", 7]
+    first_only = [{"pattern": "a", "replacement": "b", "flags": ""}]
+    assert apply_redact_rules("aaa", first_only) == "baa"
+    assert apply_redact_rules("ABC abc", [{"pattern": "abc", "replacement": "-", "flags": "gi"}]) == "- -"
+    for bad in (
+        {"pattern": "(?<=a)b", "replacement": ""},          # lookaround: RE2 refuses
+        {"pattern": r"(a)\1", "replacement": ""},           # backreference: RE2 refuses
+        {"pattern": "a", "replacement": r"\2"},             # missing group
+        {"pattern": "(?P<x>a)", "replacement": r"\g<y>"},   # missing named group
+        {"pattern": "a", "replacement": "", "flags": "gx"},  # unsupported flag
+        {"pattern": "a", "replacement": "", "flags": "gg"},  # duplicate flag
+        {"pattern": "", "replacement": ""},
+        {"pattern": "a"},
+        "not-an-object",
+    ):
+        with pytest.raises(InvalidRedactRule):
+            validate_redact_rule(bad)
+
+
+def test_settings_repr_redacts_tokens_and_dsn():
+    settings = AirtableSyncSettings.from_env({
+        "AIRTABLE_PERSONAL_ACCESS_TOKEN": FAKE_PAT,
+        "AIRTABLE_ENTERPRISE_PAT": "synthetic-enterprise-pat",
+        "AIRTABLE_ENTERPRISE_ACCOUNT_ID": "entSynthetic0001",
+        "WAREHOUSE_COOLIFY_URL": "postgres://u:synthetic-db-password@h/db",
+        "AIRTABLE_SYNC_PER_BASE_RATE_PER_S": "1.5",
+    })
+    for text in (repr(settings), str(settings), f"{settings}"):
+        assert FAKE_PAT not in text and "synthetic-enterprise-pat" not in text
+        assert "synthetic-db-password" not in text
+        assert "pat=<set>" in text and "entSynthetic0001" in text
+    assert settings.per_base_rate_per_s == 1.5
+    assert settings.global_rate_per_s == 20.0 and settings.max_get_url_bytes == 6000
+    assert settings.reconcile_per_base_rate_per_s == 1.0
+    with pytest.raises(ValueError):
+        AirtableSyncSettings(per_base_rate_per_s=0)
+
+
+def test_sensitive_field_names():
+    for name in ("Password", "API Key", "apiKey", "Slack Token", "Client Secret", "SSN", "Recovery codes"):
+        assert is_sensitive_field_name(name), name
+    for name in ("Name", "Token count", "Tokens earned", "Keynote", "Email", "Session date", "Passport country"):
+        assert not is_sensitive_field_name(name), name
+
+
+# --- Drift classification (pure) ------------------------------------------------------------
+
+def _cf(fid: str, name: str, ftype: str, options: dict | None = None, table: str = TBL) -> CatalogField:
+    return CatalogField.from_api(table, {"id": fid, "name": name, "type": ftype, "options": options or {}})
+
+
+def _approval(fields: dict[str, CatalogField], actions: dict[str, str], table_action: str = "include") -> AirtableApproval:
+    rules = {
+        fid: {"action": actions.get(fid, "include"), "field_name": f.field_name, "field_type": f.field_type,
+              "definition_fingerprint": f.definition_fingerprint}
+        for fid, f in fields.items()
+    }
+    return AirtableApproval(
+        approval_id="00000000-0000-0000-0000-00000000000a", base_id=BASE, table_id=TBL, version=1,
+        base_action="include", table_action=table_action,
+        table_schema_fingerprint=compute_table_schema_fingerprint(f.as_raw() for f in fields.values()),
+        approved_fields=rules,
+    )
+
+
+def test_classifier_new_fields_and_renames_are_non_disruptive():
+    live = {
+        "fldA": _cf("fldA", "Name", "singleLineText"),
+        "fldB": _cf("fldB", "Score", "number"),
+        "fldC": _cf("fldC", "Total", "formula", {"formula": "{fldB}*2", "referencedFieldIds": ["fldB"]}),
+    }
+    approval = _approval(live, {})
+    assert classify_table(None, live).sync_status == "pending_initial_review"
+    assert classify_table(approval, live).sync_status == "syncing"
+
+    grown = {**live, "fldNew": _cf("fldNew", "Notes", "multilineText")}
+    d = classify_table(approval, grown)
+    assert d.sync_status == "syncing" and d.pending_new_field_ids == ["fldNew"]
+    assert approved_request_field_ids(approval, grown) == ["fldA", "fldB", "fldC"]  # new field not requested
+
+    renamed = {**live, "fldA": _cf("fldA", "Full name", "singleLineText")}
+    d = classify_table(approval, renamed)
+    assert d.sync_status == "syncing"
+    assert d.drift_diff["renamed_fields"] == [{"field_id": "fldA", "before": "Name", "after": "Full name"}]
+
+    to_secret = {**live, "fldA": _cf("fldA", "API Key", "singleLineText")}
+    d = classify_table(approval, to_secret)
+    assert d.sync_status == "drift_paused" and "credential-like" in d.status_reason
+
+    removed = {k: v for k, v in live.items() if k != "fldA"}
+    assert classify_table(approval, removed).sync_status == "syncing"
+
+
+def test_classifier_type_formula_and_reference_changes_pause():
+    live = {
+        "fldA": _cf("fldA", "Name", "singleLineText"),
+        "fldB": _cf("fldB", "Score", "number"),
+        "fldS": _cf("fldS", "Hidden", "singleLineText"),
+        "fldC": _cf("fldC", "Total", "formula", {"formula": "{fldB}*2", "referencedFieldIds": ["fldB"]}),
+    }
+    approval = _approval(live, {"fldS": "exclude"})
+    assert classify_table(approval, live).sync_status == "syncing"
+
+    typed = {**live, "fldB": _cf("fldB", "Score", "singleLineText")}
+    d = classify_table(approval, typed)
+    assert d.sync_status == "drift_paused" and d.drift_diff["type_changed"][0]["field_id"] == "fldB"
+
+    reformulated = {**live, "fldC": _cf("fldC", "Total", "formula", {"formula": "{fldB}*3", "referencedFieldIds": ["fldB"]})}
+    assert classify_table(approval, reformulated).sync_status == "drift_paused"
+
+    leaks = {**live, "fldC": _cf("fldC", "Total", "formula", {"formula": "{fldS}", "referencedFieldIds": ["fldS"]})}
+    d = classify_table(approval, leaks)
+    assert d.sync_status == "drift_paused"
+    assert {"fldS"} <= set(d.drift_diff["unapproved_references"][0]["references"])
+
+    # Display-only option changes and changes to excluded fields never pause.
+    recolored = {**live, "fldB": _cf("fldB", "Score", "number", {"precision": 2})}
+    assert classify_table(approval, recolored).sync_status == "syncing"
+    excluded_changed = {**live, "fldS": _cf("fldS", "Hidden", "number")}
+    assert classify_table(approval, excluded_changed).sync_status == "syncing"
+    assert classify_table(_approval(live, {}, table_action="exclude"), live).sync_status == "excluded"
+    assert classify_table(approval, live, base_excluded=True).sync_status == "excluded"
+
+
+# --- Permission resolution (pure) -----------------------------------------------------------
+
+ACCOUNT_ID = "entSynthAccount01"
+WS1 = "wspSynthSpace0001"
+WS2 = "wspSynthSpace0002"
+BASE3 = "appSynthBase00003"  # a sibling of BASE in WS1
+GROUP_OK = "ugpSynthGroup0001"
+GROUP_FORBIDDEN = "ugpSynthGroup0002"
+GROUP_BASE_ONLY = "ugpSynthGroup0003"  # a base-only group on BASE3, listed on the workspace
+GROUP_IFACE = "ugpSynthGroup0004"      # only ever seen on an interface (not in account.groupIds)
+IFACE = "pbdSynthIface001"
+SHARE_VIEW = "shrSynthView001"
+
+
+def _ws_collab(user_id: str, email: str, level: str, **kw: Any) -> dict[str, Any]:
+    return {"userId": user_id, "email": email, "permissionLevel": level, "createdTime": "2026-01-01T00:00:00.000Z", **kw}
+
+
+def _airtable_world() -> dict[str, Any]:
+    """Synthetic Enterprise data in the current Airtable response shapes.
+
+    Workspaces and bases carry top-level ``individualCollaborators`` /
+    ``groupCollaborators`` (``{workspaceCollaborators, baseCollaborators}``) and
+    ``inviteLinks`` (``{workspaceInviteLinks, baseInviteLinks}``); on a workspace the
+    ``base…`` entries carry a ``baseId``. Interfaces carry flat lists.
+    """
+    admin = _ws_collab("usrA", "admin@example.test", "owner")
+    return {
+        "account": {"id": ACCOUNT_ID, "workspaceIds": [WS1, WS2],
+                    "userIds": ["usrA", "usrB", "usrC", "usrOff"],
+                    "groupIds": [GROUP_OK, GROUP_FORBIDDEN, GROUP_BASE_ONLY]},
+        "users": [
+            {"id": "usrA", "email": "Admin@Example.test", "state": "provisioned", "isAdmin": True,
+             "collaborations": {"workspaceCollaborations": [{"workspaceId": WS1, "permissionLevel": "owner"}],
+                                "baseCollaborations": [], "interfaceCollaborations": []}},
+            {"id": "usrB", "email": "editor@example.test", "state": "provisioned",
+             "collaborations": {"workspaceCollaborations": [{"workspaceId": WS1, "permissionLevel": "read"}],
+                                "baseCollaborations": [{"baseId": BASE, "permissionLevel": "edit"}],
+                                "interfaceCollaborations": [{"interfaceId": IFACE, "baseId": BASE,
+                                                             "permissionLevel": "comment"}]}},
+            {"id": "usrC", "email": "reader@example.test", "state": "provisioned",
+             "collaborations": {"baseCollaborations": [{"baseId": BASE2, "permissionLevel": "read"}]}},
+            {"id": "usrOff", "email": "gone@example.test", "state": "deactivated",
+             "collaborations": {"baseCollaborations": [{"baseId": BASE, "permissionLevel": "owner"}]}},
+        ],
+        "workspaces": {
+            WS1: {"id": WS1, "name": "Synthetic Space", "baseIds": [BASE, BASE3],
+                  "individualCollaborators": {
+                      "workspaceCollaborators": [admin, _ws_collab("usrO2", "owner2@external.example.test", "read")],
+                      "baseCollaborators": [_ws_collab("usrBo", "baseonly@external.example.test", "edit",
+                                                       baseId=BASE3)],
+                  },
+                  "groupCollaborators": {
+                      "workspaceCollaborators": [{"groupId": GROUP_OK, "name": "Reviewers", "permissionLevel": "comment"}],
+                      "baseCollaborators": [{"groupId": GROUP_BASE_ONLY, "name": "Base-only", "baseId": BASE3,
+                                             "permissionLevel": "read"}],
+                  },
+                  "inviteLinks": {
+                      "workspaceInviteLinks": [{"id": "invSynthWs001", "type": "multiUse", "permissionLevel": "read"}],
+                      "baseInviteLinks": [{"id": "invSynthBaseOnly", "type": "multiUse", "baseId": BASE3,
+                                           "permissionLevel": "comment"}],
+                  }},
+            WS2: {"id": WS2, "name": "Second Space", "baseIds": [BASE2],
+                  "individualCollaborators": {"workspaceCollaborators": [], "baseCollaborators": []},
+                  "groupCollaborators": {"workspaceCollaborators": [], "baseCollaborators": []},
+                  "inviteLinks": {"workspaceInviteLinks": [], "baseInviteLinks": []}},
+        },
+        "bases": {
+            BASE: {"id": BASE, "name": "Synthetic Base", "workspaceId": WS1, "permissionLevel": "owner",
+                   "individualCollaborators": {
+                       "baseCollaborators": [
+                           _ws_collab("usrB", "editor@example.test", "create"),
+                           _ws_collab("usrGuest", "guest@external.example.test", "read"),
+                           _ws_collab("usrO2", "owner2@external.example.test", "owner"),
+                           _ws_collab("usrOff", "gone@example.test", "owner"),  # deactivated in the Enterprise
+                       ],
+                       "workspaceCollaborators": [admin],
+                   },
+                   "groupCollaborators": {
+                       "baseCollaborators": [{"groupId": GROUP_FORBIDDEN, "name": "Locked group", "permissionLevel": "edit"}],
+                       "workspaceCollaborators": [{"groupId": GROUP_OK, "name": "Reviewers", "permissionLevel": "comment"}],
+                   },
+                   "inviteLinks": {
+                       "baseInviteLinks": [{"id": "invSynthBase01", "type": "singleUse",
+                                            "invitedEmail": "pending@example.test", "permissionLevel": "edit"}],
+                       "workspaceInviteLinks": [{"id": "invSynthWs001", "type": "multiUse", "permissionLevel": "read"}],
+                   },
+                   "interfaces": {IFACE: {
+                       "id": IFACE, "name": "Dashboard", "createdTime": "2026-01-01T00:00:00.000Z",
+                       "individualCollaborators": [
+                           _ws_collab("usrC", "reader@example.test", "read"),
+                           _ws_collab("usrIg", "ifaceguest@external.example.test", "comment"),
+                       ],
+                       "groupCollaborators": [{"groupId": GROUP_IFACE, "name": "Iface viewers", "permissionLevel": "read"}],
+                       "inviteLinks": [{"id": "invSynthIface01", "type": "multiUse", "permissionLevel": "read"}],
+                   }}},
+            BASE2: {"id": BASE2, "name": "Second Base", "workspaceId": WS2,
+                    "individualCollaborators": {"baseCollaborators": [], "workspaceCollaborators": []},
+                    "groupCollaborators": {"baseCollaborators": [], "workspaceCollaborators": []},
+                    "inviteLinks": {"baseInviteLinks": [], "workspaceInviteLinks": []}, "interfaces": {}},
+            BASE3: {"id": BASE3, "name": "Third Base", "workspaceId": WS1,
+                    "individualCollaborators": {
+                        "baseCollaborators": [_ws_collab("usrBo", "baseonly@external.example.test", "edit")],
+                        "workspaceCollaborators": [admin],
+                    },
+                    "groupCollaborators": {"baseCollaborators": [], "workspaceCollaborators": []},
+                    "inviteLinks": {"baseInviteLinks": [], "workspaceInviteLinks": []}, "interfaces": {}},
+        },
+        "shares": {
+            BASE: [
+                {"shareId": SHARE_VIEW, "type": "view", "state": "enabled", "viewId": "viwSynthView0001",
+                 "isPasswordProtected": False, "restrictedToEnterpriseMembers": True},
+                {"shareId": "shrSynthOff0001", "type": "view", "state": "disabled"},
+            ],
+            BASE2: [{"shareId": "shrSynthBase002", "type": "base", "state": "enabled",
+                     "restrictedToEmailDomains": ["example.test"]},
+                    {"shareId": "shrSynthBlock01", "type": "blockInstallation", "state": "enabled"}],
+        },
+        "groups": {
+            GROUP_OK: {"id": GROUP_OK, "name": "Reviewers", "members": [
+                {"userId": "usrB", "email": "editor@example.test", "role": "member"},
+                {"userId": "usrC", "email": "reader@example.test", "role": "manager"},
+            ]},
+            GROUP_BASE_ONLY: {"id": GROUP_BASE_ONLY, "name": "Base-only", "members": [
+                {"userId": "usrBo", "email": "baseonly@external.example.test", "role": "member"},
+            ]},
+            GROUP_IFACE: {"id": GROUP_IFACE, "name": "Iface viewers", "members": [
+                {"userId": "usrB", "email": "editor@example.test", "role": "member"},
+            ]},
+        },
+        "forbidden_groups": {GROUP_FORBIDDEN},
+    }
+
+
+class FakeEnterpriseClient:
+    def __init__(self, world: dict[str, Any]):
+        self.world = world
+        self.calls: list[str] = []
+
+    def get_enterprise_account(self, account_id):
+        self.calls.append("account")
+        return copy.deepcopy(self.world["account"])
+
+    def get_enterprise_users(self, account_id, user_ids, **_kw):
+        ids = set(user_ids)
+        return [copy.deepcopy(u) for u in self.world["users"] if u["id"] in ids]
+
+    def get_workspace(self, ws_id):
+        return copy.deepcopy(self.world["workspaces"][ws_id])
+
+    def get_base_collaborators(self, base_id):
+        if base_id in self.world.get("unreadable_bases", set()):
+            raise AirtableApiError(403, "GET", f"/v0/meta/bases/{base_id}", "forbidden", "NOT_AUTHORIZED")
+        return copy.deepcopy(self.world["bases"][base_id])
+
+    def list_base_shares(self, base_id):
+        status = self.world.get("shares_errors", {}).get(base_id)
+        if status:
+            raise AirtableApiError(status, "GET", f"/v0/meta/bases/{base_id}/shares", "not found", "NOT_FOUND")
+        return copy.deepcopy(self.world["shares"].get(base_id, []))
+
+    def get_group(self, group_id):
+        self.calls.append(f"group:{group_id}")
+        if group_id in self.world["forbidden_groups"]:
+            raise AirtableApiError(403, "GET", f"/v0/meta/groups/{group_id}", "forbidden", "NOT_AUTHORIZED")
+        return copy.deepcopy(self.world["groups"][group_id])
+
+    # Catalog-side enterprise discovery uses the same client shape.
+    def list_bases(self):
+        return []
+
+
+def _resolve_world(world):
+    readable = {k: v for k, v in world["groups"].items()}
+    return resolve_airtable_grants(ACCOUNT_ID, world["account"], world["users"], world["workspaces"],
+                                   world["bases"], world["shares"], readable)
+
+
+def test_airtable_role_precedence_and_sources():
+    grants, memberships, stats = _resolve_world(_airtable_world())
+    g = {(k[0], k[1], k[2]): v for k, v in grants.items()}
+    # editor: workspace read cascades to base read, base edit (user collab) and create (base detail) → create wins.
+    editor_base = g[("editor@example.test", "base", BASE)]
+    assert editor_base.role == "create" and editor_base.grant_source == "base_collaborator"
+    assert set(editor_base.details["sources"]) == {
+        "base_collaborator:create", "base_collaborator:edit", "workspace_collaborator:read",
+    }
+    assert g[("editor@example.test", "workspace", WS1)].role == "read"
+    assert g[("editor@example.test", "interface", IFACE)].role == "comment"
+    # Enterprise admin owns the workspace, cascaded to both its bases; normalized email.
+    assert g[("admin@example.test", "enterprise_account", ACCOUNT_ID)].role == "admin"
+    assert g[("admin@example.test", "base", BASE)].role == "owner"
+    assert g[("admin@example.test", "base", BASE3)].role == "owner"
+    # External guest from the base detail, pending invite, invite link, group grants.
+    assert g[("guest@external.example.test", "base", BASE)].role == "read"
+    assert g[("pending@example.test", "base", BASE)].grant_source == "pending_invite"
+    assert g[("invite_link:invSynthWs001", "base", BASE)].role == "read"
+    assert g[(f"group:{GROUP_OK}", "workspace", WS1)].role == "comment"
+    assert g[(f"group:{GROUP_OK}", "base", BASE)].role == "comment"
+    assert g[(f"group:{GROUP_FORBIDDEN}", "base", BASE)].role == "edit"
+    # Deactivated users never get grants, even where a base still lists them.
+    assert not any(k[0] == "gone@example.test" for k in g)
+    assert stats["users_skipped_inactive"] == 1 and stats["collaborators_skipped_inactive"] == 1
+    assert {(m.group_id, m.member_id, m.member_role) for m in memberships} == {
+        (GROUP_OK, "usrB", "member"), (GROUP_OK, "usrC", "manager"),
+        (GROUP_BASE_ONLY, "usrBo", "member"), (GROUP_IFACE, "usrB", "member"),
+    }
+    assert all(k == (v.principal_email, v.resource_type, v.resource_id) for k, v in grants.items())
+
+
+def _granted(grants, principal: str) -> set[tuple[str, str]]:
+    return {(rt, rid) for (p, rt, rid) in grants if p == principal}
+
+
+def test_workspace_base_only_collaborators_and_invites_grant_only_their_base():
+    world = _airtable_world()
+    for bases in (world["bases"], {}):  # the workspace response alone is enough, and never over-grants
+        grants, _m, _s = resolve_airtable_grants(ACCOUNT_ID, world["account"], [], world["workspaces"],
+                                                 bases, {}, {})
+        for principal, role, source in (
+            ("baseonly@external.example.test", "edit", "base_collaborator"),
+            (f"group:{GROUP_BASE_ONLY}", "read", "group_base_collaborator"),
+            ("invite_link:invSynthBaseOnly", "comment", "invite_link"),
+        ):
+            assert _granted(grants, principal) == {("base", BASE3)}, principal  # not WS1, not sibling BASE
+            grant = grants[(principal, "base", BASE3)]
+            assert (grant.role, grant.grant_source, grant.org_id) == (role, source, WS1)
+        # Workspace-level entries still cascade to the workspace and every base in it.
+        assert _granted(grants, "invite_link:invSynthWs001") == {("workspace", WS1), ("base", BASE), ("base", BASE3)}
+        assert _granted(grants, f"group:{GROUP_OK}") >= {("workspace", WS1), ("base", BASE), ("base", BASE3)}
+
+
+def test_deprecated_collaborators_key_is_a_fallback_only():
+    ws = {"id": WS1, "name": "Legacy", "baseIds": [BASE, BASE3], "collaborators": {
+        "workspaceCollaborators": [_ws_collab("usrA", "admin@example.test", "owner")],
+        "baseCollaborators": [_ws_collab("usrBo", "baseonly@external.example.test", "read", baseId=BASE3)],
+    }}
+    base = {"id": BASE, "name": "Legacy base", "collaborators": {
+        "baseCollaborators": [_ws_collab("usrGuest", "guest@external.example.test", "edit")],
+        "workspaceCollaborators": [_ws_collab("usrA", "admin@example.test", "owner")],
+    }}
+    grants, _m, _s = resolve_airtable_grants(ACCOUNT_ID, {}, [], {WS1: ws}, {BASE: base}, {}, {})
+    assert _granted(grants, "baseonly@external.example.test") == {("base", BASE3)}
+    assert _granted(grants, "admin@example.test") == {("workspace", WS1), ("base", BASE), ("base", BASE3)}
+    assert grants[("guest@external.example.test", "base", BASE)].grant_source == "base_collaborator"
+    # Top-level keys present: the deprecated key is ignored, not double-counted.
+    both = dict(base, individualCollaborators={"baseCollaborators": []})
+    grants, _m, _s = resolve_airtable_grants(ACCOUNT_ID, {}, [], {}, {BASE: both}, {}, {})
+    assert not _granted(grants, "guest@external.example.test")
+
+
+def test_interface_collaborators_groups_and_invites_are_interface_grants():
+    world = _airtable_world()
+    grants, _m, stats = _resolve_world(world)
+    assert stats["interfaces_scanned"] == 1
+    for principal, role, source in (
+        ("reader@example.test", "read", "interface_collaborator"),
+        ("ifaceguest@external.example.test", "comment", "interface_collaborator"),
+        (f"group:{GROUP_IFACE}", "read", "group_interface_collaborator"),
+        ("invite_link:invSynthIface01", "read", "invite_link"),
+    ):
+        grant = grants[(principal, "interface", IFACE)]
+        assert (grant.role, grant.grant_source, grant.details["base_id"]) == (role, source, BASE), principal
+    assert _granted(grants, "ifaceguest@external.example.test") == {("interface", IFACE)}
+    assert _granted(grants, f"group:{GROUP_IFACE}") == {("interface", IFACE)}
+    # Group ids come from account.groupIds and every groupCollaborators list, interfaces included.
+    from orpheus_engine.defs.airtable_sync.permissions import _group_ids_seen
+
+    account = dict(world["account"], groupIds=[])
+    assert _group_ids_seen(account, world["workspaces"], world["bases"]) == sorted(
+        [GROUP_OK, GROUP_FORBIDDEN, GROUP_BASE_ONLY, GROUP_IFACE])
+
+
+def test_share_links_are_hashed_and_read_only():
+    from orpheus_engine.defs.airtable_sync.permissions import share_link_resource_id
+
+    grants, _m, stats = _resolve_world(_airtable_world())
+    shares = {k: v for k, v in grants.items() if k[1] == "share_link"}
+    assert stats["shares_enabled"] == 3 and len(shares) == 3
+    view = shares[("public:share_link", "share_link", share_link_resource_id(SHARE_VIEW))]
+    assert view.resource_id.startswith("share:") and len(view.resource_id) == len("share:") + 16
+    assert view.details == {
+        "base_id": BASE, "share_type": "view", "view_id": "viwSynthView0001", "state": "enabled",
+        "is_password_protected": False, "restricted_to_enterprise_members": True,
+        "sources": ["share_link:read"],
+    }
+    assert {g.details["share_type"] for g in shares.values()} == {"view", "base", "blockInstallation"}
+    assert {g.role for g in shares.values()} == {"read"}
+    for grant in shares.values():
+        assert "shr" not in json.dumps([grant.resource_id, grant.resource_name, grant.details_json])
+    assert share_link_resource_id(SHARE_VIEW) == share_link_resource_id(SHARE_VIEW)  # stable across runs
+
+
+# --- Zero personal-tool dependency ------------------------------------------------------------
+
+def test_airtable_sync_has_no_personal_tool_dependency():
+    """No personal-tool CLI may be a dependency of the sync, its runner or its tests."""
+    forbidden = "p" + "dw"
+    shipped = sorted((REPO_ROOT / "orpheus_engine/defs/airtable_sync").glob("*.py")) + [
+        REPO_ROOT / "orpheus_engine/permission_grants.py",
+        REPO_ROOT / "scripts/airtable_sync.py",
+        REPO_ROOT / "bin/warehouse-airtable-sync",
+        REPO_ROOT / "bin/_warehouse_airtable_sync_container.py",
+    ]
+    for path in shipped + [Path(__file__)]:
+        text = path.read_text(encoding="utf-8")
+        assert forbidden not in text.lower(), path
+        for node in ast.walk(ast.parse(text)):
+            names: list[str] = []
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ""]
+            for name in names:
+                assert forbidden not in name.lower(), (path, name)
+                if path in shipped:
+                    assert not name.startswith(("dagster", "pyairtable", "polars")), (path, name)
+
+
+# --- Real Postgres integration -------------------------------------------------------------
+
+def _wh(ephemeral_pg, dbname: str) -> str:  # noqa: F811
+    admin = psycopg2.connect(ephemeral_pg["admin_dsn"])
+    admin.autocommit = True
+    with admin.cursor() as cur:
+        cur.execute(f"DROP DATABASE IF EXISTS {dbname}")
+        cur.execute(f"CREATE DATABASE {dbname}")
+    admin.close()
+    return f"postgresql://postgres:{ephemeral_pg['password']}@127.0.0.1:{ephemeral_pg['port']}/{dbname}"
+
+
+def _q(conn, sql: str, params: tuple = ()) -> list[tuple]:
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        rows = cur.fetchall()
+    conn.commit()
+    return rows
+
+
+def _n(conn, sql: str, params: tuple = ()) -> int:
+    return int(_q(conn, sql, params)[0][0])
+
+
+def _tables_v1() -> list[dict[str, Any]]:
+    return [
+        {"id": TBL, "name": "People", "primaryFieldId": "fldName", "fields": [
+            {"id": "fldName", "name": "Name", "type": "singleLineText"},
+            {"id": "fldScore", "name": "Score", "type": "number", "options": {"precision": 0}},
+            {"id": "fldStatus", "name": "Status", "type": "singleSelect",
+             "options": {"choices": [{"id": "selA", "name": "New"}]}},
+            {"id": "fldTotal", "name": "Total", "type": "formula",
+             "options": {"formula": "{fldScore}*2", "referencedFieldIds": ["fldScore"],
+                         "result": {"type": "number"}}},
+            {"id": "fldFiles", "name": "Files", "type": "multipleAttachments"},
+            {"id": "fldSecret", "name": "API Key", "type": "singleLineText"},
+        ]},
+        {"id": TBL2, "name": "Synced", "primaryFieldId": "fldS1", "fields": [
+            {"id": "fldS1", "name": "Title", "type": "singleLineText"},
+            {"id": "fldS2", "name": "Sync source", "type": "externalSyncSource"},
+        ]},
+    ]
+
+
+def _field(tables, table_id, field_id):
+    for t in tables:
+        if t["id"] == table_id:
+            for f in t["fields"]:
+                if f["id"] == field_id:
+                    return f
+    raise KeyError(field_id)
+
+
+def _snap(conn, tables, base=BASE):
+    result = apply_base_catalog_snapshot(conn, BaseInfo(base, "Synthetic Base", "create", WS1), tables)
+    time.sleep(0.01)  # distinct NOW() per snapshot
+    return result
+
+
+def test_catalog_scd2_history_and_events_real_postgres(ephemeral_pg):  # noqa: F811
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_catalog"))
+    tables = _tables_v1()
+    r1 = _snap(conn, tables)
+    assert r1["status"] == "ok" and r1["tables"] == 2 and r1["fields"] == 8
+    counts = dict(_q(conn, "SELECT event_type, COUNT(*) FROM ops.airtable_catalog_events GROUP BY 1"))
+    assert counts == {"base_added": 1, "table_added": 2, "field_added": 8}
+    assert _n(conn, "SELECT COUNT(*) FROM ops.airtable_catalog_history WHERE valid_to IS NULL") == 8
+    assert _q(conn, "SELECT is_synced_table FROM ops.airtable_catalog_tables WHERE table_id = %s", (TBL2,)) == [(True,)]
+    fp1 = _q(conn, "SELECT table_schema_fingerprint FROM ops.airtable_catalog_tables WHERE table_id = %s", (TBL,))[0][0]
+
+    # Pass 2: identical snapshot writes nothing.
+    events_before = _n(conn, "SELECT COUNT(*) FROM ops.airtable_catalog_events")
+    assert _snap(conn, copy.deepcopy(tables))["events_written"] == 0
+    assert _n(conn, "SELECT COUNT(*) FROM ops.airtable_catalog_events") == events_before
+    assert _n(conn, "SELECT COUNT(*) FROM ops.airtable_catalog_history") == 8
+
+    # Rename (fingerprint unchanged), type change, formula change, display-only option change, add, remove.
+    tables[0]["name"] = "Members"
+    _field(tables, TBL, "fldName")["name"] = "Full name"
+    _snap(conn, tables)
+    fp2 = _q(conn, "SELECT table_schema_fingerprint FROM ops.airtable_catalog_tables WHERE table_id = %s", (TBL,))[0][0]
+    assert fp1 == fp2  # names never enter the fingerprint
+    _field(tables, TBL, "fldScore")["type"] = "currency"
+    _field(tables, TBL, "fldTotal")["options"]["formula"] = "{fldScore}*3"
+    _field(tables, TBL, "fldStatus")["options"]["choices"].append({"id": "selB", "name": "Done"})
+    tables[0]["fields"].append({"id": "fldNotes", "name": "Notes", "type": "multilineText"})
+    tables[1]["fields"] = [f for f in tables[1]["fields"] if f["id"] != "fldS1"]
+    _snap(conn, tables)
+    counts = dict(_q(conn, "SELECT event_type, COUNT(*) FROM ops.airtable_catalog_events GROUP BY 1"))
+    assert counts["field_renamed"] == 1 and counts["table_renamed"] == 1
+    assert counts["field_type_changed"] == 1 and counts["field_formula_changed"] == 1
+    assert counts["field_added"] == 9 and counts["field_removed"] == 1
+    # The choice list change only rewrote the open interval in place.
+    assert _n(conn, "SELECT COUNT(*) FROM ops.airtable_catalog_history WHERE field_id = 'fldStatus'") == 1
+    assert _q(conn, "SELECT options_json->'choices'->1->>'name' FROM ops.airtable_catalog_history "
+                    "WHERE field_id = 'fldStatus' AND valid_to IS NULL") == [("Done",)]
+    # Each change closed one interval and opened the next, contiguously.
+    for fid, n in (("fldName", 2), ("fldScore", 2), ("fldTotal", 2), ("fldS1", 1)):
+        rows = _q(conn, "SELECT valid_from, valid_to, field_name, field_type FROM ops.airtable_catalog_history "
+                        "WHERE field_id = %s ORDER BY valid_from", (fid,))
+        assert len(rows) == n, fid
+        if n == 2:
+            assert rows[0][1] == rows[1][0] and rows[1][1] is None
+    assert _q(conn, "SELECT field_name FROM ops.airtable_catalog_history WHERE field_id='fldName' ORDER BY valid_from") == [
+        ("Name",), ("Full name",)]
+    assert _q(conn, "SELECT valid_to IS NOT NULL FROM ops.airtable_catalog_history WHERE field_id='fldS1'") == [(True,)]
+    assert _n(conn, "SELECT COUNT(*) FROM ops.airtable_catalog_fields WHERE field_id='fldS1'") == 0
+    # Events are append-only: earlier rows are never rewritten.
+    assert _n(conn, "SELECT COUNT(*) FROM ops.airtable_catalog_events WHERE event_type='field_added' "
+                    "AND after_json->>'field_name' = 'Name'") == 1
+
+    # pat_access_missing: recorded once per transition, for audit-log / Enterprise-only bases.
+    run = "00000000-0000-0000-0000-0000000000b1"
+    enterprise = {BASE2: {"workspace_id": WS2, "seen_via": ["enterprise_workspace"]},
+                  BASE: {"workspace_id": WS1, "seen_via": ["audit_log"]}}
+    assert record_pat_access_missing(conn, enterprise, [BASE], sync_run_id=run) == 1
+    assert record_pat_access_missing(conn, enterprise, [BASE], sync_run_id=run) == 0
+    assert _q(conn, "SELECT pat_accessible, enterprise_seen FROM ops.airtable_catalog_bases WHERE base_id = %s",
+              (BASE2,)) == [(False, True)]
+    assert _q(conn, "SELECT pat_accessible, enterprise_seen FROM ops.airtable_catalog_bases WHERE base_id = %s",
+              (BASE,)) == [(True, True)]
+    conn.close()
+
+
+class FakePatClient:
+    def __init__(self, bases: dict[str, list[dict[str, Any]]]):
+        self.bases = bases
+        self.table_calls: list[str] = []
+
+    def list_bases(self):
+        return [{"id": b, "name": f"Base {b[-2:]}", "permissionLevel": "create"} for b in sorted(self.bases)]
+
+    def get_base_tables(self, base_id):
+        self.table_calls.append(base_id)
+        if self.bases[base_id] is None:
+            raise AirtableApiError(403, "GET", f"/v0/meta/bases/{base_id}/tables", "forbidden", "NOT_AUTHORIZED")
+        return copy.deepcopy(self.bases[base_id])
+
+
+def test_catalog_sync_incremental_with_and_without_audit_log_real_postgres(ephemeral_pg):  # noqa: F811
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_catalog_sync"))
+    client = FakePatClient({BASE: _tables_v1(), BASE2: [{"id": "tblOnly", "name": "Only", "fields": [
+        {"id": "fldOnly", "name": "Only", "type": "singleLineText"}]}]})
+    # No base_airtable_audit_logs.events table yet: first run is full and works.
+    r1 = sync_airtable_catalog(client, conn)
+    assert r1.status == "ok" and r1.bases_introspected == 2 and r1.bases_listed == 2
+    time.sleep(0.01)
+    # Second run is incremental: nothing new, nothing stale, no audit table → no base re-read.
+    client.table_calls.clear()
+    r2 = sync_airtable_catalog(client, conn)
+    assert r2.status == "ok" and client.table_calls == [] and r2.events_written == 0
+
+    # Audit log appears with a DDL event for BASE2 and a read-only event for a base the PAT cannot see.
+    with conn.cursor() as cur:
+        cur.execute("CREATE SCHEMA base_airtable_audit_logs")
+        cur.execute("CREATE TABLE base_airtable_audit_logs.events (event_id TEXT PRIMARY KEY, timestamp TIMESTAMPTZ, "
+                    "action TEXT, workspace_id TEXT, base_id TEXT)")
+        cur.execute("INSERT INTO base_airtable_audit_logs.events VALUES "
+                    "('e1', NOW(), 'createField', %s, %s), ('e2', NOW(), 'viewBase', %s, 'appHiddenFromPat1')",
+                    (WS2, BASE2, WS2))
+    conn.commit()
+    time.sleep(0.01)
+    client.table_calls.clear()
+    r3 = sync_airtable_catalog(client, conn)
+    assert client.table_calls == [BASE2]
+    assert r3.pat_access_missing == 1
+    assert _q(conn, "SELECT event_type FROM ops.airtable_catalog_events WHERE base_id = 'appHiddenFromPat1'") == [
+        ("pat_access_missing",)]
+
+    # A base the PAT can list but not read is a per-base error, not a failed run.
+    client.bases[BASE2] = None
+    r4 = sync_airtable_catalog(client, conn, base_ids=[BASE2])
+    assert r4.status == "partial" and r4.base_errors[0]["status_code"] == 403
+    assert _q(conn, "SELECT last_error IS NOT NULL FROM ops.airtable_catalog_bases WHERE base_id = %s", (BASE2,)) == [(True,)]
+
+    # A base the PAT stops listing while the audit log still sees it: access lost, not deleted.
+    del client.bases[BASE2]
+    time.sleep(0.01)
+    sync_airtable_catalog(client, conn)
+    assert _q(conn, "SELECT event_type FROM ops.airtable_catalog_events WHERE base_id = %s AND event_type IN "
+                    "('base_removed', 'pat_access_missing')", (BASE2,)) == [("pat_access_missing",)]
+    assert _n(conn, "SELECT COUNT(*) FROM ops.airtable_catalog_history WHERE base_id = %s AND valid_to IS NULL", (BASE2,)) == 1
+
+    # A base no longer listed and not seen anywhere else is removed with its intervals closed.
+    base3 = "appSynthBase00003"
+    client.bases[base3] = [{"id": "tblThree", "name": "Three", "fields": [
+        {"id": "fldThree", "name": "Three", "type": "singleLineText"}]}]
+    time.sleep(0.01)
+    sync_airtable_catalog(client, conn)
+    del client.bases[base3]
+    time.sleep(0.01)
+    sync_airtable_catalog(client, conn)
+    assert _q(conn, "SELECT event_type FROM ops.airtable_catalog_events WHERE base_id = %s ORDER BY event_id",
+              (base3,)) == [("base_added",), ("table_added",), ("field_added",), ("base_removed",)]
+    assert _n(conn, "SELECT COUNT(*) FROM ops.airtable_catalog_history WHERE base_id = %s AND valid_to IS NULL", (base3,)) == 0
+    assert _n(conn, "SELECT COUNT(*) FROM ops.airtable_catalog_fields WHERE base_id = %s", (base3,)) == 0
+    statuses = _q(conn, "SELECT status, mode FROM ops.airtable_catalog_sync_runs ORDER BY started_at")
+    assert statuses[0] == ("ok", "full") and statuses[1] == ("ok", "incremental") and ("partial", "targeted") in statuses
+    conn.close()
+
+
+def _spec(conn, table_id=TBL, overrides: dict[str, Any] | None = None, **extra) -> dict[str, Any]:
+    reviews = {(r["base_id"], r["table_id"]): r for r in list_pending_airtable_reviews(conn)}
+    review = reviews[(BASE, table_id)]
+    fields = {f["field_id"]: {"action": "include"} for f in review["fields"]}
+    fields.update(overrides or {})
+    spec = {
+        "schema_version": 1, "base_id": BASE, "ops_run_ref": "ops-run-synthetic-1", "approved_by": "reviewer@example.test",
+        "tables": {table_id: {"table_action": "include", "table_schema_fingerprint": review["live_schema_fingerprint"],
+                              "fields": fields, "rationale": "synthetic"}},
+    }
+    spec.update(extra)
+    return spec
+
+
+def _status(conn, table_id=TBL):
+    return _q(conn, "SELECT sync_status, pending_new_fields_count, approval_version FROM ops.airtable_sync_table_status "
+                    "WHERE base_id = %s AND table_id = %s", (BASE, table_id))[0]
+
+
+def test_approvals_versioning_and_non_disruptive_drift_real_postgres(ephemeral_pg):  # noqa: F811
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_approvals"))
+    tables = _tables_v1()
+    _snap(conn, tables)
+    assert _status(conn)[0] == "pending_initial_review"
+    pending = list_pending_airtable_reviews(conn)
+    assert {r["table_id"] for r in pending} == {TBL, TBL2}
+    secret_field = [f for f in pending[0]["fields"] if f["field_id"] == "fldSecret"][0]
+    assert secret_field["credential_like_name"] is True
+
+    # Fail-closed validation.
+    good_overrides = {"fldSecret": {"action": "exclude"},
+                      "fldName": {"action": "redact_regex",
+                                  "rules": [{"pattern": "[a-z]+@[a-z.]+", "replacement": "[email]", "flags": "gi"}]}}
+    with pytest.raises(AirtableApprovalError, match="fingerprint mismatch"):
+        bad = _spec(conn, overrides=good_overrides)
+        bad["tables"][TBL]["table_schema_fingerprint"] = "stale"
+        apply_airtable_approval_spec(conn, bad)
+    with pytest.raises(AirtableApprovalError, match="missing rules"):
+        bad = _spec(conn, overrides=good_overrides)
+        del bad["tables"][TBL]["fields"]["fldFiles"]
+        apply_airtable_approval_spec(conn, bad)
+    with pytest.raises(AirtableApprovalError, match="unknown fields"):
+        bad = _spec(conn, overrides={**good_overrides, "fldNope": {"action": "include"}})
+        apply_airtable_approval_spec(conn, bad)
+    with pytest.raises(AirtableApprovalError, match="looks like a credential"):
+        apply_airtable_approval_spec(conn, _spec(conn))
+    with pytest.raises(AirtableApprovalError, match="computed field reads"):
+        apply_airtable_approval_spec(conn, _spec(conn, overrides={**good_overrides, "fldScore": {"action": "exclude"}}))
+    with pytest.raises(AirtableApprovalError, match="RE2 rejected"):
+        apply_airtable_approval_spec(conn, _spec(conn, overrides={**good_overrides, "fldName": {
+            "action": "redact_regex", "rules": [{"pattern": "(a)\\1", "replacement": ""}]}}))
+    with pytest.raises(AirtableApprovalError, match="schema_version"):
+        apply_airtable_approval_spec(conn, {**_spec(conn, overrides=good_overrides), "schema_version": 2})
+    assert _n(conn, "SELECT COUNT(*) FROM ops.airtable_sync_approvals") == 0  # nothing partial was written
+
+    result = apply_airtable_approval_spec(conn, _spec(conn, overrides=good_overrides))
+    assert result["table_statuses"][TBL] == "syncing"
+    assert _status(conn) == ("syncing", 0, 1)
+    row = _q(conn, "SELECT excluded_fields, redacted_fields FROM ops.airtable_sync_table_status WHERE table_id = %s", (TBL,))
+    assert row == [(["fldSecret"], ["fldName"])]
+    v1 = _q(conn, "SELECT approval_id, approved_fields_json FROM ops.airtable_sync_approvals WHERE version = 1")[0]
+    assert v1[1]["fldTotal"]["field_type"] == "formula" and v1[1]["fldTotal"]["definition_fingerprint"]
+
+    # New field: non-disruptive, counted, listed for review.
+    tables[0]["fields"].append({"id": "fldNotes", "name": "Notes", "type": "multilineText"})
+    _snap(conn, tables)
+    assert _status(conn) == ("syncing", 1, 1)
+    review = [r for r in list_pending_airtable_reviews(conn) if r["table_id"] == TBL][0]
+    assert review["pending_new_fields"] == ["fldNotes"] and review["prior_approved_fields"]["fldSecret"]["action"] == "exclude"
+    # Rename: still syncing; recorded in the diff.
+    _field(tables, TBL, "fldScore")["name"] = "Points"
+    _snap(conn, tables)
+    assert _status(conn)[0] == "syncing"
+    diff = _q(conn, "SELECT drift_diff_json FROM ops.airtable_sync_table_status WHERE table_id = %s", (TBL,))[0][0]
+    assert diff["renamed_fields"] == [{"field_id": "fldScore", "before": "Score", "after": "Points"}]
+    # Type change of an approved field: whole table pauses.
+    _field(tables, TBL, "fldScore")["type"] = "currency"
+    _snap(conn, tables)
+    status, _, _ = _status(conn)
+    assert status == "drift_paused"
+    drift_at = _q(conn, "SELECT drift_detected_at FROM ops.airtable_sync_table_status WHERE table_id = %s", (TBL,))[0][0]
+    _snap(conn, tables)  # still paused, drift time unchanged
+    assert _q(conn, "SELECT drift_detected_at FROM ops.airtable_sync_table_status WHERE table_id = %s", (TBL,))[0][0] == drift_at
+
+    # Re-approval creates v2; v1 stays byte-for-byte, only is_current flips.
+    apply_airtable_approval_spec(conn, _spec(conn, overrides={**good_overrides, "fldNotes": {"action": "include"}}))
+    assert _status(conn) == ("syncing", 0, 2)
+    rows = _q(conn, "SELECT version, is_current, approval_id, approved_fields_json FROM ops.airtable_sync_approvals "
+                    "WHERE table_id = %s ORDER BY version", (TBL,))
+    assert [(r[0], r[1]) for r in rows] == [(1, False), (2, True)]
+    assert rows[0][2] == v1[0] and rows[0][3] == v1[1]
+
+    # Formula change pauses; excluding the whole base excludes every table.
+    _field(tables, TBL, "fldTotal")["options"]["formula"] = "{fldScore}*10"
+    _snap(conn, tables)
+    assert _status(conn)[0] == "drift_paused"
+    apply_airtable_approval_spec(conn, {"schema_version": 1, "base_id": BASE, "ops_run_ref": "r2",
+                                        "approved_by": "reviewer@example.test", "base_action": "exclude_base",
+                                        "base_rationale": "synthetic"})
+    assert {s for (s,) in _q(conn, "SELECT sync_status FROM ops.airtable_sync_table_status")} == {"excluded"}
+    assert _n(conn, "SELECT COUNT(*) FROM ops.airtable_sync_approvals WHERE is_current AND table_id <> '*'") == 0
+    conn.close()
+
+
+_OLD_GRANTS_DDL = """
+CREATE SCHEMA IF NOT EXISTS ops;
+CREATE TABLE ops.permission_grants (
+    source_system TEXT NOT NULL, principal_email TEXT NOT NULL, principal_external_id TEXT,
+    resource_type TEXT NOT NULL CHECK (resource_type IN ('organization', 'project', 'database')),
+    resource_id TEXT NOT NULL, resource_name TEXT, target_schema TEXT, org_id TEXT, org_slug TEXT,
+    project_slug TEXT, role TEXT NOT NULL, grant_source TEXT NOT NULL,
+    first_seen_at TIMESTAMPTZ NOT NULL, last_seen_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (source_system, principal_email, resource_type, resource_id));
+CREATE TABLE ops.permission_grant_events (
+    event_id BIGSERIAL PRIMARY KEY, observed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), sync_run_id UUID NOT NULL,
+    source_system TEXT NOT NULL,
+    event_type TEXT NOT NULL CHECK (event_type IN ('granted', 'revoked', 'role_changed')),
+    principal_email TEXT NOT NULL, principal_external_id TEXT, resource_type TEXT NOT NULL,
+    resource_id TEXT NOT NULL, resource_name TEXT, target_schema TEXT, org_id TEXT, org_slug TEXT,
+    project_slug TEXT, previous_role TEXT, new_role TEXT, previous_grant_source TEXT,
+    new_grant_source TEXT, details JSONB NOT NULL DEFAULT '{}'::jsonb);
+CREATE TABLE ops.permission_grant_history (
+    history_id BIGSERIAL PRIMARY KEY, source_system TEXT NOT NULL, principal_email TEXT NOT NULL,
+    principal_external_id TEXT, resource_type TEXT NOT NULL, resource_id TEXT NOT NULL, resource_name TEXT,
+    target_schema TEXT, org_id TEXT, org_slug TEXT, project_slug TEXT, role TEXT NOT NULL,
+    grant_source TEXT NOT NULL, valid_from TIMESTAMPTZ NOT NULL, valid_to TIMESTAMPTZ,
+    grant_sync_run_id UUID NOT NULL, revoke_sync_run_id UUID);
+CREATE UNIQUE INDEX permission_grant_history_open_uidx ON ops.permission_grant_history
+    (source_system, principal_email, resource_type, resource_id) WHERE valid_to IS NULL;
+CREATE TABLE ops.permission_sync_runs (
+    sync_run_id UUID PRIMARY KEY, source_system TEXT NOT NULL, org_scope TEXT,
+    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), finished_at TIMESTAMPTZ, status TEXT NOT NULL,
+    orgs_scanned INTEGER NOT NULL DEFAULT 0, members_scanned INTEGER NOT NULL DEFAULT 0,
+    projects_scanned INTEGER NOT NULL DEFAULT 0, databases_scanned INTEGER NOT NULL DEFAULT 0,
+    active_grants INTEGER NOT NULL DEFAULT 0, grants_added INTEGER NOT NULL DEFAULT 0,
+    grants_revoked INTEGER NOT NULL DEFAULT 0, grants_changed INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0, error TEXT);
+INSERT INTO ops.permission_grants VALUES ('orchard', 'legacy@example.test', NULL, 'project', 'p-legacy',
+    'Legacy', NULL, 'org-legacy', 'legacy', 'legacy', 'member', 'project_member', '2026-01-01', '2026-01-01');
+"""
+
+
+def _at_sync(client, conn, **kw):
+    report = sync_airtable_permissions(client, conn, ACCOUNT_ID, **kw)
+    time.sleep(0.01)
+    return report
+
+
+def test_permissions_multi_source_migration_groups_and_idempotence_real_postgres(ephemeral_pg, caplog):  # noqa: F811
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_permissions"))
+    with conn.cursor() as cur:
+        cur.execute(_OLD_GRANTS_DDL)
+    conn.commit()
+    # The old CHECK rejects Airtable resource types until the migration runs.
+    with pytest.raises(psycopg2.errors.CheckViolation):
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO ops.permission_grants VALUES ('airtable', 'x@example.test', NULL, 'base', 'appX', "
+                        "NULL, NULL, NULL, NULL, NULL, 'read', 'base_collaborator', NOW(), NOW())")
+    conn.rollback()
+    ensure_permission_schema(conn)
+    ensure_permission_schema(conn)  # fast path
+    checks = _q(conn, "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint "
+                      "WHERE conrelid = 'ops.permission_grants'::regclass AND contype = 'c'")
+    assert len(checks) == 1 and checks[0][0] == "permission_grants_resource_type_check" and "share_link" in checks[0][1]
+    assert _q(conn, "SELECT role FROM ops.permission_grants WHERE principal_email = 'legacy@example.test'") == [("member",)]
+
+    # Orchard and Airtable share the tables without colliding.
+    orchard = FakeOrchardClient(_world())
+    o1 = sync_orchard_permissions(orchard, conn, org_id="org-alpha")
+    world = _airtable_world()
+    client = FakeEnterpriseClient(world)
+    with caplog.at_level("WARNING"):
+        a1 = _at_sync(client, conn)
+    assert a1.status == "ok" and a1.grants_added > 0
+    assert a1.stats["groups_forbidden"] == 1 and a1.stats["groups_read"] == 3
+    warning = [r.getMessage() for r in caplog.records if "airtable_group_read_forbidden" in r.getMessage()]
+    assert warning and json.loads(warning[0])["status_code"] == 403
+    orchard_rows = _n(conn, "SELECT COUNT(*) FROM ops.permission_grants WHERE source_system = 'orchard'")
+    assert orchard_rows == o1.active_grants + 1  # + the legacy row outside the org scope
+    assert _n(conn, "SELECT COUNT(*) FROM ops.permission_grants WHERE source_system = 'airtable'") == a1.active_grants
+
+    # Role precedence persisted with contributing sources.
+    row = _q(conn, "SELECT role, grant_source, details FROM ops.permission_grants WHERE source_system='airtable' "
+                   "AND principal_email='editor@example.test' AND resource_type='base' AND resource_id=%s", (BASE,))[0]
+    assert row[0] == "create" and row[1] == "base_collaborator" and len(row[2]["sources"]) == 3
+    share = _q(conn, "SELECT principal_email, details->>'base_id' FROM ops.permission_grants WHERE resource_type='share_link'")
+    assert ("public:share_link", BASE) in share
+    _assert_no_raw_share_ids(conn)
+
+    # Groups: one grant per group; members via SCD2 table and the effective view.
+    assert _n(conn, "SELECT COUNT(*) FROM ops.permission_group_members WHERE valid_to IS NULL") == 4
+    eff = _q(conn, "SELECT principal_email, resource_id, role FROM ops.permission_effective_grants "
+                   "WHERE via_group_id = %s AND resource_type = 'base' ORDER BY 1, 2", (GROUP_OK,))
+    assert eff == [("editor@example.test", BASE, "comment"), ("editor@example.test", BASE3, "comment"),
+                   ("reader@example.test", BASE, "comment"), ("reader@example.test", BASE3, "comment")]
+    # A base-only group from the workspace's groupCollaborators expands on its one base only.
+    eff = _q(conn, "SELECT principal_email, resource_type, resource_id FROM ops.permission_effective_grants "
+                   "WHERE via_group_id = %s", (GROUP_BASE_ONLY,))
+    assert eff == [("baseonly@external.example.test", "base", BASE3)]
+    eff = _q(conn, "SELECT principal_email, resource_type, resource_id, role FROM ops.permission_effective_grants "
+                   "WHERE via_group_id = %s", (GROUP_IFACE,))
+    assert eff == [("editor@example.test", "interface", IFACE, "read")]
+
+    # Pass 2: nothing changed → zero events, zero history rows, zero membership rows.
+    counts = lambda: (  # noqa: E731
+        _n(conn, "SELECT COUNT(*) FROM ops.permission_grant_events"),
+        _n(conn, "SELECT COUNT(*) FROM ops.permission_grant_history"),
+        _n(conn, "SELECT COUNT(*) FROM ops.permission_group_members"),
+    )
+    before = counts()
+    a2 = _at_sync(client, conn)
+    assert (a2.grants_added, a2.grants_revoked, a2.grants_changed, a2.metadata_updated) == (0, 0, 0, 0)
+    assert counts() == before
+    assert a2.stats["group_members"]["memberships_unchanged"] == 4
+
+    # Group membership edit: only the membership table moves; grants untouched.
+    world["groups"][GROUP_OK]["members"] = [
+        {"userId": "usrB", "email": "editor@example.test", "role": "manager"},
+        {"userId": "usrD", "email": "new@example.test", "role": "member"},
+    ]
+    grant_events_before = _n(conn, "SELECT COUNT(*) FROM ops.permission_grant_events")
+    a3 = _at_sync(client, conn)
+    assert (a3.grants_added, a3.grants_revoked, a3.grants_changed) == (0, 0, 0)
+    assert _n(conn, "SELECT COUNT(*) FROM ops.permission_grant_events") == grant_events_before
+    gm = a3.stats["group_members"]
+    assert (gm["memberships_added"], gm["memberships_removed"], gm["memberships_changed"]) == (1, 1, 1)
+    hist = _q(conn, "SELECT member_id, member_role, valid_to IS NULL FROM ops.permission_group_members "
+                    "WHERE group_id = %s ORDER BY member_id, valid_from", (GROUP_OK,))
+    assert hist == [("usrB", "member", False), ("usrB", "manager", True), ("usrC", "manager", False),
+                    ("usrD", "member", True)]
+    # The forbidden group's grant is kept; its memberships were never touched.
+    assert _n(conn, "SELECT COUNT(*) FROM ops.permission_grants WHERE principal_email = %s",
+              (f"group:{GROUP_FORBIDDEN}",)) == 1
+
+    # /shares 404 on a readable base: its collaborator grants still refresh, its share links are kept.
+    share_rows = _q(conn, "SELECT resource_id, last_seen_at FROM ops.permission_grants WHERE resource_type='share_link' "
+                          "AND details->>'base_id' = %s", (BASE,))
+    world["shares_errors"] = {BASE: 404}
+    world["bases"][BASE]["individualCollaborators"]["baseCollaborators"].append(
+        _ws_collab("usrNew", "newguest@external.example.test", "comment"))
+    a3b = _at_sync(client, conn)
+    assert a3b.stats["bases_shares_unreadable"] == 1 and a3b.grants_revoked == 0 and a3b.grants_added == 1
+    assert _q(conn, "SELECT role FROM ops.permission_grants WHERE principal_email = 'newguest@external.example.test' "
+                    "AND resource_type = 'base' AND resource_id = %s", (BASE,)) == [("comment",)]
+    assert _q(conn, "SELECT resource_id, last_seen_at FROM ops.permission_grants WHERE resource_type='share_link' "
+                    "AND details->>'base_id' = %s", (BASE,)) == share_rows  # kept, not re-stamped as seen
+    world["shares_errors"] = {}
+    world["bases"][BASE]["individualCollaborators"]["baseCollaborators"].pop()
+
+    # Role change + revocation for Airtable never touches Orchard rows.
+    world["users"][1]["collaborations"]["baseCollaborations"] = []
+    world["bases"][BASE]["individualCollaborators"]["baseCollaborators"] = [
+        _ws_collab("usrGuest", "guest@external.example.test", "read"),
+        _ws_collab("usrO2", "owner2@external.example.test", "owner")]
+    world["shares"][BASE] = []
+    a4 = _at_sync(client, conn)
+    assert a4.grants_changed >= 1 and a4.grants_revoked >= 1
+    assert _q(conn, "SELECT previous_role, new_role FROM ops.permission_grant_events WHERE sync_run_id = %s "
+                    "AND principal_email = 'editor@example.test' AND resource_type = 'base'", (a4.sync_run_id,)) == [
+        ("create", "read")]
+    assert _n(conn, "SELECT COUNT(*) FROM ops.permission_grants WHERE resource_type='share_link' "
+                    "AND details->>'base_id' = %s", (BASE,)) == 0
+    assert _n(conn, "SELECT COUNT(*) FROM ops.permission_grant_events WHERE sync_run_id = %s "
+                    "AND resource_type = 'share_link' AND event_type = 'revoked'", (a4.sync_run_id,)) == 1
+    assert _n(conn, "SELECT COUNT(*) FROM ops.permission_grants WHERE source_system = 'orchard'") == orchard_rows
+
+    # A base whose detail cannot be read keeps its existing grants: no revocation, no
+    # downgrade by the workspace role cascaded onto it, and no fake "seen" stamp.
+    world["unreadable_bases"] = {BASE}
+    base_rows = lambda: _q(conn, "SELECT principal_email, role, grant_source FROM ops.permission_grants "  # noqa: E731
+                                 "WHERE source_system='airtable' AND resource_type='base' AND resource_id=%s "
+                                 "ORDER BY 1", (BASE,))
+    before_rows = base_rows()
+    assert ("owner2@external.example.test", "owner", "base_collaborator") in before_rows
+    guest_seen = _q(conn, "SELECT last_seen_at FROM ops.permission_grants WHERE principal_email = "
+                          "'guest@external.example.test' AND resource_id = %s", (BASE,))
+    a5 = _at_sync(client, conn)
+    assert a5.stats["bases_unreadable"] == 1
+    assert (a5.grants_added, a5.grants_revoked, a5.grants_changed) == (0, 0, 0)
+    assert base_rows() == before_rows  # owner2 stays owner (workspace says read)
+    assert _q(conn, "SELECT last_seen_at FROM ops.permission_grants WHERE principal_email = "
+                    "'guest@external.example.test' AND resource_id = %s", (BASE,)) == guest_seen
+    world["unreadable_bases"] = set()
+
+    # Workspace-scoped run only touches that workspace.
+    world["workspaces"][WS2]["individualCollaborators"]["workspaceCollaborators"] = [
+        _ws_collab("usrC", "reader@example.test", "edit")]
+    ws1_rows = _q(conn, "SELECT principal_email, resource_type, resource_id, role FROM ops.permission_grants "
+                        "WHERE source_system='airtable' AND org_id = %s ORDER BY 1, 2, 3", (WS1,))
+    a6 = _at_sync(client, conn, workspace_ids=[WS2])
+    assert a6.status == "ok"
+    assert _q(conn, "SELECT principal_email, resource_type, resource_id, role FROM ops.permission_grants "
+                    "WHERE source_system='airtable' AND org_id = %s ORDER BY 1, 2, 3", (WS1,)) == ws1_rows
+    assert _q(conn, "SELECT role FROM ops.permission_grants WHERE principal_email='reader@example.test' "
+                    "AND resource_type='workspace' AND resource_id=%s", (WS2,)) == [("edit",)]
+    runs = _q(conn, "SELECT source_system, status, stats IS NOT NULL FROM ops.permission_sync_runs ORDER BY started_at")
+    assert ("orchard", "ok", False) in runs and all(r[1] == "ok" for r in runs)
+    assert sum(1 for r in runs if r[0] == "airtable" and r[2]) == 7
+    _assert_no_raw_share_ids(conn)
+    conn.close()
+
+
+def _assert_no_raw_share_ids(conn) -> None:
+    """A raw ``shr…`` share id is a bearer URL: it must not appear in any column of any permission relation."""
+    for rel in ("ops.permission_grants", "ops.permission_grant_events", "ops.permission_grant_history",
+                "ops.permission_effective_grants", "ops.permission_sync_runs"):
+        assert _n(conn, f"SELECT COUNT(*) FROM {rel} t WHERE t::text ILIKE '%%shr%%'") == 0, rel
+
+
+# --- Pass 1 review hardening ------------------------------------------------------------------
+
+def test_legacy_key_redaction_keeps_ordinary_words():
+    for word in ("keyboardShortcuts", "keyboardsAndMice", "keynoteSpeakers"):
+        assert redact_secrets(f"field {word} changed") == f"field {word} changed"
+    assert redact_secrets("legacy keyAAAAAAAAAAAAAA and keyX1y2Z3w4V5u6T7.") == (
+        "legacy key[REDACTED] and key[REDACTED].")
+    assert redact_secrets("keyAAAAAAAAAAAAAAA") == "keyAAAAAAAAAAAAAAA"  # 15 chars: not the key shape
+
+
+def test_builtin_redaction_works_without_re2_but_reviewer_rules_never_fall_back(monkeypatch):
+    import builtins
+
+    from orpheus_engine.defs.airtable_sync import redaction
+
+    real_import = builtins.__import__
+
+    def no_re2(name, *args, **kwargs):
+        if name == "re2":
+            raise ImportError("simulated: google-re2 missing")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_re2)
+    redaction._compiled_secret_patterns.cache_clear()
+    redaction._compile_linear_cached.cache_clear()
+    try:
+        text = f"Bearer {FAKE_PAT} password=hunter2 keyAAAAAAAAAAAAAA keyboardShortcuts"
+        out = redact_secrets(text)
+        assert FAKE_PAT not in out and "hunter2" not in out and "keyAAAAAAAAAAAAAA" not in out
+        assert "keyboardShortcuts" in out
+        with pytest.raises(redaction.RedactionUnavailable):
+            redaction.compile_redact_pattern(r"\d+")
+        with pytest.raises(redaction.RedactionUnavailable):
+            apply_redact_rules("555", [{"pattern": r"\d", "replacement": "x", "flags": "g"}])
+    finally:
+        redaction._compiled_secret_patterns.cache_clear()
+        redaction._compile_linear_cached.cache_clear()
+
+
+def test_compile_rejects_non_string_patterns_cleanly():
+    from orpheus_engine.defs.airtable_sync.redaction import compile_redact_pattern
+
+    for bad in (["a"], {"a": 1}, None, 7):
+        with pytest.raises(ValueError):
+            compile_redact_pattern(bad)
+    with pytest.raises(ValueError):
+        compile_redact_pattern("a", ["i"])
+    with pytest.raises(InvalidRedactRule):
+        validate_redact_rule({"pattern": ["a"], "replacement": ""})
+
+
+def test_result_type_change_changes_the_fingerprint_and_pauses():
+    opts = {"recordLinkFieldId": "fldLink", "fieldIdInLinkedTable": "fldOther",
+            "result": {"type": "singleLineText"}}
+    before = _cf("fldLook", "Lookup", "multipleLookupValues", opts)
+    after = _cf("fldLook", "Lookup", "multipleLookupValues", dict(opts, result={"type": "multipleAttachments"}))
+    assert before.definition_fingerprint != after.definition_fingerprint
+    # Display options inside the result never change the definition.
+    display = _cf("fldLook", "Lookup", "multipleLookupValues",
+                  dict(opts, result={"type": "singleLineText", "options": {"precision": 2}}))
+    assert display.definition_fingerprint == before.definition_fingerprint
+    approval = _approval({"fldLook": before}, {"fldLook": "include"})
+    decision = classify_table(approval, {"fldLook": after}, other_tables={
+        "tblOther": ({}, {"fldOther"})})
+    assert decision.sync_status == "drift_paused"
+    assert decision.drift_diff["definition_changed"] == [{"field_id": "fldLook", "field_type": "multipleLookupValues"}]
+
+
+def test_reconcile_rate_below_the_throttle_floor_is_never_raised_by_a_429():
+    clock = FakeClock()
+    settings = _settings(throttle_floor_per_s=0.5)
+    limiter = DualRateLimiter(settings, per_base_rate_per_s=0.2, clock=clock, sleep=clock.sleep)
+    limiter.record_429(BASE, 0.0)
+    assert limiter.base_rate(BASE) == pytest.approx(0.2)
+    fast = DualRateLimiter(settings, clock=clock, sleep=clock.sleep)
+    for _ in range(4):
+        fast.record_429(BASE, 0.0)
+    assert fast.base_rate(BASE) == pytest.approx(0.5)
+
+
+def test_sensitive_rename_pauses_redacted_fields_too():
+    f = _cf("fldNote", "Note", "singleLineText")
+    approval = _approval({"fldNote": f}, {"fldNote": "redact_regex"})
+    renamed = _cf("fldNote", "API Key", "singleLineText")
+    decision = classify_table(approval, {"fldNote": renamed})
+    assert decision.sync_status == "drift_paused" and decision.drift_diff["sensitive_renames"]
+
+
+def test_real_audit_log_ddl_action_names():
+    from orpheus_engine.defs.airtable_sync.schema_history import DDL_AUDIT_ACTIONS
+
+    for action in ("configureField", "createField", "deleteField", "renameField", "duplicateField",
+                   "updatePrimaryField", "createTable", "trashTable", "createSyncSource", "createBase",
+                   "applyChangesFromSandbox", "restoreBaseFromSnapshot", "restoreBaseFromTrash"):
+        assert action in DDL_AUDIT_ACTIONS, action
+
+
+def test_approval_redact_regex_on_credential_names_and_fingerprint_types_real_postgres(ephemeral_pg):  # noqa: F811
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_approval_hardening"))
+    _snap(conn, _tables_v1())
+    rule = {"action": "redact_regex", "rules": [{"pattern": ".+", "replacement": "x", "flags": "g"}]}
+    pending_spec = _spec(conn, overrides={"fldSecret": {"action": "exclude"}})
+    with pytest.raises(AirtableApprovalError, match="looks like a credential"):
+        apply_airtable_approval_spec(conn, _spec(conn, overrides={"fldSecret": rule}))
+    applied = apply_airtable_approval_spec(conn, _spec(conn, overrides={
+        "fldSecret": {**rule, "allow_sensitive_name": True, "reason": "synthetic: masked in full"}}))
+    assert applied["approvals"][0]["redacted_fields"] == ["fldSecret"]
+    for bad in (123, ["fp"], {"fp": 1}):
+        spec = copy.deepcopy(pending_spec)
+        spec["tables"]["tblNotInCatalog1"] = {"table_action": "exclude", "table_schema_fingerprint": bad}
+        with pytest.raises(AirtableApprovalError, match="table_schema_fingerprint must be a string"):
+            apply_airtable_approval_spec(conn, spec)
+    conn.close()
+
+
+def test_catalog_deleted_bases_targeted_window_locked_bases_and_audit_limit_real_postgres(
+    ephemeral_pg, caplog, monkeypatch,  # noqa: F811
+):
+    from orpheus_engine.defs.airtable_sync import schema_history
+    from orpheus_engine.defs.airtable_sync.approvals import airtable_base_lock_key
+
+    dsn = _wh(ephemeral_pg, "at_catalog_hardening")
+    conn = psycopg2.connect(dsn)
+    one_table = lambda name: [{"id": f"tbl{name}", "name": name, "fields": [  # noqa: E731
+        {"id": f"fld{name}", "name": name, "type": "singleLineText"}]}]
+    gone, hidden = "appSynthGone0001", "appSynthHidden01"
+    client = FakePatClient({BASE: _tables_v1(), gone: one_table("Gone"), hidden: one_table("Hidden")})
+    assert sync_airtable_catalog(client, conn).bases_introspected == 3
+    with conn.cursor() as cur:
+        cur.execute("CREATE SCHEMA base_airtable_audit_logs")
+        cur.execute("CREATE TABLE base_airtable_audit_logs.events (event_id TEXT PRIMARY KEY, timestamp TIMESTAMPTZ, "
+                    "action TEXT, workspace_id TEXT, base_id TEXT)")
+        cur.execute("INSERT INTO base_airtable_audit_logs.events VALUES "
+                    "('e1', NOW() - interval '2 days', 'createField', %s, %s), "
+                    "('e2', NOW() - interval '2 days', 'viewBase', %s, %s)", (WS1, gone, WS1, hidden))
+    conn.commit()
+
+    # The PAT loses `hidden` while the audit log still sees it: access missing.
+    del client.bases[hidden]
+    time.sleep(0.01)
+    sync_airtable_catalog(client, conn)
+    assert _q(conn, "SELECT pat_accessible, removed_at IS NULL FROM ops.airtable_catalog_bases WHERE base_id = %s",
+              (hidden,)) == [(False, True)]
+
+    # Both are then trashed. `gone` (PAT-accessible) and `hidden` (already access-missing) are removed,
+    # although their deletion events keep them inside the audit window.
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO base_airtable_audit_logs.events VALUES "
+                    "('e3', NOW(), 'trashBase', %s, %s), ('e4', NOW(), 'deleteBase', %s, %s)",
+                    (WS1, gone, WS1, hidden))
+    conn.commit()
+    del client.bases[gone]
+    time.sleep(0.01)
+    report = sync_airtable_catalog(client, conn)
+    assert report.bases_removed == 2 and report.pat_access_missing == 0
+    for base_id in (gone, hidden):
+        assert _q(conn, "SELECT event_type FROM ops.airtable_catalog_events WHERE base_id = %s "
+                        "ORDER BY event_id DESC LIMIT 1", (base_id,)) == [("base_removed",)]
+        assert _q(conn, "SELECT removed_at IS NOT NULL FROM ops.airtable_catalog_bases WHERE base_id = %s",
+                  (base_id,)) == [(True,)]
+    assert _n(conn, "SELECT COUNT(*) FROM ops.airtable_catalog_history WHERE base_id = %s AND valid_to IS NULL",
+              (gone,)) == 0
+
+    # A targeted run never advances the incremental audit window.
+    window = schema_history._last_ok_run_started(conn)
+    time.sleep(0.01)
+    assert sync_airtable_catalog(client, conn, base_ids=[BASE]).status == "ok"
+    assert schema_history._last_ok_run_started(conn) == window
+
+    # A real audit-log DDL action name triggers the incremental re-read.
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO base_airtable_audit_logs.events VALUES ('e5', NOW(), 'configureField', %s, %s)",
+                    (WS1, BASE))
+    conn.commit()
+    client.table_calls.clear()
+    time.sleep(0.01)
+    sync_airtable_catalog(client, conn)
+    assert client.table_calls == [BASE]
+
+    # A base locked by another writer is skipped, not counted as introspected.
+    holder = psycopg2.connect(dsn)
+    holder.autocommit = True
+    with holder.cursor() as cur:
+        cur.execute("SELECT pg_advisory_lock(%s)", (airtable_base_lock_key(BASE),))
+    try:
+        locked = sync_airtable_catalog(client, conn, full=True)
+    finally:
+        holder.close()
+    assert locked.bases_skipped_locked == 1 and locked.bases_introspected == 0
+
+    # Hitting the audit-log row limit is logged, never silent.
+    monkeypatch.setattr(schema_history, "MAX_AUDIT_BASES", 1)
+    with caplog.at_level("WARNING"):
+        schema_history.audit_seen_bases(conn)
+    assert any("airtable_audit_log_limit_hit" in r.getMessage() for r in caplog.records)
+    conn.close()
+
+
+def test_grants_and_memberships_share_one_lock_and_transaction_real_postgres(ephemeral_pg):  # noqa: F811
+    from orpheus_engine.permission_grants import permission_lock_key
+
+    dsn = _wh(ephemeral_pg, "at_permission_lock")
+    conn = psycopg2.connect(dsn)
+    world = _airtable_world()
+    client = FakeEnterpriseClient(world)
+    assert _at_sync(client, conn).status == "ok"
+    snapshot = lambda: (  # noqa: E731
+        _q(conn, "SELECT principal_email, resource_type, resource_id, role FROM ops.permission_grants ORDER BY 1, 2, 3"),
+        _q(conn, "SELECT group_id, member_id, member_role, valid_to IS NULL FROM ops.permission_group_members "
+                 "ORDER BY 1, 2, 3"),
+    )
+    before = snapshot()
+    world["groups"][GROUP_OK]["members"] = []
+    world["users"][2]["collaborations"]["baseCollaborations"] = []
+    holder = psycopg2.connect(dsn)
+    holder.autocommit = True
+    with holder.cursor() as cur:
+        cur.execute("SELECT pg_advisory_lock(%s)", (permission_lock_key("airtable"),))
+    try:
+        skipped = _at_sync(client, conn)
+    finally:
+        holder.close()
+    assert skipped.status == "skipped_locked" and "group_members" not in skipped.stats
+    assert snapshot() == before  # neither grants nor memberships moved
+    applied = _at_sync(client, conn)
+    assert applied.status == "ok" and applied.grants_revoked >= 1
+    assert applied.stats["group_members"]["memberships_removed"] == 2
+    conn.close()

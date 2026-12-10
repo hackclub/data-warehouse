@@ -57,6 +57,9 @@ dependencies = [
     # Security: GHSA-5rjg-fvgr-3xxf path traversal fix (>=78.1.1); capped <81
     # because setuptools 81 removed pkg_resources, which dlt imports at runtime.
     "setuptools>=78.1.1,<81",
+    # Linear-time (ReDoS-safe) regex for orpheus_engine/defs/airtable_sync redaction.
+    # manylinux wheels for cp311/cp312 (x86_64, aarch64) bundle RE2: no C++ build.
+    "google-re2==1.1.20251105",
 ]
 
 [project.optional-dependencies]

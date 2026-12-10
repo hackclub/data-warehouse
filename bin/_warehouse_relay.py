@@ -1,4 +1,4 @@
-"""Shared by bin/warehouse-admin-psql, bin/warehouse-dbt and bin/warehouse-orchard-sync.
+"""Shared by bin/warehouse-admin-psql, bin/warehouse-dbt, bin/warehouse-orchard-sync and bin/warehouse-airtable-sync.
 Standard library only.
 
 Finds settings, reaches the warehouse host over SSH and picks one running

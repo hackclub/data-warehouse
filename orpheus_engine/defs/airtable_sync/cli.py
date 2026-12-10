@@ -1,0 +1,268 @@
+"""Command line for the Airtable sync: catalog, approvals, permissions and status.
+
+    python scripts/airtable_sync.py init-schema
+    python scripts/airtable_sync.py sync-catalog [--base-id app…] [--full] [--no-enterprise]
+    python scripts/airtable_sync.py sync-permissions [--workspace-id wsp…] [--allow-empty]
+    python scripts/airtable_sync.py pending-reviews [--base-id app…] [--json]
+    python scripts/airtable_sync.py apply-approval (--file spec.json | --stdin)
+    python scripts/airtable_sync.py status [--base-id app…]
+
+Tokens come from the environment only (``AIRTABLE_PERSONAL_ACCESS_TOKEN``,
+``AIRTABLE_ENTERPRISE_PAT``, ``AIRTABLE_ENTERPRISE_ACCOUNT_ID``); the warehouse
+DSN from ``AIRTABLE_SYNC_WAREHOUSE_URL`` or ``WAREHOUSE_COOLIFY_URL``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+from .approvals import (
+    AirtableApprovalError,
+    apply_airtable_approval_spec,
+    ensure_approvals_schema,
+    list_pending_airtable_reviews,
+    load_table_statuses,
+)
+from .client import AirtableApiError, AirtableClient
+from .config import AirtableSyncSettings, resolve_warehouse_url, warehouse_session_options
+from .redaction import redact_secrets
+from .schema_history import CATALOG_SYNC_RUNS_TABLE, ensure_catalog_schema, sync_airtable_catalog
+
+SCHEMA_TABLES = (
+    "ops.permission_grants",
+    "ops.permission_grant_events",
+    "ops.permission_grant_history",
+    "ops.permission_sync_runs",
+    "ops.permission_group_members",
+    "ops.permission_effective_grants",
+    "ops.airtable_catalog_bases",
+    "ops.airtable_catalog_tables",
+    "ops.airtable_catalog_fields",
+    "ops.airtable_catalog_events",
+    "ops.airtable_catalog_history",
+    "ops.airtable_catalog_sync_runs",
+    "ops.airtable_sync_approvals",
+    "ops.airtable_sync_table_status",
+)
+
+
+def _connect(args: argparse.Namespace) -> Any:
+    import psycopg2
+
+    return psycopg2.connect(resolve_warehouse_url(args.warehouse_url), options=warehouse_session_options())
+
+
+def _print(obj: Any) -> None:
+    print(json.dumps(obj, indent=2, default=str, sort_keys=True))
+
+
+def _cmd_init_schema(args: argparse.Namespace) -> int:
+    from orpheus_engine.permission_grants import ensure_permission_schema
+
+    conn = _connect(args)
+    try:
+        ensure_permission_schema(conn)
+        ensure_catalog_schema(conn)
+        ensure_approvals_schema(conn)
+    finally:
+        conn.close()
+    _print({"status": "ok", "tables": list(SCHEMA_TABLES)})
+    return 0
+
+
+def _cmd_sync_catalog(args: argparse.Namespace) -> int:
+    settings = AirtableSyncSettings.from_env()
+    conn = _connect(args)
+    enterprise_client = None
+    try:
+        with AirtableClient(settings.require_pat(), settings) as client:
+            if not args.no_enterprise and settings.enterprise_pat and settings.enterprise_account_id:
+                enterprise_client = AirtableClient(settings.enterprise_pat, settings)
+            report = sync_airtable_catalog(
+                client,
+                conn,
+                enterprise_client=enterprise_client,
+                enterprise_account_id=settings.enterprise_account_id or None,
+                base_ids=args.base_id or None,
+                full=args.full,
+                sweep_interval=timedelta(seconds=settings.catalog_full_sweep_interval_s),
+                secrets=settings.secrets,
+            )
+    finally:
+        if enterprise_client is not None:
+            enterprise_client.close()
+        conn.close()
+    _print(report.as_dict())
+    return 0 if report.status == "ok" else 1
+
+
+def _cmd_sync_permissions(args: argparse.Namespace) -> int:
+    from .permissions import sync_airtable_permissions
+
+    settings = AirtableSyncSettings.from_env()
+    token, account_id = settings.require_enterprise()
+    conn = _connect(args)
+    try:
+        with AirtableClient(token, settings) as client:
+            report = sync_airtable_permissions(
+                client,
+                conn,
+                account_id,
+                workspace_ids=args.workspace_id or None,
+                allow_empty=args.allow_empty,
+                secrets=settings.secrets,
+            )
+    finally:
+        conn.close()
+    _print(report.as_dict())
+    return 0 if report.status in {"ok", "skipped_locked"} else 1
+
+
+def _cmd_pending_reviews(args: argparse.Namespace) -> int:
+    conn = _connect(args)
+    try:
+        reviews = list_pending_airtable_reviews(conn, base_ids=args.base_id or None)
+    finally:
+        conn.close()
+    if args.json:
+        _print(reviews)
+        return 0
+    if not reviews:
+        print("No Airtable tables pending review, drift-paused, or with new fields.")
+        return 0
+    for item in reviews:
+        print(
+            f"{item['base_id']}/{item['table_id']} ({item.get('base_name')} / {item.get('table_name')}): "
+            f"{item['sync_status']} new_fields={item['pending_new_fields_count']} "
+            f"fp={item['live_schema_fingerprint']}"
+        )
+        if item.get("status_reason"):
+            print(f"  reason: {item['status_reason']}")
+        print("  fields: " + ", ".join(f"{f['field_id']}:{f['field_type']}" for f in item["fields"]))
+    return 0
+
+
+def _cmd_apply_approval(args: argparse.Namespace) -> int:
+    try:
+        raw = sys.stdin.read() if args.stdin else Path(args.file).read_text(encoding="utf-8")
+        spec = json.loads(raw)
+    except Exception as exc:
+        print(json.dumps({"error": f"Failed reading approval spec JSON: {type(exc).__name__}"}), file=sys.stderr)
+        return 1
+    conn = _connect(args)
+    try:
+        result = apply_airtable_approval_spec(conn, spec)
+    except AirtableApprovalError as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+    _print(result)
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    conn = _connect(args)
+    try:
+        tables = load_table_statuses(conn, base_ids=args.base_id or None)
+        counts: dict[str, int] = {}
+        for t in tables:
+            counts[t["sync_status"]] = counts.get(t["sync_status"], 0) + 1
+        runs: dict[str, Any] = {}
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass(%s) IS NOT NULL", (CATALOG_SYNC_RUNS_TABLE,))
+            if cur.fetchone()[0]:
+                cur.execute(
+                    f"SELECT sync_run_id, status, mode, started_at, finished_at, bases_introspected, events_written "
+                    f"FROM {CATALOG_SYNC_RUNS_TABLE} ORDER BY started_at DESC LIMIT 1"
+                )
+                row = cur.fetchone()
+                if row:
+                    runs["last_catalog_run"] = dict(zip(
+                        ("sync_run_id", "status", "mode", "started_at", "finished_at", "bases_introspected",
+                         "events_written"), row))
+            cur.execute("SELECT to_regclass('ops.permission_sync_runs') IS NOT NULL")
+            if cur.fetchone()[0]:
+                cur.execute(
+                    "SELECT sync_run_id, status, started_at, finished_at, active_grants, grants_added, "
+                    "grants_revoked, grants_changed FROM ops.permission_sync_runs "
+                    "WHERE source_system = 'airtable' ORDER BY started_at DESC LIMIT 1"
+                )
+                row = cur.fetchone()
+                if row:
+                    runs["last_permission_run"] = dict(zip(
+                        ("sync_run_id", "status", "started_at", "finished_at", "active_grants", "grants_added",
+                         "grants_revoked", "grants_changed"), row))
+        conn.commit()
+    finally:
+        conn.close()
+    _print({"status_counts": counts, **runs, "tables": tables})
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="airtable_sync", description="Polling-based near-realtime Airtable sync")
+    parser.add_argument("--warehouse-url", default=None, help="Warehouse DSN (default: env)")
+    parser.add_argument("--verbose", action="store_true", help="Enable INFO logging")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("init-schema", help="Create or migrate the ops.airtable_* and ops.permission_* tables")
+
+    cat = sub.add_parser("sync-catalog", help="Metadata-only catalog sync with SCD2 field history")
+    cat.add_argument("--base-id", action="append", help="Limit to specific base id(s)")
+    cat.add_argument("--full", action="store_true", help="Introspect every base, not only changed ones")
+    cat.add_argument("--no-enterprise", action="store_true", help="Skip Enterprise workspace base discovery")
+
+    perms = sub.add_parser("sync-permissions", help="Sync Airtable Enterprise access into ops.permission_*")
+    perms.add_argument("--workspace-id", action="append", help="Limit the sync (and revocations) to workspace id(s)")
+    perms.add_argument("--allow-empty", action="store_true", help="Allow an empty snapshot to revoke every grant")
+
+    pending = sub.add_parser("pending-reviews", help="Tables awaiting review, drift-paused or with new fields")
+    pending.add_argument("--base-id", action="append", help="Limit to specific base id(s)")
+    pending.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    apply_app = sub.add_parser("apply-approval", help="Apply an immutable versioned approval spec")
+    src = apply_app.add_mutually_exclusive_group(required=True)
+    src.add_argument("--file", default=None, help="Path to approval JSON spec file")
+    src.add_argument("--stdin", action="store_true", help="Read approval JSON spec from stdin")
+
+    status = sub.add_parser("status", help="Per-table sync status and the last runs")
+    status.add_argument("--base-id", action="append", help="Limit to specific base id(s)")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.INFO if args.verbose else logging.WARNING,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    dispatch = {
+        "init-schema": _cmd_init_schema,
+        "sync-catalog": _cmd_sync_catalog,
+        "sync-permissions": _cmd_sync_permissions,
+        "pending-reviews": _cmd_pending_reviews,
+        "apply-approval": _cmd_apply_approval,
+        "status": _cmd_status,
+    }
+    try:
+        return dispatch[args.command](args)
+    except (AirtableApiError, ValueError, RuntimeError) as exc:
+        settings_secrets: tuple[str, ...] = ()
+        try:
+            settings_secrets = AirtableSyncSettings.from_env().secrets
+        except Exception:
+            pass
+        print(json.dumps({"error": redact_secrets(f"{type(exc).__name__}: {exc}", settings_secrets, max_chars=500)}),
+              file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
