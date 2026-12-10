@@ -153,13 +153,6 @@ class _GithubPrBase:
         return {"path": path, "mode": "100644", "type": "blob", "content": content}
 
     def _dau_tree_entries(self) -> list[dict]:
-        if self.generated.get("catalog_entry"):
-            catalog_conflict = warehouse_catalog_conflict(
-                self._require_file(WAREHOUSE_CATALOG_PATH), self.generated
-            )
-            if catalog_conflict:
-                raise ConflictError(catalog_conflict)
-
         if not wants_dau(self.generated):
             return []
         content = self._require_file(DAU_MODEL_PATH)
