@@ -1979,15 +1979,21 @@ def sync_base(
                             sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(target_schema))
                         )
                 if dual_write_raw_all_bases:
-                    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (RAW_RECORDS_TABLE,))
+                    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (RAW_ALL_BASES_RECORDS_TABLE,))
                     if cur.fetchone()[0]:
-                        cur.execute(f"DELETE FROM {RAW_RECORDS_TABLE} WHERE base_id = %s", (base_id,))
-                    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (RAW_BASES_TABLE,))
+                        cur.execute(f"DELETE FROM {RAW_ALL_BASES_RECORDS_TABLE} WHERE base_id = %s", (base_id,))
+                    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (RAW_ALL_BASES_BASES_TABLE,))
                     if cur.fetchone()[0]:
-                        cur.execute(f"DELETE FROM {RAW_BASES_TABLE} WHERE base_id = %s", (base_id,))
+                        cur.execute(f"DELETE FROM {RAW_ALL_BASES_BASES_TABLE} WHERE base_id = %s", (base_id,))
                 cur.execute("SELECT to_regclass(%s) IS NOT NULL", (RECORD_PRESENCE_TABLE,))
                 if cur.fetchone()[0]:
                     cur.execute(f"DELETE FROM {RECORD_PRESENCE_TABLE} WHERE base_id = %s", (base_id,))
+                cur.execute("SELECT to_regclass(%s) IS NOT NULL", (SYNC_STATE_TABLE,))
+                if cur.fetchone()[0]:
+                    cur.execute(
+                        f"UPDATE {SYNC_STATE_TABLE} SET last_cursor_ts = NULL, row_count = 0, updated_at = NOW() WHERE base_id = %s",
+                        (base_id,),
+                    )
             conn.commit()
             return BaseSyncResult(
                 base_id=base_id,

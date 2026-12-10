@@ -2554,4 +2554,24 @@ def test_sync_and_hot_sensor_catalog_queries_against_real_catalog_schema(ephemer
     assert report.status == "ok", f"expected ok with catalog schema present, got {report}"
     assert report.rows_written_typed == 1
     assert report.rows_written_raw == 1
+
+    # 3) Engine-level exclude_base cleans up typed schema, raw_all_bases rows, presence, and resets cursor
+    apply_airtable_approval_spec(
+        conn,
+        {
+            "schema_version": 1,
+            "base_id": bid_ok,
+            "ops_run_ref": "excl-test-1",
+            "approved_by": "reviewer@example.test",
+            "base_action": "exclude_base",
+            "base_rationale": "exclude entire base",
+        },
+    )
+    excl_report = run_sync_cycle(client, conn, mode="incremental")
+    assert excl_report.status == "ok", f"expected ok on exclude_base, got {excl_report}"
+    assert _q(conn, "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'base_airtable_catalog_ok'") == []
+    assert _q(conn, "SELECT COUNT(*) FROM base_airtable_raw_all_bases.records WHERE base_id = %s", (bid_ok,)) == [(0,)]
+    assert _q(conn, "SELECT COUNT(*) FROM base_airtable_raw_all_bases.bases WHERE base_id = %s", (bid_ok,)) == [(0,)]
+    assert _q(conn, "SELECT COUNT(*) FROM ops.airtable_sync_record_presence WHERE base_id = %s", (bid_ok,)) == [(0,)]
+    assert _q(conn, "SELECT last_cursor_ts, row_count FROM ops.airtable_sync_state WHERE base_id = %s", (bid_ok,)) == [(None, 0)]
     conn.close()
