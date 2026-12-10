@@ -5,8 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import subprocess
 import sys
+import time
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
@@ -20,7 +20,8 @@ from .config import (
     resolve_warehouse_url,
     sanitize_target_schema,
 )
-from .engine import run_cycle, run_daemon
+from .engine import run_cycle, run_daemon, sanitize_error_message
+from .orchard_api import OrchardApiClient
 from .state import (
     ensure_orchard_sync_schema,
     load_all_db_states,
@@ -31,35 +32,90 @@ from .tunnel import resolve_ssh_relay_command
 
 logger = logging.getLogger(__name__)
 
-
-def _pdw_call_json(tool_name: str, data: dict[str, Any]) -> dict[str, Any]:
-    out = subprocess.run(
-        [
-            "pdw",
-            "call",
-            tool_name,
-            "--output",
-            "json",
-            "--data",
-            json.dumps(data),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if out.returncode != 0:
-        raise RuntimeError(f"pdw {tool_name} failed (rc={out.returncode})")
-    try:
-        outer = json.loads(out.stdout)
-        return json.loads(outer["content"][0]["text"])
-    except (ValueError, KeyError, IndexError) as exc:
-        raise RuntimeError(f"Unexpected pdw response from {tool_name}") from exc
+_READY_DB_STATUSES = frozenset({"ready", "running", "healthy", "active"})
 
 
-def _pdw_get_database(database_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    meta = _pdw_call_json("hack_club_orchard_k8s__get_database", {"databaseId": database_id})
-    conn = _pdw_call_json("hack_club_orchard_k8s__get_database_connection", {"databaseId": database_id})
-    return meta, conn
+def discover_and_upsert_targets(
+    client: OrchardApiClient,
+    conn: Any,
+    encryption_key: str,
+    *,
+    database_ids: list[str] | None = None,
+    org_id: str | None = None,
+    include_db_label: bool = False,
+) -> dict[str, Any]:
+    """Discover Orchard Postgres databases via the Orchard REST API and upsert targets."""
+    ensure_orchard_sync_schema(conn)
+    skipped: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+
+    if database_ids:
+        target_ids = list(dict.fromkeys(database_ids))
+        summary_slug_counts: dict[str, int] = {}
+    else:
+        summaries = client.list_databases(org_id=org_id)
+        summary_slug_counts = {}
+        target_ids = []
+        for row in summaries:
+            status = str(row.get("status") or "").lower()
+            if status and status not in _READY_DB_STATUSES:
+                skipped.append({"database_id": row.get("id"), "status": status})
+                continue
+            proj = row.get("project") or {}
+            slug = (proj.get("slug") or proj.get("name") or "").lower()
+            summary_slug_counts[slug] = summary_slug_counts.get(slug, 0) + 1
+            if row.get("id"):
+                target_ids.append(str(row["id"]))
+
+    records: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for db_id in target_ids:
+        try:
+            meta = client.get_database(db_id, fast=True)
+            conn_payload = client.get_database_connection(db_id)
+            records.append((meta, conn_payload))
+        except Exception as exc:
+            err_msg = sanitize_error_message(exc)
+            logger.warning("Orchard discovery failed for database %s: %s", db_id, err_msg)
+            errors.append({"database_id": db_id, "error": err_msg})
+
+    # Include the DB label in schema names whenever two DBs share a project slug.
+    slug_counts = dict(summary_slug_counts)
+    if database_ids:
+        for payload, _conn_payload in records:
+            proj = payload.get("project") or {}
+            slug = (proj.get("slug") or proj.get("name") or "").lower()
+            slug_counts[slug] = slug_counts.get(slug, 0) + 1
+
+    enrolled: list[dict[str, Any]] = []
+    for payload, conn_payload in records:
+        db_id = str(payload.get("id") or "")
+        try:
+            proj = payload.get("project") or {}
+            slug = (proj.get("slug") or proj.get("name") or "").lower()
+            target = build_target_from_orchard_payload(
+                payload,
+                connection=conn_payload,
+                include_db_label=include_db_label or slug_counts.get(slug, 0) > 1,
+            )
+            upsert_sync_target(conn, target, encryption_key)
+            enrolled.append({
+                "database_id": target.database_id,
+                "project_slug": target.project_slug,
+                "target_schema": target.target_schema,
+                "internal_host": target.internal_host,
+                "replicas": target.replicas,
+            })
+        except Exception as exc:
+            err_msg = sanitize_error_message(exc)
+            logger.warning("Failed enrolling Orchard database %s: %s", db_id, err_msg)
+            errors.append({"database_id": db_id, "error": err_msg})
+
+    return {
+        "discovered": len(target_ids),
+        "enrolled": enrolled,
+        "skipped": skipped,
+        "errors": errors,
+    }
 
 
 def _is_masked_password(value: str) -> bool:
@@ -168,44 +224,27 @@ def _cmd_init_schema(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_seed_from_orchard(args: argparse.Namespace) -> int:
+def _cmd_discover_targets(args: argparse.Namespace) -> int:
     settings = SyncSettings.from_env(
         warehouse_url=args.warehouse_url,
         encryption_key=args.encryption_key,
     )
-    db_records = [_pdw_get_database(db_id) for db_id in args.database_id]
-    # Include the DB label in schema names automatically if two seeded DBs share a project.
-    slug_counts: dict[str, int] = {}
-    for payload, _conn_payload in db_records:
-        proj = payload.get("project") or {}
-        slug = (proj.get("slug") or proj.get("name") or "").lower()
-        slug_counts[slug] = slug_counts.get(slug, 0) + 1
-
     conn = psycopg2.connect(settings.warehouse_url, options=settings.warehouse_session_options)
-    seeded: list[dict[str, Any]] = []
     try:
-        ensure_orchard_sync_schema(conn)
-        for payload, conn_payload in db_records:
-            proj = payload.get("project") or {}
-            slug = (proj.get("slug") or proj.get("name") or "").lower()
-            target = build_target_from_orchard_payload(
-                payload,
-                connection=conn_payload,
-                include_db_label=args.include_db_label or slug_counts.get(slug, 0) > 1,
+        with OrchardApiClient.from_env(api_url=args.orchard_api_url) as client:
+            summary = discover_and_upsert_targets(
+                client,
+                conn,
+                settings.encryption_key,
+                database_ids=args.database_id or None,
+                org_id=args.org_id,
+                include_db_label=args.include_db_label,
             )
-            upsert_sync_target(conn, target, settings.encryption_key)
-            seeded.append({
-                "database_id": target.database_id,
-                "project_slug": target.project_slug,
-                "target_schema": target.target_schema,
-                "internal_host": target.internal_host,
-                "replicas": target.replicas,
-            })
     finally:
         conn.close()
 
-    print(json.dumps({"seeded": seeded}, indent=2))
-    return 0
+    print(json.dumps(summary, indent=2))
+    return 0 if not summary["errors"] else 1
 
 
 def _cmd_run_once(args: argparse.Namespace) -> int:
@@ -272,12 +311,43 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         source_sslmode=args.source_sslmode,
     )
     relay_cmd = resolve_ssh_relay_command(args.ssh_relay_cmd) if args.ssh_relay else None
+    before_cycle = None
+    if args.auto_discover:
+        last_discovered = [0.0]
+        interval_s = max(60.0, float(args.discovery_interval_s))
+
+        def _maybe_discover() -> None:
+            now_mono = time.monotonic()
+            if last_discovered[0] and (now_mono - last_discovered[0]) < interval_s:
+                return
+            conn = psycopg2.connect(settings.warehouse_url, options=settings.warehouse_session_options)
+            try:
+                with OrchardApiClient.from_env(api_url=args.orchard_api_url) as client:
+                    summary = discover_and_upsert_targets(
+                        client,
+                        conn,
+                        settings.encryption_key,
+                        org_id=args.org_id,
+                    )
+                    logger.info(
+                        "Orchard auto-discovery: enrolled=%d skipped=%d errors=%d",
+                        len(summary["enrolled"]),
+                        len(summary["skipped"]),
+                        len(summary["errors"]),
+                    )
+                    last_discovered[0] = now_mono
+            finally:
+                conn.close()
+
+        before_cycle = _maybe_discover
+
     run_daemon(
         settings,
         use_ssh_relay=args.ssh_relay,
         relay_command=relay_cmd,
         poll_sleep_s=args.poll_sleep_s,
         max_cycles=args.max_cycles,
+        before_cycle=before_cycle,
     )
     return 0
 
@@ -332,6 +402,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Fernet key for private.orchard_sync_targets (prefer ORCHARD_SYNC_ENCRYPTION_KEY env var)",
     )
+    parser.add_argument(
+        "--orchard-api-url",
+        default=None,
+        help="Orchard REST API base URL (default: ORCHARD_API_URL or https://orchard.infra.hackclub.com)",
+    )
     parser.add_argument("--source-sslmode", default=None, help="Source Postgres sslmode (default: require)")
     parser.add_argument("--verbose", action="store_true", help="Enable INFO logging")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -339,9 +414,13 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("generate-key", help="Print a fresh Fernet encryption key")
     sub.add_parser("init-schema", help="Create private/ops orchard_sync tables (with RLS)")
 
-    seed = sub.add_parser("seed-from-orchard", help="Seed targets from Orchard via pdw")
-    seed.add_argument("--database-id", action="append", required=True, help="Orchard database UUID (repeatable)")
-    seed.add_argument("--include-db-label", action="store_true", help="Always include DB label in schema name")
+    discover = sub.add_parser(
+        "discover-targets",
+        help="Discover and enroll Orchard Postgres databases via Orchard REST API (ORCHARD_API_TOKEN)",
+    )
+    discover.add_argument("--database-id", action="append", help="Limit to specific Orchard database UUID(s)")
+    discover.add_argument("--org-id", default=None, help="Limit discovery to one Orchard organization UUID")
+    discover.add_argument("--include-db-label", action="store_true", help="Always include DB label in schema name")
 
     run_once = sub.add_parser("run-once", help="Run one sync cycle across due targets")
     run_once.add_argument("--database-id", action="append", help="Limit to specific Orchard database UUID(s)")
@@ -355,6 +434,9 @@ def build_parser() -> argparse.ArgumentParser:
     daemon.add_argument("--ssh-relay-cmd", default=None, help="Override WAREHOUSE_SSH_RELAY command")
     daemon.add_argument("--poll-sleep-s", type=float, default=10.0, help="Seconds between due-target checks")
     daemon.add_argument("--max-cycles", type=int, default=None, help="Stop after N cycles (useful for testing)")
+    daemon.add_argument("--auto-discover", action="store_true", help="Periodically discover new Orchard DBs via ORCHARD_API_TOKEN")
+    daemon.add_argument("--discovery-interval-s", type=float, default=900.0, help="Seconds between Orchard API discovery passes")
+    daemon.add_argument("--org-id", default=None, help="Limit auto-discovery to one Orchard organization UUID")
 
     sub.add_parser("status", help="Show ops.orchard_sync_state and per-table strategies")
     return parser
@@ -370,7 +452,7 @@ def main(argv: list[str] | None = None) -> int:
     dispatch = {
         "generate-key": _cmd_generate_key,
         "init-schema": _cmd_init_schema,
-        "seed-from-orchard": _cmd_seed_from_orchard,
+        "discover-targets": _cmd_discover_targets,
         "run-once": _cmd_run_once,
         "daemon": _cmd_daemon,
         "status": _cmd_status,

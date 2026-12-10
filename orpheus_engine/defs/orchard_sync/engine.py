@@ -13,7 +13,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
 
 import psycopg2
 from psycopg2 import sql
@@ -1614,6 +1614,7 @@ def run_daemon(
     relay_command: list[str] | None = None,
     poll_sleep_s: float = 10.0,
     max_cycles: int | None = None,
+    before_cycle: Callable[[], None] | None = None,
 ) -> None:
     """Continuously run adaptive Orchard sync cycles until SIGINT/SIGTERM."""
     stop = threading.Event()
@@ -1632,6 +1633,14 @@ def run_daemon(
     try:
         while not stop.is_set():
             cycles += 1
+            if before_cycle is not None:
+                try:
+                    before_cycle()
+                except Exception as exc:
+                    logger.warning(
+                        "Orchard sync daemon pre-cycle hook failed (continuing sync): %s",
+                        sanitize_error_message(exc),
+                    )
             try:
                 report = run_cycle(
                     settings,

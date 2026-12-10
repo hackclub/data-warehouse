@@ -20,7 +20,12 @@ from orpheus_engine.defs.orchard_sync.classifier import (
     classify_table,
     normalize_pg_base_type,
 )
-from orpheus_engine.defs.orchard_sync.cli import build_target_from_orchard_payload, main as cli_main
+from orpheus_engine.defs.orchard_sync.cli import (
+    build_target_from_orchard_payload,
+    discover_and_upsert_targets,
+    main as cli_main,
+)
+from orpheus_engine.defs.orchard_sync.orchard_api import OrchardApiClient
 from orpheus_engine.defs.orchard_sync.config import (
     OrchardSyncTarget,
     SyncSettings,
@@ -229,6 +234,79 @@ def test_build_target_from_orchard_payload_connection_string_fallback():
         },
     )
     assert fallthrough.password == "real#pw"
+
+
+def test_orchard_api_client_redacts_token_and_normalizes_base():
+    secret_tok = "orch_synthetic_test_token_123456"
+    c1 = OrchardApiClient("https://orchard.example.test/", secret_tok)
+    c2 = OrchardApiClient("https://orchard.example.test/apiv1/", secret_tok)
+    try:
+        assert c1.api_base == "https://orchard.example.test/apiv1"
+        assert c2.api_base == "https://orchard.example.test/apiv1"
+        assert secret_tok not in repr(c1)
+    finally:
+        c1.close()
+        c2.close()
+
+
+def test_orchard_sync_has_zero_pdw_dependency():
+    from pathlib import Path
+
+    pkg_dir = Path(__file__).resolve().parents[1] / "orpheus_engine" / "defs" / "orchard_sync"
+    cli_script = Path(__file__).resolve().parents[1] / "scripts" / "orchard_sync.py"
+    for path in [*pkg_dir.glob("*.py"), cli_script]:
+        text = path.read_text(encoding="utf-8")
+        assert "pdw" not in text.lower(), f"Forbidden pdw reference found in {path}"
+
+
+def test_discover_and_upsert_targets_filters_stopped_and_disambiguates(monkeypatch):
+    class _FakeClient:
+        def list_databases(self, *, org_id=None):
+            return [
+                {"id": "db-1", "status": "ready", "project": {"id": "p1", "slug": "multi-app"}},
+                {"id": "db-2", "status": "ready", "project": {"id": "p1", "slug": "multi-app"}},
+                {"id": "db-stopped", "status": "stopped", "project": {"id": "p2", "slug": "idle-app"}},
+                {"id": "db-broken", "status": "ready", "project": {"id": "p3", "slug": "broken-app"}},
+            ]
+
+        def get_database(self, database_id, *, fast=True):
+            assert fast is True
+            if database_id == "db-broken":
+                raise RuntimeError("boom")
+            label = "primary" if database_id == "db-1" else "analytics"
+            return {
+                "id": database_id,
+                "projectId": "p1",
+                "name": label,
+                "internalHost": f"pg-{label}-rw.demo.svc.cluster.local",
+                "replicas": 1,
+                "project": {"id": "p1", "slug": "multi-app"},
+            }
+
+        def get_database_connection(self, database_id):
+            return {
+                "host": "pg-rw.demo.svc.cluster.local",
+                "port": 5432,
+                "user": "u_demo",
+                "password": "synthetic-password-xyz",
+                "database": "app_prod",
+            }
+
+    upserted = []
+    monkeypatch.setattr("orpheus_engine.defs.orchard_sync.cli.ensure_orchard_sync_schema", lambda _conn: None)
+    monkeypatch.setattr(
+        "orpheus_engine.defs.orchard_sync.cli.upsert_sync_target",
+        lambda _conn, target, _key: upserted.append(target),
+    )
+
+    summary = discover_and_upsert_targets(_FakeClient(), object(), generate_encryption_key())  # type: ignore[arg-type]
+    assert summary["discovered"] == 3
+    assert [t.target_schema for t in upserted] == [
+        "base_orchard_multi_app_primary",
+        "base_orchard_multi_app_analytics",
+    ]
+    assert len(summary["skipped"]) == 1 and summary["skipped"][0]["database_id"] == "db-stopped"
+    assert len(summary["errors"]) == 1 and summary["errors"][0]["database_id"] == "db-broken"
 
 
 def test_build_relay_argv_single_and_multi_hop():

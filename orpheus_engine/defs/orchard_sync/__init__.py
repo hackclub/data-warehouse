@@ -38,6 +38,7 @@ from .introspect import (
     map_source_type_to_warehouse,
     probe_source_stats,
 )
+from .orchard_api import OrchardApiClient, OrchardApiError
 from .state import (
     DB_STATE_TABLE,
     TABLE_STATE_TABLE,
@@ -59,6 +60,8 @@ __all__ = [
     "CycleReport",
     "DB_STATE_TABLE",
     "DbSyncState",
+    "OrchardApiClient",
+    "OrchardApiError",
     "OrchardSyncTarget",
     "STRATEGY_FULL_COPY",
     "STRATEGY_INCREMENTAL_APPEND_ID",
