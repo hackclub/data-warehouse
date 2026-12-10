@@ -588,6 +588,27 @@ async def reset_session(conn: psycopg.AsyncConnection) -> None:
     await conn.execute("SELECT pg_catalog.pg_advisory_unlock_all()")
 
 
+MAX_PG_IDENT_BYTES = 63  # PostgreSQL NAMEDATALEN - 1
+
+
+def _validate_table_name(table_name: str) -> None:
+    """Validate a PostgreSQL table name (allowing spaces such as Frappe's ``tabAPI Request Log``).
+
+    Table names are always passed via SQL parameters (never interpolated), so spaces
+    and punctuation are safe. We still reject empty/whitespace-only names, NUL bytes,
+    ASCII control characters (including newlines, CR, tabs, DEL), and names exceeding
+    PostgreSQL's 63-byte identifier limit.
+    """
+    if not isinstance(table_name, str) or not table_name.strip():
+        raise ValueError(f"Invalid table name: {table_name!r}")
+    if len(table_name.encode("utf-8")) > MAX_PG_IDENT_BYTES:
+        raise ValueError(f"Invalid table name: {table_name!r}")
+    for ch in table_name:
+        code = ord(ch)
+        if code < 32 or code == 0x7F:
+            raise ValueError(f"Invalid table name: {table_name!r}")
+
+
 class ColumnListResult(tuple):
     """2-tuple ``(columns, total)`` carrying optional Orchard table status metadata."""
 
@@ -1108,11 +1129,10 @@ class Database:
         Returns:
             Tuple of (columns list, total column count)
         """
-        # Validate names to prevent SQL injection
+        # Validate names to prevent SQL injection (values are also always passed as SQL params)
         if not re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', schema_name):
             raise ValueError(f"Invalid schema name: {schema_name}")
-        if not re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', table_name):
-            raise ValueError(f"Invalid table name: {table_name}")
+        _validate_table_name(table_name)
         if is_hidden_schema(schema_name):
             return ColumnListResult([], 0)
 

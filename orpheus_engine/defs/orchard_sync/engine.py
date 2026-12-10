@@ -17,6 +17,7 @@ import psycopg2
 from psycopg2 import errors as pg_errors, sql
 
 from .approvals import (
+    APPROVALS_TABLE,
     STATUS_DRIFT_PAUSED,
     STATUS_ERROR,
     STATUS_EXCLUDED,
@@ -60,6 +61,8 @@ from .introspect import (
     probe_source_stats,
 )
 from .state import (
+    TABLE_STATE_TABLE,
+    TARGETS_TABLE,
     DbSyncState,
     TableSyncState,
     delete_table_state,
@@ -105,7 +108,7 @@ class TableSyncResult:
 class TargetSyncReport:
     database_id: str
     target_schema: str
-    status: str  # "ok", "error"
+    status: str  # "ok", "error", "skipped_locked", "skipped_unapproved", "skipped_excluded"
     activity_tier: str
     reconciled: bool
     tables_probed: int
@@ -130,7 +133,11 @@ class CycleReport:
 
     @property
     def ok_count(self) -> int:
-        return sum(1 for r in self.reports if r.status in ("ok", "skipped_locked"))
+        return sum(
+            1
+            for r in self.reports
+            if r.status in ("ok", "skipped_locked", "skipped_unapproved", "skipped_excluded")
+        )
 
     @property
     def error_count(self) -> int:
@@ -1694,6 +1701,222 @@ def sync_target(
         db_approval, table_approvals = load_current_approvals(wh_conn, target.database_id)
         existing_statuses = load_table_statuses(wh_conn, target.database_id)
 
+        is_db_excluded = db_approval is not None and db_approval.db_action == "exclude_db"
+        has_included_table_approval = not is_db_excluded and any(
+            app.db_action == "include" and app.table_action == "include"
+            for app in table_approvals.values()
+        )
+        all_prev_tables_excluded = bool(prev_tables) and (
+            is_db_excluded
+            or all(
+                (table_approvals.get(k) is not None and table_approvals[k].table_action == "exclude")
+                for k in prev_tables
+            )
+        )
+        if not has_included_table_approval and (not prev_tables or all_prev_tables_excluded):
+            if not prev_tables:
+                duration_ms = int((time.monotonic() - started) * 1000)
+                skip_status = "skipped_excluded" if is_db_excluded else "skipped_unapproved"
+                tier = (
+                    target.sync_tier
+                    if target.sync_tier != "auto"
+                    else (prev_db_state.activity_tier if prev_db_state else "warm")
+                )
+                logger.info(
+                    "Skipping %s (%s) without connecting to source: %s",
+                    target.target_schema,
+                    target.database_id,
+                    skip_status,
+                )
+                return TargetSyncReport(
+                    database_id=target.database_id,
+                    target_schema=target.target_schema,
+                    status=skip_status,
+                    activity_tier=tier,
+                    reconciled=False,
+                    tables_probed=0,
+                    tables_synced=0,
+                    tables_unchanged=0,
+                    tables_skipped=0,
+                    tables_dropped=0,
+                    rows_synced=0,
+                    rows_deleted=0,
+                    duration_ms=duration_ms,
+                )
+
+            # One-time warehouse-only cleanup: drop explicitly excluded tables and clear
+            # ops.orchard_table_sync_state without ever needing to reach the source DB.
+            cleanup_results: list[TableSyncResult] = []
+            cleanup_errors: list[str] = []
+            for key, prev_state in sorted(prev_tables.items()):
+                src_schema, tbl_name = key
+                tgt_table = target_table_name(src_schema, tbl_name)
+                existing_st = existing_statuses.get(key)
+                table_app = table_approvals.get(key)
+                try:
+                    if is_db_excluded:
+                        assert db_approval is not None
+                        reason = db_approval.rationale or "Database excluded by approval"
+                        _drop_warehouse_table_if_exists(wh_conn, target.target_schema, tgt_table)
+                        upsert_table_status(
+                            wh_conn,
+                            TableStatusRecord(
+                                database_id=target.database_id,
+                                target_schema=target.target_schema,
+                                source_schema=src_schema,
+                                table_name=tbl_name,
+                                warehouse_table_name=tgt_table,
+                                sync_status=STATUS_EXCLUDED,
+                                status_reason=reason,
+                                live_schema_fingerprint=(
+                                    existing_st.live_schema_fingerprint if existing_st else None
+                                ),
+                                approved_schema_fingerprint=None,
+                                drift_detected_at=None,
+                                drift_diff_json=None,
+                                excluded_columns=(),
+                                redacted_columns=(),
+                                last_synced_at=(
+                                    existing_st.last_synced_at
+                                    if existing_st
+                                    else prev_state.last_synced_at
+                                ),
+                                approval_id=db_approval.approval_id,
+                                approval_version=db_approval.version,
+                                ops_run_ref=db_approval.ops_run_ref,
+                            ),
+                        )
+                        delete_table_state(wh_conn, target.database_id, src_schema, tbl_name)
+                        cleanup_results.append(
+                            TableSyncResult(
+                                source_schema=src_schema,
+                                table_name=tbl_name,
+                                target_table=tgt_table,
+                                action="dropped",
+                                strategy=prev_state.strategy,
+                                reason=reason,
+                            )
+                        )
+                    else:
+                        assert table_app is not None and table_app.table_action == "exclude"
+                        reason = table_app.rationale or "Excluded by approval"
+                        _drop_warehouse_table_if_exists(wh_conn, target.target_schema, tgt_table)
+                        upsert_table_status(
+                            wh_conn,
+                            TableStatusRecord(
+                                database_id=target.database_id,
+                                target_schema=target.target_schema,
+                                source_schema=src_schema,
+                                table_name=tbl_name,
+                                warehouse_table_name=tgt_table,
+                                sync_status=STATUS_EXCLUDED,
+                                status_reason=reason,
+                                live_schema_fingerprint=(
+                                    existing_st.live_schema_fingerprint if existing_st else None
+                                ),
+                                approved_schema_fingerprint=table_app.table_schema_fingerprint,
+                                drift_detected_at=None,
+                                drift_diff_json=None,
+                                excluded_columns=(),
+                                redacted_columns=(),
+                                last_synced_at=(
+                                    existing_st.last_synced_at
+                                    if existing_st
+                                    else prev_state.last_synced_at
+                                ),
+                                approval_id=table_app.approval_id,
+                                approval_version=table_app.version,
+                                ops_run_ref=table_app.ops_run_ref,
+                            ),
+                        )
+                        delete_table_state(wh_conn, target.database_id, src_schema, tbl_name)
+                        cleanup_results.append(
+                            TableSyncResult(
+                                source_schema=src_schema,
+                                table_name=tbl_name,
+                                target_table=tgt_table,
+                                action="dropped",
+                                strategy=prev_state.strategy,
+                                reason=reason,
+                            )
+                        )
+                except Exception as exc:
+                    wh_conn.rollback()
+                    err_msg = sanitize_error_message(exc, secrets_to_redact=redact)
+                    cleanup_errors.append(f"cleanup {src_schema}.{tbl_name}: {err_msg}")
+                    logger.warning(
+                        "Failed cleaning up excluded/unapproved table %s.%s in %s: %s",
+                        src_schema,
+                        tbl_name,
+                        target.target_schema,
+                        err_msg,
+                    )
+                    cleanup_results.append(
+                        TableSyncResult(
+                            source_schema=src_schema,
+                            table_name=tbl_name,
+                            target_table=tgt_table,
+                            action="error",
+                            strategy=prev_state.strategy,
+                            reason=err_msg,
+                        )
+                    )
+
+            final_statuses = load_table_statuses(wh_conn, target.database_id)
+            status_counts: dict[str, int] = {}
+            for st in final_statuses.values():
+                status_counts[st.sync_status] = status_counts.get(st.sync_status, 0) + 1
+            _update_existing_schema_comment(
+                wh_conn,
+                target.target_schema,
+                orchard_schema_comment(target, status_counts=status_counts),
+            )
+            duration_ms = int((time.monotonic() - started) * 1000)
+            has_errors = bool(cleanup_errors)
+            combined_error = "; ".join(cleanup_errors)[:500] if has_errors else None
+            prev_errors = prev_db_state.consecutive_errors if prev_db_state else 0
+            tier = compute_activity_tier(run_now, run_now, settings, sync_tier=target.sync_tier)
+            save_db_state(
+                wh_conn,
+                DbSyncState(
+                    database_id=target.database_id,
+                    target_schema=target.target_schema,
+                    project_id=target.project_id,
+                    activity_tier=tier,
+                    last_probed_at=run_now,
+                    last_synced_at=(
+                        run_now
+                        if not has_errors
+                        else (prev_db_state.last_synced_at if prev_db_state else None)
+                    ),
+                    last_change_at=run_now,
+                    last_reconciled_at=prev_db_state.last_reconciled_at if prev_db_state else None,
+                    last_stats_reset=prev_db_state.last_stats_reset if prev_db_state else None,
+                    table_count=0,
+                    rows_synced_last_run=0,
+                    last_duration_ms=duration_ms,
+                    consecutive_errors=(prev_errors + 1) if has_errors else 0,
+                    last_error=combined_error,
+                ),
+            )
+            return TargetSyncReport(
+                database_id=target.database_id,
+                target_schema=target.target_schema,
+                status="error" if has_errors else "ok",
+                activity_tier=tier,
+                reconciled=False,
+                tables_probed=0,
+                tables_synced=0,
+                tables_unchanged=0,
+                tables_skipped=sum(1 for r in cleanup_results if r.action == "skipped_pending_review"),
+                tables_dropped=sum(1 for r in cleanup_results if r.action == "dropped"),
+                rows_synced=0,
+                rows_deleted=0,
+                duration_ms=duration_ms,
+                table_results=tuple(cleanup_results),
+                error=combined_error,
+            )
+
         src_conn = _connect_source(
             target,
             settings,
@@ -2165,6 +2388,66 @@ def _sync_target_with_optional_tunnel(
         )
 
 
+def sync_eligible_target_where_sql(target_alias: str = "t") -> str:
+    """Shared SQL predicate matching targets eligible for ``run_cycle`` and ``orchard_data_sync_sensor``.
+
+    A target is eligible when it either:
+    - has at least one current non-sentinel ``db_action='include' AND table_action='include'``
+      approval (and no current ``exclude_db`` sentinel), OR
+    - has leftover rows in ``ops.orchard_table_sync_state`` needing one-time drop cleanup
+      (any row when ``exclude_db`` is active, or a non-skipped synced row otherwise).
+    """
+    return f"""(
+        (
+            EXISTS (
+                SELECT 1 FROM {APPROVALS_TABLE} a
+                WHERE a.database_id = {target_alias}.database_id
+                  AND a.is_current = TRUE
+                  AND a.db_action = 'include'
+                  AND a.table_action = 'include'
+                  AND NOT (a.source_schema = '*' AND a.table_name = '*')
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM {APPROVALS_TABLE} d
+                WHERE d.database_id = {target_alias}.database_id
+                  AND d.is_current = TRUE
+                  AND d.source_schema = '*'
+                  AND d.table_name = '*'
+                  AND d.db_action = 'exclude_db'
+            )
+        )
+        OR EXISTS (
+            SELECT 1 FROM {TABLE_STATE_TABLE} ts
+            WHERE ts.database_id = {target_alias}.database_id
+              AND (
+                  ts.strategy <> '{STRATEGY_SKIPPED}'
+                  OR EXISTS (
+                      SELECT 1 FROM {APPROVALS_TABLE} d
+                      WHERE d.database_id = {target_alias}.database_id
+                        AND d.is_current = TRUE
+                        AND d.source_schema = '*'
+                        AND d.table_name = '*'
+                        AND d.db_action = 'exclude_db'
+                  )
+              )
+        )
+    )"""
+
+
+def _load_sync_eligible_database_ids(wh_conn: Any) -> set[str]:
+    """Database IDs that either have an included table approval or leftover table sync state to clean up."""
+    with wh_conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT t.database_id
+            FROM {TARGETS_TABLE} t
+            WHERE t.enabled = TRUE
+              AND {sync_eligible_target_where_sql("t")}
+            """
+        )
+        return {str(row[0]) for row in cur.fetchall()}
+
+
 def run_cycle(
     settings: SyncSettings,
     *,
@@ -2174,13 +2457,24 @@ def run_cycle(
     use_ssh_relay: bool = False,
     relay_command: list[str] | None = None,
     now: datetime | None = None,
+    only_approved: bool = True,
 ) -> CycleReport:
-    """Run one adaptive sync cycle across all due (or explicitly selected) targets."""
+    """Run one adaptive sync cycle across all due (or explicitly selected) targets.
+
+    When ``only_approved=True`` (the default) and ``database_ids`` is not set,
+    only enabled targets that have at least one current ``table_action='include'``
+    approval (excluding ``('*', '*')`` sentinels) or leftover rows in
+    ``ops.orchard_table_sync_state`` needing one-time drop cleanup are loaded.
+    """
     started_at = now or datetime.now(timezone.utc)
     wh_conn = _connect_warehouse(settings)
     try:
         ensure_orchard_sync_schema(wh_conn)
+        ensure_approvals_schema(wh_conn)
         targets = load_enabled_targets(wh_conn, settings.encryption_key, database_ids=database_ids)
+        if only_approved and not database_ids:
+            eligible_ids = _load_sync_eligible_database_ids(wh_conn)
+            targets = [t for t in targets if t.database_id in eligible_ids]
         states = load_all_db_states(wh_conn)
     finally:
         wh_conn.close()

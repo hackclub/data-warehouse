@@ -1495,3 +1495,160 @@ def test_catalog_bookkeeping_partitions_and_sample_excluded_masking(pg18, monkey
 
     src.close()
     wh.close()
+
+
+def test_sync_orchard_catalog_reuses_enrolled_targets_and_detects_removed_dbs(pg18, tmp_path):
+    """Real Postgres 18 test: enrolled catalog sync uses 1 list_databases call, 0 per-DB API calls,
+    skips deleted/not-ready enrolled DBs without connecting, and records db_removed events."""
+    src_dsn, wh_dsn = _create_db_pair(pg18, "cat_enrolled")
+    src = psycopg2.connect(src_dsn)
+    wh = psycopg2.connect(wh_dsn)
+    try:
+        with src.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE items (
+                    id BIGSERIAL PRIMARY KEY,
+                    title TEXT NOT NULL
+                );
+                """
+            )
+        src.commit()
+
+        enc_key = generate_encryption_key()
+        ensure_orchard_sync_schema(wh)
+        ensure_catalog_schema(wh)
+        ensure_approvals_schema(wh)
+
+        upsert_sync_target(
+            wh,
+            OrchardSyncTarget(
+                database_id="db-enrolled-1",
+                project_id="proj-enr-1",
+                project_slug="enrolled-app",
+                db_name="cat_enrolled_src",
+                target_schema="base_orchard_enrolled_app",
+                internal_host="127.0.0.1",
+                port=pg18["port"],
+                reader_user="postgres",
+                password=pg18["password"],
+            ),
+            enc_key,
+        )
+        # Enroll a second target with an unreachable host that has since been removed from Orchard,
+        # and seed a prior catalog snapshot for it so we can verify db_removed detection.
+        upsert_sync_target(
+            wh,
+            OrchardSyncTarget(
+                database_id="db-enrolled-deleted",
+                project_id="proj-enr-del",
+                project_slug="deleted-app",
+                db_name="deleted_src",
+                target_schema="base_orchard_deleted_app",
+                internal_host="192.0.2.99",
+                port=5432,
+                reader_user="postgres",
+                password="unused",
+            ),
+            enc_key,
+        )
+        apply_database_catalog_snapshot(
+            wh,
+            CatalogDatabaseInfo(
+                database_id="db-enrolled-deleted",
+                project_id="proj-enr-del",
+                project_slug="deleted-app",
+                db_name="deleted_src",
+                target_schema="base_orchard_deleted_app",
+                orchard_status="ready",
+            ),
+            [CatalogColumn("public", "old_tbl", "id", "bigint", False, 1)],
+        )
+
+        cat_file = tmp_path / "warehouse_catalog.json"
+        cat_file.write_text(json.dumps({"schemas": []}), encoding="utf-8")
+
+        enrolled_api_calls: list[str] = []
+
+        class _EnrolledListOnlyClient:
+            def list_databases(self, org_id=None):
+                enrolled_api_calls.append("list_databases")
+                return [
+                    {"id": "db-enrolled-1", "status": "ready", "project": {"slug": "enrolled-app"}},
+                ]
+
+            def get_database(self, *_a, **_k):
+                raise AssertionError("get_database must not be called for already-enrolled targets")
+
+            def get_database_connection(self, *_a, **_k):
+                raise AssertionError("get_database_connection must not be called for already-enrolled targets")
+
+        report = sync_orchard_catalog(
+            _EnrolledListOnlyClient(),
+            wh,
+            catalog_path=cat_file,
+            source_sslmode="disable",
+            use_enrolled_targets=True,
+            encryption_key=enc_key,
+        )
+        assert report.status == "ok"
+        assert report.database_errors == []
+        assert report.databases_scanned == 1
+        assert report.tables_scanned == 1
+        assert report.columns_scanned == 2
+        assert enrolled_api_calls == ["list_databases"]
+
+        with wh.cursor() as cur:
+            cur.execute(
+                f"SELECT database_id, target_schema, table_count, orchard_status "
+                f"FROM {CATALOG_DATABASES_TABLE} ORDER BY database_id"
+            )
+            assert cur.fetchall() == [
+                ("db-enrolled-1", "base_orchard_enrolled_app", 1, "ready"),
+            ]
+            cur.execute(
+                f"SELECT event_type FROM {CATALOG_EVENTS_TABLE} "
+                f"WHERE database_id = 'db-enrolled-deleted' AND event_type = 'db_removed'"
+            )
+            assert cur.fetchall() == [("db_removed",)]
+        wh.commit()
+
+        # Standalone mode (use_enrolled_targets=False) still uses the Orchard API client.
+        api_calls: list[str] = []
+
+        class _StandaloneClient:
+            def list_databases(self, org_id=None):
+                api_calls.append("list_databases")
+                return [{"id": "db-enrolled-1", "status": "ready", "project": {"slug": "enrolled-app"}}]
+
+            def get_database(self, db_id, fast=True):
+                api_calls.append("get_database")
+                return {
+                    "id": db_id,
+                    "projectId": "proj-enr-1",
+                    "project": {"slug": "enrolled-app"},
+                    "name": "main",
+                    "internalHost": f"127.0.0.1:{pg18['port']}",
+                    "dbName": "cat_enrolled_src",
+                    "dbUser": "postgres",
+                    "dbPassword": pg18["password"],
+                    "status": "ready",
+                }
+
+            def get_database_connection(self, db_id):
+                api_calls.append("get_database_connection")
+                return {"password": pg18["password"]}
+
+        standalone_report = sync_orchard_catalog(
+            _StandaloneClient(),
+            wh,
+            catalog_path=cat_file,
+            source_sslmode="disable",
+            use_enrolled_targets=False,
+        )
+        assert standalone_report.status == "ok"
+        assert standalone_report.databases_scanned == 1
+        assert api_calls == ["list_databases", "get_database", "get_database_connection"]
+    finally:
+        src.close()
+        wh.close()

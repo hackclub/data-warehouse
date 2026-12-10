@@ -391,6 +391,7 @@ def test_due_candidates_query_needs_an_included_approval_and_never_reads_passwor
     assert "a.table_action = 'include'" in sql
     assert "a.db_action = 'include'" in sql
     assert "NOT (a.source_schema = '*' AND a.table_name = '*')" in sql
+    assert "ops.orchard_table_sync_state" in sql
 
 
 # ---------------------------------------------------------------------------
@@ -450,6 +451,10 @@ def test_catalog_sync_calls_sync_and_emits_metadata(instance, configured, monkey
     meta = _metadata(_materialize(od.orchard_catalog_sync, instance), od.ORCHARD_CATALOG_SYNC_KEY)
     assert calls and not calls[0].get("include_sling_managed", False)
     assert calls[0]["source_sslmode"] == "require"
+    assert calls[0]["use_enrolled_targets"] is True
+    assert calls[0]["encryption_key"] == os.environ["ORCHARD_SYNC_ENCRYPTION_KEY"]
+    deps = {dep.asset_key for dep in od.orchard_catalog_sync.specs_by_key[od.ORCHARD_CATALOG_SYNC_KEY].deps}
+    assert od.ORCHARD_TARGET_DISCOVERY_KEY not in deps
     assert meta["databases_scanned"] == 3
     assert meta["tables_scanned"] == 12
     assert meta["columns_scanned"] == 80
@@ -458,6 +463,25 @@ def test_catalog_sync_calls_sync_and_emits_metadata(instance, configured, monkey
     assert meta["pending_reviews"] == 4
     assert meta["drift_paused"] == 2
     assert meta["tables_syncing"] == 7
+    assert conn.closed
+
+
+def test_catalog_sync_runs_standalone_without_encryption_key(instance, configured, monkeypatch):
+    monkeypatch.delenv("ORCHARD_SYNC_ENCRYPTION_KEY")
+    conn = _Conn()
+    monkeypatch.setattr(od.psycopg2, "connect", lambda *_a, **_k: conn)
+    monkeypatch.setattr(od.OrchardApiClient, "from_env", classmethod(lambda cls, **_k: _Client()))
+    calls = []
+
+    def _fake_catalog(client, wh_conn, **kwargs):
+        calls.append(kwargs)
+        return CatalogSyncReport(sync_run_id="run-standalone", status="ok", databases_scanned=1)
+
+    monkeypatch.setattr(od, "sync_orchard_catalog", _fake_catalog)
+    meta = _metadata(_materialize(od.orchard_catalog_sync, instance), od.ORCHARD_CATALOG_SYNC_KEY)
+    assert calls[0]["use_enrolled_targets"] is False
+    assert calls[0]["encryption_key"] is None
+    assert meta["databases_scanned"] == 1
     assert conn.closed
 
 

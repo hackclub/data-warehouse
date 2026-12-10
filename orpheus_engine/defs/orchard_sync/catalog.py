@@ -909,7 +909,7 @@ def _default_connect_source(
 
 
 def sync_orchard_catalog(
-    client: Any,
+    client: Any | None,
     wh_conn: Any,
     *,
     database_ids: list[str] | None = None,
@@ -921,15 +921,24 @@ def sync_orchard_catalog(
     use_ssh_relay: bool = False,
     relay_command: list[str] | None = None,
     connect_source_fn: Callable[..., Any] | None = None,
+    use_enrolled_targets: bool = False,
+    encryption_key: str | None = None,
 ) -> CatalogSyncReport:
     """Metadata-only catalog sync across ready Orchard Postgres databases.
 
     Introspects ``pg_catalog`` only (never reads row data), updates all five
     ``ops.orchard_catalog_*`` tables, and refreshes ``ops.orchard_sync_table_status``.
     Preserves the Sling-coexistence guard by default unless ``include_sling_managed=True``.
+
+    When ``use_enrolled_targets=True`` and ``encryption_key`` is provided and
+    ``private.orchard_sync_targets`` has enabled targets, reuses those enrolled
+    targets directly instead of re-fetching every database and connection string
+    from the Orchard REST API. Falls back to API discovery when no enrolled
+    targets exist or when ``encryption_key`` is not set.
     """
     from .cli import build_target_from_orchard_payload
     from .engine import sanitize_error_message
+    from .state import TARGETS_TABLE, load_enabled_targets
 
     ensure_catalog_schema(wh_conn)
     ensure_approvals_schema(wh_conn)
@@ -952,59 +961,100 @@ def sync_orchard_catalog(
 
     try:
         all_api_db_ids: set[str] = set()
-        if database_ids:
-            target_ids = list(dict.fromkeys(database_ids))
-            summary_slug_counts: dict[str, int] = {}
-            status_by_id: dict[str, str] = {}
+        can_detect_removals = False
+        target_entries: list[tuple[OrchardSyncTarget, str]] = []
+
+        enrolled_by_id: dict[str, OrchardSyncTarget] = {}
+        if use_enrolled_targets and encryption_key:
+            with wh_conn.cursor() as cur:
+                cur.execute("SELECT to_regclass(%s) IS NOT NULL", (TARGETS_TABLE,))
+                has_targets_table = bool(cur.fetchone()[0])
+            if has_targets_table:
+                for t in load_enabled_targets(wh_conn, encryption_key, database_ids=database_ids):
+                    enrolled_by_id[t.database_id] = t
+
+        if enrolled_by_id and client is None:
+            # Offline/test mode with no API client: reuse enrolled targets directly.
+            target_entries = [(t, "ready") for t in enrolled_by_id.values()]
         else:
-            summaries = client.list_databases(org_id=org_id)
-            summary_slug_counts = {}
-            target_ids = []
-            status_by_id = {}
-            for row in summaries:
-                if row.get("id"):
-                    all_api_db_ids.add(str(row["id"]))
-                status = str(row.get("status") or "").lower()
-                if status and status not in READY_DB_STATUSES:
-                    continue
-                proj = row.get("project") or {}
-                slug = (proj.get("slug") or proj.get("name") or "").lower()
-                summary_slug_counts[slug] = summary_slug_counts.get(slug, 0) + 1
-                if row.get("id"):
-                    db_id = str(row["id"])
-                    target_ids.append(db_id)
-                    status_by_id[db_id] = status or "ready"
+            if client is None:
+                raise ValueError("OrchardApiClient is required when no enrolled targets are available")
 
-        records: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        for db_id in target_ids:
-            try:
-                meta = client.get_database(db_id, fast=True)
-                conn_payload = client.get_database_connection(db_id)
-                records.append((meta, conn_payload))
-            except Exception as exc:
-                err_msg = sanitize_error_message(exc)
-                report.database_errors.append({"database_id": db_id, "error": err_msg})
+            if database_ids:
+                target_ids = list(dict.fromkeys(database_ids))
+                summary_slug_counts: dict[str, int] = {}
+                status_by_id: dict[str, str] = {}
+            else:
+                can_detect_removals = True
+                summaries = client.list_databases(org_id=org_id)
+                summary_slug_counts = {}
+                target_ids = []
+                status_by_id = {}
+                for row in summaries:
+                    if row.get("id"):
+                        all_api_db_ids.add(str(row["id"]))
+                    status = str(row.get("status") or "").lower()
+                    if status and status not in READY_DB_STATUSES:
+                        continue
+                    proj = row.get("project") or {}
+                    slug = (proj.get("slug") or proj.get("name") or "").lower()
+                    summary_slug_counts[slug] = summary_slug_counts.get(slug, 0) + 1
+                    if row.get("id"):
+                        db_id = str(row["id"])
+                        target_ids.append(db_id)
+                        status_by_id[db_id] = status or "ready"
 
-        slug_counts = dict(summary_slug_counts)
-        if database_ids:
-            for payload, _conn_payload in records:
-                proj = payload.get("project") or {}
-                slug = (proj.get("slug") or proj.get("name") or "").lower()
-                slug_counts[slug] = slug_counts.get(slug, 0) + 1
+            # Reuse already-enrolled targets for ready DBs (0 per-database API calls),
+            # and fetch via API only for DBs not yet enrolled.
+            missing_ids: list[str] = []
+            for db_id in target_ids:
+                enrolled_target = enrolled_by_id.get(db_id)
+                if enrolled_target is not None:
+                    target_entries.append((enrolled_target, status_by_id.get(db_id, "ready")))
+                else:
+                    missing_ids.append(db_id)
+
+            records: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            for db_id in missing_ids:
+                try:
+                    meta = client.get_database(db_id, fast=True)
+                    conn_payload = client.get_database_connection(db_id)
+                    records.append((meta, conn_payload))
+                except Exception as exc:
+                    err_msg = sanitize_error_message(exc)
+                    report.database_errors.append({"database_id": db_id, "error": err_msg})
+
+            slug_counts = dict(summary_slug_counts)
+            if database_ids:
+                for payload, _conn_payload in records:
+                    proj = payload.get("project") or {}
+                    slug = (proj.get("slug") or proj.get("name") or "").lower()
+                    slug_counts[slug] = slug_counts.get(slug, 0) + 1
+
+            for payload, conn_payload in records:
+                db_id = str(payload.get("id") or "")
+                try:
+                    proj = payload.get("project") or {}
+                    slug = (proj.get("slug") or proj.get("name") or "").lower()
+                    target = build_target_from_orchard_payload(
+                        payload,
+                        connection=conn_payload,
+                        include_db_label=include_db_label or slug_counts.get(slug, 0) > 1,
+                    )
+                    orchard_status = status_by_id.get(
+                        target.database_id, str(payload.get("status") or "ready")
+                    )
+                    target_entries.append((target, orchard_status))
+                except Exception as exc:
+                    err_msg = sanitize_error_message(exc)
+                    logger.warning("Orchard catalog sync failed for database %s: %s", db_id, err_msg)
+                    report.database_errors.append({"database_id": db_id, "error": err_msg})
 
         seen_db_ids: set[str] = set()
-        for payload, conn_payload in records:
-            db_id = str(payload.get("id") or "")
-            redact: tuple[str, ...] = ()
+        for target, orchard_status in target_entries:
+            db_id = target.database_id
+            redact: tuple[str, ...] = (target.password,)
             try:
-                proj = payload.get("project") or {}
-                slug = (proj.get("slug") or proj.get("name") or "").lower()
-                target = build_target_from_orchard_payload(
-                    payload,
-                    connection=conn_payload,
-                    include_db_label=include_db_label or slug_counts.get(slug, 0) > 1,
-                )
-                redact = (target.password,)
                 if target.target_schema in sling_managed:
                     report.skipped_sling_managed += 1
                     continue
@@ -1036,7 +1086,7 @@ def sync_orchard_catalog(
                     project_slug=target.project_slug,
                     db_name=target.db_name,
                     target_schema=target.target_schema,
-                    orchard_status=status_by_id.get(target.database_id, str(payload.get("status") or "ready")),
+                    orchard_status=orchard_status,
                 )
                 res = apply_database_catalog_snapshot(wh_conn, db_info, cols, sync_run_id=run_id)
                 if res.get("status") != "skipped_locked":
@@ -1060,7 +1110,7 @@ def sync_orchard_catalog(
                     wh_conn.rollback()
 
         seen_all_ids = seen_db_ids | all_api_db_ids
-        if not database_ids and not org_id and not report.database_errors and seen_all_ids:
+        if can_detect_removals and not database_ids and not org_id and not report.database_errors and seen_all_ids:
             report.events_written += record_removed_databases(
                 wh_conn, seen_all_ids, sync_run_id=run_id
             )

@@ -923,14 +923,14 @@ def test_end_to_end_real_postgres_sync_and_rls(ephemeral_pg):
         assert cur.fetchone()[0] == 0
     agent_conn.close()
 
-    # --- Cycle 0: Fail-closed before any approvals ---
+    # --- Cycle 0: Fail-closed before any approvals (never even opens source connection) ---
     t_pre = datetime(2026, 12, 9, 11, 55, 0, tzinfo=timezone.utc)
     cycle0 = run_cycle(settings, force_all=True, now=t_pre)
-    assert cycle0.ok_count == 1 and cycle0.error_count == 0
-    assert cycle0.reports[0].tables_synced == 0
-    assert cycle0.reports[0].tables_skipped == 9
-    statuses0 = load_table_statuses(wh, "demo-db-1")
-    assert all(st.sync_status == STATUS_PENDING_INITIAL_REVIEW for st in statuses0.values())
+    assert cycle0.targets_total == 0 and cycle0.targets_due == 0 and cycle0.error_count == 0
+    assert cycle0.reports == ()
+    rep0 = sync_target(target, settings, now=t_pre)
+    assert rep0.status == "skipped_unapproved"
+    assert rep0.tables_probed == 0 and rep0.tables_synced == 0
     with wh.cursor() as cur:
         cur.execute("SELECT to_regnamespace('base_orchard_demo_app')")
         assert cur.fetchone()[0] is None
@@ -1238,3 +1238,288 @@ def test_end_to_end_real_postgres_sync_and_rls(ephemeral_pg):
 
     src.close()
     wh.close()
+
+
+def test_run_cycle_scopes_to_approved_and_handles_exclude_db_cleanup(ephemeral_pg, monkeypatch):
+    """Real Postgres 18 test: run_cycle never connects to unapproved/excluded DBs, and exclude_db cleans up once."""
+    from orpheus_engine.defs.orchard_sync import definitions as od
+    from orpheus_engine.defs.orchard_sync import engine as eng_mod
+    from orpheus_engine.defs.orchard_sync.approvals import STATUS_EXCLUDED, ensure_approvals_schema
+    from orpheus_engine.defs.orchard_sync.catalog import ensure_catalog_schema
+
+    port = ephemeral_pg["port"]
+    pw = ephemeral_pg["password"]
+    admin = psycopg2.connect(ephemeral_pg["admin_dsn"])
+    admin.autocommit = True
+    try:
+        with admin.cursor() as cur:
+            cur.execute("DROP DATABASE IF EXISTS scope_src")
+            cur.execute("DROP DATABASE IF EXISTS scope_wh")
+            cur.execute("CREATE DATABASE scope_src")
+            cur.execute("CREATE DATABASE scope_wh")
+    finally:
+        admin.close()
+
+    src_dsn = f"postgresql://postgres:{pw}@127.0.0.1:{port}/scope_src"
+    wh_dsn = f"postgresql://postgres:{pw}@127.0.0.1:{port}/scope_wh"
+
+    src = psycopg2.connect(src_dsn)
+    wh = psycopg2.connect(wh_dsn)
+    try:
+        with src.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE widgets (
+                    id BIGSERIAL PRIMARY KEY,
+                    name TEXT NOT NULL
+                );
+                INSERT INTO widgets (name) VALUES ('alpha'), ('beta');
+                SELECT pg_stat_force_next_flush();
+                """
+            )
+        src.commit()
+
+        enc_key = generate_encryption_key()
+        settings = SyncSettings(
+            warehouse_url=wh_dsn,
+            encryption_key=enc_key,
+            source_sslmode="disable",
+            max_concurrency=2,
+        )
+        ensure_orchard_sync_schema(wh)
+        ensure_catalog_schema(wh)
+        ensure_approvals_schema(wh)
+
+        t_approved = OrchardSyncTarget(
+            database_id="db-scope-approved",
+            project_id="proj-1",
+            project_slug="scope-approved",
+            db_name="scope_src",
+            target_schema="base_orchard_scope_approved",
+            internal_host="127.0.0.1",
+            port=port,
+            reader_user="postgres",
+            password=pw,
+        )
+        t_unapproved = OrchardSyncTarget(
+            database_id="db-scope-unapproved",
+            project_id="proj-2",
+            project_slug="scope-unapproved",
+            db_name="unreachable_db",
+            target_schema="base_orchard_scope_unapproved",
+            internal_host="192.0.2.1",  # TEST-NET-1: unreachable bogus host
+            port=1,
+            reader_user="postgres",
+            password=pw,
+        )
+        t_excluded = OrchardSyncTarget(
+            database_id="db-scope-excluded",
+            project_id="proj-3",
+            project_slug="scope-excluded",
+            db_name="unreachable_excl_db",
+            target_schema="base_orchard_scope_excluded",
+            internal_host="192.0.2.2",  # TEST-NET-1: unreachable bogus host
+            port=1,
+            reader_user="postgres",
+            password=pw,
+        )
+        for tgt in (t_approved, t_unapproved, t_excluded):
+            upsert_sync_target(wh, tgt, enc_key)
+
+        # Approve widgets on db-scope-approved and exclude_db on db-scope-excluded.
+        cols = introspect_database_columns(src)
+        apply_database_catalog_snapshot(
+            wh,
+            CatalogDatabaseInfo(
+                database_id=t_approved.database_id,
+                project_id=t_approved.project_id,
+                project_slug=t_approved.project_slug,
+                db_name=t_approved.db_name,
+                target_schema=t_approved.target_schema,
+            ),
+            cols,
+        )
+        apply_approval_spec(
+            wh,
+            {
+                "schema_version": 1,
+                "database_id": t_approved.database_id,
+                "target_schema": t_approved.target_schema,
+                "ops_run_ref": "runs/2026-12-10-scope-test.md@1111111",
+                "approved_by": "agent:test",
+                "db_action": "include",
+                "db_rationale": "Approved for sync",
+                "tables": {
+                    "public.widgets": {
+                        "table_action": "include",
+                        "table_schema_fingerprint": compute_table_schema_fingerprint(cols),
+                        "rationale": "Approve widgets",
+                        "columns": {c.column_name: {"action": "include"} for c in cols},
+                    }
+                },
+            },
+        )
+        apply_approval_spec(
+            wh,
+            {
+                "schema_version": 1,
+                "database_id": t_excluded.database_id,
+                "target_schema": t_excluded.target_schema,
+                "ops_run_ref": "runs/2026-12-10-scope-test.md@1111112",
+                "approved_by": "agent:test",
+                "db_action": "exclude_db",
+                "db_rationale": "Excluded scratch DB",
+            },
+        )
+
+        # Spy on _connect_source to guarantee unapproved & excluded DBs are NEVER touched.
+        connected_ids: list[str] = []
+        real_connect_source = eng_mod._connect_source
+
+        def _spy_connect_source(target, *args, **kwargs):
+            connected_ids.append(target.database_id)
+            return real_connect_source(target, *args, **kwargs)
+
+        monkeypatch.setattr(eng_mod, "_connect_source", _spy_connect_source)
+
+        t0 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+        cycle1 = run_cycle(settings, now=t0)
+        assert cycle1.error_count == 0
+        assert cycle1.targets_total == 1
+        assert cycle1.targets_due == 1
+        assert cycle1.ok_count == 1
+        assert cycle1.reports[0].database_id == t_approved.database_id
+        assert cycle1.reports[0].tables_synced == 1
+        assert connected_ids == [t_approved.database_id]
+
+        with wh.cursor() as cur:
+            cur.execute("SELECT name FROM base_orchard_scope_approved.widgets ORDER BY id")
+            assert [r[0] for r in cur.fetchall()] == ["alpha", "beta"]
+        wh.commit()
+
+        # Direct sync_target calls on unapproved / excluded DBs also short-circuit without connecting.
+        connected_ids.clear()
+        rep_unapp = sync_target(t_unapproved, settings, now=t0)
+        rep_excl = sync_target(t_excluded, settings, now=t0)
+        assert rep_unapp.status == "skipped_unapproved"
+        assert rep_excl.status == "skipped_excluded"
+        assert connected_ids == []
+
+        # Flip db-scope-approved to exclude_db and point its host to an unreachable IP:
+        # sensor MUST wake up for one-time cleanup, and run_cycle MUST drop the table & clear state
+        # without ever connecting to the excluded source DB.
+        apply_approval_spec(
+            wh,
+            {
+                "schema_version": 1,
+                "database_id": t_approved.database_id,
+                "target_schema": t_approved.target_schema,
+                "ops_run_ref": "runs/2026-12-10-scope-test.md@2222222",
+                "approved_by": "agent:test",
+                "db_action": "exclude_db",
+                "db_rationale": "Retired database",
+            },
+        )
+        with wh.cursor() as cur:
+            cur.execute(
+                "UPDATE private.orchard_sync_targets SET internal_host = '192.0.2.3', port = 1 "
+                "WHERE database_id = %s",
+                (t_approved.database_id,),
+            )
+        wh.commit()
+
+        due_before_cleanup = od._query_due_candidates(wh_dsn)
+        assert due_before_cleanup is not None
+        assert [row[0] for row in due_before_cleanup] == [t_approved.database_id]
+
+        t1 = t0 + timedelta(hours=2)
+        cycle2 = run_cycle(settings, now=t1)
+        assert cycle2.error_count == 0
+        assert cycle2.targets_total == 1
+        assert cycle2.reports[0].status == "ok"
+        assert cycle2.reports[0].tables_dropped == 1
+        assert connected_ids == []
+
+        with wh.cursor() as cur:
+            cur.execute("SELECT to_regclass('base_orchard_scope_approved.widgets')")
+            assert cur.fetchone()[0] is None
+            cur.execute(
+                "SELECT count(*) FROM ops.orchard_table_sync_state WHERE database_id = %s",
+                (t_approved.database_id,),
+            )
+            assert cur.fetchone()[0] == 0
+        wh.commit()
+        assert load_table_statuses(wh, t_approved.database_id)[("public", "widgets")].sync_status == STATUS_EXCLUDED
+
+        # After one-time cleanup, sensor and subsequent run_cycle skip db-scope-approved completely.
+        due_after_cleanup = od._query_due_candidates(wh_dsn)
+        assert due_after_cleanup == []
+
+        t2 = t1 + timedelta(hours=2)
+        cycle3 = run_cycle(settings, now=t2)
+        assert cycle3.targets_total == 0
+        assert cycle3.targets_due == 0
+        assert cycle3.reports == ()
+        assert connected_ids == []
+
+        # Legacy unreviewed DB with only STRATEGY_SKIPPED state rows must NOT be dropped or polled:
+        # sensor and run_cycle skip it without opening a source connection, and the legacy table stays intact.
+        from orpheus_engine.defs.orchard_sync.introspect import STRATEGY_SKIPPED
+        from orpheus_engine.defs.orchard_sync.state import TableSyncState, save_table_state
+
+        t_legacy = OrchardSyncTarget(
+            database_id="db-scope-legacy",
+            project_id="proj-scope-4",
+            project_slug="scope-legacy",
+            db_name="legacy_db",
+            target_schema="base_orchard_scope_legacy",
+            internal_host="192.0.2.4",
+            port=5432,
+            reader_user="postgres",
+            password="unused",
+        )
+        upsert_sync_target(wh, t_legacy, enc_key)
+        with wh.cursor() as cur:
+            cur.execute("CREATE SCHEMA base_orchard_scope_legacy")
+            cur.execute("CREATE TABLE base_orchard_scope_legacy.legacy_items (id INT PRIMARY KEY)")
+            cur.execute("INSERT INTO base_orchard_scope_legacy.legacy_items VALUES (42)")
+        wh.commit()
+        save_table_state(
+            wh,
+            TableSyncState(
+                database_id=t_legacy.database_id,
+                source_schema="public",
+                table_name="legacy_items",
+                strategy=STRATEGY_SKIPPED,
+                pk_columns=("id",),
+                watermark_column=None,
+                last_watermark=None,
+                last_n_tup_ins=1,
+                last_n_tup_upd=0,
+                last_n_tup_del=0,
+                last_live_tup=1,
+                schema_hash="legacy",
+                excluded_columns={},
+                excluded_reason="pending_initial_review",
+                last_synced_at=t0,
+                last_reconciled_at=t0,
+                rows_synced_last_run=1,
+            ),
+        )
+
+        assert od._query_due_candidates(wh_dsn) == []
+        t3 = t2 + timedelta(hours=2)
+        cycle4 = run_cycle(settings, now=t3)
+        assert cycle4.error_count == 0
+        assert cycle4.targets_total == 0
+        assert cycle4.targets_due == 0
+        assert cycle4.reports == ()
+        assert connected_ids == []
+
+        with wh.cursor() as cur:
+            cur.execute("SELECT id FROM base_orchard_scope_legacy.legacy_items")
+            assert cur.fetchall() == [(42,)]
+        wh.commit()
+    finally:
+        src.close()
+        wh.close()

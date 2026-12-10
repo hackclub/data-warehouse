@@ -66,10 +66,10 @@ from .config import (
     resolve_warehouse_url,
     validate_encryption_key,
 )
-from .engine import is_target_due, run_cycle, sanitize_error_message
+from .engine import is_target_due, run_cycle, sanitize_error_message, sync_eligible_target_where_sql
 from .orchard_api import OrchardApiClient
 from .permissions import sync_orchard_permissions
-from .state import DB_STATE_TABLE, TARGETS_TABLE, DbSyncState
+from .state import DB_STATE_TABLE, TABLE_STATE_TABLE, TARGETS_TABLE, DbSyncState
 
 GROUP_NAME = "orchard_sync"
 
@@ -263,13 +263,17 @@ def orchard_target_discovery(context: dg.AssetExecutionContext) -> dg.Materializ
         "Metadata-only pg_catalog sync and SCD Type 2 schema history of every ready "
         "Orchard Postgres database into ops.orchard_catalog_*; refreshes "
         "ops.orchard_sync_table_status and pauses tables whose schema drifted. "
-        "Never reads row data. Skips Sling-managed schemas."
+        "Never reads row data. Skips Sling-managed schemas. Reuses targets enrolled "
+        "in private.orchard_sync_targets when ORCHARD_SYNC_ENCRYPTION_KEY is set."
     ),
 )
 def orchard_catalog_sync(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
     reason = _missing_config(api_token=True)
     if reason:
         return _skipped(context, reason)
+    encryption_key = _env("ORCHARD_SYNC_ENCRYPTION_KEY") or None
+    if encryption_key:
+        validate_encryption_key(encryption_key)
 
     conn = _connect_warehouse(resolve_warehouse_url())
     try:
@@ -279,6 +283,8 @@ def orchard_catalog_sync(context: dg.AssetExecutionContext) -> dg.MaterializeRes
                 conn,
                 org_id=_org_id(),
                 source_sslmode=_source_sslmode(),
+                use_enrolled_targets=bool(encryption_key),
+                encryption_key=encryption_key,
             )
         try:
             statuses = _table_status_counts(conn)
@@ -452,6 +458,7 @@ orchard_metadata_schedule = _make_skip_if_running_schedule(
 # ---------------------------------------------------------------------------
 
 # Enabled targets with at least one current approval that includes a table,
+# or leftover ops.orchard_table_sync_state rows needing one-time drop cleanup,
 # with their sync state. Never reads encrypted_password.
 _DUE_CANDIDATES_SQL = f"""
 SELECT
@@ -462,14 +469,7 @@ SELECT
 FROM {TARGETS_TABLE} t
 LEFT JOIN {DB_STATE_TABLE} s ON s.database_id = t.database_id
 WHERE t.enabled = TRUE
-  AND EXISTS (
-      SELECT 1 FROM {APPROVALS_TABLE} a
-      WHERE a.database_id = t.database_id
-        AND a.is_current = TRUE
-        AND a.db_action = 'include'
-        AND a.table_action = 'include'
-        AND NOT (a.source_schema = '*' AND a.table_name = '*')
-  )
+  AND {sync_eligible_target_where_sql("t")}
 ORDER BY t.database_id
 """
 
@@ -486,8 +486,8 @@ def _query_due_candidates(url: str) -> list[tuple[Any, ...]] | None:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT to_regclass(%s) IS NOT NULL AND to_regclass(%s) IS NOT NULL "
-                "AND to_regclass(%s) IS NOT NULL",
-                (TARGETS_TABLE, DB_STATE_TABLE, APPROVALS_TABLE),
+                "AND to_regclass(%s) IS NOT NULL AND to_regclass(%s) IS NOT NULL",
+                (TARGETS_TABLE, DB_STATE_TABLE, APPROVALS_TABLE, TABLE_STATE_TABLE),
             )
             if not cur.fetchone()[0]:
                 return None
@@ -585,7 +585,7 @@ def orchard_data_sync_sensor(context: dg.SensorEvaluationContext):
         if is_target_due(state, now, settings, sync_tier=row[3] or "auto"):
             due.append((row[0], state.last_probed_at if state else None))
     if not due:
-        return dg.SkipReason(f"No approved Orchard target is due ({len(rows)} with approvals).")
+        return dg.SkipReason(f"No approved Orchard target is due ({len(rows)} eligible).")
 
     latest_records = context.instance.get_run_records(
         filters=dg.RunsFilter(job_name=job_name),

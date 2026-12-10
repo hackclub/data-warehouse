@@ -22,7 +22,6 @@ import pytest
 pytest.importorskip("psycopg_pool")
 
 import psycopg
-import psycopg2
 from psycopg import errors
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -156,9 +155,7 @@ def test_temp_file_limit_is_not_retried(server, monkeypatch, caplog, tight_limit
 
 def _signal_running_query(server, function: str) -> None:
     """From the agent login, signal the query tool's running query."""
-    conn = psycopg2.connect(server.agent_url())
-    conn.autocommit = True
-    try:
+    with psycopg.connect(server.agent_url(), autocommit=True) as conn:
         with conn.cursor() as cur:
             for _ in range(200):
                 cur.execute(
@@ -173,8 +170,6 @@ def _signal_running_query(server, function: str) -> None:
                     return
                 time.sleep(0.02)
         raise AssertionError("the query never started")
-    finally:
-        conn.close()
 
 
 def test_cancelled_query_is_not_retried(server, monkeypatch, caplog):
@@ -845,3 +840,45 @@ def test_list_schemas_and_list_columns_fallback_when_status_table_absent(server,
     col_list, total = cols
     assert total == 2 and len(col_list) == 2
     assert cols.orchard_status is None
+
+
+def test_list_columns_supports_spaced_table_names_and_rejects_control_chars(server, monkeypatch):
+    """list_columns and describe_schema support Postgres table names with spaces (e.g. Frappe)."""
+    _seed_orchard_sync_table_status(server)
+    with server.admin() as conn, conn.cursor() as cur:
+        cur.execute('CREATE TABLE IF NOT EXISTS base_orchard_demo."tabAPI Request Log" (id int, request_path text)')
+        cur.execute(
+            """
+            INSERT INTO ops.orchard_sync_table_status (
+                database_id, target_schema, source_schema, table_name, warehouse_table_name,
+                sync_status, status_reason, excluded_columns, redacted_columns, last_synced_at
+            ) VALUES (
+                'db-demo', 'base_orchard_demo', 'public', 'tabAPI Request Log', 'tabAPI Request Log',
+                'syncing', NULL, ARRAY['raw_headers'], ARRAY[]::text[], '2026-12-10T12:30:00Z'
+            )
+            ON CONFLICT (database_id, source_schema, table_name) DO UPDATE SET
+                sync_status = EXCLUDED.sync_status,
+                excluded_columns = EXCLUDED.excluded_columns
+            """
+        )
+
+    async def use(database):
+        cols = await database.list_columns("base_orchard_demo", "tabAPI Request Log")
+        desc = await database.describe_schema("base_orchard_demo")
+        rejected = []
+        for bad in ("", "   ", "bad\x00name", "bad\nname", "bad\rname", "bad\tname", "bad\x7fname", "a" * 64):
+            try:
+                await database.list_columns("base_orchard_demo", bad)
+            except ValueError:
+                rejected.append(bad)
+        return cols, desc, rejected
+
+    cols, desc, rejected = _on_database(server.mcp_url(), monkeypatch, use)
+    col_list, total = cols
+    assert total == 2
+    assert [c["column_name"] for c in col_list] == ["id", "request_path"]
+    assert cols.orchard_status is not None
+    assert cols.orchard_status["sync_status"] == "syncing"
+    assert cols.orchard_status["excluded_columns"] == ["raw_headers"]
+    assert "## base_orchard_demo.tabAPI Request Log" in desc
+    assert len(rejected) == 8
