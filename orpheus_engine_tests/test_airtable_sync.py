@@ -399,10 +399,19 @@ def test_classifier_new_fields_and_renames_are_non_disruptive():
         "fldA": _cf("fldA", "Name", "singleLineText"),
         "fldB": _cf("fldB", "Score", "number"),
         "fldC": _cf("fldC", "Total", "formula", {"formula": "{fldB}*2", "referencedFieldIds": ["fldB"]}),
+        "fldSecret": _cf("fldSecret", "API Key", "singleLineText"),
     }
-    approval = _approval(live, {})
-    assert classify_table(None, live).sync_status == "pending_initial_review"
-    assert classify_table(approval, live).sync_status == "syncing"
+    approval = _approval(live, {"fldSecret": "exclude"})
+    det = classify_table(None, live)
+    assert det.sync_status == "syncing"
+    assert det.status_reason == "Deterministic credential filter"
+    assert det.excluded_fields == ["API Key"]
+    assert det.redacted_fields == []
+
+    explicit = classify_table(approval, live)
+    assert explicit.sync_status == "syncing"
+    assert explicit.status_reason == "Explicit approval + deterministic credential filter"
+    assert explicit.excluded_fields == ["API Key"]
 
     grown = {**live, "fldNew": _cf("fldNew", "Notes", "multilineText")}
     d = classify_table(approval, grown)
@@ -976,13 +985,21 @@ def test_catalog_sync_incremental_with_and_without_audit_log_real_postgres(ephem
 
 
 def _spec(conn, table_id=TBL, overrides: dict[str, Any] | None = None, **extra) -> dict[str, Any]:
-    reviews = {(r["base_id"], r["table_id"]): r for r in list_pending_airtable_reviews(conn)}
-    review = reviews[(BASE, table_id)]
-    fields = {f["field_id"]: {"action": "include"} for f in review["fields"]}
+    fp_rows = _q(
+        conn,
+        "SELECT live_schema_fingerprint FROM ops.airtable_sync_table_status WHERE base_id = %s AND table_id = %s",
+        (BASE, table_id),
+    )
+    field_rows = _q(
+        conn,
+        "SELECT field_id FROM ops.airtable_catalog_fields WHERE base_id = %s AND table_id = %s ORDER BY field_id",
+        (BASE, table_id),
+    )
+    fields = {fid: {"action": "include"} for (fid,) in field_rows}
     fields.update(overrides or {})
     spec = {
         "schema_version": 1, "base_id": BASE, "ops_run_ref": "ops-run-synthetic-1", "approved_by": "reviewer@example.test",
-        "tables": {table_id: {"table_action": "include", "table_schema_fingerprint": review["live_schema_fingerprint"],
+        "tables": {table_id: {"table_action": "include", "table_schema_fingerprint": fp_rows[0][0],
                               "fields": fields, "rationale": "synthetic"}},
     }
     spec.update(extra)
@@ -998,13 +1015,18 @@ def test_approvals_versioning_and_non_disruptive_drift_real_postgres(ephemeral_p
     conn = psycopg2.connect(_wh(ephemeral_pg, "at_approvals"))
     tables = _tables_v1()
     _snap(conn, tables)
-    assert _status(conn)[0] == "pending_initial_review"
-    pending = list_pending_airtable_reviews(conn)
-    assert {r["table_id"] for r in pending} == {TBL, TBL2}
-    secret_field = [f for f in pending[0]["fields"] if f["field_id"] == "fldSecret"][0]
-    assert secret_field["credential_like_name"] is True
+    # Without an explicit approval override, tables classify immediately via the deterministic credential filter.
+    assert _status(conn) == ("syncing", 0, None)
+    det_row = _q(
+        conn,
+        "SELECT sync_status, status_reason, excluded_fields, redacted_fields "
+        "FROM ops.airtable_sync_table_status WHERE base_id = %s AND table_id = %s",
+        (BASE, TBL),
+    )[0]
+    assert det_row == ("syncing", "Deterministic credential filter", ["API Key"], [])
+    assert list_pending_airtable_reviews(conn) == []
 
-    # Fail-closed validation.
+    # Fail-closed validation for explicit approval overrides.
     good_overrides = {"fldSecret": {"action": "exclude"},
                       "fldName": {"action": "redact_regex",
                                   "rules": [{"pattern": "[a-z]+@[a-z.]+", "replacement": "[email]", "flags": "gi"}]}}
@@ -1033,8 +1055,12 @@ def test_approvals_versioning_and_non_disruptive_drift_real_postgres(ephemeral_p
     result = apply_airtable_approval_spec(conn, _spec(conn, overrides=good_overrides))
     assert result["table_statuses"][TBL] == "syncing"
     assert _status(conn) == ("syncing", 0, 1)
-    row = _q(conn, "SELECT excluded_fields, redacted_fields FROM ops.airtable_sync_table_status WHERE table_id = %s", (TBL,))
-    assert row == [(["fldSecret"], ["fldName"])]
+    row = _q(
+        conn,
+        "SELECT status_reason, excluded_fields, redacted_fields FROM ops.airtable_sync_table_status WHERE table_id = %s",
+        (TBL,),
+    )
+    assert row == [("Explicit approval + deterministic credential filter", ["API Key"], ["Name"])]
     v1 = _q(conn, "SELECT approval_id, approved_fields_json FROM ops.airtable_sync_approvals WHERE version = 1")[0]
     assert v1[1]["fldTotal"]["field_type"] == "formula" and v1[1]["fldTotal"]["definition_fingerprint"]
 
@@ -2646,4 +2672,173 @@ def test_data_sync_field_rename_preserves_catalog_history_and_events(ephemeral_p
         (bid,),
     )
     assert history_rows == [("Old Label", False), ("New Label", True)]
+    conn.close()
+
+
+def test_deterministic_table_status_across_catalog_sync_engine_error_and_exclusions_real_postgres(
+    ephemeral_pg,  # noqa: F811
+):
+    """ops.airtable_sync_table_status reflects deterministic filtering, stays consistent across catalog+engine, preserves errors, and honors exclusions."""
+    from orpheus_engine.defs.airtable_sync import (
+        STATUS_REASON_DETERMINISTIC,
+        load_table_statuses,
+        run_sync_cycle,
+        sync_airtable_catalog,
+    )
+
+    dsn = _wh(ephemeral_pg, "at_status_semantics")
+    conn = psycopg2.connect(dsn)
+    t1 = datetime(2026, 12, 10, 13, 0, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 12, 10, 13, 5, 0, tzinfo=timezone.utc)
+    bid = "appStatusSem0001"
+    tid_main = "tblStatusMain001"
+    tid_link = "tblStatusLink001"
+
+    tables_payload = [
+        {
+            "id": tid_main,
+            "name": "Members",
+            "fields": [
+                {"id": "fldName", "name": "Full Name", "type": "singleLineText"},
+                {"id": "fldKey", "name": "API Key", "type": "singleLineText"},
+                {"id": "fldLink", "name": "Linked Records", "type": "multipleRecordLinks", "options": {"linkedTableId": tid_link}},
+            ],
+        },
+        {
+            "id": tid_link,
+            "name": "Credentials",
+            "fields": [
+                {"id": "fldLabel", "name": "Label", "type": "singleLineText"},
+                {
+                    "id": "fldLookup",
+                    "name": "Copied Key",
+                    "type": "multipleLookupValues",
+                    "options": {"recordLinkFieldId": "fldLinkBack", "fieldIdInLinkedTable": "fldKey"},
+                },
+            ],
+        },
+    ]
+
+    class _StatusClient(FakeDualWriteClient):
+        fail_table: str | None = None
+
+        def list_bases(self):
+            return list(self.bases)
+
+        def get_base_schema(self, base_id: str) -> dict[str, Any]:
+            return {"tables": list(self.tables_by_base.get(base_id, []))}
+
+        def list_records_page_with_meta(self, base_id: str, table_id: str, **kwargs):
+            if self.fail_table == table_id:
+                raise RuntimeError("synthetic upstream timeout")
+            return super().list_records_page_with_meta(base_id, table_id, **kwargs)
+
+    client = _StatusClient(
+        bases=[{"id": bid, "name": "Status Semantics", "permissionLevel": "read"}],
+        tables_by_base={bid: tables_payload},
+        pages_by_table={
+            (bid, tid_main): [
+                ({"records": [{"id": "rec1", "fields": {"fldName": "Ada", "fldKey": "secret-val"}}]}, t1),
+            ],
+            (bid, tid_link): [
+                ({"records": [{"id": "rec2", "fields": {"fldLabel": "Main", "fldLookup": ["secret-val"]}}]}, t1),
+            ],
+        },
+    )
+
+    # 1) Newly cataloged tables immediately classify as syncing via deterministic credential filter (never pending_initial_review),
+    # including cross-table lookup inheritance of credential fields.
+    c1 = sync_airtable_catalog(client, conn, full=True)
+    assert c1.status == "ok"
+    rows_after_cat = {
+        r["table_id"]: r for r in load_table_statuses(conn, base_ids=[bid])
+    }
+    assert rows_after_cat[tid_main]["sync_status"] == "syncing"
+    assert rows_after_cat[tid_main]["status_reason"] == STATUS_REASON_DETERMINISTIC
+    assert rows_after_cat[tid_main]["excluded_fields"] == ["API Key"]
+    assert rows_after_cat[tid_main]["redacted_fields"] == []
+    assert rows_after_cat[tid_link]["sync_status"] == "syncing"
+    assert rows_after_cat[tid_link]["excluded_fields"] == ["Copied Key"]
+
+    # 2) Data sync updates last_synced_at and keeps consistent status + excluded_fields.
+    r1 = run_sync_cycle(client, conn, mode="incremental")
+    assert r1.status == "ok"
+    rows_after_sync = {r["table_id"]: r for r in load_table_statuses(conn, base_ids=[bid])}
+    assert rows_after_sync[tid_main]["sync_status"] == "syncing"
+    assert rows_after_sync[tid_main]["status_reason"] == STATUS_REASON_DETERMINISTIC
+    assert rows_after_sync[tid_main]["excluded_fields"] == ["API Key"]
+    assert rows_after_sync[tid_main]["last_synced_at"] is not None
+    synced_ts = rows_after_sync[tid_main]["last_synced_at"]
+
+    # 3) Re-running catalog sync preserves syncing, excluded_fields, and last_synced_at.
+    c2 = sync_airtable_catalog(client, conn, full=True)
+    assert c2.status == "ok"
+    rows_after_cat2 = {r["table_id"]: r for r in load_table_statuses(conn, base_ids=[bid])}
+    assert rows_after_cat2[tid_main]["sync_status"] == "syncing"
+    assert rows_after_cat2[tid_main]["status_reason"] == STATUS_REASON_DETERMINISTIC
+    assert rows_after_cat2[tid_main]["excluded_fields"] == ["API Key"]
+    assert rows_after_cat2[tid_main]["last_synced_at"] == synced_ts
+
+    # 4) Sync error sets sync_status='error', catalog refresh preserves error, and next clean sync recovers to 'syncing'.
+    client.fail_table = tid_main
+    r_err = run_sync_cycle(client, conn, mode="incremental")
+    assert r_err.status != "ok"
+    err_row = {r["table_id"]: r for r in load_table_statuses(conn, base_ids=[bid])}[tid_main]
+    assert err_row["sync_status"] == "error"
+    assert "synthetic upstream timeout" in (err_row["status_reason"] or "")
+
+    c3 = sync_airtable_catalog(client, conn, full=True)
+    assert c3.status == "ok"
+    err_after_cat = {r["table_id"]: r for r in load_table_statuses(conn, base_ids=[bid])}[tid_main]
+    assert err_after_cat["sync_status"] == "error"
+    assert err_after_cat["excluded_fields"] == ["API Key"]
+
+    client.fail_table = None
+    client.pages_by_table[(bid, tid_main)] = [({"records": []}, t2)]
+    client.pages_by_table[(bid, tid_link)] = [({"records": []}, t2)]
+    r_ok = run_sync_cycle(client, conn, mode="incremental")
+    assert r_ok.status == "ok"
+    rec_row = {r["table_id"]: r for r in load_table_statuses(conn, base_ids=[bid])}[tid_main]
+    assert rec_row["sync_status"] == "syncing"
+    assert rec_row["status_reason"] == STATUS_REASON_DETERMINISTIC
+    assert rec_row["excluded_fields"] == ["API Key"]
+
+    # 5) Explicit table exclude overrides deterministic filter and cleans up typed + raw rows.
+    apply_airtable_approval_spec(
+        conn,
+        {
+            "schema_version": 1,
+            "base_id": bid,
+            "ops_run_ref": "excl-tbl-1",
+            "approved_by": "reviewer@example.test",
+            "base_action": "include",
+            "tables": {tid_link: {"table_action": "exclude", "rationale": "sensitive staging table"}},
+        },
+    )
+    r_excl_tbl = run_sync_cycle(client, conn, mode="incremental")
+    assert r_excl_tbl.status == "ok"
+    after_tbl_excl = {r["table_id"]: r for r in load_table_statuses(conn, base_ids=[bid])}
+    assert after_tbl_excl[tid_link]["sync_status"] == "excluded"
+    assert after_tbl_excl[tid_link]["status_reason"] == "sensitive staging table"
+    assert after_tbl_excl[tid_main]["sync_status"] == "syncing"
+    assert _q(conn, "SELECT to_regclass('base_airtable_status_semantics.credentials')") == [(None,)]
+
+    # 6) Explicit base exclude overrides everything and cleans up schema + raw records.
+    apply_airtable_approval_spec(
+        conn,
+        {
+            "schema_version": 1,
+            "base_id": bid,
+            "ops_run_ref": "excl-base-1",
+            "approved_by": "reviewer@example.test",
+            "base_action": "exclude_base",
+            "base_rationale": "base excluded",
+        },
+    )
+    r_excl_base = run_sync_cycle(client, conn, mode="incremental")
+    assert r_excl_base.status == "ok"
+    after_base_excl = {r["table_id"]: r for r in load_table_statuses(conn, base_ids=[bid])}
+    assert after_base_excl[tid_main]["sync_status"] == "excluded"
+    assert after_base_excl[tid_link]["sync_status"] == "excluded"
+    assert _q(conn, "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'base_airtable_status_semantics'") == []
     conn.close()

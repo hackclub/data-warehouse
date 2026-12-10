@@ -949,10 +949,14 @@ def test_airtable_status_surfacing_and_graceful_degradation(server, monkeypatch)
         cur.execute(
             """
             INSERT INTO ops.airtable_sync_table_status
-                (base_id, table_id, base_name, table_name, sync_status, excluded_fields, redacted_fields, last_synced_at)
+                (base_id, table_id, base_name, table_name, sync_status, status_reason, excluded_fields, redacted_fields, last_synced_at)
             VALUES
-                ('appAlpha00001', 'tblMembers01', 'Alpha', 'Members', 'syncing', ARRAY['api_key'], ARRAY['notes'], NOW())
-            ON CONFLICT (base_id, table_id) DO UPDATE SET sync_status = EXCLUDED.sync_status
+                ('appAlpha00001', 'tblMembers01', 'Alpha', 'Members', 'syncing', 'Deterministic credential filter', ARRAY['API Key'], ARRAY['Notes'], NOW())
+            ON CONFLICT (base_id, table_id) DO UPDATE SET
+                sync_status = EXCLUDED.sync_status,
+                status_reason = EXCLUDED.status_reason,
+                excluded_fields = EXCLUDED.excluded_fields,
+                redacted_fields = EXCLUDED.redacted_fields
             """
         )
         cur.execute(
@@ -970,11 +974,13 @@ def test_airtable_status_surfacing_and_graceful_degradation(server, monkeypatch)
 
     desc, cols = _on_database(server.mcp_url(), monkeypatch, use_present)
     assert "Airtable sync status: syncing" in desc
-    assert "Excluded fields: api_key" in desc
-    assert "Redacted fields: notes" in desc
+    assert "Status reason: Deterministic credential filter" in desc
+    assert "Excluded fields: API Key" in desc
+    assert "Redacted fields: Notes" in desc
     assert cols.airtable_status is not None
     assert cols.airtable_status["sync_status"] == "syncing"
-    assert cols.airtable_status["excluded_fields"] == ["api_key"]
+    assert cols.airtable_status["status_reason"] == "Deterministic credential filter"
+    assert cols.airtable_status["excluded_fields"] == ["API Key"]
 
     # Drop tables to verify graceful degradation on UndefinedTable
     with server.admin() as conn, conn.cursor() as cur:

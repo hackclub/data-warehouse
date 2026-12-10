@@ -54,6 +54,8 @@ from .engine import (
     compute_activity_tier,
     is_reconcile_due,
     is_target_due,
+    orchard_schema_comment,
+    orchard_table_comment,
     run_cycle,
     sync_target,
 )
@@ -177,6 +179,8 @@ __all__ = [
     "load_table_statuses",
     "map_source_type_to_warehouse",
     "normalize_pg_base_type",
+    "orchard_schema_comment",
+    "orchard_table_comment",
     "probe_source_stats",
     "refresh_database_table_statuses",
     "resolve_orchard_grants",

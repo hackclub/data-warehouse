@@ -11,7 +11,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Iterable
 
 import psycopg2
 from psycopg2 import errors as pg_errors, sql
@@ -611,6 +611,77 @@ def _update_existing_schema_comment(wh_conn: Any, target_schema: str, comment: s
         logger.warning("Cannot set the comment on schema %s: not its owner", target_schema)
 
 
+def orchard_table_comment(
+    target: OrchardSyncTarget,
+    source_schema: str,
+    table_name: str,
+    *,
+    excluded_columns: Iterable[str] = (),
+    redacted_columns: Iterable[str] = (),
+) -> str:
+    """Concise provenance ``COMMENT ON TABLE`` for a healthy synced Orchard table.
+
+    Names only the Orchard project slug, database name, source schema/table, and
+    any excluded/redacted column names: never a host, login, password, or row data.
+    """
+    slug = _COMMENT_TOKEN_RE.sub("-", target.project_slug or "").strip("-") or "unknown"
+    db_name = _COMMENT_TOKEN_RE.sub("-", target.db_name or "").strip("-") or "unknown"
+    src_schema = _COMMENT_TOKEN_RE.sub("-", source_schema or "").strip("-") or "public"
+    clean_table = (
+        "".join(ch for ch in (table_name or "") if ord(ch) >= 32 and ord(ch) != 0x7F).strip()
+        or "unknown"
+    )
+    parts = [f"Synced from Orchard ({slug}/{db_name}, source table {src_schema}.{clean_table})."]
+    excl = sorted({c for c in excluded_columns if c})
+    if excl:
+        parts.append(f"Excluded secret columns: {', '.join(excl)}.")
+    redacted = sorted({c for c in redacted_columns if c})
+    if redacted:
+        parts.append(f"Redacted columns: {', '.join(redacted)}.")
+    return " ".join(parts)
+
+
+def _ensure_table_comment(
+    wh_conn: Any,
+    target_schema: str,
+    tgt_table: str,
+    comment: str,
+) -> bool:
+    """Set ``COMMENT ON TABLE`` only when the table exists and its comment differs.
+
+    Uses ``obj_description(oid, 'pg_class') IS DISTINCT FROM %s`` so steady-state
+    no-op passes execute zero ``COMMENT ON TABLE`` DDL. Returns True if DDL ran.
+    """
+    with wh_conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT pg_catalog.obj_description(c.oid, 'pg_class') IS DISTINCT FROM %s
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p')
+            """,
+            (comment, target_schema, tgt_table),
+        )
+        row = cur.fetchone()
+        if row is None or not row[0]:
+            return False
+    try:
+        with wh_conn.cursor() as cur:
+            cur.execute(
+                sql.SQL("COMMENT ON TABLE {}.{} IS %s").format(
+                    sql.Identifier(target_schema),
+                    sql.Identifier(tgt_table),
+                ),
+                (comment,),
+            )
+        wh_conn.commit()
+        return True
+    except pg_errors.InsufficientPrivilege:
+        wh_conn.rollback()
+        logger.warning("Cannot set comment on %s.%s: not its owner", target_schema, tgt_table)
+        return False
+
+
 def _set_table_drift_comment(
     wh_conn: Any,
     target_schema: str,
@@ -623,32 +694,7 @@ def _set_table_drift_comment(
         f"{DRIFT_BANNER_PREFIX} since {drift_detected_at.isoformat()}] "
         f"Schema drift detected ({drift_summary}). Sync paused pending re-approval."
     )
-    with wh_conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT pg_catalog.obj_description(c.oid, 'pg_class')
-            FROM pg_catalog.pg_class c
-            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p')
-            """,
-            (target_schema, tgt_table),
-        )
-        row = cur.fetchone()
-        if row is None or row[0] == banner:
-            return
-    try:
-        with wh_conn.cursor() as cur:
-            cur.execute(
-                sql.SQL("COMMENT ON TABLE {}.{} IS %s").format(
-                    sql.Identifier(target_schema),
-                    sql.Identifier(tgt_table),
-                ),
-                (banner,),
-            )
-        wh_conn.commit()
-    except pg_errors.InsufficientPrivilege:
-        wh_conn.rollback()
-        logger.warning("Cannot set drift comment on %s.%s: not its owner", target_schema, tgt_table)
+    _ensure_table_comment(wh_conn, target_schema, tgt_table, banner)
 
 
 def _warehouse_table_exists(wh_conn: Any, target_schema: str, tgt_table: str) -> bool:
@@ -688,68 +734,7 @@ def _set_table_pending_review_comment(
         "This warehouse table predates fail-closed Orchard approval and is not being synced "
         "pending initial schema review."
     )
-    with wh_conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT pg_catalog.obj_description(c.oid, 'pg_class')
-            FROM pg_catalog.pg_class c
-            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p')
-            """,
-            (target_schema, tgt_table),
-        )
-        row = cur.fetchone()
-        if row is None or row[0] == banner:
-            return
-    try:
-        with wh_conn.cursor() as cur:
-            cur.execute(
-                sql.SQL("COMMENT ON TABLE {}.{} IS %s").format(
-                    sql.Identifier(target_schema),
-                    sql.Identifier(tgt_table),
-                ),
-                (banner,),
-            )
-        wh_conn.commit()
-    except pg_errors.InsufficientPrivilege:
-        wh_conn.rollback()
-        logger.warning("Cannot set pending-review comment on %s.%s: not its owner", target_schema, tgt_table)
-
-
-def _clear_table_drift_comment(wh_conn: Any, target_schema: str, tgt_table: str) -> None:
-    """Remove any ``[DRIFT PAUSED ...]`` or ``[PENDING INITIAL REVIEW]`` banner after successful sync."""
-    with wh_conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT pg_catalog.obj_description(c.oid, 'pg_class')
-            FROM pg_catalog.pg_class c
-            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p')
-            """,
-            (target_schema, tgt_table),
-        )
-        row = cur.fetchone()
-        if (
-            row is None
-            or not row[0]
-            or not (
-                str(row[0]).startswith(DRIFT_BANNER_PREFIX)
-                or str(row[0]).startswith(PENDING_REVIEW_BANNER_PREFIX)
-            )
-        ):
-            return
-    try:
-        with wh_conn.cursor() as cur:
-            cur.execute(
-                sql.SQL("COMMENT ON TABLE {}.{} IS NULL").format(
-                    sql.Identifier(target_schema),
-                    sql.Identifier(tgt_table),
-                )
-            )
-        wh_conn.commit()
-    except pg_errors.InsufficientPrivilege:
-        wh_conn.rollback()
-        logger.warning("Cannot clear drift comment on %s.%s: not its owner", target_schema, tgt_table)
+    _ensure_table_comment(wh_conn, target_schema, tgt_table, banner)
 
 
 def _ensure_target_schema_exists(
@@ -1378,6 +1363,25 @@ def _sync_one_table(
         and not reconcile_due
         and not stats_reset_changed
     ):
+        excluded_col_names = sorted(
+            set(prev.excluded_columns.keys())
+            | {c for c, r in approval.column_rules.items() if r.get("action") == "exclude"}
+        )
+        redacted_col_names = sorted(
+            c for c, r in approval.column_rules.items() if r.get("action") == "redact_regex"
+        )
+        _ensure_table_comment(
+            wh_conn,
+            target.target_schema,
+            tgt_table,
+            orchard_table_comment(
+                target,
+                stats.schema_name,
+                stats.table_name,
+                excluded_columns=excluded_col_names,
+                redacted_columns=redacted_col_names,
+            ),
+        )
         return TableSyncResult(
             source_schema=stats.schema_name,
             table_name=stats.table_name,
@@ -1561,7 +1565,18 @@ def _sync_one_table(
                     cur, target.target_schema, tgt_table, plan.watermark_column
                 )
 
-    _clear_table_drift_comment(wh_conn, target.target_schema, tgt_table)
+    _ensure_table_comment(
+        wh_conn,
+        target.target_schema,
+        tgt_table,
+        orchard_table_comment(
+            target,
+            stats.schema_name,
+            stats.table_name,
+            excluded_columns=meta.excluded_columns.keys(),
+            redacted_columns=meta.redacted_columns,
+        ),
+    )
     save_table_state(
         wh_conn,
         TableSyncState(

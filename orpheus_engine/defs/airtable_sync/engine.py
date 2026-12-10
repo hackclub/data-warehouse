@@ -40,8 +40,15 @@ from orpheus_engine.warehouse_catalog import CATALOG_PATH, MAX_IDENTIFIER_BYTES,
 from .approvals import (
     APPROVALS_TABLE,
     BASE_ROW,
+    STATUS_ERROR,
+    STATUS_EXCLUDED,
+    STATUS_REASON_APPROVAL_AND_DETERMINISTIC,
+    STATUS_REASON_DETERMINISTIC,
+    STATUS_SYNCING,
+    TABLE_STATUS_TABLE,
     AirtableApproval,
     airtable_schema_lock_key,
+    ensure_approvals_schema,
     load_current_approvals,
 )
 from .client import AirtableApiError, AirtableClient, attachment_field_ids, sanitize_attachments
@@ -49,6 +56,7 @@ from .config import HOT_BASE_IDS_VAR, AirtableSyncSettings, parse_hot_base_ids
 from .fields import (
     _effective_field_type,
     clean_field_value,
+    compute_table_schema_fingerprint,
     credential_field_ids,
     is_credential_field_name,
     jsonb_safe,
@@ -1310,6 +1318,8 @@ def _record_table_error(
     *,
     base_id: str,
     table_id: str,
+    base_name: str | None = None,
+    table_name: str | None = None,
     target_schema: str | None,
     target_table: str | None,
     tier: str,
@@ -1331,7 +1341,123 @@ def _record_table_error(
             """,
             (base_id, table_id, tier, error_message[:1000], target_schema, target_table),
         )
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (TABLE_STATUS_TABLE,))
+        if cur.fetchone()[0]:
+            cur.execute(
+                f"""
+                INSERT INTO {TABLE_STATUS_TABLE}
+                    (base_id, table_id, base_name, table_name, sync_status, status_reason, updated_at)
+                VALUES (%s, %s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (base_id, table_id) DO UPDATE SET
+                    base_name = COALESCE(EXCLUDED.base_name, {TABLE_STATUS_TABLE}.base_name),
+                    table_name = COALESCE(EXCLUDED.table_name, {TABLE_STATUS_TABLE}.table_name),
+                    sync_status = EXCLUDED.sync_status,
+                    status_reason = EXCLUDED.status_reason,
+                    updated_at = NOW()
+                """,
+                (base_id, table_id, base_name, table_name, STATUS_ERROR, error_message[:1000]),
+            )
     conn.commit()
+
+
+def _upsert_engine_table_status(
+    cur: Any,
+    *,
+    base_id: str,
+    table_id: str,
+    base_name: str | None,
+    table_name: str | None,
+    table_meta: Mapping[str, Any],
+    plan: TableFilterPlan,
+    approval: AirtableApproval | None,
+    last_synced_at: str,
+    last_reconciled_at: str | None,
+) -> None:
+    """Keep ``ops.airtable_sync_table_status`` consistent with the engine's deterministic filter."""
+    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (TABLE_STATUS_TABLE,))
+    if not cur.fetchone()[0]:
+        return
+    table_field_ids = set(plan.field_names_by_id)
+    excluded_names = sorted(
+        {
+            plan.field_names_by_id[fid]
+            for fid in plan.excluded_field_ids
+            if fid in table_field_ids
+        }
+    )
+    redacted_names = sorted(
+        {
+            plan.field_names_by_id[fid]
+            for fid in plan.redact_rules_by_field_id
+            if fid in table_field_ids and fid not in plan.excluded_field_ids
+        }
+    )
+    has_include_approval = approval is not None and approval.table_action == "include"
+    status_reason = (
+        STATUS_REASON_APPROVAL_AND_DETERMINISTIC
+        if has_include_approval
+        else STATUS_REASON_DETERMINISTIC
+    )
+    live_fp = compute_table_schema_fingerprint(
+        [f for f in (table_meta.get("fields") or []) if f.get("id")]
+    )
+    cur.execute(
+        f"""
+        INSERT INTO {TABLE_STATUS_TABLE} (
+            base_id, table_id, base_name, table_name, sync_status, status_reason,
+            live_schema_fingerprint, approved_schema_fingerprint,
+            excluded_fields, redacted_fields,
+            approval_id, approval_version, ops_run_ref,
+            last_synced_at, last_reconciled_at, updated_at
+        ) VALUES (
+            %s, %s, %s, %s, %s, %s,
+            %s, %s,
+            %s, %s,
+            %s::uuid, %s, %s,
+            %s::timestamptz, %s::timestamptz, NOW()
+        )
+        ON CONFLICT (base_id, table_id) DO UPDATE SET
+            base_name = COALESCE(EXCLUDED.base_name, {TABLE_STATUS_TABLE}.base_name),
+            table_name = COALESCE(EXCLUDED.table_name, {TABLE_STATUS_TABLE}.table_name),
+            sync_status = EXCLUDED.sync_status,
+            status_reason = CASE
+                WHEN {TABLE_STATUS_TABLE}.sync_status = %s
+                     AND {TABLE_STATUS_TABLE}.pending_new_fields_count > 0
+                     AND {TABLE_STATUS_TABLE}.approval_id IS NOT DISTINCT FROM EXCLUDED.approval_id
+                     AND {TABLE_STATUS_TABLE}.status_reason IS NOT NULL
+                THEN {TABLE_STATUS_TABLE}.status_reason
+                ELSE EXCLUDED.status_reason
+            END,
+            live_schema_fingerprint = COALESCE(EXCLUDED.live_schema_fingerprint, {TABLE_STATUS_TABLE}.live_schema_fingerprint),
+            approved_schema_fingerprint = COALESCE(EXCLUDED.approved_schema_fingerprint, {TABLE_STATUS_TABLE}.approved_schema_fingerprint),
+            excluded_fields = EXCLUDED.excluded_fields,
+            redacted_fields = EXCLUDED.redacted_fields,
+            approval_id = EXCLUDED.approval_id,
+            approval_version = EXCLUDED.approval_version,
+            ops_run_ref = EXCLUDED.ops_run_ref,
+            last_synced_at = EXCLUDED.last_synced_at,
+            last_reconciled_at = COALESCE(EXCLUDED.last_reconciled_at, {TABLE_STATUS_TABLE}.last_reconciled_at),
+            updated_at = NOW()
+        """,
+        (
+            base_id,
+            table_id,
+            base_name,
+            table_name,
+            STATUS_SYNCING,
+            status_reason,
+            live_fp,
+            approval.table_schema_fingerprint if has_include_approval else None,
+            excluded_names,
+            redacted_names,
+            approval.approval_id if has_include_approval else None,
+            approval.version if has_include_approval else None,
+            approval.ops_run_ref if has_include_approval else None,
+            last_synced_at,
+            last_reconciled_at,
+            STATUS_SYNCING,
+        ),
+    )
 
 
 def _load_persisted_base_schemas(conn: Any) -> dict[str, str]:
@@ -1418,6 +1544,9 @@ def _cleanup_excluded_table(
     *,
     base_id: str,
     table_id: str,
+    base_name: str | None = None,
+    table_name: str | None = None,
+    approval: AirtableApproval | None = None,
     target_schema: str,
     target_table: str,
     write_typed: bool,
@@ -1458,6 +1587,39 @@ def _cleanup_excluded_table(
             WHERE base_id = %s AND table_id = %s
             """,
             (base_id, table_id),
+        )
+    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (TABLE_STATUS_TABLE,))
+    if cur.fetchone()[0]:
+        reason = (approval.rationale if approval and approval.rationale else None) or "Table excluded by approval"
+        cur.execute(
+            f"""
+            INSERT INTO {TABLE_STATUS_TABLE}
+                (base_id, table_id, base_name, table_name, sync_status, status_reason,
+                 excluded_fields, redacted_fields, approval_id, approval_version, ops_run_ref, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, '{{}}', '{{}}', %s::uuid, %s, %s, NOW())
+            ON CONFLICT (base_id, table_id) DO UPDATE SET
+                base_name = COALESCE(EXCLUDED.base_name, {TABLE_STATUS_TABLE}.base_name),
+                table_name = COALESCE(EXCLUDED.table_name, {TABLE_STATUS_TABLE}.table_name),
+                sync_status = EXCLUDED.sync_status,
+                status_reason = EXCLUDED.status_reason,
+                excluded_fields = EXCLUDED.excluded_fields,
+                redacted_fields = EXCLUDED.redacted_fields,
+                approval_id = COALESCE(EXCLUDED.approval_id, {TABLE_STATUS_TABLE}.approval_id),
+                approval_version = COALESCE(EXCLUDED.approval_version, {TABLE_STATUS_TABLE}.approval_version),
+                ops_run_ref = COALESCE(EXCLUDED.ops_run_ref, {TABLE_STATUS_TABLE}.ops_run_ref),
+                updated_at = NOW()
+            """,
+            (
+                base_id,
+                table_id,
+                base_name,
+                table_name,
+                STATUS_EXCLUDED,
+                reason,
+                approval.approval_id if approval else None,
+                approval.version if approval else None,
+                approval.ops_run_ref if approval else None,
+            ),
         )
 
 
@@ -1501,6 +1663,9 @@ def sync_table(
                         cur,
                         base_id=base_id,
                         table_id=table_id,
+                        base_name=base_name,
+                        table_name=table_name,
+                        approval=approval,
                         target_schema=target_schema,
                         target_table=target_table,
                         write_typed=write_typed,
@@ -1854,19 +2019,18 @@ def sync_table(
                 ),
             )
 
-            # Best-effort update of ops.airtable_sync_table_status timestamps if present
-            cur.execute("SELECT to_regclass('ops.airtable_sync_table_status') IS NOT NULL")
-            if cur.fetchone()[0]:
-                cur.execute(
-                    """
-                    UPDATE ops.airtable_sync_table_status
-                    SET last_synced_at = %s::timestamptz,
-                        last_reconciled_at = COALESCE(%s::timestamptz, last_reconciled_at),
-                        updated_at = NOW()
-                    WHERE base_id = %s AND table_id = %s
-                    """,
-                    (sweep_started_at, reconciled_at_val, base_id, table_id),
-                )
+            _upsert_engine_table_status(
+                cur,
+                base_id=base_id,
+                table_id=table_id,
+                base_name=base_name,
+                table_name=table_name,
+                table_meta=table_meta,
+                plan=plan,
+                approval=approval,
+                last_synced_at=sweep_started_at,
+                last_reconciled_at=reconciled_at_val,
+            )
 
         conn.commit()
         return TableSyncResult(
@@ -1893,6 +2057,8 @@ def sync_table(
                 conn,
                 base_id=base_id,
                 table_id=table_id,
+                base_name=base_name,
+                table_name=table_name,
                 target_schema=target_schema if write_typed else None,
                 target_table=target_table if write_typed else None,
                 tier=tier,
@@ -1985,6 +2151,30 @@ def sync_base(
                     cur.execute(
                         f"UPDATE {SYNC_STATE_TABLE} SET last_cursor_ts = NULL, row_count = 0, updated_at = NOW() WHERE base_id = %s",
                         (base_id,),
+                    )
+                cur.execute("SELECT to_regclass(%s) IS NOT NULL", (TABLE_STATUS_TABLE,))
+                if cur.fetchone()[0]:
+                    cur.execute(
+                        f"""
+                        UPDATE {TABLE_STATUS_TABLE}
+                        SET sync_status = %s,
+                            status_reason = %s,
+                            excluded_fields = '{{}}',
+                            redacted_fields = '{{}}',
+                            approval_id = %s::uuid,
+                            approval_version = %s,
+                            ops_run_ref = %s,
+                            updated_at = NOW()
+                        WHERE base_id = %s
+                        """,
+                        (
+                            STATUS_EXCLUDED,
+                            "Base excluded by approval",
+                            base_approval.approval_id,
+                            base_approval.version,
+                            base_approval.ops_run_ref,
+                            base_id,
+                        ),
                     )
             conn.commit()
             return BaseSyncResult(
@@ -2165,6 +2355,7 @@ def run_sync_cycle(
     """Run one sync cycle across selected Airtable bases."""
     t0 = time.monotonic()
     ensure_sync_state_schema(conn)
+    ensure_approvals_schema(conn)
     if dual_write_raw_all_bases:
         ensure_raw_all_bases_schema(conn)
 

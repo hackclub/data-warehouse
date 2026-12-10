@@ -753,7 +753,14 @@ def test_source_side_redaction_drift_pause_reapproval_and_cli(pg18, tmp_path, ca
 
     with wh.cursor() as cur:
         cur.execute("SELECT obj_description('base_orchard_rd_app.profiles'::regclass, 'pg_class')")
-        assert cur.fetchone()[0] is None
+        resumed_comment = cur.fetchone()[0]
+        assert resumed_comment is not None
+        assert not resumed_comment.startswith(DRIFT_BANNER_PREFIX)
+        assert resumed_comment == (
+            "Synced from Orchard (rd-app/redact_drift_src, source table public.profiles). "
+            "Excluded secret columns: secret_col. "
+            "Redacted columns: bio, payload, tag."
+        )
         cur.execute("SELECT obj_description('base_orchard_rd_app'::regnamespace, 'pg_namespace')")
         sch_comment2 = cur.fetchone()[0]
         assert "syncing=2" in sch_comment2
@@ -1276,7 +1283,12 @@ def test_exclude_after_sync_drops_table_and_pending_review_banners_legacy_table(
     assert rep3.status == "ok"
     with wh.cursor() as cur:
         cur.execute("SELECT obj_description('base_orchard_excl_drop.legacy_unreviewed'::regclass, 'pg_class')")
-        assert cur.fetchone()[0] is None
+        resumed_legacy = cur.fetchone()[0]
+        assert resumed_legacy is not None
+        assert not resumed_legacy.startswith(PENDING_REVIEW_BANNER_PREFIX)
+        assert resumed_legacy == (
+            "Synced from Orchard (excl-drop/excl_drop_src, source table public.legacy_unreviewed)."
+        )
     wh.commit()
 
     src.close()
@@ -1649,6 +1661,238 @@ def test_sync_orchard_catalog_reuses_enrolled_targets_and_detects_removed_dbs(pg
         assert standalone_report.status == "ok"
         assert standalone_report.databases_scanned == 1
         assert api_calls == ["list_databases", "get_database", "get_database_connection"]
+    finally:
+        src.close()
+        wh.close()
+
+
+def test_orchard_healthy_table_provenance_comment_idempotency_and_drift_transition(pg18, monkeypatch):
+    """Real Postgres 18 test: healthy provenance COMMENT ON TABLE, zero-DDL no-op pass, excluded/redacted display, and drift->resume transition."""
+    from orpheus_engine.defs.orchard_sync import engine as orchard_engine_mod
+    from orpheus_engine.defs.orchard_sync.engine import orchard_table_comment
+
+    src_dsn, wh_dsn = _create_db_pair(pg18, "prov_comment")
+    src = psycopg2.connect(src_dsn)
+    wh = psycopg2.connect(wh_dsn)
+    try:
+        with src.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE public.accounts (
+                    id BIGSERIAL PRIMARY KEY,
+                    email TEXT NOT NULL,
+                    notes TEXT,
+                    api_token TEXT,
+                    password_hash TEXT
+                );
+                CREATE TABLE public.events (
+                    id BIGSERIAL PRIMARY KEY,
+                    kind TEXT NOT NULL
+                );
+                INSERT INTO public.accounts (email, notes, api_token, password_hash)
+                VALUES ('ada@example.test', 'token=abc123', 'tok_secret', 'hash_secret');
+                INSERT INTO public.events (kind) VALUES ('signup');
+                """
+            )
+            cur.execute("SELECT pg_stat_force_next_flush()")
+        src.commit()
+        time.sleep(0.3)
+
+        target = OrchardSyncTarget(
+            database_id="db-prov-1",
+            project_id="proj-prov-1",
+            project_slug="prov-app",
+            db_name="prov_comment_src",
+            target_schema="base_orchard_prov_app",
+            internal_host="127.0.0.1",
+            port=pg18["port"],
+            reader_user="postgres",
+            password=pg18["password"],
+        )
+        # Pure helper safety check: never leaks host, login, or password
+        sample_comment = orchard_table_comment(
+            target,
+            "public",
+            "accounts",
+            excluded_columns=["password_hash", "api_token"],
+            redacted_columns=["notes"],
+        )
+        assert sample_comment == (
+            "Synced from Orchard (prov-app/prov_comment_src, source table public.accounts). "
+            "Excluded secret columns: api_token, password_hash. "
+            "Redacted columns: notes."
+        )
+        assert "127.0.0.1" not in sample_comment
+        assert pg18["password"] not in sample_comment
+        assert "postgres" not in sample_comment
+        clean_comment = orchard_table_comment(target, "public", "events")
+        assert clean_comment == "Synced from Orchard (prov-app/prov_comment_src, source table public.events)."
+        assert "Excluded" not in clean_comment
+        assert "Redacted" not in clean_comment
+
+        ensure_orchard_sync_schema(wh)
+        ensure_catalog_schema(wh)
+        ensure_approvals_schema(wh)
+        cols_v1 = introspect_database_columns(src)
+        apply_database_catalog_snapshot(
+            wh,
+            CatalogDatabaseInfo(
+                target.database_id, target.project_id, target.project_slug, target.db_name, target.target_schema
+            ),
+            cols_v1,
+        )
+        acct_fp = compute_table_schema_fingerprint([c for c in cols_v1 if c.table_name == "accounts"])
+        ev_fp = compute_table_schema_fingerprint([c for c in cols_v1 if c.table_name == "events"])
+        apply_approval_spec(
+            wh,
+            {
+                "schema_version": 1,
+                "database_id": target.database_id,
+                "target_schema": target.target_schema,
+                "ops_run_ref": "prov-v1",
+                "approved_by": "reviewer@example.test",
+                "db_action": "include",
+                "tables": {
+                    "public.accounts": {
+                        "table_action": "include",
+                        "table_schema_fingerprint": acct_fp,
+                        "columns": {
+                            "id": {"action": "include"},
+                            "email": {"action": "include"},
+                            "notes": {
+                                "action": "redact_regex",
+                                "rules": [{"pattern": "token=[a-z0-9]+", "replacement": "token=[REDACTED]", "flags": "g"}],
+                            },
+                            "api_token": {"action": "exclude", "reason": "secret"},
+                            "password_hash": {"action": "exclude", "reason": "secret"},
+                        },
+                    },
+                    "public.events": {
+                        "table_action": "include",
+                        "table_schema_fingerprint": ev_fp,
+                        "columns": {
+                            "id": {"action": "include"},
+                            "kind": {"action": "include"},
+                        },
+                    },
+                },
+            },
+        )
+
+        settings = SyncSettings(
+            warehouse_url=wh_dsn,
+            encryption_key=generate_encryption_key(),
+            source_sslmode="disable",
+        )
+        t0 = datetime(2026, 12, 10, 15, 0, 0, tzinfo=timezone.utc)
+
+        # Spy on _ensure_table_comment DDL executions
+        ddl_writes: list[tuple[str, str]] = []
+        orig_ensure = orchard_engine_mod._ensure_table_comment
+
+        def _spy_ensure(wh_conn, target_schema, tgt_table, comment):
+            ran = orig_ensure(wh_conn, target_schema, tgt_table, comment)
+            if ran:
+                ddl_writes.append((tgt_table, comment))
+            return ran
+
+        monkeypatch.setattr(orchard_engine_mod, "_ensure_table_comment", _spy_ensure)
+
+        # 1) Initial healthy sync sets provenance comments on both tables
+        rep1 = sync_target(target, settings, now=t0)
+        assert rep1.status == "ok"
+        assert {t for t, _ in ddl_writes} == {"accounts", "events"}
+
+        with wh.cursor() as cur:
+            cur.execute("SELECT obj_description('base_orchard_prov_app.accounts'::regclass, 'pg_class')")
+            assert cur.fetchone()[0] == sample_comment
+            cur.execute("SELECT obj_description('base_orchard_prov_app.events'::regclass, 'pg_class')")
+            assert cur.fetchone()[0] == clean_comment
+        wh.commit()
+
+        # 2) Repeated no-op pass executes ZERO COMMENT ON TABLE DDL
+        ddl_writes.clear()
+        rep2 = sync_target(target, settings, now=t0 + timedelta(minutes=2))
+        assert rep2.status == "ok"
+        assert rep2.tables_unchanged == 2
+        assert ddl_writes == [], f"expected zero COMMENT ON TABLE DDL on no-op pass, got {ddl_writes}"
+
+        # 3) Schema drift pauses accounts and overwrites comment with [DRIFT PAUSED ...]
+        with src.cursor() as cur:
+            cur.execute("ALTER TABLE public.accounts ADD COLUMN recovery_code TEXT")
+        src.commit()
+
+        ddl_writes.clear()
+        rep3 = sync_target(target, settings, now=t0 + timedelta(minutes=4))
+        assert rep3.status == "ok"
+        with wh.cursor() as cur:
+            cur.execute("SELECT obj_description('base_orchard_prov_app.accounts'::regclass, 'pg_class')")
+            paused_comment = cur.fetchone()[0]
+            assert paused_comment is not None and paused_comment.startswith(DRIFT_BANNER_PREFIX)
+            assert "recovery_code" in paused_comment
+            # events comment untouched and zero DDL for events
+            cur.execute("SELECT obj_description('base_orchard_prov_app.events'::regclass, 'pg_class')")
+            assert cur.fetchone()[0] == clean_comment
+        wh.commit()
+        assert [t for t, _ in ddl_writes] == ["accounts"]
+
+        # 4) Re-approve v2 excluding recovery_code -> resumes sync and reverts to updated provenance comment
+        cols_v2 = introspect_database_columns(src)
+        apply_database_catalog_snapshot(
+            wh,
+            CatalogDatabaseInfo(
+                target.database_id, target.project_id, target.project_slug, target.db_name, target.target_schema
+            ),
+            cols_v2,
+        )
+        acct_fp_v2 = compute_table_schema_fingerprint([c for c in cols_v2 if c.table_name == "accounts"])
+        apply_approval_spec(
+            wh,
+            {
+                "schema_version": 1,
+                "database_id": target.database_id,
+                "target_schema": target.target_schema,
+                "ops_run_ref": "prov-v2",
+                "approved_by": "reviewer@example.test",
+                "db_action": "include",
+                "tables": {
+                    "public.accounts": {
+                        "table_action": "include",
+                        "table_schema_fingerprint": acct_fp_v2,
+                        "columns": {
+                            "id": {"action": "include"},
+                            "email": {"action": "include"},
+                            "notes": {
+                                "action": "redact_regex",
+                                "rules": [{"pattern": "token=[a-z0-9]+", "replacement": "token=[REDACTED]", "flags": "g"}],
+                            },
+                            "api_token": {"action": "exclude", "reason": "secret"},
+                            "password_hash": {"action": "exclude", "reason": "secret"},
+                            "recovery_code": {"action": "exclude", "reason": "secret"},
+                        },
+                    },
+                },
+            },
+        )
+        ddl_writes.clear()
+        rep4 = sync_target(target, settings, now=t0 + timedelta(minutes=6))
+        assert rep4.status == "ok"
+        expected_v2 = (
+            "Synced from Orchard (prov-app/prov_comment_src, source table public.accounts). "
+            "Excluded secret columns: api_token, password_hash, recovery_code. "
+            "Redacted columns: notes."
+        )
+        with wh.cursor() as cur:
+            cur.execute("SELECT obj_description('base_orchard_prov_app.accounts'::regclass, 'pg_class')")
+            assert cur.fetchone()[0] == expected_v2
+        wh.commit()
+        assert ddl_writes == [("accounts", expected_v2)]
+
+        # 5) Another no-op pass after resume again does ZERO DDL
+        ddl_writes.clear()
+        rep5 = sync_target(target, settings, now=t0 + timedelta(minutes=8))
+        assert rep5.status == "ok"
+        assert ddl_writes == []
     finally:
         src.close()
         wh.close()

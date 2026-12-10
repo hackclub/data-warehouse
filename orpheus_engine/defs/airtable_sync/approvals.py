@@ -1,23 +1,28 @@
-"""Immutable versioned Airtable approvals and per-table sync status.
+"""Optional versioned Airtable approval overrides and per-table sync status.
 
-``ops.airtable_sync_approvals`` is an allow-list keyed by ``(base_id, table_id)``.
-Each version stores ``approved_fields_json`` keyed by field id, with the field's
-type, definition fingerprint and an action (``include`` | ``exclude`` |
-``redact_regex``). Versions are never edited: a new spec flips the old row's
-``is_current`` and inserts the next version. A base-level row (``table_id='*'``)
-records ``exclude_base``.
+Airtable syncs every non-excluded table using the deterministic credential-field
+filter (``credential_field_ids`` in :mod:`.fields`), without a blocking initial
+approval gate. ``ops.airtable_sync_approvals`` stores optional immutable
+versioned overrides keyed by ``(base_id, table_id)``:
 
-``ops.airtable_sync_table_status`` is recomputed from the catalog and the current
-approvals whenever either changes. Drift is non-disruptive where it is safe:
+* a base-level row (``table_id='*'``) can record ``exclude_base``;
+* a table-level row can record ``table_action='exclude'`` to exclude a table, or
+  ``table_action='include'`` with per-field ``exclude`` / ``redact_regex`` rules
+  layered on top of the deterministic credential filter.
 
-* a brand-new field (id not in the approval) only raises
-  ``pending_new_fields_count``; it is left out of ``fields[]`` and the approved
-  fields keep syncing;
-* a rename (same id, type and definition) is recorded in ``drift_diff_json``
-  without pausing, unless an included field is renamed to a credential-like name;
-* an approved field whose type or definition (formula, lookup/rollup source,
-  referenced fields) changed, or that now reads a field which is not approved,
-  pauses the whole table (``drift_paused``) until a reviewer approves again.
+``ops.airtable_sync_table_status`` is recomputed from the catalog and any
+current overrides whenever either changes, and is kept in sync by ``engine.py``
+on every table sync:
+
+* a table with no exclusion override classifies as ``syncing`` with
+  ``status_reason = 'Deterministic credential filter'`` (or
+  ``'Explicit approval + deterministic credential filter'`` when an explicit
+  ``include`` approval exists) and ``excluded_fields`` populated with the
+  sorted names of deterministically (and explicitly) excluded fields;
+* for tables with an explicit ``include`` approval, brand-new fields raise
+  ``pending_new_fields_count``, renames are recorded in ``drift_diff_json``
+  without pausing unless renamed to a credential-like name, and semantic/type
+  drift on approved fields pauses the table (``drift_paused``).
 """
 
 from __future__ import annotations
@@ -33,6 +38,7 @@ from .fields import (
     COMPUTED_FIELD_TYPES,
     CatalogField,
     compute_table_schema_fingerprint,
+    credential_field_ids,
     is_sensitive_field_name,
     linked_lookup,
     referenced_field_ids,
@@ -57,6 +63,9 @@ STATUS_DRIFT_PAUSED = "drift_paused"
 STATUS_EXCLUDED = "excluded"
 STATUS_ERROR = "error"
 STATUSES = (STATUS_SYNCING, STATUS_PENDING_INITIAL_REVIEW, STATUS_DRIFT_PAUSED, STATUS_EXCLUDED, STATUS_ERROR)
+
+STATUS_REASON_DETERMINISTIC = "Deterministic credential filter"
+STATUS_REASON_APPROVAL_AND_DETERMINISTIC = "Explicit approval + deterministic credential filter"
 
 
 class AirtableApprovalError(ValueError):
@@ -256,20 +265,49 @@ def _unapproved_references(
     return missing
 
 
+def _resolve_base_credential_ids(
+    live_fields: Mapping[str, CatalogField],
+    other_tables: Mapping[str, tuple[Mapping[str, CatalogField], set[str] | None]] | None = None,
+    base_credential_ids: Iterable[str] | None = None,
+) -> frozenset[str]:
+    if base_credential_ids is not None:
+        return frozenset(str(fid) for fid in base_credential_ids)
+    all_fields: dict[str, Any] = dict(live_fields)
+    for _tid, (other_flds, _synced) in (other_tables or {}).items():
+        for fid, cf in other_flds.items():
+            all_fields.setdefault(fid, cf)
+    return credential_field_ids(all_fields)
+
+
 def classify_table(
     approval: AirtableApproval | None,
     live_fields: Mapping[str, CatalogField],
     *,
     base_excluded: bool = False,
     other_tables: Mapping[str, tuple[Mapping[str, CatalogField], set[str] | None]] | None = None,
+    base_credential_ids: Iterable[str] | None = None,
 ) -> TableDecision:
-    """Decide one table's status from its current approval and live catalog fields."""
+    """Decide one table's status from its optional approval and live catalog fields."""
     if base_excluded:
         return TableDecision(STATUS_EXCLUDED, "Base excluded by approval")
-    if approval is None:
-        return TableDecision(STATUS_PENDING_INITIAL_REVIEW, "No approval yet")
-    if approval.table_action == "exclude":
+    if approval is not None and approval.table_action == "exclude":
         return TableDecision(STATUS_EXCLUDED, approval.rationale or "Table excluded by approval")
+
+    cred_ids = _resolve_base_credential_ids(
+        live_fields,
+        other_tables=other_tables,
+        base_credential_ids=base_credential_ids,
+    )
+    det_excluded_ids = {fid for fid in live_fields if fid in cred_ids}
+
+    if approval is None:
+        excluded_names = sorted({live_fields[fid].field_name or fid for fid in det_excluded_ids})
+        return TableDecision(
+            STATUS_SYNCING,
+            STATUS_REASON_DETERMINISTIC,
+            excluded_fields=excluded_names,
+            redacted_fields=[],
+        )
 
     others = other_tables or {}
     approved = approval.approved_fields
@@ -313,15 +351,27 @@ def classify_table(
         f = live_fields[fid]
         diff["new_fields"].append({"field_id": fid, "field_name": f.field_name, "field_type": f.field_type})
 
-    excluded = sorted(fid for fid, r in approved.items() if r.get("action") == "exclude" and fid in live_fields)
-    redacted = sorted(fid for fid, r in approved.items() if r.get("action") == "redact_regex" and fid in live_fields)
+    explicit_excluded_ids = {
+        fid for fid, r in approved.items() if r.get("action") == "exclude" and fid in live_fields
+    }
+    all_excluded_ids = det_excluded_ids | explicit_excluded_ids
+    excluded_names = sorted({live_fields[fid].field_name or fid for fid in all_excluded_ids})
+    redacted_ids = {
+        fid for fid, r in approved.items()
+        if r.get("action") == "redact_regex" and fid in live_fields and fid not in all_excluded_ids
+    }
+    redacted_names = sorted({live_fields[fid].field_name or fid for fid in redacted_ids})
     compact = {k: v for k, v in diff.items() if v}
     if pause:
         return TableDecision(
-            STATUS_DRIFT_PAUSED, "; ".join(pause)[:1000], new_ids, compact, excluded, redacted,
+            STATUS_DRIFT_PAUSED, "; ".join(pause)[:1000], new_ids, compact, excluded_names, redacted_names,
         )
-    reason = f"{len(new_ids)} new field(s) awaiting review" if new_ids else None
-    return TableDecision(STATUS_SYNCING, reason, new_ids, compact, excluded, redacted)
+    reason = (
+        f"{STATUS_REASON_APPROVAL_AND_DETERMINISTIC} ({len(new_ids)} new field(s) awaiting review)"
+        if new_ids
+        else STATUS_REASON_APPROVAL_AND_DETERMINISTIC
+    )
+    return TableDecision(STATUS_SYNCING, reason, new_ids, compact, excluded_names, redacted_names)
 
 
 def approved_request_field_ids(approval: AirtableApproval, live_fields: Mapping[str, CatalogField]) -> list[str]:
@@ -351,11 +401,16 @@ def refresh_base_table_statuses(cur: Any, base_id: str) -> dict[str, TableDecisi
     base_excluded = base_row is not None and base_row.base_action == "exclude_base"
 
     cur.execute(
-        f"SELECT table_id, sync_status, drift_detected_at, last_synced_at, last_reconciled_at "
+        f"SELECT table_id, sync_status, status_reason, drift_detected_at, last_synced_at, last_reconciled_at "
         f"FROM {TABLE_STATUS_TABLE} WHERE base_id = %s",
         (base_id,),
     )
     previous = {r[0]: r[1:] for r in cur.fetchall()}
+
+    all_base_fields: dict[str, CatalogField] = {}
+    for fields in catalog.values():
+        all_base_fields.update(fields)
+    base_cred_ids = credential_field_ids(all_base_fields)
 
     others: dict[str, tuple[Mapping[str, CatalogField], set[str] | None]] = {}
     for table_id, fields in catalog.items():
@@ -366,12 +421,27 @@ def refresh_base_table_statuses(cur: Any, base_id: str) -> dict[str, TableDecisi
     decisions: dict[str, TableDecision] = {}
     for table_id, fields in sorted(catalog.items()):
         approval = approvals.get(table_id)
-        decision = classify_table(approval, fields, base_excluded=base_excluded, other_tables=others)
-        decisions[table_id] = decision
+        decision = classify_table(
+            approval,
+            fields,
+            base_excluded=base_excluded,
+            other_tables=others,
+            base_credential_ids=base_cred_ids,
+        )
         prev = previous.get(table_id)
+        if prev and prev[0] == STATUS_ERROR and decision.sync_status == STATUS_SYNCING:
+            decision = TableDecision(
+                STATUS_ERROR,
+                prev[1],
+                decision.pending_new_field_ids,
+                decision.drift_diff,
+                decision.excluded_fields,
+                decision.redacted_fields,
+            )
+        decisions[table_id] = decision
         drift_at = None
         if decision.sync_status == STATUS_DRIFT_PAUSED:
-            drift_at = prev[1] if prev and prev[0] == STATUS_DRIFT_PAUSED and prev[1] else "now"
+            drift_at = prev[2] if prev and prev[0] == STATUS_DRIFT_PAUSED and prev[2] else "now"
         applied = base_row if base_excluded else approval
         _upsert_status(
             cur,
@@ -789,7 +859,8 @@ def load_table_statuses(conn: Any, *, base_ids: Iterable[str] | None = None) -> 
             return []
         query = (
             f"SELECT base_id, table_id, base_name, table_name, sync_status, status_reason, "
-            f"pending_new_fields_count, approval_version, last_synced_at, last_reconciled_at, updated_at "
+            f"excluded_fields, redacted_fields, pending_new_fields_count, approval_version, "
+            f"last_synced_at, last_reconciled_at, updated_at "
             f"FROM {TABLE_STATUS_TABLE}"
         )
         params: list[Any] = []
