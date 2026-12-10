@@ -74,7 +74,7 @@ def filter_schemas(
 
 
 # Namespaces with one schema per Orchard program database or Airtable base. There
-# are thousands of them, so the unfiltered list_schemas reply counts them instead
+# are more than a thousand of them, so the unfiltered list_schemas reply counts them instead
 # of listing them.
 COLLAPSED_SCHEMA_PREFIXES = ("base_orchard_", "base_airtable_")
 

@@ -433,7 +433,7 @@ async def list_tools() -> list[Tool]:
                 "base_orchard_<program> (Orchard program databases), base_airtable_<base> "
                 "(Airtable), marts_<subject> (modelled tables; prefer these).\n\n"
                 "With no arguments it returns an overview: every marts_* and other "
-                "schema in full, and only counts for the thousands of base_orchard_* "
+                "schema in full, and only counts for the many base_orchard_* "
                 "and base_airtable_* schemas. To browse those, pass prefix and/or "
                 "search, e.g. list_schemas(prefix='base_airtable_', search='ysws'). "
                 f"Filtered calls return up to {LIST_SCHEMAS_DEFAULT_LIMIT} names "

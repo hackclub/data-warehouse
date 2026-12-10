@@ -1,6 +1,6 @@
 """list_schemas stays small: an overview with no arguments, capped matches with filters.
 
-The warehouse has thousands of base_airtable_* and base_orchard_* schemas, one per
+The warehouse has well over a thousand base_airtable_* and base_orchard_* schemas, one per
 Airtable base or Orchard program database. Listing them all would fill an agent's
 context, so the unfiltered reply counts them and says how to browse them.
 """
