@@ -8,7 +8,10 @@ libcst and flask are not installed) the module skips instead of erroring.
 
 import ast
 import builtins
+import importlib.util
 import json
+import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -928,3 +931,83 @@ def test_dau_preview_uses_marts_hackatime():
     text = (Path(__file__).resolve().parent / "app" / "services" / "dau_preview.py").read_text()
     assert "marts_hackatime.hourly_project_activity" in text
     assert "public_hackatime_analytics" not in text
+
+
+def _github_pr_creator(program, generated):
+    creator = GithubPrCreator("", program, generated, "encrypted", {"github_username": "nobody"})
+    creator._require_file = lambda path, repo=None: repo_file(path)
+    creator._fetch_file = lambda path, repo=None: (
+        repo_file(path) if (REPO_ROOT / path).exists() else None
+    )
+    return creator
+
+
+@pytest.mark.parametrize("kind", ["sling_external", "sling_orchard", "airtable_dlt"])
+def test_simulated_pr_passes_warehouse_catalog_rules(kind, tmp_path, monkeypatch):
+    """A full simulated PR tree passes the real test_warehouse_catalog.py rules."""
+    if kind == "sling_external":
+        gen = CodeGenerator(WIZARD_STATE).generate()
+        creator = _github_pr_creator(PROGRAM, gen)
+    elif kind == "sling_orchard":
+        gen = CodeGenerator({**WIZARD_STATE, "target_schema": f"base_orchard_{PROGRAM}"}).generate()
+        creator = _github_pr_creator(PROGRAM, gen)
+    else:
+        gen = AirtableCodeGenerator(airtable_state()).generate()
+        creator = airtable_pr_creator(PROGRAM, gen)
+
+    creator._check_conflicts()
+    tree = creator._build_tree()
+    assert any(entry["path"] == WAREHOUSE_CATALOG_PATH for entry in tree)
+
+    # Copy only the parts test_warehouse_catalog.py inspects into tmp_path and overlay the PR tree.
+    shutil.copytree(
+        REPO_ROOT / "orpheus_engine" / "defs",
+        tmp_path / "orpheus_engine" / "defs",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    shutil.copytree(REPO_ROOT / "orpheus_engine_dbt" / "models", tmp_path / "orpheus_engine_dbt" / "models")
+    shutil.copy2(REPO_ROOT / WAREHOUSE_CATALOG_PATH, tmp_path / WAREHOUSE_CATALOG_PATH)
+
+    for entry in tree:
+        dest = tmp_path / entry["path"]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(entry["content"], encoding="utf-8")
+
+    monkeypatch.syspath_prepend(str(REPO_ROOT))
+    from orpheus_engine import warehouse_catalog as wc
+
+    spec = importlib.util.spec_from_file_location(
+        "_simulated_test_warehouse_catalog",
+        REPO_ROOT / "orpheus_engine_tests" / "test_warehouse_catalog.py",
+    )
+    twc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(twc)
+
+    catalog_path = tmp_path / WAREHOUSE_CATALOG_PATH
+    wc.load_catalog_document.cache_clear()
+    try:
+        doc = wc.load_catalog_document(catalog_path)
+        schemas = wc.load_schemas(catalog_path)
+        by_name = {s.name: s for s in schemas}
+
+        monkeypatch.setattr(wc, "CATALOG_PATH", catalog_path)
+        monkeypatch.setattr(twc, "REPO_ROOT", tmp_path)
+        monkeypatch.setattr(twc, "SLING_DIR", tmp_path / "orpheus_engine" / "defs" / "sling")
+        monkeypatch.setattr(twc, "DBT_MODELS", tmp_path / "orpheus_engine_dbt" / "models")
+        monkeypatch.setattr(twc, "DOCUMENT", doc)
+        monkeypatch.setattr(twc, "SCHEMAS", schemas)
+        monkeypatch.setattr(twc, "BY_NAME", by_name)
+
+        twc.test_document_shape()
+        twc.test_names_are_unique_valid_identifiers()
+        twc.test_previous_names_are_unique_and_never_a_current_name()
+        for schema in schemas:
+            twc.test_entry_values_are_valid(schema)
+            twc.test_phase2_naming_rules(schema)
+        twc.test_every_sling_target_is_declared()
+        twc.test_k8s_programs_are_orchard()
+        twc.test_orchard_and_external_counts()
+        twc.test_every_dlt_dataset_is_declared_and_its_old_staging_schema_is_dropped()
+        twc.test_phase2_renames_are_complete()
+    finally:
+        wc.load_catalog_document.cache_clear()

@@ -112,13 +112,21 @@ def test_phase2_naming_rules(schema):
         if schema.layer == "marts":
             assert target.startswith("marts_"), schema.name
     if schema.source == "sling" and schema.layer == "base":
-        old = schema.previous_name
-        expected = f"base_orchard_{old}" if schema.source_host == "orchard" else f"base_{old}"
-        assert target == expected, schema.name
+        if schema.source_host == "orchard":
+            assert target.startswith("base_orchard_"), schema.name
+        else:
+            assert target.startswith("base_") and not target.startswith("base_orchard_"), schema.name
+        if schema.previous_name is not None:
+            old = schema.previous_name
+            expected = f"base_orchard_{old}" if schema.source_host == "orchard" else f"base_{old}"
+            assert target == expected, schema.name
     if target.startswith("base_orchard_"):
         assert schema.source == "sling" and schema.source_host == "orchard"
-    if schema.source == "dlt" and schema.previous_name.startswith("airtable_"):
-        assert target == f"base_{schema.previous_name}"
+    if schema.source == "dlt" and schema.layer == "base":
+        if schema.domain.startswith("airtable_"):
+            assert target == f"base_{schema.domain}", schema.name
+        if schema.previous_name is not None and schema.previous_name.startswith("airtable_"):
+            assert target == f"base_{schema.previous_name}"
     if schema.source == "dbt":
         assert target == f"marts_{schema.dbt_schema.removesuffix('_analytics')}"
 
@@ -277,7 +285,9 @@ def test_orchard_and_external_counts():
     live_sling = [s for s in SCHEMAS if s.source == "sling" and s.status == "live"]
     orchard = sorted(s.name for s in live_sling if s.source_host == "orchard")
     external = sorted(s.name for s in live_sling if s.source_host == "external")
-    assert len(orchard) == 44
+    live_targets = {schema for schema, enabled in _sling_targets().items() if enabled}
+    assert set(orchard) | set(external) == live_targets
+    assert len(orchard) >= 44
     assert {f"base_orchard_{n}" for n in (
         "ari", "attend", "club_shop", "club_starter_grant", "crescent", "fallen", "flavortown",
         "flavortown_ahoy", "haggle", "haven", "haven_booking", "terra", "theseus", "thirdspace",
@@ -286,7 +296,7 @@ def test_orchard_and_external_counts():
         "hcb", "hackatime", "hackatime_legacy", "auth", "stardance", "stardance_ahoy", "blueprint",
         "forge", "fraud_joe", "siege", "summer_of_making_2025",
     )} <= set(external)
-    assert len(external) == 21
+    assert len(external) >= 21
 
 
 def _dlt_datasets() -> set[str]:
@@ -304,13 +314,19 @@ def _dlt_datasets() -> set[str]:
 
 def test_every_dlt_dataset_is_declared_and_its_old_staging_schema_is_dropped():
     datasets = _dlt_datasets()
-    assert len(datasets) == 20, sorted(datasets)
+    assert len(datasets) >= 20, sorted(datasets)
+    live_dlt = {s.name for s in SCHEMAS if s.source == "dlt" and s.status == "live"}
+    assert live_dlt == datasets, live_dlt ^ datasets
     for dataset in datasets:
-        assert BY_NAME[dataset].source == "dlt" and BY_NAME[dataset].status == "live", dataset
-        staging = BY_NAME[f"{BY_NAME[dataset].previous_name}_staging"]
-        assert staging.status == "drop_phase1" and staging.layer == "ops", dataset
+        entry = BY_NAME[dataset]
+        assert entry.source == "dlt" and entry.status == "live", dataset
+        if entry.previous_name is not None:
+            staging = BY_NAME[f"{entry.previous_name}_staging"]
+            assert staging.status == "drop_phase1" and staging.layer == "ops", dataset
     dropped_staging = {s.name for s in SCHEMAS if s.name.endswith("_staging")}
-    assert dropped_staging == {f"{BY_NAME[d].previous_name}_staging" for d in datasets}
+    assert dropped_staging == {
+        f"{BY_NAME[d].previous_name}_staging" for d in datasets if BY_NAME[d].previous_name is not None
+    }
 
 
 def _dbt_schemas() -> set[str]:
