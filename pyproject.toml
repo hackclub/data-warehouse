@@ -21,6 +21,7 @@ dependencies = [
     # dagster-embedded-elt is not listed: nothing imports it, and its last
     # release (0.29.1) pins dagster==1.13.1 and dagster-sling==0.29.1.
     # Non-dagster dependencies
+    "cryptography>=42.0.0",
     "psycopg2-binary",
     "python-dotenv",
     "polars[all]",

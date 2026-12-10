@@ -1,0 +1,511 @@
+"""Warehouse state tables (private.orchard_sync_targets and ops.orchard_*_state)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from orpheus_engine.defs.secret_columns.purge import ensure_row_security
+
+from .config import OrchardSyncTarget, decrypt_password, encrypt_password
+
+TARGETS_TABLE = "private.orchard_sync_targets"
+DB_STATE_TABLE = "ops.orchard_sync_state"
+TABLE_STATE_TABLE = "ops.orchard_table_sync_state"
+
+
+@dataclass(frozen=True)
+class DbSyncState:
+    database_id: str
+    target_schema: str
+    project_id: str
+    activity_tier: str
+    last_probed_at: datetime | None
+    last_synced_at: datetime | None
+    last_change_at: datetime | None
+    last_reconciled_at: datetime | None
+    last_stats_reset: datetime | None
+    table_count: int
+    rows_synced_last_run: int
+    last_duration_ms: int
+    consecutive_errors: int
+    last_error: str | None
+
+
+@dataclass(frozen=True)
+class TableSyncState:
+    database_id: str
+    source_schema: str
+    table_name: str
+    strategy: str
+    pk_columns: tuple[str, ...]
+    watermark_column: str | None
+    last_watermark: str | None
+    last_n_tup_ins: int
+    last_n_tup_upd: int
+    last_n_tup_del: int
+    last_live_tup: int
+    schema_hash: str | None
+    excluded_columns: dict[str, str]
+    excluded_reason: str | None
+    last_synced_at: datetime | None
+    last_reconciled_at: datetime | None
+    rows_synced_last_run: int
+
+
+def ensure_orchard_sync_schema(conn: Any) -> None:
+    """Create ``private.orchard_sync_targets`` (RLS enabled, no policy) and ``ops`` state tables.
+
+    Fast-paths with read-only catalog checks once already initialized so
+    concurrent sync workers never take ACCESS EXCLUSIVE DDL locks on steady state,
+    while still verifying via ``ensure_row_security`` that neither FORCE RLS nor
+    a stray policy exists on ``private.orchard_sync_targets``.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT
+                to_regclass(%s) IS NOT NULL,
+                to_regclass(%s) IS NOT NULL,
+                to_regclass(%s) IS NOT NULL
+            """,
+            (TARGETS_TABLE, DB_STATE_TABLE, TABLE_STATE_TABLE),
+        )
+        has_targets, has_db_state, has_tbl_state = cur.fetchone()
+        if has_targets and has_db_state and has_tbl_state:
+            # Read-only check unless RLS is somehow off; raises on FORCE or stray policy.
+            ensure_row_security(cur, "private", "orchard_sync_targets")
+            conn.commit()
+            return
+
+        cur.execute("CREATE SCHEMA IF NOT EXISTS private")
+        cur.execute("CREATE SCHEMA IF NOT EXISTS ops")
+        cur.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {TARGETS_TABLE} (
+                database_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                project_slug TEXT NOT NULL,
+                db_name TEXT NOT NULL,
+                target_schema TEXT NOT NULL UNIQUE,
+                internal_host TEXT NOT NULL,
+                ro_host TEXT,
+                replicas INTEGER NOT NULL DEFAULT 1,
+                port INTEGER NOT NULL DEFAULT 5432,
+                reader_user TEXT NOT NULL,
+                encrypted_password TEXT NOT NULL,
+                sync_tier TEXT NOT NULL DEFAULT 'auto',
+                enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                excluded_reason TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        # Owner-only access (matching private.quickbooks_oauth): pg_read_all_data
+        # does not bypass row-level security, so hc_warehouse_agent / hc_warehouse_mcp
+        # see zero rows while the owning sync role reads and writes normally.
+        ensure_row_security(cur, "private", "orchard_sync_targets")
+
+        cur.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {DB_STATE_TABLE} (
+                database_id TEXT PRIMARY KEY,
+                target_schema TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                activity_tier TEXT NOT NULL DEFAULT 'warm',
+                last_probed_at TIMESTAMPTZ,
+                last_synced_at TIMESTAMPTZ,
+                last_change_at TIMESTAMPTZ,
+                last_reconciled_at TIMESTAMPTZ,
+                last_stats_reset TIMESTAMPTZ,
+                table_count INTEGER NOT NULL DEFAULT 0,
+                rows_synced_last_run BIGINT NOT NULL DEFAULT 0,
+                last_duration_ms INTEGER NOT NULL DEFAULT 0,
+                consecutive_errors INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+
+        cur.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {TABLE_STATE_TABLE} (
+                database_id TEXT NOT NULL,
+                source_schema TEXT NOT NULL,
+                table_name TEXT NOT NULL,
+                strategy TEXT NOT NULL,
+                pk_columns TEXT[] NOT NULL DEFAULT '{{}}',
+                watermark_column TEXT,
+                last_watermark TEXT,
+                last_n_tup_ins BIGINT NOT NULL DEFAULT 0,
+                last_n_tup_upd BIGINT NOT NULL DEFAULT 0,
+                last_n_tup_del BIGINT NOT NULL DEFAULT 0,
+                last_live_tup BIGINT NOT NULL DEFAULT 0,
+                schema_hash TEXT,
+                excluded_columns JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                excluded_reason TEXT,
+                last_synced_at TIMESTAMPTZ,
+                last_reconciled_at TIMESTAMPTZ,
+                rows_synced_last_run BIGINT NOT NULL DEFAULT 0,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (database_id, source_schema, table_name)
+            )
+            """
+        )
+    conn.commit()
+
+
+def upsert_sync_target(conn: Any, target: OrchardSyncTarget, encryption_key: str) -> None:
+    """Insert or update an Orchard sync target with an encrypted password."""
+    encrypted = encrypt_password(target.password, encryption_key)
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            INSERT INTO {TARGETS_TABLE} (
+                database_id, project_id, project_slug, db_name, target_schema,
+                internal_host, ro_host, replicas, port, reader_user,
+                encrypted_password, sync_tier, enabled, excluded_reason, updated_at
+            ) VALUES (
+                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, NOW()
+            )
+            ON CONFLICT (database_id) DO UPDATE SET
+                project_id = EXCLUDED.project_id,
+                project_slug = EXCLUDED.project_slug,
+                db_name = EXCLUDED.db_name,
+                target_schema = EXCLUDED.target_schema,
+                internal_host = EXCLUDED.internal_host,
+                ro_host = EXCLUDED.ro_host,
+                replicas = EXCLUDED.replicas,
+                port = EXCLUDED.port,
+                reader_user = EXCLUDED.reader_user,
+                encrypted_password = EXCLUDED.encrypted_password,
+                sync_tier = EXCLUDED.sync_tier,
+                enabled = EXCLUDED.enabled,
+                excluded_reason = EXCLUDED.excluded_reason,
+                updated_at = NOW()
+            """,
+            (
+                target.database_id,
+                target.project_id,
+                target.project_slug,
+                target.db_name,
+                target.target_schema,
+                target.internal_host,
+                target.ro_host,
+                target.replicas,
+                target.port,
+                target.reader_user,
+                encrypted,
+                target.sync_tier,
+                target.enabled,
+                target.excluded_reason,
+            ),
+        )
+    conn.commit()
+
+
+def load_enabled_targets(
+    conn: Any,
+    encryption_key: str,
+    *,
+    database_ids: list[str] | None = None,
+) -> list[OrchardSyncTarget]:
+    """Load enabled Orchard sync targets and decrypt their passwords in memory."""
+    with conn.cursor() as cur:
+        if database_ids:
+            cur.execute(
+                f"""
+                SELECT
+                    database_id, project_id, project_slug, db_name, target_schema,
+                    internal_host, ro_host, replicas, port, reader_user,
+                    encrypted_password, sync_tier, enabled, excluded_reason
+                FROM {TARGETS_TABLE}
+                WHERE enabled = TRUE AND database_id = ANY(%s)
+                ORDER BY target_schema
+                """,
+                (database_ids,),
+            )
+        else:
+            cur.execute(
+                f"""
+                SELECT
+                    database_id, project_id, project_slug, db_name, target_schema,
+                    internal_host, ro_host, replicas, port, reader_user,
+                    encrypted_password, sync_tier, enabled, excluded_reason
+                FROM {TARGETS_TABLE}
+                WHERE enabled = TRUE
+                ORDER BY target_schema
+                """
+            )
+        rows = cur.fetchall()
+
+    targets: list[OrchardSyncTarget] = []
+    for row in rows:
+        targets.append(
+            OrchardSyncTarget(
+                database_id=row[0],
+                project_id=row[1],
+                project_slug=row[2],
+                db_name=row[3],
+                target_schema=row[4],
+                internal_host=row[5],
+                ro_host=row[6],
+                replicas=int(row[7]),
+                port=int(row[8]),
+                reader_user=row[9],
+                password=decrypt_password(row[10], encryption_key),
+                sync_tier=row[11],
+                enabled=bool(row[12]),
+                excluded_reason=row[13],
+            )
+        )
+    return targets
+
+
+def _db_advisory_lock_key(database_id: str) -> int:
+    """Deterministic signed 64-bit Postgres advisory lock key for one Orchard DB."""
+    digest = hashlib.sha256(f"orchard_sync:{database_id}".encode("utf-8")).digest()[:8]
+    return int.from_bytes(digest, byteorder="big", signed=True)
+
+
+def try_advisory_lock_database(conn: Any, database_id: str) -> bool:
+    """Non-blocking session-level advisory lock preventing concurrent syncs of one DB."""
+    key = _db_advisory_lock_key(database_id)
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_try_advisory_lock(%s)", (key,))
+        locked = bool(cur.fetchone()[0])
+    conn.commit()
+    return locked
+
+
+def release_advisory_lock_database(conn: Any, database_id: str) -> None:
+    """Release the session-level advisory lock for one Orchard DB (best-effort)."""
+    key = _db_advisory_lock_key(database_id)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_unlock(%s)", (key,))
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+
+
+def _row_to_db_state(row: tuple[Any, ...]) -> DbSyncState:
+    return DbSyncState(
+        database_id=row[0],
+        target_schema=row[1],
+        project_id=row[2],
+        activity_tier=row[3],
+        last_probed_at=row[4],
+        last_synced_at=row[5],
+        last_change_at=row[6],
+        last_reconciled_at=row[7],
+        last_stats_reset=row[8],
+        table_count=int(row[9]),
+        rows_synced_last_run=int(row[10]),
+        last_duration_ms=int(row[11]),
+        consecutive_errors=int(row[12]),
+        last_error=row[13],
+    )
+
+
+def load_db_state(conn: Any, database_id: str) -> DbSyncState | None:
+    """Load the sync state row for a single Orchard database."""
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT
+                database_id, target_schema, project_id, activity_tier,
+                last_probed_at, last_synced_at, last_change_at, last_reconciled_at,
+                last_stats_reset, table_count, rows_synced_last_run, last_duration_ms,
+                consecutive_errors, last_error
+            FROM {DB_STATE_TABLE}
+            WHERE database_id = %s
+            """,
+            (database_id,),
+        )
+        row = cur.fetchone()
+    return _row_to_db_state(row) if row is not None else None
+
+
+def load_all_db_states(conn: Any) -> dict[str, DbSyncState]:
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT
+                database_id, target_schema, project_id, activity_tier,
+                last_probed_at, last_synced_at, last_change_at, last_reconciled_at,
+                last_stats_reset, table_count, rows_synced_last_run, last_duration_ms,
+                consecutive_errors, last_error
+            FROM {DB_STATE_TABLE}
+            ORDER BY target_schema
+            """
+        )
+        rows = cur.fetchall()
+    return {row[0]: _row_to_db_state(row) for row in rows}
+
+
+def save_db_state(conn: Any, state: DbSyncState) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            INSERT INTO {DB_STATE_TABLE} (
+                database_id, target_schema, project_id, activity_tier,
+                last_probed_at, last_synced_at, last_change_at, last_reconciled_at,
+                last_stats_reset, table_count, rows_synced_last_run, last_duration_ms,
+                consecutive_errors, last_error, updated_at
+            ) VALUES (
+                %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, NOW()
+            )
+            ON CONFLICT (database_id) DO UPDATE SET
+                target_schema = EXCLUDED.target_schema,
+                project_id = EXCLUDED.project_id,
+                activity_tier = EXCLUDED.activity_tier,
+                last_probed_at = EXCLUDED.last_probed_at,
+                last_synced_at = EXCLUDED.last_synced_at,
+                last_change_at = EXCLUDED.last_change_at,
+                last_reconciled_at = EXCLUDED.last_reconciled_at,
+                last_stats_reset = EXCLUDED.last_stats_reset,
+                table_count = EXCLUDED.table_count,
+                rows_synced_last_run = EXCLUDED.rows_synced_last_run,
+                last_duration_ms = EXCLUDED.last_duration_ms,
+                consecutive_errors = EXCLUDED.consecutive_errors,
+                last_error = EXCLUDED.last_error,
+                updated_at = NOW()
+            """,
+            (
+                state.database_id,
+                state.target_schema,
+                state.project_id,
+                state.activity_tier,
+                state.last_probed_at,
+                state.last_synced_at,
+                state.last_change_at,
+                state.last_reconciled_at,
+                state.last_stats_reset,
+                state.table_count,
+                state.rows_synced_last_run,
+                state.last_duration_ms,
+                state.consecutive_errors,
+                state.last_error,
+            ),
+        )
+    conn.commit()
+
+
+def load_table_states(conn: Any, database_id: str) -> dict[tuple[str, str], TableSyncState]:
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT
+                database_id, source_schema, table_name, strategy, pk_columns,
+                watermark_column, last_watermark, last_n_tup_ins, last_n_tup_upd,
+                last_n_tup_del, last_live_tup, schema_hash, excluded_columns,
+                excluded_reason, last_synced_at, last_reconciled_at, rows_synced_last_run
+            FROM {TABLE_STATE_TABLE}
+            WHERE database_id = %s
+            """,
+            (database_id,),
+        )
+        rows = cur.fetchall()
+    result: dict[tuple[str, str], TableSyncState] = {}
+    for row in rows:
+        excl = row[12] if isinstance(row[12], dict) else json.loads(row[12] or "{}")
+        result[(row[1], row[2])] = TableSyncState(
+            database_id=row[0],
+            source_schema=row[1],
+            table_name=row[2],
+            strategy=row[3],
+            pk_columns=tuple(row[4] or ()),
+            watermark_column=row[5],
+            last_watermark=row[6],
+            last_n_tup_ins=int(row[7]),
+            last_n_tup_upd=int(row[8]),
+            last_n_tup_del=int(row[9]),
+            last_live_tup=int(row[10]),
+            schema_hash=row[11],
+            excluded_columns=excl,
+            excluded_reason=row[13],
+            last_synced_at=row[14],
+            last_reconciled_at=row[15],
+            rows_synced_last_run=int(row[16]),
+        )
+    return result
+
+
+def save_table_state(conn: Any, state: TableSyncState) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            INSERT INTO {TABLE_STATE_TABLE} (
+                database_id, source_schema, table_name, strategy, pk_columns,
+                watermark_column, last_watermark, last_n_tup_ins, last_n_tup_upd,
+                last_n_tup_del, last_live_tup, schema_hash, excluded_columns,
+                excluded_reason, last_synced_at, last_reconciled_at,
+                rows_synced_last_run, updated_at
+            ) VALUES (
+                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s, %s::jsonb,
+                %s, %s, %s,
+                %s, NOW()
+            )
+            ON CONFLICT (database_id, source_schema, table_name) DO UPDATE SET
+                strategy = EXCLUDED.strategy,
+                pk_columns = EXCLUDED.pk_columns,
+                watermark_column = EXCLUDED.watermark_column,
+                last_watermark = EXCLUDED.last_watermark,
+                last_n_tup_ins = EXCLUDED.last_n_tup_ins,
+                last_n_tup_upd = EXCLUDED.last_n_tup_upd,
+                last_n_tup_del = EXCLUDED.last_n_tup_del,
+                last_live_tup = EXCLUDED.last_live_tup,
+                schema_hash = EXCLUDED.schema_hash,
+                excluded_columns = EXCLUDED.excluded_columns,
+                excluded_reason = EXCLUDED.excluded_reason,
+                last_synced_at = EXCLUDED.last_synced_at,
+                last_reconciled_at = EXCLUDED.last_reconciled_at,
+                rows_synced_last_run = EXCLUDED.rows_synced_last_run,
+                updated_at = NOW()
+            """,
+            (
+                state.database_id,
+                state.source_schema,
+                state.table_name,
+                state.strategy,
+                list(state.pk_columns),
+                state.watermark_column,
+                state.last_watermark,
+                state.last_n_tup_ins,
+                state.last_n_tup_upd,
+                state.last_n_tup_del,
+                state.last_live_tup,
+                state.schema_hash,
+                json.dumps(state.excluded_columns, sort_keys=True),
+                state.excluded_reason,
+                state.last_synced_at,
+                state.last_reconciled_at,
+                state.rows_synced_last_run,
+            ),
+        )
+    conn.commit()
+
+
+def delete_table_state(conn: Any, database_id: str, source_schema: str, table_name: str) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            f"DELETE FROM {TABLE_STATE_TABLE} WHERE database_id = %s AND source_schema = %s AND table_name = %s",
+            (database_id, source_schema, table_name),
+        )
+    conn.commit()

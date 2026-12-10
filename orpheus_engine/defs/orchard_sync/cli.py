@@ -1,0 +1,382 @@
+"""CLI for seeding, running, and inspecting the Orchard real-time sync flow."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import subprocess
+import sys
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+import psycopg2
+
+from .config import (
+    OrchardSyncTarget,
+    SyncSettings,
+    default_warehouse_session_options,
+    generate_encryption_key,
+    resolve_warehouse_url,
+    sanitize_target_schema,
+)
+from .engine import run_cycle, run_daemon
+from .state import (
+    ensure_orchard_sync_schema,
+    load_all_db_states,
+    load_table_states,
+    upsert_sync_target,
+)
+from .tunnel import resolve_ssh_relay_command
+
+logger = logging.getLogger(__name__)
+
+
+def _pdw_call_json(tool_name: str, data: dict[str, Any]) -> dict[str, Any]:
+    out = subprocess.run(
+        [
+            "pdw",
+            "call",
+            tool_name,
+            "--output",
+            "json",
+            "--data",
+            json.dumps(data),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if out.returncode != 0:
+        raise RuntimeError(f"pdw {tool_name} failed (rc={out.returncode})")
+    try:
+        outer = json.loads(out.stdout)
+        return json.loads(outer["content"][0]["text"])
+    except (ValueError, KeyError, IndexError) as exc:
+        raise RuntimeError(f"Unexpected pdw response from {tool_name}") from exc
+
+
+def _pdw_get_database(database_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    meta = _pdw_call_json("hack_club_orchard_k8s__get_database", {"databaseId": database_id})
+    conn = _pdw_call_json("hack_club_orchard_k8s__get_database_connection", {"databaseId": database_id})
+    return meta, conn
+
+
+def _is_masked_password(value: str) -> bool:
+    stripped = value.strip()
+    return not stripped or set(stripped) == {"*"} or stripped in {"[REDACTED]", "REDACTED"}
+
+
+def build_target_from_orchard_payload(
+    payload: dict[str, Any],
+    *,
+    connection: dict[str, Any] | None = None,
+    include_db_label: bool = False,
+) -> OrchardSyncTarget:
+    """Convert Orchard ``get_database`` (+ optional ``get_database_connection``) payloads into an ``OrchardSyncTarget``."""
+    conn = connection or {}
+    project = payload.get("project") or {}
+    project_slug = project.get("slug") or project.get("name") or payload.get("namespace") or ""
+
+    parsed_conn = None
+    conn_str = (conn.get("connectionString") or payload.get("connectionString") or "").strip()
+    if conn_str:
+        parsed_conn = urlsplit(conn_str)
+
+    internal_raw = (
+        payload.get("internalHost")
+        or conn.get("host")
+        or payload.get("host")
+        or ""
+    ).strip()
+    if ":" in internal_raw:
+        internal_host, port_str = internal_raw.rsplit(":", 1)
+        port = int(port_str)
+    else:
+        internal_host = internal_raw or (parsed_conn.hostname if parsed_conn else "") or ""
+        port = int(
+            conn.get("port")
+            or payload.get("port")
+            or (parsed_conn.port if parsed_conn else None)
+            or 5432
+        )
+
+    endpoints = payload.get("endpoints") or {}
+    ro_raw = (endpoints.get("ro") or "").strip()
+    ro_host = ro_raw.rsplit(":", 1)[0] if ":" in ro_raw else (ro_raw or None)
+
+    db_user = (
+        (conn.get("user") or "").strip()
+        or (payload.get("dbUser") or "").strip()
+        or (unquote(parsed_conn.username) if parsed_conn and parsed_conn.username else "")
+    )
+    password_candidates = [
+        conn.get("password"),
+        unquote(parsed_conn.password) if parsed_conn and parsed_conn.password else None,
+        payload.get("dbPassword"),
+    ]
+    non_empty_passwords = [str(p) for p in password_candidates if p]
+    unmasked_passwords = [p for p in non_empty_passwords if not _is_masked_password(p)]
+    db_password = unmasked_passwords[0] if unmasked_passwords else ""
+    db_name = (
+        (conn.get("database") or "").strip()
+        or (payload.get("dbName") or "").strip()
+        or (parsed_conn.path.lstrip("/") if parsed_conn and parsed_conn.path else "")
+    )
+    if not (internal_host and db_user and db_name) or not non_empty_passwords:
+        raise ValueError(
+            f"Orchard database {payload.get('id')!r} is missing required connection fields"
+        )
+    if not db_password:
+        raise ValueError(
+            f"Orchard database {payload.get('id')!r} has a masked password; fetch credentials via get_database_connection"
+        )
+
+    target_schema = sanitize_target_schema(
+        project_slug,
+        payload.get("name"),
+        include_db_label=include_db_label,
+    )
+    return OrchardSyncTarget(
+        database_id=str(payload["id"]),
+        project_id=str(payload.get("projectId") or project.get("id") or ""),
+        project_slug=project_slug,
+        db_name=db_name,
+        target_schema=target_schema,
+        internal_host=internal_host,
+        ro_host=ro_host,
+        replicas=int(payload.get("replicas") or 1),
+        port=port,
+        reader_user=db_user,
+        password=str(db_password),
+    )
+
+
+def _cmd_generate_key(_args: argparse.Namespace) -> int:
+    print(generate_encryption_key())
+    return 0
+
+
+def _cmd_init_schema(args: argparse.Namespace) -> int:
+    warehouse_url = resolve_warehouse_url(args.warehouse_url)
+    conn = psycopg2.connect(warehouse_url, options=default_warehouse_session_options())
+    try:
+        ensure_orchard_sync_schema(conn)
+    finally:
+        conn.close()
+    print(json.dumps({"status": "ok", "tables": ["private.orchard_sync_targets", "ops.orchard_sync_state", "ops.orchard_table_sync_state"]}))
+    return 0
+
+
+def _cmd_seed_from_orchard(args: argparse.Namespace) -> int:
+    settings = SyncSettings.from_env(
+        warehouse_url=args.warehouse_url,
+        encryption_key=args.encryption_key,
+    )
+    db_records = [_pdw_get_database(db_id) for db_id in args.database_id]
+    # Include the DB label in schema names automatically if two seeded DBs share a project.
+    slug_counts: dict[str, int] = {}
+    for payload, _conn_payload in db_records:
+        proj = payload.get("project") or {}
+        slug = (proj.get("slug") or proj.get("name") or "").lower()
+        slug_counts[slug] = slug_counts.get(slug, 0) + 1
+
+    conn = psycopg2.connect(settings.warehouse_url, options=settings.warehouse_session_options)
+    seeded: list[dict[str, Any]] = []
+    try:
+        ensure_orchard_sync_schema(conn)
+        for payload, conn_payload in db_records:
+            proj = payload.get("project") or {}
+            slug = (proj.get("slug") or proj.get("name") or "").lower()
+            target = build_target_from_orchard_payload(
+                payload,
+                connection=conn_payload,
+                include_db_label=args.include_db_label or slug_counts.get(slug, 0) > 1,
+            )
+            upsert_sync_target(conn, target, settings.encryption_key)
+            seeded.append({
+                "database_id": target.database_id,
+                "project_slug": target.project_slug,
+                "target_schema": target.target_schema,
+                "internal_host": target.internal_host,
+                "replicas": target.replicas,
+            })
+    finally:
+        conn.close()
+
+    print(json.dumps({"seeded": seeded}, indent=2))
+    return 0
+
+
+def _cmd_run_once(args: argparse.Namespace) -> int:
+    settings = SyncSettings.from_env(
+        warehouse_url=args.warehouse_url,
+        encryption_key=args.encryption_key,
+        source_sslmode=args.source_sslmode,
+    )
+    relay_cmd = resolve_ssh_relay_command(args.ssh_relay_cmd) if args.ssh_relay else None
+    cycle = run_cycle(
+        settings,
+        database_ids=args.database_id or None,
+        force_all=args.force_all,
+        force_reconcile=args.force_reconcile,
+        use_ssh_relay=args.ssh_relay,
+        relay_command=relay_cmd,
+    )
+    out = {
+        "targets_total": cycle.targets_total,
+        "targets_due": cycle.targets_due,
+        "ok": cycle.ok_count,
+        "errors": cycle.error_count,
+        "reports": [
+            {
+                "database_id": r.database_id,
+                "target_schema": r.target_schema,
+                "status": r.status,
+                "activity_tier": r.activity_tier,
+                "reconciled": r.reconciled,
+                "tables_probed": r.tables_probed,
+                "tables_synced": r.tables_synced,
+                "tables_unchanged": r.tables_unchanged,
+                "tables_skipped": r.tables_skipped,
+                "tables_dropped": r.tables_dropped,
+                "rows_synced": r.rows_synced,
+                "rows_deleted": r.rows_deleted,
+                "duration_ms": r.duration_ms,
+                "error": r.error,
+                "tables": [
+                    {
+                        "source": f"{t.source_schema}.{t.table_name}",
+                        "target": t.target_table,
+                        "action": t.action,
+                        "strategy": t.strategy,
+                        "rows_synced": t.rows_synced,
+                        "rows_deleted": t.rows_deleted,
+                        "excluded_columns": t.excluded_columns,
+                        "reason": t.reason,
+                    }
+                    for t in r.table_results
+                ],
+            }
+            for r in cycle.reports
+        ],
+    }
+    print(json.dumps(out, indent=2, default=str))
+    return 0 if cycle.error_count == 0 else 1
+
+
+def _cmd_daemon(args: argparse.Namespace) -> int:
+    settings = SyncSettings.from_env(
+        warehouse_url=args.warehouse_url,
+        encryption_key=args.encryption_key,
+        source_sslmode=args.source_sslmode,
+    )
+    relay_cmd = resolve_ssh_relay_command(args.ssh_relay_cmd) if args.ssh_relay else None
+    run_daemon(
+        settings,
+        use_ssh_relay=args.ssh_relay,
+        relay_command=relay_cmd,
+        poll_sleep_s=args.poll_sleep_s,
+        max_cycles=args.max_cycles,
+    )
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    warehouse_url = resolve_warehouse_url(args.warehouse_url)
+    conn = psycopg2.connect(warehouse_url, options=default_warehouse_session_options())
+    try:
+        states = load_all_db_states(conn)
+        payload = []
+        for db_id, st in states.items():
+            tables = load_table_states(conn, db_id)
+            payload.append({
+                "database_id": db_id,
+                "target_schema": st.target_schema,
+                "activity_tier": st.activity_tier,
+                "last_probed_at": st.last_probed_at,
+                "last_synced_at": st.last_synced_at,
+                "last_reconciled_at": st.last_reconciled_at,
+                "table_count": st.table_count,
+                "rows_synced_last_run": st.rows_synced_last_run,
+                "last_duration_ms": st.last_duration_ms,
+                "consecutive_errors": st.consecutive_errors,
+                "last_error": st.last_error,
+                "tables": [
+                    {
+                        "source": f"{t.source_schema}.{t.table_name}",
+                        "strategy": t.strategy,
+                        "watermark": t.last_watermark,
+                        "excluded_columns": t.excluded_columns,
+                        "excluded_reason": t.excluded_reason,
+                        "rows_synced_last_run": t.rows_synced_last_run,
+                    }
+                    for t in sorted(tables.values(), key=lambda x: (x.source_schema, x.table_name))
+                ],
+            })
+    finally:
+        conn.close()
+    print(json.dumps(payload, indent=2, default=str))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Orchard real-time deterministic Postgres sync")
+    parser.add_argument(
+        "--warehouse-url",
+        default=None,
+        help="Target warehouse Postgres URL (prefer ORCHARD_SYNC_WAREHOUSE_URL env var)",
+    )
+    parser.add_argument(
+        "--encryption-key",
+        default=None,
+        help="Fernet key for private.orchard_sync_targets (prefer ORCHARD_SYNC_ENCRYPTION_KEY env var)",
+    )
+    parser.add_argument("--source-sslmode", default=None, help="Source Postgres sslmode (default: require)")
+    parser.add_argument("--verbose", action="store_true", help="Enable INFO logging")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("generate-key", help="Print a fresh Fernet encryption key")
+    sub.add_parser("init-schema", help="Create private/ops orchard_sync tables (with RLS)")
+
+    seed = sub.add_parser("seed-from-orchard", help="Seed targets from Orchard via pdw")
+    seed.add_argument("--database-id", action="append", required=True, help="Orchard database UUID (repeatable)")
+    seed.add_argument("--include-db-label", action="store_true", help="Always include DB label in schema name")
+
+    run_once = sub.add_parser("run-once", help="Run one sync cycle across due targets")
+    run_once.add_argument("--database-id", action="append", help="Limit to specific Orchard database UUID(s)")
+    run_once.add_argument("--force-all", action="store_true", help="Probe all enabled targets regardless of cadence")
+    run_once.add_argument("--force-reconcile", action="store_true", help="Force full deterministic reconciliation")
+    run_once.add_argument("--ssh-relay", action="store_true", help="Connect to private Orchard DBs via WAREHOUSE_SSH_RELAY")
+    run_once.add_argument("--ssh-relay-cmd", default=None, help="Override WAREHOUSE_SSH_RELAY command")
+
+    daemon = sub.add_parser("daemon", help="Run continuous adaptive sync loop")
+    daemon.add_argument("--ssh-relay", action="store_true", help="Connect to private Orchard DBs via WAREHOUSE_SSH_RELAY")
+    daemon.add_argument("--ssh-relay-cmd", default=None, help="Override WAREHOUSE_SSH_RELAY command")
+    daemon.add_argument("--poll-sleep-s", type=float, default=10.0, help="Seconds between due-target checks")
+    daemon.add_argument("--max-cycles", type=int, default=None, help="Stop after N cycles (useful for testing)")
+
+    sub.add_parser("status", help="Show ops.orchard_sync_state and per-table strategies")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.INFO if args.verbose else logging.WARNING,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    dispatch = {
+        "generate-key": _cmd_generate_key,
+        "init-schema": _cmd_init_schema,
+        "seed-from-orchard": _cmd_seed_from_orchard,
+        "run-once": _cmd_run_once,
+        "daemon": _cmd_daemon,
+        "status": _cmd_status,
+    }
+    return dispatch[args.command](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

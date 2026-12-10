@@ -158,6 +158,13 @@ SECRET_COLUMNS: tuple[SecretColumn, ...] = (
     _frozen(_JUICE, "ysws_project_submission", "token", "login token"),
     # --- Needed by its own sync ---
     SecretColumn("private", "quickbooks_oauth", "refresh_token", HIDE_ROWS, "QuickBooks OAuth refresh token"),
+    SecretColumn(
+        "private",
+        "orchard_sync_targets",
+        "encrypted_password",
+        HIDE_ROWS,
+        "Fernet-encrypted Orchard source DB credential",
+    ),
 )
 
 DROPPED_COLUMNS: tuple[SecretColumn, ...] = tuple(

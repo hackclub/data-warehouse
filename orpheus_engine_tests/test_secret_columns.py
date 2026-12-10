@@ -111,14 +111,21 @@ def test_the_contract_columns_are_in_the_inventory():
         "base_hackatime.admin_api_keys.token",
         "base_hcer_public_github_data.access_tokens.access_token",
         "private.quickbooks_oauth.refresh_token",
+        "private.orchard_sync_targets.encrypted_password",
     ):
         assert required in names, required
 
 
-def test_only_the_quickbooks_token_is_hidden_rather_than_dropped():
+def test_only_private_sync_credentials_are_hidden_rather_than_dropped():
     hidden = [c.qualified for c in SECRET_COLUMNS if c.treatment == HIDE_ROWS]
-    assert hidden == ["private.quickbooks_oauth.refresh_token"]
-    assert inventory.HIDDEN_TABLES == (("private", "quickbooks_oauth"),)
+    assert hidden == [
+        "private.quickbooks_oauth.refresh_token",
+        "private.orchard_sync_targets.encrypted_password",
+    ]
+    assert inventory.HIDDEN_TABLES == (
+        ("private", "quickbooks_oauth"),
+        ("private", "orchard_sync_targets"),
+    )
 
 
 # --- Live syncs leave every EXCLUDE_AT_SOURCE column out ---

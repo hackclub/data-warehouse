@@ -1,0 +1,1662 @@
+"""Near-real-time deterministic Postgres sync engine for Orchard CNPG databases."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+import secrets
+import signal
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import psycopg2
+from psycopg2 import sql
+
+from .classifier import classify_table, normalize_pg_base_type
+from .config import (
+    OrchardSyncTarget,
+    SyncSettings,
+    resolve_probe_host,
+    resolve_read_replica_host,
+    truncate_pg_identifier,
+)
+from .introspect import (
+    STRATEGY_FULL_COPY,
+    STRATEGY_INCREMENTAL_APPEND_ID,
+    STRATEGY_INCREMENTAL_UPDATED_AT,
+    STRATEGY_SKIPPED,
+    ColumnSpec,
+    SourceProbeResult,
+    StrategyPlan,
+    TableMetadata,
+    TableStats,
+    choose_table_strategy,
+    introspect_table,
+    probe_source_stats,
+)
+from .state import (
+    DbSyncState,
+    TableSyncState,
+    delete_table_state,
+    ensure_orchard_sync_schema,
+    load_all_db_states,
+    load_db_state,
+    load_enabled_targets,
+    load_table_states,
+    release_advisory_lock_database,
+    save_db_state,
+    save_table_state,
+    try_advisory_lock_database,
+)
+from .tunnel import SshRelayTunnel
+
+logger = logging.getLogger(__name__)
+
+_SPOOLED_MAX_BYTES = 16 * 1024 * 1024
+_SECRET_URL_RE = re.compile(r"(postgres(?:ql)?://[^:/@\s]+:)[^@\s]+(@)", re.IGNORECASE)
+_PASSWORD_KV_RE = re.compile(
+    r"""(password\s*=\s*)(?:'[^']*'|"[^"]*"|\S+)""",
+    re.IGNORECASE,
+)
+_NON_COMPARABLE_PG_TYPES = frozenset({"json", "xml"})
+
+
+@dataclass(frozen=True)
+class TableSyncResult:
+    source_schema: str
+    table_name: str
+    target_table: str
+    action: str  # "skipped_excluded", "skipped_unchanged", "synced", "dropped"
+    strategy: str
+    rows_synced: int = 0
+    rows_deleted: int = 0
+    excluded_columns: dict[str, str] = field(default_factory=dict)
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class TargetSyncReport:
+    database_id: str
+    target_schema: str
+    status: str  # "ok", "error"
+    activity_tier: str
+    reconciled: bool
+    tables_probed: int
+    tables_synced: int
+    tables_unchanged: int
+    tables_skipped: int
+    tables_dropped: int
+    rows_synced: int
+    rows_deleted: int
+    duration_ms: int
+    table_results: tuple[TableSyncResult, ...] = ()
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class CycleReport:
+    started_at: datetime
+    finished_at: datetime
+    targets_total: int
+    targets_due: int
+    reports: tuple[TargetSyncReport, ...]
+
+    @property
+    def ok_count(self) -> int:
+        return sum(1 for r in self.reports if r.status in ("ok", "skipped_locked"))
+
+    @property
+    def error_count(self) -> int:
+        return sum(1 for r in self.reports if r.status == "error")
+
+
+def sanitize_error_message(
+    exc: BaseException,
+    *,
+    secrets_to_redact: tuple[str, ...] = (),
+) -> str:
+    """Strip any embedded credentials from exception strings before logging/storing."""
+    msg = f"{type(exc).__name__}: {exc}"
+    for secret in secrets_to_redact:
+        if secret:
+            msg = msg.replace(secret, "[REDACTED]")
+    msg = _SECRET_URL_RE.sub(r"\1[REDACTED]\2", msg)
+    msg = _PASSWORD_KV_RE.sub(r"\1[REDACTED]", msg)
+    return msg[:500]
+
+
+def target_table_name(source_schema: str, table_name: str) -> str:
+    """Map a source ``(schema, table)`` into a safe table name inside ``base_orchard_*``."""
+    raw = table_name if source_schema == "public" else f"{source_schema}__{table_name}"
+    return truncate_pg_identifier(raw)
+
+
+def compute_activity_tier(
+    last_change_at: datetime | None,
+    now: datetime,
+    settings: SyncSettings,
+    *,
+    sync_tier: str = "auto",
+) -> str:
+    """Classify a database into ``hot`` / ``warm`` / ``cold`` from its most recent write."""
+    if sync_tier in {"hot", "warm", "cold"}:
+        return sync_tier
+    if last_change_at is None:
+        return "warm"
+    age_s = max(0.0, (now - last_change_at).total_seconds())
+    if age_s <= settings.hot_window_s:
+        return "hot"
+    if age_s <= settings.warm_window_s:
+        return "warm"
+    return "cold"
+
+
+def interval_for_tier(tier: str, settings: SyncSettings) -> int:
+    if tier == "hot":
+        return settings.hot_interval_s
+    if tier == "cold":
+        return settings.cold_interval_s
+    return settings.warm_interval_s
+
+
+def is_target_due(
+    state: DbSyncState | None,
+    now: datetime,
+    settings: SyncSettings,
+    *,
+    sync_tier: str = "auto",
+) -> bool:
+    """Return True when a target should be probed on this cycle."""
+    if state is None or state.last_probed_at is None:
+        return True
+    tier = compute_activity_tier(state.last_change_at, now, settings, sync_tier=sync_tier)
+    interval_s = interval_for_tier(tier, settings)
+    # Apply bounded exponential backoff on repeated connection errors so a
+    # down database never starves healthy ones, capped at cold_interval_s.
+    if state.consecutive_errors > 0:
+        backoff_s = min(settings.cold_interval_s, interval_s * (2 ** min(state.consecutive_errors, 4)))
+        interval_s = max(interval_s, backoff_s)
+    return (now - state.last_probed_at).total_seconds() >= interval_s
+
+
+def is_reconcile_due(
+    state: DbSyncState | None,
+    stats_reset: datetime | None,
+    now: datetime,
+    settings: SyncSettings,
+) -> bool:
+    """Return True when a full deterministic reconciliation pass is required."""
+    if state is None or state.last_reconciled_at is None:
+        return True
+    if stats_reset is not None and state.last_stats_reset != stats_reset:
+        return True
+    return (now - state.last_reconciled_at).total_seconds() >= settings.reconcile_interval_s
+
+
+def table_counters_changed(prev: TableSyncState | None, stats: TableStats) -> bool:
+    if prev is None:
+        return True
+    return (
+        prev.last_n_tup_ins != stats.n_tup_ins
+        or prev.last_n_tup_upd != stats.n_tup_upd
+        or prev.last_n_tup_del != stats.n_tup_del
+    )
+
+
+def _connect_warehouse(settings: SyncSettings) -> Any:
+    return psycopg2.connect(
+        settings.warehouse_url,
+        options=settings.warehouse_session_options,
+        connect_timeout=15,
+    )
+
+
+def _connect_source(
+    target: OrchardSyncTarget,
+    settings: SyncSettings,
+    *,
+    host_override: str | None = None,
+    port_override: int | None = None,
+) -> Any:
+    host = host_override or resolve_probe_host(target)
+    port = port_override or target.port
+    return psycopg2.connect(
+        host=host,
+        port=port,
+        dbname=target.db_name,
+        user=target.reader_user,
+        password=target.password,
+        sslmode=settings.source_sslmode,
+        options=settings.source_session_options,
+        connect_timeout=settings.source_connect_timeout_s,
+    )
+
+
+def _try_connect_caught_up_replica(
+    target: OrchardSyncTarget,
+    settings: SyncSettings,
+    primary_wal_lsn: str | None,
+) -> Any | None:
+    """Connect to the CNPG ``-ro`` replica for bulk COPY if caught up to ``primary_wal_lsn``."""
+    ro_host = resolve_read_replica_host(target)
+    if not ro_host or not primary_wal_lsn:
+        return None
+    ro_conn = None
+    try:
+        ro_conn = _connect_source(target, settings, host_override=ro_host)
+        ro_conn.autocommit = True
+        with ro_conn.cursor() as cur:
+            cur.execute(
+                "SELECT pg_is_in_recovery() AND pg_last_wal_replay_lsn() >= %s::pg_lsn",
+                (primary_wal_lsn,),
+            )
+            row = cur.fetchone()
+            if row and bool(row[0]):
+                return ro_conn
+    except Exception:
+        logger.debug("Read replica %s unavailable or lagging for %s; falling back to primary", ro_host, target.target_schema)
+    if ro_conn is not None:
+        try:
+            ro_conn.close()
+        except Exception:
+            pass
+    return None
+
+
+def _select_expr(col: ColumnSpec) -> sql.Composable:
+    ident = sql.Identifier(col.name)
+    if not col.needs_text_cast:
+        return ident
+    if col.target_type == "text[]":
+        return sql.SQL("{}::text[]").format(ident)
+    return sql.SQL("{}::text").format(ident)
+
+
+def _column_ddl(col: ColumnSpec) -> sql.Composable:
+    # Target tables keep columns nullable so schema evolution and partial source
+    # defaults never block COPY; PK columns remain NOT NULL via PRIMARY KEY.
+    return sql.SQL("{} {}").format(sql.Identifier(col.name), sql.SQL(col.target_type))
+
+
+def _existing_target_columns(wh_conn: Any, target_schema: str, tgt_table: str) -> dict[str, str] | None:
+    """Return ``{col_name: pg_type}`` if the target table exists, else ``None``."""
+    with wh_conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod)
+            FROM pg_catalog.pg_attribute a
+            JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = %s
+              AND c.relname = %s
+              AND a.attnum > 0
+              AND NOT a.attisdropped
+            ORDER BY a.attnum
+            """,
+            (target_schema, tgt_table),
+        )
+        rows = cur.fetchall()
+    if not rows:
+        return None
+    return {name: pg_type for name, pg_type in rows}
+
+
+def _existing_target_pk(wh_conn: Any, target_schema: str, tgt_table: str) -> tuple[str, ...]:
+    with wh_conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT a.attname
+            FROM pg_catalog.pg_index i
+            JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            JOIN unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
+            JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
+            WHERE n.nspname = %s
+              AND c.relname = %s
+              AND i.indisprimary
+            ORDER BY k.ord
+            """,
+            (target_schema, tgt_table),
+        )
+        return tuple(r[0] for r in cur.fetchall())
+
+
+def _canonical_type_match(existing_type: str, target_type: str) -> bool:
+    return existing_type.strip().lower() == target_type.strip().lower()
+
+
+def _create_table_sql(
+    schema_name: str | None,
+    table_name: str,
+    meta: TableMetadata,
+    *,
+    temp: bool = False,
+    include_pk: bool = True,
+) -> sql.Composed:
+    defs: list[sql.Composable] = [_column_ddl(c) for c in meta.columns]
+    if include_pk and meta.pk_columns:
+        pk_idents = sql.SQL(", ").join(sql.Identifier(c) for c in meta.pk_columns)
+        defs.append(sql.SQL("PRIMARY KEY ({})").format(pk_idents))
+    if temp:
+        return sql.SQL("CREATE TEMP TABLE {} ({}) ON COMMIT DROP").format(
+            sql.Identifier(table_name),
+            sql.SQL(", ").join(defs),
+        )
+    assert schema_name is not None
+    return sql.SQL("CREATE TABLE {}.{} ({})").format(
+        sql.Identifier(schema_name),
+        sql.Identifier(table_name),
+        sql.SQL(", ").join(defs),
+    )
+
+
+def _stream_copy_query(
+    src_conn: Any,
+    wh_cur: Any,
+    select_query: sql.Composable,
+    dest_table: sql.Composable,
+    dest_columns: tuple[str, ...],
+    *,
+    copy_timeout_ms: int | None = None,
+) -> int:
+    """Stream rows via CSV COPY through a bounded SpooledTemporaryFile."""
+    col_list = sql.SQL(", ").join(sql.Identifier(c) for c in dest_columns)
+    copy_out = sql.SQL("COPY ({}) TO STDOUT WITH (FORMAT csv)").format(select_query)
+    copy_in = sql.SQL("COPY {} ({}) FROM STDIN WITH (FORMAT csv)").format(dest_table, col_list)
+
+    with tempfile.SpooledTemporaryFile(max_size=_SPOOLED_MAX_BYTES, mode="w+b") as buf:
+        with src_conn.cursor() as src_cur:
+            if copy_timeout_ms is not None and src_conn.autocommit:
+                # Raise statement_timeout at session level in autocommit mode (never
+                # inside an explicit BEGIN transaction: once Postgres flushes COPY
+                # into TCP buffers, an explicit tx becomes idle-in-transaction while
+                # the client drains the stream and would be killed by
+                # idle_in_transaction_session_timeout).
+                src_cur.execute("SELECT set_config('statement_timeout', %s, false)", (str(copy_timeout_ms),))
+                try:
+                    src_cur.copy_expert(copy_out.as_string(src_conn), buf)
+                finally:
+                    if not src_conn.closed:
+                        try:
+                            src_cur.execute("RESET statement_timeout")
+                        except Exception:
+                            pass
+            else:
+                src_cur.copy_expert(copy_out.as_string(src_conn), buf)
+        buf.seek(0)
+        wh_cur.copy_expert(copy_in.as_string(wh_cur.connection), buf)
+        return max(0, wh_cur.rowcount)
+
+
+def _distinct_expr(alias: str, col: ColumnSpec) -> sql.Composable:
+    """Render a comparable column expression for ``IS DISTINCT FROM`` (casting ``json``/``xml``)."""
+    ident = sql.SQL("{}.{}").format(sql.SQL(alias), sql.Identifier(col.name))
+    base = normalize_pg_base_type(col.target_type).rstrip("[]").strip()
+    if base in _NON_COMPARABLE_PG_TYPES:
+        return sql.SQL("{}::text").format(ident)
+    return ident
+
+
+def _upsert_from_temp(
+    wh_cur: Any,
+    target_schema: str,
+    tgt_table: str,
+    temp_table: str,
+    meta: TableMetadata,
+) -> int:
+    col_idents = sql.SQL(", ").join(sql.Identifier(c.name) for c in meta.columns)
+    pk_idents = sql.SQL(", ").join(sql.Identifier(c) for c in meta.pk_columns)
+    non_pk_cols = [c for c in meta.columns if c.name not in meta.pk_columns]
+    tgt_ref = sql.SQL("{}.{}").format(sql.Identifier(target_schema), sql.Identifier(tgt_table))
+
+    if non_pk_cols:
+        set_clause = sql.SQL(", ").join(
+            sql.SQL("{} = EXCLUDED.{}").format(sql.Identifier(c.name), sql.Identifier(c.name))
+            for c in non_pk_cols
+        )
+        tgt_tuple = sql.SQL(", ").join(_distinct_expr("t", c) for c in non_pk_cols)
+        exc_tuple = sql.SQL(", ").join(_distinct_expr("EXCLUDED", c) for c in non_pk_cols)
+        stmt = sql.SQL(
+            "INSERT INTO {} AS t ({}) SELECT {} FROM {} "
+            "ON CONFLICT ({}) DO UPDATE SET {} "
+            "WHERE ({}) IS DISTINCT FROM ({})"
+        ).format(
+            tgt_ref,
+            col_idents,
+            col_idents,
+            sql.Identifier(temp_table),
+            pk_idents,
+            set_clause,
+            tgt_tuple,
+            exc_tuple,
+        )
+    else:
+        stmt = sql.SQL(
+            "INSERT INTO {} ({}) SELECT {} FROM {} ON CONFLICT ({}) DO NOTHING"
+        ).format(tgt_ref, col_idents, col_idents, sql.Identifier(temp_table), pk_idents)
+    wh_cur.execute(stmt)
+    return max(0, wh_cur.rowcount)
+
+
+def _delete_missing_pks(
+    src_conn: Any,
+    wh_cur: Any,
+    target_schema: str,
+    tgt_table: str,
+    meta: TableMetadata,
+    *,
+    copy_timeout_ms: int | None = None,
+) -> int:
+    """Deterministically remove rows deleted at source using a PK-only anti-join."""
+    if not meta.pk_columns:
+        return 0
+    col_map = meta.column_map
+    pk_specs = tuple(col_map[c] for c in meta.pk_columns)
+    pk_temp = f"__orchard_pks_{hashlib.sha256(f'{target_schema}.{tgt_table}'.encode()).hexdigest()[:12]}"
+    pk_defs = sql.SQL(", ").join(_column_ddl(c) for c in pk_specs)
+    wh_cur.execute(sql.SQL("CREATE TEMP TABLE {} ({}) ON COMMIT DROP").format(sql.Identifier(pk_temp), pk_defs))
+
+    src_select = sql.SQL("SELECT {} FROM {}.{}").format(
+        sql.SQL(", ").join(_select_expr(c) for c in pk_specs),
+        sql.Identifier(meta.schema_name),
+        sql.Identifier(meta.table_name),
+    )
+    _stream_copy_query(
+        src_conn,
+        wh_cur,
+        src_select,
+        sql.Identifier(pk_temp),
+        meta.pk_columns,
+        copy_timeout_ms=copy_timeout_ms,
+    )
+
+    pk_idx_cols = sql.SQL(", ").join(sql.Identifier(c) for c in meta.pk_columns)
+    wh_cur.execute(sql.SQL("CREATE INDEX ON {} ({})").format(sql.Identifier(pk_temp), pk_idx_cols))
+
+    join_cond = sql.SQL(" AND ").join(
+        sql.SQL("t.{} = s.{}").format(sql.Identifier(c), sql.Identifier(c)) for c in meta.pk_columns
+    )
+    wh_cur.execute(
+        sql.SQL("DELETE FROM {}.{} AS t WHERE NOT EXISTS (SELECT 1 FROM {} AS s WHERE {})").format(
+            sql.Identifier(target_schema),
+            sql.Identifier(tgt_table),
+            sql.Identifier(pk_temp),
+            join_cond,
+        )
+    )
+    return max(0, wh_cur.rowcount)
+
+
+def _fetch_max_watermark(wh_cur: Any, target_schema: str, tgt_table: str, col_name: str) -> str | None:
+    wh_cur.execute(
+        sql.SQL("SELECT MAX({})::text FROM {}.{}").format(
+            sql.Identifier(col_name),
+            sql.Identifier(target_schema),
+            sql.Identifier(tgt_table),
+        )
+    )
+    row = wh_cur.fetchone()
+    return row[0] if row and row[0] is not None else None
+
+
+def _ensure_target_schema_exists(wh_conn: Any, target_schema: str) -> None:
+    """Create the target schema only if absent so steady-state probes run zero DDL."""
+    with wh_conn.cursor() as cur:
+        cur.execute(
+            "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = %s",
+            (target_schema,),
+        )
+        if cur.fetchone() is not None:
+            return
+        cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(target_schema)))
+    wh_conn.commit()
+
+
+def _rebuild_via_ops_staging(
+    src_conn: Any,
+    wh_conn: Any,
+    target_schema: str,
+    tgt_table: str,
+    meta: TableMetadata,
+    *,
+    copy_timeout_ms: int | None = None,
+) -> int:
+    """Create a fresh table in ``ops``, populate via COPY, and atomically swap into target schema."""
+    table_digest = hashlib.sha256(f"{target_schema}.{tgt_table}".encode("utf-8")).hexdigest()[:12]
+    stage_name = f"__orchard_stage_{table_digest}_{secrets.token_hex(4)}"
+    src_select = sql.SQL("SELECT {} FROM {}.{}").format(
+        sql.SQL(", ").join(_select_expr(c) for c in meta.columns),
+        sql.Identifier(meta.schema_name),
+        sql.Identifier(meta.table_name),
+    )
+    dest_cols = tuple(c.name for c in meta.columns)
+    with wh_conn.cursor() as cur:
+        cur.execute(
+            "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = %s",
+            (target_schema,),
+        )
+        if cur.fetchone() is None:
+            cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(target_schema)))
+        cur.execute(_create_table_sql("ops", stage_name, meta, temp=False, include_pk=True))
+        copied = _stream_copy_query(
+            src_conn,
+            cur,
+            src_select,
+            sql.SQL("ops.{}").format(sql.Identifier(stage_name)),
+            dest_cols,
+            copy_timeout_ms=copy_timeout_ms,
+        )
+        # Drop the old table BEFORE moving the staged table into target_schema
+        # (inside the same transaction, so atomic to readers) so PK index names
+        # never collide across repeated schema-change rebuilds.
+        cur.execute(
+            sql.SQL("DROP TABLE IF EXISTS {}.{}").format(
+                sql.Identifier(target_schema),
+                sql.Identifier(tgt_table),
+            )
+        )
+        cur.execute(
+            sql.SQL("ALTER TABLE ops.{} SET SCHEMA {}").format(
+                sql.Identifier(stage_name),
+                sql.Identifier(target_schema),
+            )
+        )
+        cur.execute(
+            sql.SQL("ALTER TABLE {}.{} RENAME TO {}").format(
+                sql.Identifier(target_schema),
+                sql.Identifier(stage_name),
+                sql.Identifier(tgt_table),
+            )
+        )
+        if meta.pk_columns:
+            desired_pkey = truncate_pg_identifier(tgt_table, suffix="_pkey")
+            cur.execute(
+                sql.SQL("ALTER TABLE {}.{} RENAME CONSTRAINT {} TO {}").format(
+                    sql.Identifier(target_schema),
+                    sql.Identifier(tgt_table),
+                    sql.Identifier(f"{stage_name}_pkey"),
+                    sql.Identifier(desired_pkey),
+                )
+            )
+    wh_conn.commit()
+    return copied
+
+
+def _ensure_target_table_compatible(
+    src_conn: Any,
+    wh_conn: Any,
+    target_schema: str,
+    tgt_table: str,
+    meta: TableMetadata,
+    *,
+    copy_timeout_ms: int | None = None,
+) -> tuple[bool, int]:
+    """Ensure the target table exists with compatible columns & PK.
+
+    Returns ``(was_rebuilt, rows_copied_if_rebuilt)``. Additive safe columns
+    are applied in place via ``ALTER TABLE ADD COLUMN IF NOT EXISTS`` (preserving
+    OID, views, and grants). Missing tables or incompatible type/PK/column drops
+    trigger a clean atomic rebuild via ``ops`` staging.
+    """
+    existing = _existing_target_columns(wh_conn, target_schema, tgt_table)
+    if existing is None:
+        copied = _rebuild_via_ops_staging(
+            src_conn,
+            wh_conn,
+            target_schema,
+            tgt_table,
+            meta,
+            copy_timeout_ms=copy_timeout_ms,
+        )
+        return True, copied
+
+    existing_pk = _existing_target_pk(wh_conn, target_schema, tgt_table)
+    desired_map = meta.column_map
+    removed_cols = set(existing) - set(desired_map)
+    type_changed = any(
+        not _canonical_type_match(existing[name], col.target_type)
+        for name, col in desired_map.items()
+        if name in existing
+    )
+    if removed_cols or type_changed or existing_pk != meta.pk_columns:
+        copied = _rebuild_via_ops_staging(
+            src_conn,
+            wh_conn,
+            target_schema,
+            tgt_table,
+            meta,
+            copy_timeout_ms=copy_timeout_ms,
+        )
+        return True, copied
+
+    added_cols = [col for col in meta.columns if col.name not in existing]
+    if added_cols:
+        with wh_conn.cursor() as cur:
+            for col in added_cols:
+                cur.execute(
+                    sql.SQL("ALTER TABLE {}.{} ADD COLUMN IF NOT EXISTS {}").format(
+                        sql.Identifier(target_schema),
+                        sql.Identifier(tgt_table),
+                        _column_ddl(col),
+                    )
+                )
+        wh_conn.commit()
+    return False, 0
+
+
+def _sync_full_in_place(
+    src_conn: Any,
+    wh_conn: Any,
+    target_schema: str,
+    tgt_table: str,
+    meta: TableMetadata,
+    *,
+    copy_timeout_ms: int | None = None,
+) -> tuple[int, int]:
+    """Atomically reconcile an existing table in place, preserving its OID and views."""
+    temp_name = f"__orchard_full_{hashlib.sha256(f'{target_schema}.{tgt_table}'.encode()).hexdigest()[:12]}"
+    src_select = sql.SQL("SELECT {} FROM {}.{}").format(
+        sql.SQL(", ").join(_select_expr(c) for c in meta.columns),
+        sql.Identifier(meta.schema_name),
+        sql.Identifier(meta.table_name),
+    )
+    dest_cols = tuple(c.name for c in meta.columns)
+    with wh_conn.cursor() as cur:
+        cur.execute(_create_table_sql(None, temp_name, meta, temp=True, include_pk=False))
+        copied = _stream_copy_query(
+            src_conn,
+            cur,
+            src_select,
+            sql.Identifier(temp_name),
+            dest_cols,
+            copy_timeout_ms=copy_timeout_ms,
+        )
+        if meta.pk_columns:
+            upserted = _upsert_from_temp(cur, target_schema, tgt_table, temp_name, meta)
+            pk_idx_cols = sql.SQL(", ").join(sql.Identifier(c) for c in meta.pk_columns)
+            cur.execute(sql.SQL("CREATE INDEX ON {} ({})").format(sql.Identifier(temp_name), pk_idx_cols))
+            join_cond = sql.SQL(" AND ").join(
+                sql.SQL("t.{} = s.{}").format(sql.Identifier(c), sql.Identifier(c))
+                for c in meta.pk_columns
+            )
+            cur.execute(
+                sql.SQL("DELETE FROM {}.{} AS t WHERE NOT EXISTS (SELECT 1 FROM {} AS s WHERE {})").format(
+                    sql.Identifier(target_schema),
+                    sql.Identifier(tgt_table),
+                    sql.Identifier(temp_name),
+                    join_cond,
+                )
+            )
+            deleted = max(0, cur.rowcount)
+        else:
+            cur.execute(
+                sql.SQL("DELETE FROM {}.{}").format(
+                    sql.Identifier(target_schema),
+                    sql.Identifier(tgt_table),
+                )
+            )
+            col_idents = sql.SQL(", ").join(sql.Identifier(c.name) for c in meta.columns)
+            cur.execute(
+                sql.SQL("INSERT INTO {}.{} ({}) SELECT {} FROM {}").format(
+                    sql.Identifier(target_schema),
+                    sql.Identifier(tgt_table),
+                    col_idents,
+                    col_idents,
+                    sql.Identifier(temp_name),
+                )
+            )
+            upserted = copied
+            deleted = 0
+    wh_conn.commit()
+    return upserted, deleted
+
+
+def _sync_incremental_updated_at(
+    src_conn: Any,
+    wh_conn: Any,
+    target_schema: str,
+    tgt_table: str,
+    meta: TableMetadata,
+    watermark_col: str,
+    last_watermark: str,
+    overlap_s: int,
+    *,
+    check_deletes: bool,
+    copy_timeout_ms: int | None = None,
+) -> tuple[int, int, str | None]:
+    temp_name = f"__orchard_inc_{hashlib.sha256(f'{target_schema}.{tgt_table}'.encode()).hexdigest()[:12]}"
+    dest_cols = tuple(c.name for c in meta.columns)
+    wm_spec = meta.column_map[watermark_col]
+    wm_base = normalize_pg_base_type(wm_spec.pg_type)
+    wm_cast = "timestamp" if wm_base == "timestamp without time zone" else "timestamptz"
+    src_select = sql.SQL(
+        "SELECT {} FROM {}.{} WHERE {} >= ({}::{} - make_interval(secs => {}))"
+    ).format(
+        sql.SQL(", ").join(_select_expr(c) for c in meta.columns),
+        sql.Identifier(meta.schema_name),
+        sql.Identifier(meta.table_name),
+        sql.Identifier(watermark_col),
+        sql.Literal(last_watermark),
+        sql.SQL(wm_cast),
+        sql.Literal(int(overlap_s)),
+    )
+
+    with wh_conn.cursor() as cur:
+        cur.execute(_create_table_sql(None, temp_name, meta, temp=True, include_pk=False))
+        _stream_copy_query(
+            src_conn,
+            cur,
+            src_select,
+            sql.Identifier(temp_name),
+            dest_cols,
+            copy_timeout_ms=copy_timeout_ms,
+        )
+        upserted = _upsert_from_temp(cur, target_schema, tgt_table, temp_name, meta)
+        deleted = (
+            _delete_missing_pks(
+                src_conn,
+                cur,
+                target_schema,
+                tgt_table,
+                meta,
+                copy_timeout_ms=copy_timeout_ms,
+            )
+            if check_deletes
+            else 0
+        )
+        new_watermark = _fetch_max_watermark(cur, target_schema, tgt_table, watermark_col)
+    wh_conn.commit()
+    return upserted, deleted, new_watermark
+
+
+def _sync_incremental_append_id(
+    src_conn: Any,
+    wh_conn: Any,
+    target_schema: str,
+    tgt_table: str,
+    meta: TableMetadata,
+    pk_col: str,
+    last_watermark: str,
+    *,
+    copy_timeout_ms: int | None = None,
+) -> tuple[int, str | None]:
+    temp_name = f"__orchard_app_{hashlib.sha256(f'{target_schema}.{tgt_table}'.encode()).hexdigest()[:12]}"
+    dest_cols = tuple(c.name for c in meta.columns)
+    src_select = sql.SQL("SELECT {} FROM {}.{} WHERE {} > {}::bigint").format(
+        sql.SQL(", ").join(_select_expr(c) for c in meta.columns),
+        sql.Identifier(meta.schema_name),
+        sql.Identifier(meta.table_name),
+        sql.Identifier(pk_col),
+        sql.Literal(int(last_watermark)),
+    )
+
+    with wh_conn.cursor() as cur:
+        cur.execute(_create_table_sql(None, temp_name, meta, temp=True, include_pk=False))
+        _stream_copy_query(
+            src_conn,
+            cur,
+            src_select,
+            sql.Identifier(temp_name),
+            dest_cols,
+            copy_timeout_ms=copy_timeout_ms,
+        )
+        col_idents = sql.SQL(", ").join(sql.Identifier(c.name) for c in meta.columns)
+        cur.execute(
+            sql.SQL("INSERT INTO {}.{} ({}) SELECT {} FROM {} ON CONFLICT ({}) DO NOTHING").format(
+                sql.Identifier(target_schema),
+                sql.Identifier(tgt_table),
+                col_idents,
+                col_idents,
+                sql.Identifier(temp_name),
+                sql.Identifier(pk_col),
+            )
+        )
+        inserted = max(0, cur.rowcount)
+        new_watermark = _fetch_max_watermark(cur, target_schema, tgt_table, pk_col)
+    wh_conn.commit()
+    return inserted, new_watermark
+
+
+def _sync_one_table(
+    src_conn: Any,
+    wh_conn: Any,
+    target: OrchardSyncTarget,
+    stats: TableStats,
+    prev: TableSyncState | None,
+    settings: SyncSettings,
+    *,
+    now: datetime,
+    reconcile_due: bool,
+    stats_reset_changed: bool,
+    stats_reliable: bool = True,
+    copy_conn: Any | None = None,
+) -> TableSyncResult:
+    tgt_table = target_table_name(stats.schema_name, stats.table_name)
+    decision = classify_table(stats.schema_name, stats.table_name)
+    if not decision.include:
+        save_table_state(
+            wh_conn,
+            TableSyncState(
+                database_id=target.database_id,
+                source_schema=stats.schema_name,
+                table_name=stats.table_name,
+                strategy=STRATEGY_SKIPPED,
+                pk_columns=(),
+                watermark_column=None,
+                last_watermark=None,
+                last_n_tup_ins=stats.n_tup_ins,
+                last_n_tup_upd=stats.n_tup_upd,
+                last_n_tup_del=stats.n_tup_del,
+                last_live_tup=stats.n_live_tup,
+                schema_hash=None,
+                excluded_columns={},
+                excluded_reason=decision.reason,
+                last_synced_at=prev.last_synced_at if prev else None,
+                last_reconciled_at=prev.last_reconciled_at if prev else None,
+                rows_synced_last_run=0,
+            ),
+        )
+        return TableSyncResult(
+            source_schema=stats.schema_name,
+            table_name=stats.table_name,
+            target_table=tgt_table,
+            action="skipped_excluded",
+            strategy=STRATEGY_SKIPPED,
+            reason=decision.reason,
+        )
+
+    counters_dirty = (not stats_reliable) or table_counters_changed(prev, stats)
+    if prev is not None and not counters_dirty and not reconcile_due and not stats_reset_changed:
+        return TableSyncResult(
+            source_schema=stats.schema_name,
+            table_name=stats.table_name,
+            target_table=tgt_table,
+            action="skipped_unchanged",
+            strategy=prev.strategy,
+            excluded_columns=prev.excluded_columns,
+        )
+
+    meta = introspect_table(src_conn, stats.schema_name, stats.table_name)
+    plan: StrategyPlan = choose_table_strategy(
+        meta,
+        stats,
+        small_table_row_threshold=settings.small_table_row_threshold,
+        stats_reliable=stats_reliable,
+    )
+    if plan.strategy == STRATEGY_SKIPPED:
+        save_table_state(
+            wh_conn,
+            TableSyncState(
+                database_id=target.database_id,
+                source_schema=stats.schema_name,
+                table_name=stats.table_name,
+                strategy=STRATEGY_SKIPPED,
+                pk_columns=(),
+                watermark_column=None,
+                last_watermark=None,
+                last_n_tup_ins=stats.n_tup_ins,
+                last_n_tup_upd=stats.n_tup_upd,
+                last_n_tup_del=stats.n_tup_del,
+                last_live_tup=stats.n_live_tup,
+                schema_hash=meta.schema_hash,
+                excluded_columns=meta.excluded_columns,
+                excluded_reason=plan.reason,
+                last_synced_at=prev.last_synced_at if prev else None,
+                last_reconciled_at=prev.last_reconciled_at if prev else None,
+                rows_synced_last_run=0,
+            ),
+        )
+        return TableSyncResult(
+            source_schema=stats.schema_name,
+            table_name=stats.table_name,
+            target_table=tgt_table,
+            action="skipped_excluded",
+            strategy=STRATEGY_SKIPPED,
+            excluded_columns=meta.excluded_columns,
+            reason=plan.reason,
+        )
+
+    # Throttle large unindexed mutable tables unless a reconcile is due.
+    if (
+        plan.is_large_unindexed
+        and prev is not None
+        and prev.last_synced_at is not None
+        and not reconcile_due
+        and not stats_reset_changed
+        and (now - prev.last_synced_at).total_seconds() < settings.large_unindexed_interval_s
+    ):
+        return TableSyncResult(
+            source_schema=stats.schema_name,
+            table_name=stats.table_name,
+            target_table=tgt_table,
+            action="skipped_unchanged",
+            strategy=plan.strategy,
+            excluded_columns=meta.excluded_columns,
+            reason="large_unindexed_throttled",
+        )
+
+    read_conn = copy_conn or src_conn
+    copy_timeout_ms = settings.source_copy_statement_timeout_ms
+    rebuilt, rebuilt_rows = _ensure_target_table_compatible(
+        read_conn,
+        wh_conn,
+        target.target_schema,
+        tgt_table,
+        meta,
+        copy_timeout_ms=copy_timeout_ms,
+    )
+
+    rows_synced = 0
+    rows_deleted = 0
+    new_watermark = prev.last_watermark if prev else None
+    did_full_reconcile = False
+
+    if rebuilt:
+        rows_synced = rebuilt_rows
+        did_full_reconcile = True
+        if plan.watermark_column:
+            with wh_conn.cursor() as cur:
+                new_watermark = _fetch_max_watermark(
+                    cur, target.target_schema, tgt_table, plan.watermark_column
+                )
+    elif reconcile_due or stats_reset_changed or prev is None or prev.schema_hash != meta.schema_hash:
+        rows_synced, rows_deleted = _sync_full_in_place(
+            read_conn,
+            wh_conn,
+            target.target_schema,
+            tgt_table,
+            meta,
+            copy_timeout_ms=copy_timeout_ms,
+        )
+        did_full_reconcile = True
+        if plan.watermark_column:
+            with wh_conn.cursor() as cur:
+                new_watermark = _fetch_max_watermark(
+                    cur, target.target_schema, tgt_table, plan.watermark_column
+                )
+    elif plan.strategy == STRATEGY_INCREMENTAL_UPDATED_AT and prev.last_watermark is not None and plan.watermark_column:
+        deletes_changed = (not stats_reliable) or (stats.n_tup_del != prev.last_n_tup_del)
+        rows_synced, rows_deleted, new_watermark = _sync_incremental_updated_at(
+            read_conn,
+            wh_conn,
+            target.target_schema,
+            tgt_table,
+            meta,
+            plan.watermark_column,
+            prev.last_watermark,
+            settings.watermark_overlap_s,
+            check_deletes=deletes_changed,
+            copy_timeout_ms=copy_timeout_ms,
+        )
+    elif (
+        stats_reliable
+        and plan.strategy == STRATEGY_INCREMENTAL_APPEND_ID
+        and prev.last_watermark is not None
+        and plan.watermark_column
+        and stats.n_tup_upd == prev.last_n_tup_upd
+        and stats.n_tup_del == prev.last_n_tup_del
+    ):
+        rows_synced, new_watermark = _sync_incremental_append_id(
+            read_conn,
+            wh_conn,
+            target.target_schema,
+            tgt_table,
+            meta,
+            plan.watermark_column,
+            prev.last_watermark,
+            copy_timeout_ms=copy_timeout_ms,
+        )
+    else:
+        rows_synced, rows_deleted = _sync_full_in_place(
+            read_conn,
+            wh_conn,
+            target.target_schema,
+            tgt_table,
+            meta,
+            copy_timeout_ms=copy_timeout_ms,
+        )
+        did_full_reconcile = True
+        if plan.watermark_column:
+            with wh_conn.cursor() as cur:
+                new_watermark = _fetch_max_watermark(
+                    cur, target.target_schema, tgt_table, plan.watermark_column
+                )
+
+    save_table_state(
+        wh_conn,
+        TableSyncState(
+            database_id=target.database_id,
+            source_schema=stats.schema_name,
+            table_name=stats.table_name,
+            strategy=plan.strategy,
+            pk_columns=meta.pk_columns,
+            watermark_column=plan.watermark_column,
+            last_watermark=new_watermark,
+            last_n_tup_ins=stats.n_tup_ins,
+            last_n_tup_upd=stats.n_tup_upd,
+            last_n_tup_del=stats.n_tup_del,
+            last_live_tup=stats.n_live_tup,
+            schema_hash=meta.schema_hash,
+            excluded_columns=meta.excluded_columns,
+            excluded_reason=None,
+            last_synced_at=now,
+            last_reconciled_at=now if did_full_reconcile else (prev.last_reconciled_at if prev else None),
+            rows_synced_last_run=rows_synced,
+        ),
+    )
+    return TableSyncResult(
+        source_schema=stats.schema_name,
+        table_name=stats.table_name,
+        target_table=tgt_table,
+        action="synced",
+        strategy=plan.strategy,
+        rows_synced=rows_synced,
+        rows_deleted=rows_deleted,
+        excluded_columns=meta.excluded_columns,
+        reason=plan.reason,
+    )
+
+
+def _needs_data_copy(
+    source_tables: dict[tuple[str, str], TableStats],
+    prev_tables: dict[tuple[str, str], TableSyncState],
+    *,
+    reconcile_due: bool,
+    stats_reset_changed: bool,
+    stats_reliable: bool,
+) -> bool:
+    for key, stats in source_tables.items():
+        if not classify_table(stats.schema_name, stats.table_name).include:
+            continue
+        prev = prev_tables.get(key)
+        if prev is None or reconcile_due or stats_reset_changed or not stats_reliable:
+            return True
+        if table_counters_changed(prev, stats):
+            return True
+    return False
+
+
+def sync_target(
+    target: OrchardSyncTarget,
+    settings: SyncSettings,
+    *,
+    force_reconcile: bool = False,
+    now: datetime | None = None,
+    source_host_override: str | None = None,
+    source_port_override: int | None = None,
+) -> TargetSyncReport:
+    """Run one complete probe + deterministic sync pass for a single Orchard database."""
+    started = time.monotonic()
+    run_now = now or datetime.now(timezone.utc)
+    wh_conn = None
+    src_conn = None
+    ro_conn = None
+    locked = False
+    prev_db_state: DbSyncState | None = None
+    redact = (target.password,)
+
+    try:
+        wh_conn = _connect_warehouse(settings)
+        ensure_orchard_sync_schema(wh_conn)
+        if not try_advisory_lock_database(wh_conn, target.database_id):
+            duration_ms = int((time.monotonic() - started) * 1000)
+            logger.info("Skipping %s (%s): another sync holds the advisory lock", target.target_schema, target.database_id)
+            return TargetSyncReport(
+                database_id=target.database_id,
+                target_schema=target.target_schema,
+                status="skipped_locked",
+                activity_tier=target.sync_tier if target.sync_tier != "auto" else "warm",
+                reconciled=False,
+                tables_probed=0,
+                tables_synced=0,
+                tables_unchanged=0,
+                tables_skipped=0,
+                tables_dropped=0,
+                rows_synced=0,
+                rows_deleted=0,
+                duration_ms=duration_ms,
+            )
+        locked = True
+
+        prev_db_state = load_db_state(wh_conn, target.database_id)
+        prev_tables = load_table_states(wh_conn, target.database_id)
+
+        src_conn = _connect_source(
+            target,
+            settings,
+            host_override=source_host_override,
+            port_override=source_port_override,
+        )
+        src_conn.autocommit = True
+
+        probe: SourceProbeResult = probe_source_stats(src_conn)
+        stats_reset = probe.stats_reset
+        source_tables = probe.tables
+        stats_reliable = not probe.in_recovery
+        if not stats_reliable:
+            logger.warning(
+                "Source %s (%s) reported pg_is_in_recovery()=true; disabling stats-only skip and append-id assumptions",
+                target.target_schema,
+                target.database_id,
+            )
+
+        stats_reset_changed = (
+            prev_db_state is not None
+            and stats_reset is not None
+            and prev_db_state.last_stats_reset != stats_reset
+        )
+        reconcile_due = force_reconcile or is_reconcile_due(
+            prev_db_state, stats_reset, run_now, settings
+        )
+
+        # Offload bulk COPY to the -ro replica only when direct-connected and
+        # verified caught up to the primary's WAL LSN captured during probe.
+        if (
+            source_host_override is None
+            and stats_reliable
+            and _needs_data_copy(
+                source_tables,
+                prev_tables,
+                reconcile_due=reconcile_due,
+                stats_reset_changed=stats_reset_changed,
+                stats_reliable=stats_reliable,
+            )
+        ):
+            ro_conn = _try_connect_caught_up_replica(target, settings, probe.wal_lsn)
+
+        _ensure_target_schema_exists(wh_conn, target.target_schema)
+
+        results: list[TableSyncResult] = []
+        table_errors: list[str] = []
+
+        # Detect target table name collisions before writing (e.g. public.a__b vs a.b).
+        seen_target_names: dict[str, tuple[str, str]] = {}
+        colliding_keys: set[tuple[str, str]] = set()
+        for key in source_tables:
+            if not classify_table(key[0], key[1]).include:
+                continue
+            tgt_name = target_table_name(key[0], key[1])
+            if tgt_name in seen_target_names:
+                colliding_keys.add(key)
+            else:
+                seen_target_names[tgt_name] = key
+
+        # Drop tables that were previously mirrored but no longer exist at source.
+        for key, prev_state in list(prev_tables.items()):
+            if key in source_tables:
+                continue
+            tgt_table = target_table_name(key[0], key[1])
+            try:
+                if prev_state.strategy != STRATEGY_SKIPPED:
+                    with wh_conn.cursor() as cur:
+                        cur.execute(
+                            sql.SQL("DROP TABLE IF EXISTS {}.{}").format(
+                                sql.Identifier(target.target_schema),
+                                sql.Identifier(tgt_table),
+                            )
+                        )
+                    wh_conn.commit()
+                delete_table_state(wh_conn, target.database_id, key[0], key[1])
+                results.append(
+                    TableSyncResult(
+                        source_schema=key[0],
+                        table_name=key[1],
+                        target_table=tgt_table,
+                        action="dropped",
+                        strategy=prev_state.strategy,
+                        reason="dropped_at_source",
+                    )
+                )
+            except Exception as exc:
+                wh_conn.rollback()
+                err_msg = sanitize_error_message(exc, secrets_to_redact=redact)
+                table_errors.append(f"drop {key[0]}.{key[1]}: {err_msg}")
+                logger.warning(
+                    "Failed dropping removed table %s.%s in %s: %s",
+                    key[0],
+                    key[1],
+                    target.target_schema,
+                    err_msg,
+                )
+                results.append(
+                    TableSyncResult(
+                        source_schema=key[0],
+                        table_name=key[1],
+                        target_table=tgt_table,
+                        action="error",
+                        strategy=prev_state.strategy,
+                        reason=err_msg,
+                    )
+                )
+
+        any_change = any(r.action == "dropped" for r in results)
+        for key, stats in source_tables.items():
+            if key in colliding_keys:
+                tgt_table = target_table_name(key[0], key[1])
+                other = seen_target_names[tgt_table]
+                err_msg = f"Target table name collision {tgt_table!r} with {other[0]}.{other[1]}"
+                table_errors.append(f"{key[0]}.{key[1]}: {err_msg}")
+                results.append(
+                    TableSyncResult(
+                        source_schema=key[0],
+                        table_name=key[1],
+                        target_table=tgt_table,
+                        action="error",
+                        strategy=STRATEGY_SKIPPED,
+                        reason=err_msg,
+                    )
+                )
+                continue
+
+            prev_state = prev_tables.get(key)
+            if prev_state is None or not stats_reliable or table_counters_changed(prev_state, stats):
+                any_change = True
+            try:
+                res = _sync_one_table(
+                    src_conn,
+                    wh_conn,
+                    target,
+                    stats,
+                    prev_state,
+                    settings,
+                    now=run_now,
+                    reconcile_due=reconcile_due,
+                    stats_reset_changed=stats_reset_changed,
+                    stats_reliable=stats_reliable,
+                    copy_conn=ro_conn,
+                )
+                results.append(res)
+            except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+                wh_conn.rollback()
+                # Recover once if the source or replica connection dropped mid-stream
+                # (e.g. rolling restart or transient network hiccup).
+                reconnected = False
+                if ro_conn is not None and ro_conn.closed:
+                    try:
+                        ro_conn.close()
+                    except Exception:
+                        pass
+                    ro_conn = None
+                    reconnected = True
+                if src_conn.closed:
+                    try:
+                        src_conn.close()
+                    except Exception:
+                        pass
+                    try:
+                        src_conn = _connect_source(
+                            target,
+                            settings,
+                            host_override=source_host_override,
+                            port_override=source_port_override,
+                        )
+                        src_conn.autocommit = True
+                        reconnected = True
+                    except Exception:
+                        reconnected = False
+                if reconnected:
+                    try:
+                        res = _sync_one_table(
+                            src_conn,
+                            wh_conn,
+                            target,
+                            stats,
+                            prev_state,
+                            settings,
+                            now=run_now,
+                            reconcile_due=reconcile_due,
+                            stats_reset_changed=stats_reset_changed,
+                            stats_reliable=stats_reliable,
+                            copy_conn=ro_conn,
+                        )
+                        results.append(res)
+                        continue
+                    except Exception as retry_exc:
+                        wh_conn.rollback()
+                        exc = retry_exc
+                err_msg = sanitize_error_message(exc, secrets_to_redact=redact)
+                tgt_table = target_table_name(stats.schema_name, stats.table_name)
+                table_errors.append(f"{stats.schema_name}.{stats.table_name}: {err_msg}")
+                logger.warning(
+                    "Orchard table sync failed for %s.%s -> %s.%s: %s",
+                    stats.schema_name,
+                    stats.table_name,
+                    target.target_schema,
+                    tgt_table,
+                    err_msg,
+                )
+                results.append(
+                    TableSyncResult(
+                        source_schema=stats.schema_name,
+                        table_name=stats.table_name,
+                        target_table=tgt_table,
+                        action="error",
+                        strategy=prev_state.strategy if prev_state else STRATEGY_FULL_COPY,
+                        reason=err_msg,
+                    )
+                )
+            except Exception as exc:
+                wh_conn.rollback()
+                err_msg = sanitize_error_message(exc, secrets_to_redact=redact)
+                tgt_table = target_table_name(stats.schema_name, stats.table_name)
+                table_errors.append(f"{stats.schema_name}.{stats.table_name}: {err_msg}")
+                logger.warning(
+                    "Orchard table sync failed for %s.%s -> %s.%s: %s",
+                    stats.schema_name,
+                    stats.table_name,
+                    target.target_schema,
+                    tgt_table,
+                    err_msg,
+                )
+                results.append(
+                    TableSyncResult(
+                        source_schema=stats.schema_name,
+                        table_name=stats.table_name,
+                        target_table=tgt_table,
+                        action="error",
+                        strategy=prev_state.strategy if prev_state else STRATEGY_FULL_COPY,
+                        reason=err_msg,
+                    )
+                )
+
+        tables_synced = sum(1 for r in results if r.action == "synced")
+        tables_unchanged = sum(1 for r in results if r.action == "skipped_unchanged")
+        tables_skipped = sum(1 for r in results if r.action == "skipped_excluded")
+        tables_dropped = sum(1 for r in results if r.action == "dropped")
+        rows_synced = sum(r.rows_synced for r in results)
+        rows_deleted = sum(r.rows_deleted for r in results)
+        active_table_count = sum(
+            1 for r in results if r.action in ("synced", "skipped_unchanged")
+        )
+
+        last_change_at = run_now if any_change else (prev_db_state.last_change_at if prev_db_state else run_now)
+        tier = compute_activity_tier(last_change_at, run_now, settings, sync_tier=target.sync_tier)
+        duration_ms = int((time.monotonic() - started) * 1000)
+
+        has_errors = bool(table_errors)
+        combined_error = "; ".join(table_errors)[:500] if has_errors else None
+        prev_errors = prev_db_state.consecutive_errors if prev_db_state else 0
+
+        save_db_state(
+            wh_conn,
+            DbSyncState(
+                database_id=target.database_id,
+                target_schema=target.target_schema,
+                project_id=target.project_id,
+                activity_tier=tier,
+                last_probed_at=run_now,
+                last_synced_at=run_now if not has_errors else (prev_db_state.last_synced_at if prev_db_state else None),
+                last_change_at=last_change_at,
+                last_reconciled_at=(
+                    run_now
+                    if (reconcile_due and not has_errors)
+                    else (prev_db_state.last_reconciled_at if prev_db_state else (None if has_errors else run_now))
+                ),
+                last_stats_reset=stats_reset if not has_errors else (prev_db_state.last_stats_reset if prev_db_state else None),
+                table_count=active_table_count,
+                rows_synced_last_run=rows_synced,
+                last_duration_ms=duration_ms,
+                consecutive_errors=(prev_errors + 1) if has_errors else 0,
+                last_error=combined_error,
+            ),
+        )
+        return TargetSyncReport(
+            database_id=target.database_id,
+            target_schema=target.target_schema,
+            status="error" if has_errors else "ok",
+            activity_tier=tier,
+            reconciled=reconcile_due and not has_errors,
+            tables_probed=len(source_tables),
+            tables_synced=tables_synced,
+            tables_unchanged=tables_unchanged,
+            tables_skipped=tables_skipped,
+            tables_dropped=tables_dropped,
+            rows_synced=rows_synced,
+            rows_deleted=rows_deleted,
+            duration_ms=duration_ms,
+            table_results=tuple(results),
+            error=combined_error,
+        )
+    except Exception as exc:
+        if wh_conn is not None:
+            try:
+                wh_conn.rollback()
+            except Exception:
+                pass
+        duration_ms = int((time.monotonic() - started) * 1000)
+        err_msg = sanitize_error_message(exc, secrets_to_redact=redact)
+        logger.warning("Orchard sync failed for %s (%s): %s", target.target_schema, target.database_id, err_msg)
+        if wh_conn is not None:
+            try:
+                prev_errors = prev_db_state.consecutive_errors if prev_db_state else 0
+                tier = (
+                    target.sync_tier
+                    if target.sync_tier != "auto"
+                    else (prev_db_state.activity_tier if prev_db_state else "warm")
+                )
+                save_db_state(
+                    wh_conn,
+                    DbSyncState(
+                        database_id=target.database_id,
+                        target_schema=target.target_schema,
+                        project_id=target.project_id,
+                        activity_tier=tier,
+                        last_probed_at=run_now,
+                        last_synced_at=prev_db_state.last_synced_at if prev_db_state else None,
+                        last_change_at=prev_db_state.last_change_at if prev_db_state else None,
+                        last_reconciled_at=prev_db_state.last_reconciled_at if prev_db_state else None,
+                        last_stats_reset=prev_db_state.last_stats_reset if prev_db_state else None,
+                        table_count=prev_db_state.table_count if prev_db_state else 0,
+                        rows_synced_last_run=0,
+                        last_duration_ms=duration_ms,
+                        consecutive_errors=prev_errors + 1,
+                        last_error=err_msg,
+                    ),
+                )
+            except Exception:
+                logger.exception("Failed to record error state for %s", target.target_schema)
+        return TargetSyncReport(
+            database_id=target.database_id,
+            target_schema=target.target_schema,
+            status="error",
+            activity_tier=prev_db_state.activity_tier if prev_db_state else "warm",
+            reconciled=False,
+            tables_probed=0,
+            tables_synced=0,
+            tables_unchanged=0,
+            tables_skipped=0,
+            tables_dropped=0,
+            rows_synced=0,
+            rows_deleted=0,
+            duration_ms=duration_ms,
+            error=err_msg,
+        )
+    finally:
+        if ro_conn is not None:
+            try:
+                ro_conn.close()
+            except Exception:
+                pass
+        if src_conn is not None:
+            try:
+                src_conn.close()
+            except Exception:
+                pass
+        if wh_conn is not None:
+            if locked:
+                release_advisory_lock_database(wh_conn, target.database_id)
+            try:
+                wh_conn.close()
+            except Exception:
+                pass
+
+
+def _sync_target_with_optional_tunnel(
+    target: OrchardSyncTarget,
+    settings: SyncSettings,
+    *,
+    force_reconcile: bool,
+    now: datetime,
+    use_ssh_relay: bool,
+    relay_command: list[str] | None = None,
+) -> TargetSyncReport:
+    if not use_ssh_relay:
+        return sync_target(target, settings, force_reconcile=force_reconcile, now=now)
+    # Always tunnel to the primary host so pg_stat_user_tables counters are real.
+    remote_host = resolve_probe_host(target)
+    with SshRelayTunnel(remote_host, target.port, relay_command=relay_command) as tunnel:
+        return sync_target(
+            target,
+            settings,
+            force_reconcile=force_reconcile,
+            now=now,
+            source_host_override=tunnel.local_host,
+            source_port_override=tunnel.local_port,
+        )
+
+
+def run_cycle(
+    settings: SyncSettings,
+    *,
+    database_ids: list[str] | None = None,
+    force_all: bool = False,
+    force_reconcile: bool = False,
+    use_ssh_relay: bool = False,
+    relay_command: list[str] | None = None,
+    now: datetime | None = None,
+) -> CycleReport:
+    """Run one adaptive sync cycle across all due (or explicitly selected) targets."""
+    started_at = now or datetime.now(timezone.utc)
+    wh_conn = _connect_warehouse(settings)
+    try:
+        ensure_orchard_sync_schema(wh_conn)
+        targets = load_enabled_targets(wh_conn, settings.encryption_key, database_ids=database_ids)
+        states = load_all_db_states(wh_conn)
+    finally:
+        wh_conn.close()
+
+    if force_all or database_ids or force_reconcile:
+        due = list(targets)
+    else:
+        due = [
+            t
+            for t in targets
+            if is_target_due(states.get(t.database_id), started_at, settings, sync_tier=t.sync_tier)
+        ]
+
+    reports: list[TargetSyncReport] = []
+    if due:
+        workers = max(1, min(settings.max_concurrency, len(due)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                pool.submit(
+                    _sync_target_with_optional_tunnel,
+                    target,
+                    settings,
+                    force_reconcile=force_reconcile,
+                    now=started_at,
+                    use_ssh_relay=use_ssh_relay,
+                    relay_command=relay_command,
+                ): target
+                for target in due
+            }
+            for fut in as_completed(futures):
+                target = futures[fut]
+                try:
+                    reports.append(fut.result())
+                except Exception as exc:
+                    err_msg = sanitize_error_message(exc, secrets_to_redact=(target.password,))
+                    logger.warning(
+                        "Orchard sync worker raised unexpectedly for %s (%s): %s",
+                        target.target_schema,
+                        target.database_id,
+                        err_msg,
+                    )
+                    reports.append(
+                        TargetSyncReport(
+                            database_id=target.database_id,
+                            target_schema=target.target_schema,
+                            status="error",
+                            activity_tier=target.sync_tier if target.sync_tier != "auto" else "warm",
+                            reconciled=False,
+                            tables_probed=0,
+                            tables_synced=0,
+                            tables_unchanged=0,
+                            tables_skipped=0,
+                            tables_dropped=0,
+                            rows_synced=0,
+                            rows_deleted=0,
+                            duration_ms=0,
+                            error=err_msg,
+                        )
+                    )
+
+    reports.sort(key=lambda r: r.target_schema)
+    return CycleReport(
+        started_at=started_at,
+        finished_at=datetime.now(timezone.utc),
+        targets_total=len(targets),
+        targets_due=len(due),
+        reports=tuple(reports),
+    )
+
+
+def run_daemon(
+    settings: SyncSettings,
+    *,
+    use_ssh_relay: bool = False,
+    relay_command: list[str] | None = None,
+    poll_sleep_s: float = 10.0,
+    max_cycles: int | None = None,
+) -> None:
+    """Continuously run adaptive Orchard sync cycles until SIGINT/SIGTERM."""
+    stop = threading.Event()
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        logger.info("Received signal %s; stopping orchard-sync daemon after current cycle", signum)
+        stop.set()
+
+    prev_int = signal.getsignal(signal.SIGINT)
+    prev_term = signal.getsignal(signal.SIGTERM)
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGINT, _handle_signal)
+        signal.signal(signal.SIGTERM, _handle_signal)
+
+    cycles = 0
+    try:
+        while not stop.is_set():
+            cycles += 1
+            try:
+                report = run_cycle(
+                    settings,
+                    use_ssh_relay=use_ssh_relay,
+                    relay_command=relay_command,
+                )
+                if report.targets_due > 0:
+                    logger.info(
+                        "Orchard sync cycle %d: %d/%d due ok (%d errors), %d rows synced",
+                        cycles,
+                        report.ok_count,
+                        report.targets_due,
+                        report.error_count,
+                        sum(r.rows_synced for r in report.reports),
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Orchard sync daemon cycle %d failed (will retry): %s",
+                    cycles,
+                    sanitize_error_message(exc),
+                )
+            if max_cycles is not None and cycles >= max_cycles:
+                break
+            stop.wait(poll_sleep_s)
+    finally:
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGTERM, prev_term)

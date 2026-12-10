@@ -1,0 +1,878 @@
+"""Unit and real-Postgres integration tests for orchard_sync.
+
+Uses strictly synthetic fixtures (public repo — no real hostnames, emails, or credentials).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import os
+import shutil
+import socket
+import subprocess
+import time
+
+import psycopg2
+import pytest
+
+from orpheus_engine.defs.orchard_sync.classifier import (
+    classify_column,
+    classify_table,
+    normalize_pg_base_type,
+)
+from orpheus_engine.defs.orchard_sync.cli import build_target_from_orchard_payload, main as cli_main
+from orpheus_engine.defs.orchard_sync.config import (
+    OrchardSyncTarget,
+    SyncSettings,
+    decrypt_password,
+    encrypt_password,
+    generate_encryption_key,
+    resolve_probe_host,
+    resolve_read_replica_host,
+    resolve_source_host,
+    sanitize_target_schema,
+)
+from orpheus_engine.defs.orchard_sync.engine import (
+    compute_activity_tier,
+    is_reconcile_due,
+    is_target_due,
+    run_cycle,
+    sanitize_error_message,
+    sync_target,
+    target_table_name,
+)
+from orpheus_engine.defs.orchard_sync.introspect import (
+    STRATEGY_FULL_COPY,
+    STRATEGY_INCREMENTAL_APPEND_ID,
+    STRATEGY_INCREMENTAL_UPDATED_AT,
+    STRATEGY_SKIPPED,
+    ColumnSpec,
+    TableMetadata,
+    TableStats,
+    choose_table_strategy,
+    compute_schema_hash,
+    map_source_type_to_warehouse,
+)
+from orpheus_engine.defs.orchard_sync.state import (
+    DbSyncState,
+    ensure_orchard_sync_schema,
+    load_all_db_states,
+    load_enabled_targets,
+    load_table_states,
+    release_advisory_lock_database,
+    try_advisory_lock_database,
+    upsert_sync_target,
+)
+from orpheus_engine.defs.orchard_sync.tunnel import build_relay_argv
+from orpheus_engine.defs.secret_columns.inventory import HIDE_ROWS, SECRET_COLUMNS
+
+
+# --- Config & encryption -------------------------------------------------------
+
+
+def test_sanitize_target_schema_rules():
+    assert sanitize_target_schema("acme-app") == "base_orchard_acme_app"
+    assert sanitize_target_schema("Acme App 2026") == "base_orchard_acme_app_2026"
+    assert sanitize_target_schema("acme-app", "analytics", include_db_label=True) == "base_orchard_acme_app_analytics"
+    assert sanitize_target_schema("acme-app", "db", include_db_label=True) == "base_orchard_acme_app"
+
+    very_long = sanitize_target_schema("a" * 80)
+    assert len(very_long.encode("utf-8")) <= 63
+    assert very_long.startswith("base_orchard_")
+    assert very_long == sanitize_target_schema("a" * 80)
+
+    with pytest.raises(ValueError):
+        sanitize_target_schema("!!!")
+
+
+def test_resolve_source_host_prefers_read_replica():
+    single = OrchardSyncTarget(
+        database_id="db-1",
+        project_id="proj-1",
+        project_slug="acme",
+        db_name="acme_db",
+        target_schema="base_orchard_acme",
+        internal_host="pg-db-rw.demo-ns.svc.cluster.local",
+        ro_host="pg-db-ro.demo-ns.svc.cluster.local",
+        replicas=1,
+        port=5432,
+        reader_user="reader",
+        password="synthetic-test-password",
+    )
+    assert resolve_probe_host(single) == "pg-db-rw.demo-ns.svc.cluster.local"
+    assert resolve_read_replica_host(single) is None
+    assert resolve_source_host(single) == "pg-db-rw.demo-ns.svc.cluster.local"
+    assert "synthetic-test-password" not in repr(single)
+
+    multi = OrchardSyncTarget(
+        database_id="db-2",
+        project_id="proj-2",
+        project_slug="acme-multi",
+        db_name="acme_db",
+        target_schema="base_orchard_acme_multi",
+        internal_host="pg-db-rw.demo-ns.svc.cluster.local",
+        ro_host="pg-db-ro.demo-ns.svc.cluster.local",
+        replicas=2,
+        port=5432,
+        reader_user="reader",
+        password="synthetic-test-password",
+    )
+    # Stats probes MUST always hit primary even when replicas > 1.
+    assert resolve_probe_host(multi) == "pg-db-rw.demo-ns.svc.cluster.local"
+    assert resolve_read_replica_host(multi) == "pg-db-ro.demo-ns.svc.cluster.local"
+    assert resolve_source_host(multi) == "pg-db-ro.demo-ns.svc.cluster.local"
+
+
+def test_password_encryption_roundtrip_and_redaction():
+    key1 = generate_encryption_key()
+    key2 = generate_encryption_key()
+    ciphertext = encrypt_password("synthetic-secret-value", key1)
+    assert "synthetic-secret-value" not in ciphertext
+    assert decrypt_password(ciphertext, key1) == "synthetic-secret-value"
+
+    with pytest.raises(ValueError):
+        decrypt_password(ciphertext, key2)
+    with pytest.raises(ValueError):
+        encrypt_password("synthetic-secret-value", "not-a-fernet-key")
+
+    err = RuntimeError(
+        "failed postgresql://reader:topsecret123@198.51.100.1:5432/db "
+        "password='quoted secret value' raw=verbatim-pw-99"
+    )
+    redacted = sanitize_error_message(err, secrets_to_redact=("verbatim-pw-99",))
+    assert "topsecret123" not in redacted
+    assert "quoted secret value" not in redacted
+    assert "verbatim-pw-99" not in redacted
+    assert "[REDACTED]" in redacted
+
+    settings = SyncSettings(
+        warehouse_url="postgresql://wh:super-secret-url-pw@127.0.0.1:5432/wh",
+        encryption_key=key1,
+    )
+    assert "super-secret-url-pw" not in repr(settings)
+    assert key1 not in repr(settings)
+
+
+def test_target_table_name_handles_non_public_and_long_names():
+    assert target_table_name("public", "users") == "users"
+    assert target_table_name("analytics", "events") == "analytics__events"
+    long_name = target_table_name("analytics", "x" * 70)
+    assert len(long_name.encode("utf-8")) <= 63
+    assert long_name == target_table_name("analytics", "x" * 70)
+
+
+def test_build_target_from_orchard_payload():
+    payload = {
+        "id": "11111111-1111-1111-1111-111111111111",
+        "projectId": "22222222-2222-2222-2222-222222222222",
+        "name": "primary",
+        "dbName": "demo_prod",
+        "dbUser": "u_demo_prod",
+        "dbPassword": "synthetic-password-123",
+        "internalHost": "pg-primary-rw.demo-ns.svc.cluster.local:5432",
+        "endpoints": {"ro": "pg-primary-ro.demo-ns.svc.cluster.local"},
+        "replicas": 2,
+        "project": {"id": "22222222-2222-2222-2222-222222222222", "slug": "demo-app"},
+    }
+    target = build_target_from_orchard_payload(payload)
+    assert target.target_schema == "base_orchard_demo_app"
+    assert target.internal_host == "pg-primary-rw.demo-ns.svc.cluster.local"
+    assert target.ro_host == "pg-primary-ro.demo-ns.svc.cluster.local"
+    assert target.replicas == 2
+    assert resolve_source_host(target) == "pg-primary-ro.demo-ns.svc.cluster.local"
+
+
+def test_build_target_from_orchard_payload_connection_string_fallback():
+    payload = {
+        "id": "33333333-3333-3333-3333-333333333333",
+        "projectId": "44444444-4444-4444-4444-444444444444",
+        "name": "appdb",
+        "dbName": None,
+        "dbUser": None,
+        "dbPassword": None,
+        "connectionString": "postgresql://u_app:p%40ss%2Fword%3A1@pg-app-rw.demo-ns.svc.cluster.local:5432/app_prod?sslmode=require",
+        "internalHost": "pg-app-rw.demo-ns.svc.cluster.local",
+        "replicas": 1,
+        "project": {"id": "44444444-4444-4444-4444-444444444444", "slug": "demo-connstr"},
+    }
+    target = build_target_from_orchard_payload(payload)
+    assert target.reader_user == "u_app"
+    assert target.password == "p@ss/word:1"
+    assert target.db_name == "app_prod"
+    assert target.port == 5432
+
+    masked_payload = {
+        **payload,
+        "connectionString": "postgresql://u_app:****@pg-app-rw.demo-ns.svc.cluster.local:5432/app_prod",
+    }
+    with pytest.raises(ValueError, match="masked password"):
+        build_target_from_orchard_payload(masked_payload)
+
+    merged = build_target_from_orchard_payload(
+        masked_payload,
+        connection={
+            "host": "pg-app-rw.demo-ns.svc.cluster.local",
+            "port": 5432,
+            "user": "u_app",
+            "password": "real-synthetic-password",
+            "database": "app_prod",
+        },
+    )
+    assert merged.password == "real-synthetic-password"
+    assert merged.reader_user == "u_app"
+
+    # Masked dbPassword in payload must fall through to unmasked connectionString password.
+    fallthrough = build_target_from_orchard_payload(
+        {**masked_payload, "dbPassword": "****"},
+        connection={
+            "connectionString": "postgresql://u_app:real%23pw@pg-app-rw.demo-ns.svc.cluster.local:5432/app_prod",
+        },
+    )
+    assert fallthrough.password == "real#pw"
+
+
+def test_build_relay_argv_single_and_multi_hop():
+    one_hop = build_relay_argv(
+        ["python3", "-c", "print('hi')"],
+        relay_command=["ssh", "user@host.example"],
+    )
+    assert one_hop == ["ssh", "user@host.example", "python3 -c 'print('\"'\"'hi'\"'\"')'"]
+
+    two_hop = build_relay_argv(
+        ["python3", "-c", "print(1)"],
+        relay_command=["ssh", "jump.example", "ssh", "target.example"],
+    )
+    assert two_hop[:4] == ["ssh", "jump.example", "ssh", "target.example"]
+    # Outer shell unquotes once for hop 1, leaving a quoted command for hop 2.
+    assert two_hop[4] == "'python3 -c '\"'\"'print(1)'\"'\"''"
+
+    with pytest.raises(RuntimeError):
+        build_relay_argv(["true"], relay_command=["echo", "not-ssh"])
+
+
+# --- Classifier ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("schema", "table", "expected"),
+    [
+        ("public", "users", True),
+        ("public", "projects", True),
+        ("analytics", "events", True),
+        ("pg_catalog", "pg_class", False),
+        ("information_schema", "tables", False),
+        ("_orchard", "checkpoints", False),
+        ("public", "schema_migrations", False),
+        ("public", "ar_internal_metadata", False),
+        ("public", "_prisma_migrations", False),
+        ("public", "solid_queue_jobs", False),
+        ("public", "good_job_executions", False),
+        ("public", "sessions", False),
+        ("public", "oauth_access_tokens", False),
+        ("public", "api_keys", False),
+        ("public", "verification_tokens", False),
+        ("public", "verification", False),
+        ("public", "one_time_passwords", False),
+    ],
+)
+def test_classify_table(schema: str, table: str, expected: bool):
+    assert classify_table(schema, table).include is expected
+
+
+@pytest.mark.parametrize(
+    ("table", "col", "pg_type", "expected"),
+    [
+        ("users", "id", "bigint", True),
+        ("users", "email", "text", True),
+        ("users", "created_at", "timestamp with time zone", True),
+        ("users", "auth_provider", "text", True),
+        ("users", "token_balance", "integer", True),
+        ("users", "tokens_used", "bigint", True),
+        ("users", "token_expires_at", "timestamp with time zone", True),
+        ("users", "token_created", "timestamp(6) without time zone", True),
+        ("users", "has_password", "boolean", True),
+        ("users", "password_changed", "boolean", True),
+        ("users", "password_reset_sent_at", "timestamp(6) without time zone", True),
+        ("users", "api_key_prefix", "text", True),
+        ("users", "primary_key", "text", True),
+        ("users", "password", "text", False),
+        ("users", "pass_code", "text", False),
+        ("users", "pass_phrase", "text", False),
+        ("users", "sent_password", "text", False),
+        ("users", "verified_token", "text", False),
+        ("users", "password_digest", "character varying", False),
+        ("users", "encrypted_password", "text", False),
+        ("users", "api_key", "text", False),
+        ("users", "github_access_token", "text", False),
+        ("users", "refresh_token", "text", False),
+        ("users", "session_token", "text", False),
+        ("users", "magic_link_token", "text", False),
+        ("users", "otp_secret", "text", False),
+        ("users", "client_secret", "text", False),
+        ("users", "two_factor_secret", "text", False),
+        ("users", "stripe_secret", "text", False),
+        ("users", "hcb_secret", "text", False),
+        ("users", "oauth_secret", "text", False),
+        ("users", "signing_secret", "text", False),
+        ("users", "app_secret", "text", False),
+        ("users", "shared_secret", "text", False),
+        ("users", "hmac_secret", "text", False),
+        ("users", "secret_value", "text", False),
+        ("users", "webhook_url", "text", False),
+        ("users", "private_key", "text", False),
+        ("users", "cookie", "text", False),
+        ("users", "code_verifier", "text", False),
+        ("custom_sessions", "sid", "text", False),
+        ("verification", "value", "text", False),
+        ("users__otp", "value", "text", False),
+    ],
+)
+def test_classify_column(table: str, col: str, pg_type: str, expected: bool):
+    assert classify_column(table, col, pg_type).include is expected
+
+
+def test_classifier_catches_every_secret_columns_inventory_entry():
+    """Every non-HIDE_ROWS entry in secret_columns/inventory.py must be excluded."""
+    misses = []
+    for entry in SECRET_COLUMNS:
+        if entry.treatment == HIDE_ROWS:
+            continue
+        table_ok = classify_table("public", entry.table).include
+        col_ok = classify_column(entry.table, entry.column, "text").include
+        if table_ok and col_ok:
+            misses.append(entry.qualified)
+    assert misses == [], f"classifier missed inventory secrets: {misses}"
+
+
+# --- Type mapping & strategy ---------------------------------------------------
+
+
+def test_map_source_type_to_warehouse():
+    assert normalize_pg_base_type("timestamp(6) without time zone") == "timestamp without time zone"
+    assert normalize_pg_base_type("timestamp(3) with time zone") == "timestamp with time zone"
+    assert normalize_pg_base_type("time(6) with time zone") == "time with time zone"
+    assert map_source_type_to_warehouse("bigint") == ("bigint", False)
+    assert map_source_type_to_warehouse("character varying(255)") == ("character varying(255)", False)
+    assert map_source_type_to_warehouse("numeric(12,2)") == ("numeric(12,2)", False)
+    assert map_source_type_to_warehouse("timestamp(6) without time zone") == ("timestamp(6) without time zone", False)
+    assert map_source_type_to_warehouse("timestamp(3) with time zone") == ("timestamp(3) with time zone", False)
+    assert map_source_type_to_warehouse("text[]", elem_typtype="b") == ("text[]", False)
+    assert map_source_type_to_warehouse("project_status", typtype="e", type_namespace="public") == ("text", True)
+    assert map_source_type_to_warehouse("project_status[]", typtype="b", elem_typtype="e", type_namespace="public") == ("text[]", True)
+    assert map_source_type_to_warehouse("citext", typtype="b", type_namespace="public") == ("text", True)
+
+
+def test_choose_table_strategy():
+    cols_updated = (
+        ColumnSpec("id", "bigint", "bigint", False, False, 1),
+        ColumnSpec("name", "text", "text", False, True, 2),
+        ColumnSpec("updated_at", "timestamp(6) without time zone", "timestamp(6) without time zone", False, False, 3),
+    )
+    stats_mut = TableStats("public", "projects", 100, 20, 2, 98)
+
+    # Indexed NOT NULL precision timestamp updated_at -> incremental_updated_at
+    meta_idx = TableMetadata(
+        "public",
+        "projects",
+        cols_updated,
+        {},
+        ("id",),
+        frozenset({"id", "updated_at"}),
+        compute_schema_hash(cols_updated, ("id",)),
+    )
+    assert choose_table_strategy(meta_idx, stats_mut).strategy == STRATEGY_INCREMENTAL_UPDATED_AT
+
+    # Nullable updated_at must NOT use incremental_updated_at (would skip NULL rows)
+    cols_nullable_updated = (
+        ColumnSpec("id", "bigint", "bigint", False, False, 1),
+        ColumnSpec("updated_at", "timestamp with time zone", "timestamp with time zone", False, True, 2),
+    )
+    meta_nullable = TableMetadata(
+        "public",
+        "projects",
+        cols_nullable_updated,
+        {},
+        ("id",),
+        frozenset({"id", "updated_at"}),
+        compute_schema_hash(cols_nullable_updated, ("id",)),
+    )
+    assert choose_table_strategy(meta_nullable, stats_mut).strategy == STRATEGY_FULL_COPY
+
+    # Unindexed updated_at + large mutable -> full_copy with is_large_unindexed=True
+    meta_noidx = TableMetadata(
+        "public",
+        "projects",
+        cols_updated,
+        {},
+        ("id",),
+        frozenset({"id"}),
+        compute_schema_hash(cols_updated, ("id",)),
+    )
+    plan_large = choose_table_strategy(
+        meta_noidx,
+        TableStats("public", "projects", 100_000, 500, 10, 99_990),
+        small_table_row_threshold=50_000,
+    )
+    assert plan_large.strategy == STRATEGY_FULL_COPY
+    assert plan_large.is_large_unindexed is True
+
+    # Append-only integer PK -> incremental_append_id only when stats are reliable
+    stats_append = TableStats("public", "events", 5000, 0, 0, 5000)
+    assert choose_table_strategy(meta_noidx, stats_append, stats_reliable=True).strategy == STRATEGY_INCREMENTAL_APPEND_ID
+    assert choose_table_strategy(meta_noidx, stats_append, stats_reliable=False).strategy == STRATEGY_FULL_COPY
+
+    # No safe columns -> skipped
+    meta_empty = TableMetadata("public", "secrets", (), {"token": "token_column"}, (), frozenset(), "deadbeef")
+    assert choose_table_strategy(meta_empty, stats_mut).strategy == STRATEGY_SKIPPED
+
+
+# --- Adaptive cadence ----------------------------------------------------------
+
+
+def test_adaptive_cadence_and_reconcile_rules():
+    settings = SyncSettings(
+        warehouse_url="postgresql://user:pass@127.0.0.1:5432/wh",
+        encryption_key=generate_encryption_key(),
+    )
+    now = datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc)
+
+    assert compute_activity_tier(now - timedelta(minutes=2), now, settings) == "hot"
+    assert compute_activity_tier(now - timedelta(hours=2), now, settings) == "warm"
+    assert compute_activity_tier(now - timedelta(days=3), now, settings) == "cold"
+    # Explicit sync_tier override is honored
+    assert compute_activity_tier(now - timedelta(days=3), now, settings, sync_tier="hot") == "hot"
+    assert compute_activity_tier(now - timedelta(seconds=5), now, settings, sync_tier="cold") == "cold"
+
+    assert is_target_due(None, now, settings) is True
+
+    hot_recent = DbSyncState(
+        database_id="db-1",
+        target_schema="base_orchard_a",
+        project_id="p1",
+        activity_tier="hot",
+        last_probed_at=now - timedelta(seconds=30),
+        last_synced_at=now - timedelta(seconds=30),
+        last_change_at=now - timedelta(seconds=30),
+        last_reconciled_at=now - timedelta(hours=1),
+        last_stats_reset=now - timedelta(days=1),
+        table_count=3,
+        rows_synced_last_run=5,
+        last_duration_ms=20,
+        consecutive_errors=0,
+        last_error=None,
+    )
+    assert is_target_due(hot_recent, now, settings) is False
+    assert is_target_due(hot_recent, now + timedelta(seconds=31), settings) is True
+
+    # Stats reset triggers immediate reconciliation
+    assert is_reconcile_due(hot_recent, now - timedelta(days=1), now, settings) is False
+    assert is_reconcile_due(hot_recent, now - timedelta(minutes=5), now, settings) is True
+    assert is_reconcile_due(hot_recent, now - timedelta(days=1), now + timedelta(hours=25), settings) is True
+
+
+# --- Real Postgres end-to-end integration test ---------------------------------
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+@pytest.fixture(scope="module")
+def ephemeral_pg():
+    if shutil.which("docker") is None:
+        pytest.skip("docker not available for real-Postgres orchard_sync integration test")
+    port = _free_port()
+    name = f"orchard-sync-test-{os.getpid()}-{port}"
+    pw = "test_orchard_sync_pw"
+    res = subprocess.run(
+        [
+            "docker",
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            name,
+            "-e",
+            f"POSTGRES_PASSWORD={pw}",
+            "-p",
+            f"127.0.0.1:{port}:5432",
+            "postgres:18-alpine",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        pytest.skip(f"Could not start postgres:18-alpine container: {res.stderr.strip()}")
+    dsn = f"postgresql://postgres:{pw}@127.0.0.1:{port}/postgres"
+    deadline = time.monotonic() + 25.0
+    while time.monotonic() < deadline:
+        try:
+            conn = psycopg2.connect(dsn, connect_timeout=2)
+            conn.close()
+            break
+        except Exception:
+            time.sleep(0.3)
+    else:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        pytest.fail("Timed out waiting for ephemeral Postgres container")
+
+    try:
+        yield {"port": port, "password": pw, "admin_dsn": dsn}
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+
+
+def test_end_to_end_real_postgres_sync_and_rls(ephemeral_pg):
+    port = ephemeral_pg["port"]
+    pw = ephemeral_pg["password"]
+    admin = psycopg2.connect(ephemeral_pg["admin_dsn"])
+    admin.autocommit = True
+    with admin.cursor() as cur:
+        cur.execute("CREATE DATABASE src_app")
+        cur.execute("CREATE DATABASE wh_target")
+        cur.execute("CREATE ROLE reader_agent LOGIN PASSWORD 'agent_pw'")
+        cur.execute("GRANT pg_read_all_data TO reader_agent")
+    admin.close()
+
+    src_dsn = f"postgresql://postgres:{pw}@127.0.0.1:{port}/src_app"
+    wh_dsn = f"postgresql://postgres:{pw}@127.0.0.1:{port}/wh_target"
+    agent_wh_dsn = f"postgresql://reader_agent:agent_pw@127.0.0.1:{port}/wh_target"
+
+    # Build realistic source DB with ENUMs, secret columns, append-only, keyless,
+    # composite PK-only join table, and excluded framework/credential tables.
+    src = psycopg2.connect(src_dsn)
+    with src.cursor() as cur:
+        cur.execute("CREATE TYPE project_status AS ENUM ('draft', 'shipped', 'archived')")
+        cur.execute(
+            """
+            CREATE TABLE users (
+                id BIGSERIAL PRIMARY KEY,
+                handle TEXT NOT NULL,
+                status project_status NOT NULL,
+                tags project_status[] NOT NULL,
+                password_digest TEXT NOT NULL,
+                api_key TEXT,
+                token_balance INTEGER NOT NULL DEFAULT 0,
+                token_expires_at TIMESTAMPTZ,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            CREATE INDEX idx_users_updated_at ON users (updated_at);
+            INSERT INTO users (handle, status, tags, password_digest, api_key, token_balance, updated_at)
+            VALUES
+                ('alpha', 'draft', ARRAY['draft']::project_status[], 'secret-hash-1', 'sk-live-1', 10, '2026-12-09T10:00:00Z'),
+                ('beta', 'shipped', ARRAY['draft','shipped']::project_status[], 'secret-hash-2', 'sk-live-2', 25, '2026-12-09T10:05:00Z'),
+                ('gamma', 'archived', ARRAY['archived']::project_status[], 'secret-hash-3', NULL, 5, '2026-12-09T10:10:00Z');
+
+            CREATE TABLE events (
+                id BIGSERIAL PRIMARY KEY,
+                event_name TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            INSERT INTO events (event_name) VALUES ('signup'), ('ship');
+
+            CREATE TABLE memberships (
+                user_id BIGINT NOT NULL,
+                team_id BIGINT NOT NULL,
+                PRIMARY KEY (user_id, team_id)
+            );
+            INSERT INTO memberships VALUES (1, 10), (2, 10);
+
+            CREATE TABLE metrics_log (
+                metric TEXT NOT NULL,
+                val DOUBLE PRECISION NOT NULL
+            );
+            INSERT INTO metrics_log VALUES ('latency_ms', 12.5);
+
+            CREATE TABLE temp_drop_me (id INT PRIMARY KEY, note TEXT);
+            INSERT INTO temp_drop_me VALUES (1, 'soon gone');
+
+            CREATE TABLE articles (
+                id BIGSERIAL PRIMARY KEY,
+                title TEXT NOT NULL,
+                subtitle TEXT,
+                score INTEGER NOT NULL DEFAULT 1,
+                title_upper TEXT GENERATED ALWAYS AS (upper(title)) STORED,
+                meta_json JSON,
+                doc_xml XML,
+                updated_at TIMESTAMP(6) WITHOUT TIME ZONE NOT NULL
+            );
+            CREATE INDEX idx_articles_updated_at ON articles (updated_at);
+            INSERT INTO articles (title, subtitle, score, meta_json, doc_xml, updated_at)
+            VALUES
+                ('hello', 'sub-1', 10, '{"a": 1}'::json, '<doc>one</doc>'::xml, '2026-12-09 10:00:00.123456'),
+                ('world', 'sub-2', 20, '{"b": 2}'::json, '<doc>two</doc>'::xml, '2026-12-09 10:05:00.654321');
+
+            CREATE TABLE hash_only_ts (
+                id BIGSERIAL PRIMARY KEY,
+                updated_at TIMESTAMPTZ NOT NULL
+            );
+            CREATE INDEX idx_hash_only_ts ON hash_only_ts USING HASH (updated_at);
+            INSERT INTO hash_only_ts (updated_at) VALUES ('2026-12-09T10:00:00Z');
+
+            CREATE TABLE sessions (id TEXT PRIMARY KEY, session_token TEXT);
+            INSERT INTO sessions VALUES ('s1', 'tok-secret');
+
+            CREATE TABLE solid_queue_jobs (id BIGSERIAL PRIMARY KEY, payload TEXT);
+            INSERT INTO solid_queue_jobs (payload) VALUES ('job1');
+            """
+        )
+    src.commit()
+    # Flush Postgres stats collector quickly so pg_stat_user_tables reflects writes.
+    with src.cursor() as cur:
+        cur.execute("SELECT pg_stat_force_next_flush()")
+    src.commit()
+
+    enc_key = generate_encryption_key()
+    settings = SyncSettings(
+        warehouse_url=wh_dsn,
+        encryption_key=enc_key,
+        source_sslmode="disable",
+        reconcile_interval_s=86_400,
+    )
+    target = OrchardSyncTarget(
+        database_id="demo-db-1",
+        project_id="demo-proj-1",
+        project_slug="demo-app",
+        db_name="src_app",
+        target_schema="base_orchard_demo_app",
+        internal_host="127.0.0.1",
+        port=port,
+        reader_user="postgres",
+        password=pw,
+    )
+
+    wh = psycopg2.connect(wh_dsn)
+    ensure_orchard_sync_schema(wh)
+    upsert_sync_target(wh, target, enc_key)
+    loaded = load_enabled_targets(wh, enc_key)
+    assert len(loaded) == 1 and loaded[0].password == pw
+
+    # Verify RLS on private.orchard_sync_targets blocks pg_read_all_data login!
+    agent_conn = psycopg2.connect(agent_wh_dsn)
+    with agent_conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM private.orchard_sync_targets")
+        assert cur.fetchone()[0] == 0
+    agent_conn.close()
+
+    # --- Cycle 1: Initial full sync ---
+    t0 = datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc)
+    cycle1 = run_cycle(settings, force_all=True, now=t0)
+    assert cycle1.ok_count == 1 and cycle1.error_count == 0
+    rep1 = cycle1.reports[0]
+    assert rep1.status == "ok"
+    assert rep1.tables_synced == 7
+    assert rep1.tables_skipped == 2  # sessions + solid_queue_jobs
+
+    with wh.cursor() as cur:
+        # Excluded tables must NOT exist in target schema
+        cur.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'base_orchard_demo_app' ORDER BY 1"
+        )
+        assert [r[0] for r in cur.fetchall()] == [
+            "articles",
+            "events",
+            "hash_only_ts",
+            "memberships",
+            "metrics_log",
+            "temp_drop_me",
+            "users",
+        ]
+
+        # Secret columns must NOT exist on users; ENUM & ENUM[] mapped to text / text[]
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema = 'base_orchard_demo_app' AND table_name = 'users' ORDER BY ordinal_position"
+        )
+        user_cols = [r[0] for r in cur.fetchall()]
+        assert "password_digest" not in user_cols
+        assert "api_key" not in user_cols
+        assert "token_balance" in user_cols
+        assert "token_expires_at" in user_cols
+
+        # Precision timestamp(6) without time zone + generated stored column preserved natively
+        cur.execute(
+            """
+            SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod)
+            FROM pg_catalog.pg_attribute a
+            JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'base_orchard_demo_app' AND c.relname = 'articles' AND a.attnum > 0 AND NOT a.attisdropped
+            """
+        )
+        article_types = dict(cur.fetchall())
+        assert article_types["updated_at"] == "timestamp(6) without time zone"
+        assert article_types["meta_json"] == "json"
+        assert article_types["doc_xml"] == "xml"
+        assert "title_upper" in article_types
+
+        cur.execute("SELECT title_upper FROM base_orchard_demo_app.articles ORDER BY id")
+        assert [r[0] for r in cur.fetchall()] == ["HELLO", "WORLD"]
+
+        cur.execute("SELECT handle, status, tags, token_balance FROM base_orchard_demo_app.users ORDER BY id")
+        assert cur.fetchall() == [
+            ("alpha", "draft", ["draft"], 10),
+            ("beta", "shipped", ["draft", "shipped"], 25),
+            ("gamma", "archived", ["archived"], 5),
+        ]
+
+        # Create a dependent view to verify in-place updates preserve OID/views!
+        cur.execute("CREATE VIEW base_orchard_demo_app.v_user_count AS SELECT count(*) AS n FROM base_orchard_demo_app.users")
+    wh.commit()
+
+    # Check strategies recorded in ops.orchard_table_sync_state
+    tstates = load_table_states(wh, "demo-db-1")
+    assert tstates[("public", "users")].strategy == STRATEGY_INCREMENTAL_UPDATED_AT
+    assert tstates[("public", "articles")].strategy == STRATEGY_INCREMENTAL_UPDATED_AT
+    assert tstates[("public", "hash_only_ts")].strategy != STRATEGY_INCREMENTAL_UPDATED_AT
+    assert tstates[("public", "users")].excluded_columns == {
+        "password_digest": "password_column",
+        "api_key": "credential_word",
+    }
+    assert tstates[("public", "events")].strategy == STRATEGY_INCREMENTAL_APPEND_ID
+    assert tstates[("public", "sessions")].strategy == STRATEGY_SKIPPED
+
+    # --- Cycle 2: Zero source writes -> all tables skipped_unchanged ---
+    t1 = t0 + timedelta(minutes=2)
+    rep2 = sync_target(target, settings, now=t1)
+    assert rep2.status == "ok"
+    assert rep2.tables_synced == 0
+    assert rep2.tables_unchanged == 7
+
+    # --- Cycle 3: Pure DML (NO DDL!) -> exercises _sync_incremental_updated_at (incl json/xml/timestamp(6)) + _delete_missing_pks + _sync_incremental_append_id ---
+    with src.cursor() as cur:
+        cur.execute(
+            "UPDATE users SET handle = 'alpha-inc', updated_at = '2026-12-09T12:03:00Z' WHERE id = 1"
+        )
+        cur.execute(
+            "INSERT INTO users (handle, status, tags, password_digest, token_balance, updated_at) "
+            "VALUES ('delta', 'shipped', ARRAY['shipped']::project_status[], 'secret-hash-4', 99, '2026-12-09T12:03:10Z')"
+        )
+        cur.execute("DELETE FROM users WHERE id = 3")
+        cur.execute(
+            "UPDATE articles SET meta_json = '{\"a\": 99}'::json, doc_xml = '<doc>updated</doc>'::xml, "
+            "updated_at = '2026-12-09 12:03:00.000000' WHERE id = 1"
+        )
+        cur.execute("DELETE FROM articles WHERE id = 2")
+        cur.execute("INSERT INTO events (event_name) VALUES ('deploy')")
+        cur.execute("INSERT INTO memberships VALUES (2, 20)")
+        cur.execute("INSERT INTO metrics_log VALUES ('latency_ms', 8.0)")
+        cur.execute("DROP TABLE temp_drop_me")
+        cur.execute("SELECT pg_stat_force_next_flush()")
+    src.commit()
+    time.sleep(0.3)
+
+    t2 = t1 + timedelta(minutes=2)
+    rep3 = sync_target(target, settings, now=t2)
+    assert rep3.status == "ok"
+    assert rep3.tables_dropped == 1
+    assert rep3.rows_deleted == 2  # 1 user + 1 article via PK anti-join!
+    by_table3 = {r.table_name: r for r in rep3.table_results}
+    assert by_table3["users"].strategy == STRATEGY_INCREMENTAL_UPDATED_AT
+    assert by_table3["users"].rows_deleted == 1
+    assert by_table3["articles"].strategy == STRATEGY_INCREMENTAL_UPDATED_AT
+    assert by_table3["articles"].rows_deleted == 1
+    assert by_table3["events"].strategy == STRATEGY_INCREMENTAL_APPEND_ID
+    assert by_table3["events"].rows_synced == 1
+
+    with wh.cursor() as cur:
+        cur.execute("SELECT n FROM base_orchard_demo_app.v_user_count")
+        assert cur.fetchone()[0] == 3
+        cur.execute("SELECT id, meta_json::text, doc_xml::text FROM base_orchard_demo_app.articles ORDER BY id")
+        assert cur.fetchall() == [(1, '{"a": 99}', "<doc>updated</doc>")]
+        cur.execute("SELECT event_name FROM base_orchard_demo_app.events ORDER BY id")
+        assert [r[0] for r in cur.fetchall()] == ["signup", "ship", "deploy"]
+        cur.execute("SELECT user_id, team_id FROM base_orchard_demo_app.memberships ORDER BY 1, 2")
+        assert cur.fetchall() == [(1, 10), (2, 10), (2, 20)]
+        cur.execute("SELECT count(*) FROM base_orchard_demo_app.metrics_log")
+        assert cur.fetchone()[0] == 2
+        cur.execute("SELECT to_regclass('base_orchard_demo_app.temp_drop_me')")
+        assert cur.fetchone()[0] is None
+    wh.commit()
+
+    # --- Cycle 4: Additive DDL + TWO consecutive incompatible rebuilds on PK table `articles` ---
+    with src.cursor() as cur:
+        cur.execute("ALTER TABLE users ADD COLUMN display_name TEXT, ADD COLUMN oauth_access_token TEXT")
+        cur.execute("UPDATE users SET display_name = 'Alpha', oauth_access_token = 'tok-999', updated_at = '2026-12-09T12:05:00Z' WHERE id = 1")
+        cur.execute("ALTER TABLE articles DROP COLUMN subtitle")
+        cur.execute("UPDATE articles SET title = 'hello-v2', updated_at = '2026-12-09 12:05:00.000000' WHERE id = 1")
+        cur.execute("SELECT pg_stat_force_next_flush()")
+    src.commit()
+    time.sleep(0.3)
+
+    t3 = t2 + timedelta(minutes=2)
+    rep4 = sync_target(target, settings, now=t3)
+    assert rep4.status == "ok"
+
+    # Second incompatible rebuild (type change) on the SAME PK table must NOT hit DuplicateTable on *_pkey!
+    with src.cursor() as cur:
+        cur.execute("ALTER TABLE articles ALTER COLUMN score TYPE NUMERIC(10, 2)")
+        cur.execute("UPDATE articles SET score = 42.50, updated_at = '2026-12-09 12:07:00.000000' WHERE id = 1")
+        cur.execute("SELECT pg_stat_force_next_flush()")
+    src.commit()
+    time.sleep(0.3)
+
+    t4 = t3 + timedelta(minutes=2)
+    rep5 = sync_target(target, settings, now=t4)
+    assert rep5.status == "ok"
+
+    with wh.cursor() as cur:
+        # Dependent view on users survived additive DDL
+        cur.execute("SELECT n FROM base_orchard_demo_app.v_user_count")
+        assert cur.fetchone()[0] == 3
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema = 'base_orchard_demo_app' AND table_name = 'users'"
+        )
+        cols_after = {r[0] for r in cur.fetchall()}
+        assert "display_name" in cols_after
+        assert "oauth_access_token" not in cols_after
+        cur.execute("SELECT score FROM base_orchard_demo_app.articles WHERE id = 1")
+        assert float(cur.fetchone()[0]) == 42.5
+    wh.commit()
+
+    # --- Cycle 5: Advisory lock skip & per-table error isolation ---
+    lock_holder = psycopg2.connect(wh_dsn)
+    assert try_advisory_lock_database(lock_holder, target.database_id) is True
+    try:
+        rep_locked = sync_target(target, settings, now=t4 + timedelta(minutes=1))
+        assert rep_locked.status == "skipped_locked"
+    finally:
+        release_advisory_lock_database(lock_holder, target.database_id)
+        lock_holder.close()
+
+    # Block articles rebuild via dependent view while events still receives a new row
+    with wh.cursor() as cur:
+        cur.execute("CREATE VIEW base_orchard_demo_app.v_articles_block AS SELECT id, title FROM base_orchard_demo_app.articles")
+    wh.commit()
+    with src.cursor() as cur:
+        cur.execute("ALTER TABLE articles DROP COLUMN doc_xml")
+        cur.execute("UPDATE articles SET title = 'blocked-rebuild', updated_at = '2026-12-09 12:09:00.000000' WHERE id = 1")
+        cur.execute("INSERT INTO events (event_name) VALUES ('survived_other_table_error')")
+        cur.execute("SELECT pg_stat_force_next_flush()")
+    src.commit()
+    time.sleep(0.3)
+
+    rep_partial = sync_target(target, settings, now=t4 + timedelta(minutes=3))
+    assert rep_partial.status == "error"
+    by_table_p = {r.table_name: r for r in rep_partial.table_results}
+    assert by_table_p["articles"].action == "error"
+    assert by_table_p["events"].action == "synced"
+    with wh.cursor() as cur:
+        cur.execute("SELECT event_name FROM base_orchard_demo_app.events ORDER BY id")
+        assert cur.fetchall()[-1][0] == "survived_other_table_error"
+
+    db_states = load_all_db_states(wh)
+    assert db_states["demo-db-1"].activity_tier == "hot"
+    assert db_states["demo-db-1"].consecutive_errors == 1
+
+    # Verify CLI status & init-schema work WITHOUT ORCHARD_SYNC_ENCRYPTION_KEY
+    old_key = os.environ.pop("ORCHARD_SYNC_ENCRYPTION_KEY", None)
+    try:
+        assert cli_main(["--warehouse-url", wh_dsn, "init-schema"]) == 0
+        assert cli_main(["--warehouse-url", wh_dsn, "status"]) == 0
+    finally:
+        if old_key is not None:
+            os.environ["ORCHARD_SYNC_ENCRYPTION_KEY"] = old_key
+
+    src.close()
+    wh.close()

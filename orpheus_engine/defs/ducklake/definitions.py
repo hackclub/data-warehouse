@@ -59,6 +59,7 @@ EXCLUDED_TABLES = frozenset({
     # moved it there.
     "base_quickbooks._qbo_oauth",
     "private.quickbooks_oauth",
+    "private.orchard_sync_targets",
 })
 
 # =============================================================================
