@@ -1053,6 +1053,97 @@ def test_catalog_sync_followed_by_sync_target_does_not_duplicate_drift_events(pg
     wh.close()
 
 
+def test_sync_target_followed_by_catalog_sync_does_not_duplicate_drift_events(pg18):
+    """Reverse order (normal daemon cadence): sync_target detects drift first, then catalog sync runs."""
+    src_dsn, wh_dsn = _create_db_pair(pg18, "dedup_rev")
+    src = psycopg2.connect(src_dsn)
+    wh = psycopg2.connect(wh_dsn)
+    with src.cursor() as cur:
+        cur.execute("CREATE TABLE metrics (id SERIAL PRIMARY KEY, amount INTEGER, legacy TEXT)")
+        cur.execute("INSERT INTO metrics (amount, legacy) VALUES (42, 'x')")
+    src.commit()
+
+    target = _make_target(
+        pg18,
+        db_name="dedup_rev_src",
+        database_id="db-dedup-rev",
+        project_slug="dedup_rev",
+        target_schema="base_orchard_dedup_rev",
+    )
+    settings = _make_settings(wh_dsn)
+    db_info = CatalogDatabaseInfo(
+        target.database_id, target.project_id, target.project_slug, target.db_name, target.target_schema
+    )
+    cols_v1 = introspect_database_columns(src)
+    apply_database_catalog_snapshot(wh, db_info, cols_v1)
+    apply_approval_spec(
+        wh,
+        {
+            "schema_version": 1,
+            "database_id": target.database_id,
+            "target_schema": target.target_schema,
+            "ops_run_ref": "runs/dedup-rev@1",
+            "approved_by": "agent:test",
+            "db_action": "include",
+            "tables": {
+                "public.metrics": {
+                    "table_action": "include",
+                    "table_schema_fingerprint": compute_table_schema_fingerprint(cols_v1),
+                    "columns": {
+                        "id": {"action": "include"},
+                        "amount": {"action": "include"},
+                        "legacy": {"action": "include"},
+                    },
+                }
+            },
+        },
+    )
+    t0 = datetime(2026, 12, 10, 15, 0, 0, tzinfo=timezone.utc)
+    assert sync_target(target, settings, now=t0).status == "ok"
+
+    # Drift: add currency, change amount type, drop legacy
+    with src.cursor() as cur:
+        cur.execute("ALTER TABLE metrics ADD COLUMN currency TEXT")
+        cur.execute("ALTER TABLE metrics ALTER COLUMN amount TYPE NUMERIC(10,2)")
+        cur.execute("ALTER TABLE metrics DROP COLUMN legacy")
+    src.commit()
+
+    # sync_target runs FIRST and logs column_added / column_type_changed / column_removed
+    rep_drift = sync_target(target, settings, now=t0 + timedelta(minutes=1))
+    assert rep_drift.status == "ok"
+    assert rep_drift.table_results[0].action == "drift_paused"
+
+    # Catalog sync runs SECOND -> must NOT emit duplicate events!
+    cols_v2 = introspect_database_columns(src)
+    apply_database_catalog_snapshot(wh, db_info, cols_v2)
+
+    with wh.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT event_type, column_name, COUNT(*)
+            FROM {CATALOG_EVENTS_TABLE}
+            WHERE database_id = %s AND table_name = 'metrics'
+              AND event_type IN ('column_added', 'column_type_changed', 'column_removed')
+              AND column_name IN ('currency', 'amount', 'legacy')
+            GROUP BY event_type, column_name
+            ORDER BY event_type, column_name
+            """,
+            (target.database_id,),
+        )
+        counts = cur.fetchall()
+    wh.commit()
+    assert counts == [
+        ("column_added", "amount", 1),
+        ("column_added", "currency", 1),
+        ("column_added", "legacy", 1),
+        ("column_removed", "legacy", 1),
+        ("column_type_changed", "amount", 1),
+    ]
+
+    src.close()
+    wh.close()
+
+
 def test_exclude_after_sync_drops_table_and_pending_review_banners_legacy_table(pg18):
     src_dsn, wh_dsn = _create_db_pair(pg18, "excl_drop")
     src = psycopg2.connect(src_dsn)

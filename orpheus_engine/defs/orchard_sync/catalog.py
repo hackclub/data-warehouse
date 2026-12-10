@@ -358,22 +358,32 @@ def apply_database_catalog_snapshot(
             old = existing_cols.get(key)
             if old is None:
                 added_cols.append((col, fp))
-                events.append((
-                    run_id,
-                    observed_at,
-                    db_info.database_id,
-                    db_info.target_schema,
-                    col.source_schema,
-                    col.table_name,
-                    col.column_name,
-                    "column_added",
-                    None,
-                    json.dumps({
-                        "pg_type": col.pg_type,
-                        "is_nullable": col.is_nullable,
-                        "ordinal_position": col.ordinal_position,
-                    }, sort_keys=True),
-                ))
+                after_obj = {
+                    "pg_type": col.pg_type,
+                    "is_nullable": col.is_nullable,
+                    "ordinal_position": col.ordinal_position,
+                }
+                if not _latest_column_event_matches(
+                    cur,
+                    database_id=db_info.database_id,
+                    source_schema=col.source_schema,
+                    table_name=col.table_name,
+                    column_name=col.column_name,
+                    event_type="column_added",
+                    after_obj=after_obj,
+                ):
+                    events.append((
+                        run_id,
+                        observed_at,
+                        db_info.database_id,
+                        db_info.target_schema,
+                        col.source_schema,
+                        col.table_name,
+                        col.column_name,
+                        "column_added",
+                        None,
+                        json.dumps(after_obj, sort_keys=True),
+                    ))
                 history_opening_rows.append((
                     db_info.database_id,
                     db_info.target_schema,
@@ -395,18 +405,28 @@ def apply_database_catalog_snapshot(
                     != normalize_pg_type_for_fingerprint(col.pg_type)
                 )
                 if type_changed:
-                    events.append((
-                        run_id,
-                        observed_at,
-                        db_info.database_id,
-                        db_info.target_schema,
-                        col.source_schema,
-                        col.table_name,
-                        col.column_name,
-                        "column_type_changed",
-                        json.dumps({"pg_type": old_type, "is_nullable": old_nullable}, sort_keys=True),
-                        json.dumps({"pg_type": col.pg_type, "is_nullable": col.is_nullable}, sort_keys=True),
-                    ))
+                    after_obj = {"pg_type": col.pg_type, "is_nullable": col.is_nullable}
+                    if not _latest_column_event_matches(
+                        cur,
+                        database_id=db_info.database_id,
+                        source_schema=col.source_schema,
+                        table_name=col.table_name,
+                        column_name=col.column_name,
+                        event_type="column_type_changed",
+                        after_obj=after_obj,
+                    ):
+                        events.append((
+                            run_id,
+                            observed_at,
+                            db_info.database_id,
+                            db_info.target_schema,
+                            col.source_schema,
+                            col.table_name,
+                            col.column_name,
+                            "column_type_changed",
+                            json.dumps({"pg_type": old_type, "is_nullable": old_nullable}, sort_keys=True),
+                            json.dumps(after_obj, sort_keys=True),
+                        ))
                 if (old_type, old_nullable, old_ord, old_fp) != (col.pg_type, col.is_nullable, col.ordinal_position, fp):
                     changed_cols.append((col, fp, old))
                     history_closing_keys.append(key)
@@ -430,22 +450,31 @@ def apply_database_catalog_snapshot(
                 removed_col_keys.append(key)
                 history_closing_keys.append(key)
                 src_schema, tbl_name, col_name = key
-                events.append((
-                    run_id,
-                    observed_at,
-                    db_info.database_id,
-                    db_info.target_schema,
-                    src_schema,
-                    tbl_name,
-                    col_name,
-                    "column_removed",
-                    json.dumps({
-                        "pg_type": old_type,
-                        "is_nullable": old_nullable,
-                        "ordinal_position": old_ord,
-                    }, sort_keys=True),
-                    None,
-                ))
+                if not _latest_column_event_matches(
+                    cur,
+                    database_id=db_info.database_id,
+                    source_schema=src_schema,
+                    table_name=tbl_name,
+                    column_name=col_name,
+                    event_type="column_removed",
+                    after_obj=None,
+                ):
+                    events.append((
+                        run_id,
+                        observed_at,
+                        db_info.database_id,
+                        db_info.target_schema,
+                        src_schema,
+                        tbl_name,
+                        col_name,
+                        "column_removed",
+                        json.dumps({
+                            "pg_type": old_type,
+                            "is_nullable": old_nullable,
+                            "ordinal_position": old_ord,
+                        }, sort_keys=True),
+                        None,
+                    ))
 
         if removed_col_keys:
             execute_values(
@@ -709,6 +738,49 @@ def record_removed_databases(
     return events_written
 
 
+def _latest_column_event_matches(
+    cur: Any,
+    *,
+    database_id: str,
+    source_schema: str,
+    table_name: str,
+    column_name: str,
+    event_type: str,
+    after_obj: Any,
+) -> bool:
+    """Return True if the latest event for this column already matches ``event_type`` / ``after_obj``."""
+    cur.execute(
+        f"""
+        SELECT event_type, after_json
+        FROM {CATALOG_EVENTS_TABLE}
+        WHERE database_id = %s AND source_schema = %s AND table_name = %s AND column_name = %s
+        ORDER BY event_id DESC
+        LIMIT 1
+        """,
+        (database_id, source_schema, table_name, column_name),
+    )
+    row = cur.fetchone()
+    if not row:
+        return False
+    prev_event_type, prev_after = row[0], row[1]
+    if prev_event_type != event_type:
+        return False
+    if after_obj is None:
+        return True
+    if isinstance(prev_after, str):
+        prev_after = json.loads(prev_after)
+    if (
+        event_type in ("column_added", "column_type_changed")
+        and isinstance(prev_after, dict)
+        and isinstance(after_obj, dict)
+    ):
+        return (
+            normalize_pg_type_for_fingerprint(str(prev_after.get("pg_type") or ""))
+            == normalize_pg_type_for_fingerprint(str(after_obj.get("pg_type") or ""))
+        )
+    return prev_after == after_obj
+
+
 def record_drift_events_if_missing(
     wh_conn: Any,
     *,
@@ -730,42 +802,18 @@ def record_drift_events_if_missing(
     rows: list[tuple[Any, ...]] = []
 
     with wh_conn.cursor() as cur:
-        def _already_latest(col_name: str, event_type: str, after_obj: Any) -> bool:
-            cur.execute(
-                f"""
-                SELECT event_type, after_json
-                FROM {CATALOG_EVENTS_TABLE}
-                WHERE database_id = %s AND source_schema = %s AND table_name = %s AND column_name = %s
-                ORDER BY event_id DESC
-                LIMIT 1
-                """,
-                (database_id, source_schema, table_name, col_name),
-            )
-            row = cur.fetchone()
-            if not row:
-                return False
-            prev_event_type, prev_after = row[0], row[1]
-            if prev_event_type != event_type:
-                return False
-            if after_obj is None:
-                return True
-            if isinstance(prev_after, str):
-                prev_after = json.loads(prev_after)
-            if (
-                event_type in ("column_added", "column_type_changed")
-                and isinstance(prev_after, dict)
-                and isinstance(after_obj, dict)
-            ):
-                return (
-                    normalize_pg_type_for_fingerprint(str(prev_after.get("pg_type") or ""))
-                    == normalize_pg_type_for_fingerprint(str(after_obj.get("pg_type") or ""))
-                )
-            return prev_after == after_obj
-
         for item in drift_diff.get("added") or []:
             col_name = str(item["column"])
             after_obj = {"pg_type": item.get("pg_type")}
-            if not _already_latest(col_name, "column_added", after_obj):
+            if not _latest_column_event_matches(
+                cur,
+                database_id=database_id,
+                source_schema=source_schema,
+                table_name=table_name,
+                column_name=col_name,
+                event_type="column_added",
+                after_obj=after_obj,
+            ):
                 rows.append((
                     run_id, observed_at, database_id, target_schema,
                     source_schema, table_name, col_name, "column_added",
@@ -775,7 +823,15 @@ def record_drift_events_if_missing(
         for item in drift_diff.get("removed") or []:
             col_name = str(item["column"])
             before_obj = {"pg_type": item.get("pg_type")}
-            if not _already_latest(col_name, "column_removed", None):
+            if not _latest_column_event_matches(
+                cur,
+                database_id=database_id,
+                source_schema=source_schema,
+                table_name=table_name,
+                column_name=col_name,
+                event_type="column_removed",
+                after_obj=None,
+            ):
                 rows.append((
                     run_id, observed_at, database_id, target_schema,
                     source_schema, table_name, col_name, "column_removed",
@@ -786,7 +842,15 @@ def record_drift_events_if_missing(
             col_name = str(item["column"])
             before_obj = {"pg_type": item.get("before")}
             after_obj = {"pg_type": item.get("after")}
-            if not _already_latest(col_name, "column_type_changed", after_obj):
+            if not _latest_column_event_matches(
+                cur,
+                database_id=database_id,
+                source_schema=source_schema,
+                table_name=table_name,
+                column_name=col_name,
+                event_type="column_type_changed",
+                after_obj=after_obj,
+            ):
                 rows.append((
                     run_id, observed_at, database_id, target_schema,
                     source_schema, table_name, col_name, "column_type_changed",

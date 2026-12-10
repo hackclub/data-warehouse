@@ -846,14 +846,14 @@ class Database:
                    redacted_columns
             FROM ops.orchard_sync_table_status
             WHERE target_schema = %s
-              AND (warehouse_table_name = %s OR table_name = %s)
-            ORDER BY (warehouse_table_name = %s) DESC, source_schema, table_name
+              AND warehouse_table_name = %s
+            ORDER BY source_schema, table_name
             LIMIT 1
         """
         try:
             rows, _ = await self.execute_query_with_params(
                 status_sql,
-                (schema_name, table_name, table_name, table_name),
+                (schema_name, table_name),
             )
             return rows[0] if rows else None
         except (
