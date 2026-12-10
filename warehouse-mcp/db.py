@@ -55,6 +55,57 @@ def is_hidden_schema(schema_name: str) -> bool:
     return (schema_name or "").lower() in HIDDEN_SCHEMAS
 
 
+def filter_schemas(
+    schemas: List[str],
+    prefix: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: Optional[int] = None,
+) -> List[str]:
+    """Filter schema names by case-insensitive prefix and substring, then cap at ``limit``."""
+    if prefix:
+        low_prefix = prefix.lower()
+        schemas = [s for s in schemas if s.lower().startswith(low_prefix)]
+    if search:
+        low_search = search.lower()
+        schemas = [s for s in schemas if low_search in s.lower()]
+    if limit is not None:
+        schemas = schemas[:limit]
+    return schemas
+
+
+# Namespaces with one schema per Orchard program database or Airtable base. There
+# are thousands of them, so the unfiltered list_schemas reply counts them instead
+# of listing them.
+COLLAPSED_SCHEMA_PREFIXES = ("base_orchard_", "base_airtable_")
+
+
+def group_schemas(schemas: List[str]) -> Dict[str, List[str]]:
+    """Split schema names into the list_schemas overview groups, losing none.
+
+    Groups: ``marts`` (marts_*), ``base`` (other base_*), ``base_orchard_`` and
+    ``base_airtable_`` (the collapsed namespaces) and ``other`` (everything else).
+    """
+    groups: Dict[str, List[str]] = {
+        "marts": [],
+        "base": [],
+        "base_orchard_": [],
+        "base_airtable_": [],
+        "other": [],
+    }
+    for schema in schemas:
+        low = schema.lower()
+        collapsed = next((p for p in COLLAPSED_SCHEMA_PREFIXES if low.startswith(p)), None)
+        if collapsed:
+            groups[collapsed].append(schema)
+        elif low.startswith("marts_"):
+            groups["marts"].append(schema)
+        elif low.startswith("base_"):
+            groups["base"].append(schema)
+        else:
+            groups["other"].append(schema)
+    return groups
+
+
 # AdminShutdown, CrashShutdown and CannotConnectNow. A running query dies with these
 # when its backend ends, whatever the login's limits are.
 CONNECTION_LOST_SQLSTATES = {"57P01", "57P02", "57P03"}
@@ -749,8 +800,25 @@ class Database:
         # Unreachable: the loop either returns or raises.
         raise RuntimeError("query retry loop exited without a result")
 
-    async def list_schemas(self) -> List[str]:
-        """List all non-system schemas in the database, except the hidden internal ones."""
+    async def list_schemas(
+        self,
+        prefix: Optional[str] = None,
+        search: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> List[str]:
+        """List non-system schemas, except the hidden internal ones, with optional filtering.
+
+        ``prefix`` keeps names starting with it and ``search`` keeps names containing
+        it (both case-insensitive; empty strings do not filter). ``limit`` caps the
+        result after filtering.
+        """
+        if prefix is not None and not isinstance(prefix, str):
+            raise ValueError("prefix must be a string")
+        if search is not None and not isinstance(search, str):
+            raise ValueError("search must be a string")
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+                raise ValueError("limit must be a non-negative integer")
         sql = """
             SELECT schema_name
             FROM information_schema.schemata
@@ -760,7 +828,8 @@ class Database:
             ORDER BY schema_name;
         """
         rows, _ = await self.execute_query(sql)
-        return [row['schema_name'] for row in rows if not is_hidden_schema(row['schema_name'])]
+        schemas = [row['schema_name'] for row in rows if not is_hidden_schema(row['schema_name'])]
+        return filter_schemas(schemas, prefix=prefix, search=search, limit=limit)
 
     async def describe_schema(
         self,

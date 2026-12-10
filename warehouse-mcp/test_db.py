@@ -623,3 +623,38 @@ def test_hidden_internal_schemas_are_not_listed_or_described(server, monkeypatch
         for schema, text in answers["describe"].items():
             assert "not found" in text and "hidden_probe" not in text, schema
         assert answers["columns"] == ([], 0)
+
+
+def test_list_schemas_filters_by_prefix_search_and_limit(server, monkeypatch):
+    """list_schemas(prefix, search, limit) filters case-insensitively and never shows hidden schemas."""
+    with server.admin() as conn, conn.cursor() as cur:
+        for schema in ("base_airtable_gamma", "base_airtable_delta", "base_orchard_gamma", "marts_gamma"):
+            cur.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+        cur.execute("CREATE SCHEMA IF NOT EXISTS ops")
+
+    async def use(database):
+        answers = {
+            "all": await database.list_schemas(),
+            "empty_filters": await database.list_schemas(prefix="", search=""),
+            "prefix": await database.list_schemas(prefix="BASE_AIRTABLE_"),
+            "search": await database.list_schemas(search="Gamma"),
+            "both": await database.list_schemas(prefix="base_airtable_", search="delta"),
+            "limit": await database.list_schemas(prefix="base_airtable_", limit=1),
+            "zero": await database.list_schemas(limit=0),
+            "hidden": await database.list_schemas(search="ops"),
+        }
+        for bad in ({"limit": -1}, {"limit": True}, {"prefix": 3}, {"search": ["x"]}):
+            with pytest.raises(ValueError):
+                await database.list_schemas(**bad)
+        return answers
+
+    answers = _on_database(server.mcp_url(), monkeypatch, use)
+    assert answers["empty_filters"] == answers["all"]
+    assert answers["prefix"] == sorted(s for s in answers["all"] if s.startswith("base_airtable_"))
+    assert {"base_airtable_gamma", "base_airtable_delta"} <= set(answers["prefix"])
+    assert {"base_airtable_gamma", "base_orchard_gamma", "marts_gamma"} <= set(answers["search"])
+    assert "base_airtable_delta" not in answers["search"]
+    assert answers["both"] == ["base_airtable_delta"]
+    assert answers["limit"] == answers["prefix"][:1]
+    assert answers["zero"] == []
+    assert "ops" not in answers["hidden"] and "ops" not in answers["all"]
