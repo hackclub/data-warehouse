@@ -63,6 +63,20 @@ class AirtableSyncSettings:
     # Bounded multi-base concurrency sharing DualRateLimiter (1 <= max_workers <= 32).
     max_workers: int = 8
 
+    # Daily reconcile. Every request waits on its base's 1 req/s bucket, so the sweep
+    # moves at about one request per second per worker. A full sweep is well over 100k
+    # requests, so 8 workers needed more than 4 h and hit
+    # the job's 4 h max_runtime. 16 workers stay under the 20 req/s global bucket, and
+    # with the hourly warm/cold cycle (8 workers x 2 req/s) under Airtable's 50 req/s
+    # per-token cap.
+    reconcile_max_workers: int = 16
+    # After the soft deadline no new base or table starts; bases left over go first
+    # next run. At the hard deadline in-flight tables stop at the next page and roll
+    # back (nothing is half-written and no delete is counted). Both are measured from
+    # the start of the sweep and must leave room under the job's 4 h max_runtime.
+    reconcile_soft_deadline_s: int = 10_800
+    reconcile_hard_deadline_s: int = 12_600
+
     hot_interval_s: int = 60
     warm_interval_s: int = 300
     cold_interval_s: int = 1800
@@ -93,13 +107,19 @@ class AirtableSyncSettings:
             "cold_interval_s",
             "reconcile_interval_s",
             "catalog_full_sweep_interval_s",
+            "reconcile_soft_deadline_s",
+            "reconcile_hard_deadline_s",
         ):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive")
         if self.max_retries < 0:
             raise ValueError("max_retries must be non-negative")
-        if isinstance(self.max_workers, bool) or not (1 <= self.max_workers <= 32):
-            raise ValueError("max_workers must be between 1 and 32")
+        for name in ("max_workers", "reconcile_max_workers"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not (1 <= value <= 32):
+                raise ValueError(f"{name} must be between 1 and 32")
+        if self.reconcile_soft_deadline_s > self.reconcile_hard_deadline_s:
+            raise ValueError("reconcile_soft_deadline_s must not exceed reconcile_hard_deadline_s")
         if self.throttle_floor_per_s > self.per_base_rate_per_s:
             raise ValueError("throttle_floor_per_s must not exceed per_base_rate_per_s")
         if self.per_base_rate_per_s > self.global_rate_per_s:

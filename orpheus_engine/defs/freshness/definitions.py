@@ -524,7 +524,9 @@ def native_sync_history(instance: dg.DagsterInstance, key: dg.AssetKey) -> Nativ
 
     A run counts as a sync only if its metadata says bases_synced > 0. Skipped
     runs (skipped=True: lock held, config missing) and empty runs (a hot cycle
-    with no hot base reports status ok and bases_synced 0) are not syncs.
+    with no hot base reports status ok and bases_synced 0) are not syncs. Nor is
+    a run whose time budget left bases or tables for the next run
+    (bases_deferred or tables_deferred > 0): it did not cover every base.
     """
     records = instance.fetch_materializations(key, limit=_NATIVE_MATERIALIZATION_LOOKBACK).records
     last_synced = None
@@ -538,6 +540,10 @@ def native_sync_history(instance: dg.DagsterInstance, key: dg.AssetKey) -> Nativ
             scanned = _metadata_value(metadata, "bases_scanned")
             synced = _metadata_value(metadata, "bases_synced")
             tier_has_bases = bool((scanned or 0) > 0 or (synced or 0) > 0)
+        if (_metadata_value(metadata, "bases_deferred") or 0) > 0 or (
+            _metadata_value(metadata, "tables_deferred") or 0
+        ) > 0:
+            continue
         if (_metadata_value(metadata, "bases_synced") or 0) > 0:
             last_synced = datetime.fromtimestamp(record.timestamp, tz=timezone.utc)
             break

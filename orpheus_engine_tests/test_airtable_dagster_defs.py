@@ -11,7 +11,8 @@ import dagster as dg
 import pytest
 
 from orpheus_engine.defs.airtable_sync import definitions as at_defs
-from orpheus_engine.defs.airtable_sync.engine import SyncCycleReport
+from orpheus_engine.defs.airtable_sync.config import AirtableSyncSettings
+from orpheus_engine.defs.airtable_sync.engine import SweepBudget, SyncCycleReport
 from orpheus_engine.schedules import EXCLUDED_FROM_MAIN_JOB, materialize_all_assets_job
 
 
@@ -482,19 +483,20 @@ def test_legacy_airtable_raw_all_bases_and_dual_writer_are_mutually_exclusive(mo
 
 
 @pytest.mark.parametrize(
-    ("asset_fn", "runner_attr", "mode"),
+    ("asset_fn", "runner_attr", "mode", "workers_var"),
     [
-        (at_defs.airtable_hot_sync, "run_hot_sync", "hot"),
-        (at_defs.airtable_warm_cold_sync, "run_warm_cold_sync", "warm_cold"),
-        (at_defs.airtable_daily_reconcile, "run_reconcile", "reconcile"),
+        (at_defs.airtable_hot_sync, "run_hot_sync", "hot", "AIRTABLE_SYNC_MAX_WORKERS"),
+        (at_defs.airtable_warm_cold_sync, "run_warm_cold_sync", "warm_cold", "AIRTABLE_SYNC_MAX_WORKERS"),
+        (at_defs.airtable_daily_reconcile, "run_reconcile", "reconcile", "AIRTABLE_SYNC_RECONCILE_MAX_WORKERS"),
     ],
 )
 def test_data_assets_wire_max_workers_and_conn_factory_under_advisory_lock(
-    monkeypatch, asset_fn, runner_attr, mode
+    monkeypatch, asset_fn, runner_attr, mode, workers_var
 ):
     monkeypatch.setenv("AIRTABLE_SYNC_PAT", "patSynthetic12345.0123456789abcdef" * 2)
     monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgres://user:pass@localhost/wh")
-    monkeypatch.setenv("AIRTABLE_SYNC_MAX_WORKERS", "6")
+    monkeypatch.setenv("AIRTABLE_SYNC_MAX_WORKERS", "5")
+    monkeypatch.setenv(workers_var, "6")
 
     events: list[str] = []
     conns: list[Any] = []
@@ -534,6 +536,12 @@ def test_data_assets_wire_max_workers_and_conn_factory_under_advisory_lock(
     assert isinstance(res, dg.MaterializeResult)
     assert captured["max_workers"] == 6
     assert callable(captured["conn_factory"])
+    if mode == "reconcile":
+        budget = captured["budget"]
+        assert isinstance(budget, SweepBudget)
+        assert budget.may_start() and not budget.must_abort()
+        assert callable(captured["progress_fn"])
+        assert captured["reconcile_interval_s"] == 86_400
     # Main connection + worker connection opened inside lock and both closed before lock release
     assert len(conns) == 2 and all(c.closed for c in conns)
     assert events[0].startswith("lock_acquired:")
@@ -603,3 +611,16 @@ def test_metadata_assets_accept_real_report_dataclasses(monkeypatch):
     assert isinstance(perm_res, dg.MaterializeResult)
     assert perm_res.metadata["sync_run_id"] == "run-perm-1"
     assert perm_res.metadata["active_grants"] == 42
+
+
+def test_daily_reconcile_time_budget_ends_well_inside_the_job_max_runtime():
+    """A full sweep at 8 workers was cancelled at the 4 h max_runtime. The sweep's own budget must end first, with room for the final
+    vanished-base pass and for in-flight tables to roll back."""
+    settings = AirtableSyncSettings()
+    max_runtime_s = int(at_defs.airtable_daily_reconcile_job.tags["dagster/max_runtime"])
+    assert settings.reconcile_soft_deadline_s < settings.reconcile_hard_deadline_s
+    assert settings.reconcile_hard_deadline_s + 1800 <= max_runtime_s
+    assert settings.reconcile_max_workers == 16
+    # Every reconcile worker waits on a 1 req/s per-base bucket; all of them together
+    # must fit the 20 req/s global bucket of the reconcile client.
+    assert settings.reconcile_max_workers * settings.reconcile_per_base_rate_per_s <= settings.global_rate_per_s

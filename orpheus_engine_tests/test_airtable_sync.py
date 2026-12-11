@@ -9,7 +9,7 @@ import ast
 import copy
 import json
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -4629,3 +4629,208 @@ def test_reconcile_missing_base_circuit_breaker_and_dlt_schema_protection(epheme
             assert cur.fetchone()[0] is not None
     finally:
         conn.close()
+
+
+# =========================================================================================
+# Daily reconcile runtime budget (a full sweep at 8 workers x 1 req/s was cancelled at
+# the 4 h max_runtime)
+# =========================================================================================
+
+
+def _budget_bases(n_by_base: dict[str, int], t: datetime) -> FakeDualWriteClient:
+    """One single-table base per entry, ``n`` records each, all served in one page."""
+    bases, tables, pages = [], {}, {}
+    for bid, n in n_by_base.items():
+        tid = "tbl" + bid[3:]
+        bases.append({"id": bid, "name": f"Budget {bid[-1]}"})
+        tables[bid] = [{"id": tid, "name": "Items", "fields": [{"id": "fldVal", "name": "Val", "type": "singleLineText"}]}]
+        pages[(bid, tid)] = [({"records": [{"id": f"rec{i:03d}", "fields": {"fldVal": str(i)}} for i in range(n)]}, t)]
+    return FakeDualWriteClient(bases=bases, tables_by_base=tables, pages_by_table=pages)
+
+
+def test_order_bases_for_reconcile_most_overdue_then_largest_first():
+    from orpheus_engine.defs.airtable_sync import order_bases_for_reconcile
+
+    now = datetime(2026, 12, 12, 9, 0, tzinfo=timezone.utc)
+    day = 86_400
+    stats = {
+        "appSmallYday0001": (datetime(2026, 12, 11, 9, 5, tzinfo=timezone.utc), 10),
+        "appBigYday000001": (datetime(2026, 12, 11, 11, 40, tzinfo=timezone.utc), 400_000),  # later hour, same cycle
+        "appDeferred00001": (datetime(2026, 12, 10, 9, 30, tzinfo=timezone.utc), 5),  # left over 2 cycles ago
+        "appNeverSwept001": (None, 0),  # base or tables never reconciled
+    }
+    bases = [{"id": b} for b in ("appSmallYday0001", "appBigYday000001", "appDeferred00001", "appNeverSwept001", "appNewBase000001")]
+    ordered = [b["id"] for b in order_bases_for_reconcile(bases, stats, now=now, interval_s=day)]
+    assert ordered == [
+        "appNeverSwept001",
+        "appNewBase000001",  # not in ops.airtable_sync_state yet
+        "appDeferred00001",
+        "appBigYday000001",
+        "appSmallYday0001",
+    ]
+
+
+def test_sweep_budget_soft_and_hard_deadlines_and_stop():
+    from orpheus_engine.defs.airtable_sync import SweepBudget
+
+    clock = [100.0]
+    budget = SweepBudget(soft_deadline_s=10, hard_deadline_s=20, clock=lambda: clock[0])
+    assert budget.may_start() and not budget.must_abort()
+    clock[0] = 110.0
+    assert not budget.may_start() and not budget.must_abort()
+    clock[0] = 120.0
+    assert budget.must_abort()
+    unbounded = SweepBudget()
+    assert unbounded.may_start() and not unbounded.must_abort()
+    unbounded.request_stop()
+    assert unbounded.stop_requested and not unbounded.may_start() and unbounded.must_abort()
+    with pytest.raises(ValueError):
+        SweepBudget(soft_deadline_s=30, hard_deadline_s=20)
+
+
+def test_reconcile_settings_validate_workers_and_deadlines():
+    s = AirtableSyncSettings()
+    assert (s.reconcile_max_workers, s.reconcile_soft_deadline_s, s.reconcile_hard_deadline_s) == (16, 10_800, 12_600)
+    env = AirtableSyncSettings.from_env({"AIRTABLE_SYNC_RECONCILE_MAX_WORKERS": "12", "AIRTABLE_SYNC_RECONCILE_SOFT_DEADLINE_S": "600"})
+    assert env.reconcile_max_workers == 12 and env.reconcile_soft_deadline_s == 600
+    for bad in ({"reconcile_max_workers": 0}, {"reconcile_max_workers": 33}, {"reconcile_soft_deadline_s": 13_000}):
+        with pytest.raises(ValueError):
+            AirtableSyncSettings(**bad)
+
+
+def test_reconcile_soft_deadline_defers_bases_and_next_run_takes_them_first_real_postgres(ephemeral_pg):  # noqa: F811
+    from orpheus_engine.defs.airtable_sync import SweepBudget, run_reconcile
+
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_reconcile_budget_soft"))
+    t0 = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)
+    sizes = {"appBudgetBaseA01": 3, "appBudgetBaseB01": 1, "appBudgetBaseC01": 2}
+    client = _budget_bases(sizes, t0)
+    r0 = run_reconcile(client, conn, confirm_deletes_via_api=False, now_fn=lambda: t0)
+    assert r0.status == "ok" and r0.bases_synced == 3 and r0.bases_deferred == 0
+
+    # Next day the soft deadline passes while the first (largest) base is being swept.
+    t1 = t0 + timedelta(days=1)
+    clock = [0.0]
+    budget = SweepBudget(soft_deadline_s=10, hard_deadline_s=20, clock=lambda: clock[0])
+    real_list = client.list_records_page_with_meta
+
+    def _list_then_advance(*a, **kw):
+        out = real_list(*a, **kw)
+        clock[0] = 15.0  # past soft, before hard: the in-flight table still finishes
+        return out
+
+    client.list_records_page_with_meta = _list_then_advance
+    client.list_calls.clear()
+    r1 = run_reconcile(client, conn, confirm_deletes_via_api=False, now_fn=lambda: t1, budget=budget)
+    assert r1.status == "ok" and not r1.errors
+    assert (r1.bases_synced, r1.bases_deferred, r1.tables_synced) == (1, 2, 1)
+    assert [c["base_id"] for c in client.list_calls] == ["appBudgetBaseA01"]
+    reconciled = dict(_q(conn, "SELECT base_id, last_reconciled_at FROM ops.airtable_sync_state"))
+    assert reconciled == {"appBudgetBaseA01": t1, "appBudgetBaseB01": t0, "appBudgetBaseC01": t0}
+
+    # The run after takes the two deferred bases (two cycles behind) before A, largest first.
+    client.list_records_page_with_meta = real_list
+    client.list_calls.clear()
+    t2 = t0 + timedelta(days=2)
+    r2 = run_reconcile(client, conn, confirm_deletes_via_api=False, now_fn=lambda: t2)
+    assert r2.status == "ok" and r2.bases_synced == 3
+    assert [c["base_id"] for c in client.list_calls] == ["appBudgetBaseC01", "appBudgetBaseB01", "appBudgetBaseA01"]
+    conn.close()
+
+
+def test_reconcile_hard_deadline_rolls_back_the_table_and_never_counts_a_miss_real_postgres(ephemeral_pg):  # noqa: F811
+    """A sweep cut off mid-table commits nothing: rows, cursor, presence marks and
+    missed-sweep counts stay as they were, so it can never push a record toward
+    the 2-sweep hard delete."""
+    from orpheus_engine.defs.airtable_sync import SweepBudget, run_reconcile
+
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_reconcile_budget_hard"))
+    base_id, table_id = "appBudgetHard001", "tblBudgetHard001"
+    recs = [{"id": f"rec{i:03d}", "fields": {"fldVal": f"v{i}"}} for i in range(30)]
+    t0 = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)
+    client = FakeDualWriteClient(
+        bases=[{"id": base_id, "name": "Budget Hard"}],
+        tables_by_base={base_id: [{"id": table_id, "name": "Items", "fields": [{"id": "fldVal", "name": "Val", "type": "singleLineText"}]}]},
+        pages_by_table={(base_id, table_id): [({"records": recs[:15], "offset": "1"}, t0), ({"records": recs[15:]}, t0)]},
+    )
+    assert run_reconcile(client, conn, confirm_deletes_via_api=False, now_fn=lambda: t0).status == "ok"
+    state_before = _q(conn, "SELECT last_cursor_ts, last_reconciled_at, row_count FROM ops.airtable_sync_state")
+
+    # rec029 is gone from Airtable; the hard deadline passes after the first page.
+    t1 = t0 + timedelta(hours=1)
+    client.pages_by_table[(base_id, table_id)] = [({"records": recs[:15], "offset": "1"}, t1), ({"records": recs[15:29]}, t1)]
+    clock = [0.0]
+    budget = SweepBudget(soft_deadline_s=10, hard_deadline_s=20, clock=lambda: clock[0])
+    real_list = client.list_records_page_with_meta
+
+    def _list_then_expire(*a, **kw):
+        out = real_list(*a, **kw)
+        clock[0] = 25.0
+        return out
+
+    client.list_records_page_with_meta = _list_then_expire
+    client.list_calls.clear()
+    r1 = run_reconcile(client, conn, confirm_deletes_via_api=False, now_fn=lambda: t1, budget=budget)
+    assert r1.status == "ok" and not r1.errors
+    assert (r1.tables_deferred, r1.bases_deferred, r1.rows_deleted) == (1, 1, 0)
+    assert len(client.list_calls) == 1  # stopped before page 2
+    assert _q(conn, "SELECT last_cursor_ts, last_reconciled_at, row_count FROM ops.airtable_sync_state") == state_before
+    assert _n(conn, "SELECT COUNT(*) FROM ops.airtable_sync_record_presence WHERE missed_sweep_count > 0") == 0
+    assert _n(conn, "SELECT COUNT(*) FROM ops.airtable_sync_record_presence WHERE last_seen_sweep_at <> %s", (t0,)) == 0
+    assert _n(conn, "SELECT COUNT(*) FROM base_airtable_raw_all_bases.records WHERE _synced_at <> %s", (t0,)) == 0
+    assert _n(conn, "SELECT consecutive_errors FROM ops.airtable_sync_state") == 0
+
+    # The next full sweep sees rec029 missing for the first time only: no delete yet.
+    client.list_records_page_with_meta = real_list
+    t2 = t0 + timedelta(days=1)
+    client.pages_by_table[(base_id, table_id)] = [({"records": recs[:15], "offset": "1"}, t2), ({"records": recs[15:29]}, t2)]
+    r2 = run_reconcile(client, conn, confirm_deletes_via_api=False, now_fn=lambda: t2)
+    assert r2.status == "ok" and r2.rows_deleted == 0
+    assert _q(conn, "SELECT record_id, missed_sweep_count FROM ops.airtable_sync_record_presence WHERE missed_sweep_count > 0") == [("rec029", 1)]
+    assert _n(conn, "SELECT COUNT(*) FROM base_airtable_budget_hard.items") == 30
+    conn.close()
+
+
+def test_interrupted_reconcile_cancels_queued_bases_and_stops_in_flight_tables_real_postgres(ephemeral_pg):  # noqa: F811
+    """Dagster cancels a run by interrupting the step's main thread. The cycle must not
+    keep draining its queue afterwards (a cancelled run kept writing for 40 minutes)."""
+    from orpheus_engine.defs.airtable_sync import SweepBudget, run_reconcile
+
+    dsn = _wh(ephemeral_pg, "at_reconcile_interrupt")
+    conn = psycopg2.connect(dsn)
+    t0 = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)
+    n_bases = 10
+    client = _budget_bases({f"appInterrupt{i:04d}": 2 for i in range(n_bases)}, t0)
+    real_list = client.list_records_page_with_meta
+
+    def _slow_list(*a, **kw):
+        time.sleep(0.3)
+        return real_list(*a, **kw)
+
+    client.list_records_page_with_meta = _slow_list
+    budget = SweepBudget()
+
+    class _Cancelled(BaseException):
+        pass
+
+    def _cancel_after_first(_res, done, _total):
+        raise _Cancelled()
+
+    opened: list[Any] = []
+
+    def _factory():
+        c = psycopg2.connect(dsn)
+        opened.append(c)
+        return c
+
+    with pytest.raises(_Cancelled):
+        run_reconcile(
+            client, conn, confirm_deletes_via_api=False, now_fn=lambda: t0,
+            max_workers=2, conn_factory=_factory, budget=budget, progress_fn=_cancel_after_first,
+        )
+    assert budget.stop_requested
+    started = {c["base_id"] for c in client.list_calls}
+    assert len(started) <= 3, started  # 2 in flight + at most one picked up before the stop
+    assert all(c.closed for c in opened)
+    assert _n(conn, "SELECT COUNT(DISTINCT base_id) FROM ops.airtable_sync_state") <= len(started)
+    conn.close()

@@ -23,7 +23,9 @@ Data (Option C single-fetch dual-writer into ``base_airtable_<slug>.*`` and
   or ``ops.airtable_sync_state.tier = 'hot'``), started by ``airtable_hot_sync_sensor``.
 - ``airtable_warm_cold_sync``: hourly incremental poll of all non-hot bases.
 - ``airtable_daily_reconcile``: daily full sweep with safe 2-sweep / 404 hard-delete
-  detection and a >5% (and >10 rows) circuit breaker.
+  detection and a >5% (and >10 rows) circuit breaker. It runs 16 bases at a time,
+  most overdue then largest first, and stops starting bases after 3 h (in-flight
+  tables roll back at 3.5 h) so it always ends inside the job's 4 h max_runtime.
 
 Missing configuration: when ``AIRTABLE_SYNC_PAT`` (or legacy PAT) / warehouse URL
 is unset, assets log a warning and return a materialization with ``skipped=True``
@@ -38,6 +40,7 @@ syncs wherever the metadata schedule was on. All five assets are listed in
 
 import hashlib
 import os
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
@@ -73,6 +76,7 @@ from .config import (
 )
 from .engine import (
     SYNC_STATE_TABLE,
+    SweepBudget,
     run_hot_sync,
     run_reconcile,
     run_warm_cold_sync,
@@ -211,6 +215,22 @@ def _table_status_counts(conn: Any) -> dict[str, int]:
     return counts
 
 
+PROGRESS_LOG_EVERY_BASES = 100
+
+
+def _progress_logger(context: dg.AssetExecutionContext, label: str) -> Any:
+    """``progress_fn`` for a sync cycle: one Dagster log line per 100 bases and at the end."""
+    started = time.monotonic()
+
+    def _log(_result: Any, done: int, total: int) -> None:
+        if done % PROGRESS_LOG_EVERY_BASES and done != total:
+            return
+        elapsed_min = (time.monotonic() - started) / 60
+        context.log.info(f"{label}: {done}/{total} bases done after {elapsed_min:.1f} min")
+
+    return _log
+
+
 def _cycle_metadata(report: Any) -> dict[str, Any]:
     return {
         "mode": report.mode,
@@ -221,6 +241,8 @@ def _cycle_metadata(report: Any) -> dict[str, Any]:
         "tables_synced": report.tables_synced,
         "tables_excluded": report.tables_excluded,
         "tables_errored": report.tables_errored,
+        "bases_deferred": report.bases_deferred,
+        "tables_deferred": report.tables_deferred,
         "rows_fetched": report.rows_fetched,
         "rows_written_typed": report.rows_written_typed,
         "rows_written_raw": report.rows_written_raw,
@@ -467,7 +489,9 @@ def airtable_warm_cold_sync(context: dg.AssetExecutionContext) -> dg.Materialize
     compute_kind="postgres",
     description=(
         "Daily full reconciliation sweep across Airtable bases with 2-sweep / 404 "
-        "hard-delete detection, 10-minute grace period, and >5% delete circuit breaker."
+        "hard-delete detection, 10-minute grace period, and >5% delete circuit breaker. "
+        "Most overdue, then largest, bases first; a time budget well inside the job's "
+        "max_runtime defers any leftover bases to the next run."
     ),
 )
 def airtable_daily_reconcile(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
@@ -480,21 +504,33 @@ def airtable_daily_reconcile(context: dg.AssetExecutionContext) -> dg.Materializ
     with _try_warehouse_lock(wh_url, DAILY_RECONCILE_LOCK_NAME) as acquired:
         if not acquired:
             return _skipped(context, "another airtable_daily_reconcile cycle holds the warehouse advisory lock")
+        budget = SweepBudget(
+            soft_deadline_s=settings.reconcile_soft_deadline_s,
+            hard_deadline_s=settings.reconcile_hard_deadline_s,
+        )
         conn = _connect_warehouse(wh_url)
         try:
             with AirtableClient.for_reconcile(settings.require_pat(), settings) as client:
                 report = run_reconcile(
                     client,
                     conn,
-                    max_workers=settings.max_workers,
+                    max_workers=settings.reconcile_max_workers,
                     conn_factory=lambda: _connect_warehouse(wh_url),
                     secrets=settings.secrets,
+                    budget=budget,
+                    reconcile_interval_s=settings.reconcile_interval_s,
+                    progress_fn=_progress_logger(context, "Airtable daily reconcile"),
                 )
         finally:
             conn.close()
 
     metadata = _cycle_metadata(report)
     context.log.info(f"Airtable daily reconcile: {metadata}")
+    if report.bases_deferred or report.tables_deferred:
+        context.log.warning(
+            f"Airtable daily reconcile reached its time budget: {report.bases_deferred} base(s) and "
+            f"{report.tables_deferred} table(s) were left for the next run, which takes them first."
+        )
     if report.errors:
         metadata["error_details"] = dg.MetadataValue.json(report.errors)
         raise dg.Failure(

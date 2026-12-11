@@ -182,7 +182,7 @@ def _cmd_run_warm_cold(args: argparse.Namespace) -> int:
 
 
 def _cmd_reconcile(args: argparse.Namespace) -> int:
-    settings = AirtableSyncSettings.from_env(max_workers=args.max_workers)
+    settings = AirtableSyncSettings.from_env(reconcile_max_workers=args.max_workers)
     conn = _connect(args)
     try:
         with AirtableClient.for_reconcile(settings.require_pat(), settings) as client:
@@ -194,7 +194,8 @@ def _cmd_reconcile(args: argparse.Namespace) -> int:
                 dual_write_raw_all_bases=not args.no_dual_write_raw_all_bases,
                 confirm_deletes_via_api=not args.no_confirm_deletes,
                 secrets=settings.secrets,
-                max_workers=settings.max_workers,
+                max_workers=settings.reconcile_max_workers,
+                reconcile_interval_s=settings.reconcile_interval_s,
                 conn_factory=lambda: _connect(args),
             )
     finally:
@@ -347,7 +348,10 @@ def build_parser() -> argparse.ArgumentParser:
             "--max-workers",
             type=int,
             default=None,
-            help="Max bases to sync concurrently (1-32; default: AIRTABLE_SYNC_MAX_WORKERS or 8)",
+            help=(
+                "Max bases to sync concurrently (1-32; default: AIRTABLE_SYNC_MAX_WORKERS or 8, "
+                "reconcile: AIRTABLE_SYNC_RECONCILE_MAX_WORKERS or 16)"
+            ),
         )
 
     hot = sub.add_parser("run-hot", help="Run incremental sync over configured hot Airtable bases")

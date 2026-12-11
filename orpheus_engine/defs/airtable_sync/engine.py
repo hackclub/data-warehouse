@@ -133,7 +133,7 @@ class TableSyncResult:
     table_name: str
     target_schema: str | None
     target_table: str | None
-    status: str  # "ok", "skipped_excluded", "skipped_locked", "error"
+    status: str  # "ok", "skipped_excluded", "skipped_locked", "deferred", "error"
     mode: str  # "incremental", "full", "reconcile"
     rows_fetched: int = 0
     rows_written_typed: int = 0
@@ -150,7 +150,7 @@ class BaseSyncResult:
     base_id: str
     base_name: str
     target_schema: str
-    status: str  # "ok", "skipped_excluded", "error"
+    status: str  # "ok", "skipped_excluded", "deferred", "error"
     typed_skipped_dlt_managed: bool = False
     tables: list[TableSyncResult] = field(default_factory=list)
     tables_purged: int = 0
@@ -185,6 +185,9 @@ class SyncCycleReport:
     tables_synced: int = 0
     tables_excluded: int = 0
     tables_errored: int = 0
+    # Bases/tables a time budget or stop request left for the next cycle.
+    bases_deferred: int = 0
+    tables_deferred: int = 0
     rows_fetched: int = 0
     rows_written_typed: int = 0
     rows_written_raw: int = 0
@@ -204,6 +207,8 @@ class SyncCycleReport:
             "tables_synced": self.tables_synced,
             "tables_excluded": self.tables_excluded,
             "tables_errored": self.tables_errored,
+            "bases_deferred": self.bases_deferred,
+            "tables_deferred": self.tables_deferred,
             "rows_fetched": self.rows_fetched,
             "rows_written_typed": self.rows_written_typed,
             "rows_written_raw": self.rows_written_raw,
@@ -212,6 +217,53 @@ class SyncCycleReport:
             "duration_ms": self.duration_ms,
             "errors": self.errors,
         }
+
+
+class SweepDeferred(Exception):
+    """Raised inside one table's page loop when its sweep must stop; the table rolls back."""
+
+
+class SweepBudget:
+    """Time budget and stop signal shared by every worker of one sync cycle.
+
+    ``may_start()`` turns False at the soft deadline: no new base or table starts.
+    ``must_abort()`` turns True at the hard deadline or after ``request_stop()``
+    (e.g. the run was cancelled): in-flight tables stop at the next page and roll
+    back their whole transaction, so no row, cursor, presence mark or delete from
+    that table is committed. Deadlines are seconds from construction.
+    """
+
+    def __init__(
+        self,
+        soft_deadline_s: float | None = None,
+        hard_deadline_s: float | None = None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        if soft_deadline_s is not None and hard_deadline_s is not None and soft_deadline_s > hard_deadline_s:
+            raise ValueError("soft_deadline_s must not exceed hard_deadline_s")
+        self._clock = clock
+        start = clock()
+        self.soft_deadline = None if soft_deadline_s is None else start + float(soft_deadline_s)
+        self.hard_deadline = None if hard_deadline_s is None else start + float(hard_deadline_s)
+        self._stop = threading.Event()
+
+    def request_stop(self) -> None:
+        self._stop.set()
+
+    @property
+    def stop_requested(self) -> bool:
+        return self._stop.is_set()
+
+    def may_start(self) -> bool:
+        if self._stop.is_set():
+            return False
+        return self.soft_deadline is None or self._clock() < self.soft_deadline
+
+    def must_abort(self) -> bool:
+        if self._stop.is_set():
+            return True
+        return self.hard_deadline is not None and self._clock() >= self.hard_deadline
 
 
 # ---------------------------------------------------------------------------
@@ -2037,10 +2089,13 @@ def sync_table(
     other_tables_for_drift: Mapping[str, tuple[Mapping[str, CatalogField], set[str] | None]] | None = None,
     now_fn: Any = None,
     secrets: Iterable[str] = (),
+    budget: SweepBudget | None = None,
 ) -> TableSyncResult:
     """Fetch, sanitize ONCE, and dual-write one Airtable table atomically.
 
-    ``mode`` is ``"incremental"``, ``"full"``, or ``"reconcile"``.
+    ``mode`` is ``"incremental"``, ``"full"``, or ``"reconcile"``. When ``budget``
+    says to abort, the page loop stops and the table's data transaction rolls back
+    (status ``"deferred"``): no rows, cursor, presence marks or deletes commit.
     """
     table_id = str(table_meta["id"])
     table_name = str(table_meta.get("name") or table_id)
@@ -2265,6 +2320,8 @@ def sync_table(
                 )
             else:
                 while True:
+                    if budget is not None and budget.must_abort():
+                        raise SweepDeferred(f"{base_id}/{table_id}")
                     page, server_date = client.list_records_page_with_meta(
                         base_id,
                         table_id,
@@ -2499,6 +2556,18 @@ def sync_table(
             typed_skipped_dlt_managed=not write_typed,
             circuit_breaker_tripped=circuit_breaker_tripped,
             cursor_ts=new_cursor_ts,
+        )
+    except SweepDeferred:
+        conn.rollback()
+        return TableSyncResult(
+            base_id=base_id,
+            table_id=table_id,
+            table_name=table_name,
+            target_schema=target_schema if write_typed else None,
+            target_table=target_table if write_typed else None,
+            status="deferred",
+            mode=mode,
+            typed_skipped_dlt_managed=not write_typed,
         )
     except Exception as exc:
         conn.rollback()
@@ -3006,8 +3075,14 @@ def sync_base(
     confirm_deletes_via_api: bool = True,
     now_fn: Any = None,
     secrets: Iterable[str] = (),
+    budget: SweepBudget | None = None,
 ) -> BaseSyncResult:
-    """Sync all tables of one Airtable base."""
+    """Sync all tables of one Airtable base.
+
+    Past ``budget``'s soft deadline no further table starts; those tables are
+    reported ``"deferred"`` and the base's status is ``"deferred"`` (unless a table
+    errored).
+    """
     canon_schema = canonical_schema or canonical_base_schema_name(base_id, base_name)
     is_dlt_managed = (canon_schema in dlt_managed_schemas) or (target_schema in dlt_managed_schemas)
     write_typed = include_dlt_managed or not is_dlt_managed
@@ -3150,6 +3225,20 @@ def sync_base(
         tid = str(tbl.get("id") or "")
         if not tid:
             continue
+        if budget is not None and not budget.may_start():
+            table_results.append(
+                TableSyncResult(
+                    base_id=base_id,
+                    table_id=tid,
+                    table_name=str(tbl.get("name") or tid),
+                    target_schema=target_schema if write_typed else None,
+                    target_table=table_names[tid] if write_typed else None,
+                    status="deferred",
+                    mode=mode,
+                    typed_skipped_dlt_managed=not write_typed,
+                )
+            )
+            continue
         res = sync_table(
             client,
             conn,
@@ -3171,13 +3260,17 @@ def sync_base(
             other_tables_for_drift=other_tables_for_drift,
             now_fn=now_fn,
             secrets=secrets,
+            budget=budget,
         )
         table_results.append(res)
 
     tables_purged = 0
     purged_table_rows_deleted = 0
     base_cb_tripped = False
-    if mode == "reconcile":
+    # Missing-table detection compares the live table list with what the warehouse
+    # knows, so it does not depend on which tables were swept this run. Skip it
+    # only when the cycle was told to stop (e.g. the run was cancelled).
+    if mode == "reconcile" and not (budget is not None and budget.stop_requested):
         live_table_ids = {str(t["id"]) for t in tables if t.get("id")}
         try:
             tables_purged, purged_table_rows_deleted, base_cb_tripped = _reconcile_missing_tables(
@@ -3207,11 +3300,12 @@ def sync_base(
             )
 
     has_error = any(t.status == "error" for t in table_results)
+    has_deferred = any(t.status == "deferred" for t in table_results)
     return BaseSyncResult(
         base_id=base_id,
         base_name=base_name,
         target_schema=target_schema,
-        status="error" if has_error else "ok",
+        status="error" if has_error else ("deferred" if has_deferred else "ok"),
         typed_skipped_dlt_managed=not write_typed,
         tables=table_results,
         tables_purged=tables_purged,
@@ -3296,6 +3390,50 @@ def resolve_hot_base_ids(conn: Any, explicit_base_ids: Iterable[str] | None = No
     return ids
 
 
+def _load_reconcile_base_stats(conn: Any) -> dict[str, tuple[datetime | None, int]]:
+    """``{base_id: (oldest last_reconciled_at, total row_count)}`` from ``ops.airtable_sync_state``."""
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT base_id, MIN(last_reconciled_at), COALESCE(SUM(row_count), 0)
+            FROM {SYNC_STATE_TABLE}
+            GROUP BY base_id
+            """
+        )
+        return {str(bid): (last, int(rows or 0)) for bid, last, rows in cur.fetchall() if bid}
+
+
+def order_bases_for_reconcile(
+    bases: Iterable[Mapping[str, Any]],
+    stats: Mapping[str, tuple[datetime | None, int]],
+    *,
+    now: datetime,
+    interval_s: float,
+) -> list[Mapping[str, Any]]:
+    """Order bases so a time-budgeted reconcile is fair and finishes early.
+
+    Most overdue first: never reconciled, then by how many reconcile intervals ago
+    the base's oldest table was reconciled (rounded, so one daily cycle's bases tie
+    whatever hour they ran). A base deferred by yesterday's budget is two cycles
+    behind and goes before every base swept yesterday. Within a tie, the largest
+    base (by stored row count) goes first, so the long bases start while every
+    worker is free instead of running alone at the end.
+    """
+
+    def key(base: Mapping[str, Any]) -> tuple[float, int, str]:
+        bid = str(base.get("id") or "")
+        last, rows = stats.get(bid, (None, 0))
+        if last is None:
+            behind = math.inf
+        else:
+            if last.tzinfo is None:
+                last = last.replace(tzinfo=timezone.utc)
+            behind = float(round(max(0.0, (now - last).total_seconds()) / interval_s))
+        return (-behind, -int(rows), bid)
+
+    return sorted(bases, key=key)
+
+
 def run_sync_cycle(
     client: AirtableClient,
     conn: Any,
@@ -3313,6 +3451,9 @@ def run_sync_cycle(
     secrets: Iterable[str] = (),
     max_workers: int = 1,
     conn_factory: Callable[[], Any] | None = None,
+    budget: SweepBudget | None = None,
+    reconcile_interval_s: float = 86_400,
+    progress_fn: Callable[[BaseSyncResult, int, int], None] | None = None,
 ) -> SyncCycleReport:
     """Run one sync cycle across selected Airtable bases.
 
@@ -3321,8 +3462,17 @@ def run_sync_cycle(
     where each worker thread reuses one thread-local Postgres connection (closed
     unconditionally before returning). All shared schema/table DDL completes and
     commits on ``conn`` before any worker threads start.
+
+    ``budget`` bounds the cycle (see ``SweepBudget``); bases it leaves unstarted are
+    reported ``"deferred"``, not as errors. If the calling thread is interrupted
+    (e.g. Dagster cancels the run), queued bases are cancelled and in-flight tables
+    stop at their next page and roll back before the interrupt propagates.
+    Reconcile cycles visit the most overdue, then largest, bases first
+    (``order_bases_for_reconcile``). ``progress_fn(result, done, total)`` is called
+    on the calling thread after each base.
     """
     t0 = time.monotonic()
+    budget = budget if budget is not None else SweepBudget()
     # CRITICAL DDL pre-step: complete & commit all shared schema/table DDL and
     # schema-name resolution on the main connection BEFORE spawning any workers so
     # worker threads never race on CREATE TABLE / ALTER TABLE on shared tables.
@@ -3361,6 +3511,14 @@ def run_sync_cycle(
             seen_selected_ids.add(bid)
             selected.append(b)
 
+    if mode == "reconcile" and len(selected) > 1:
+        selected = order_bases_for_reconcile(
+            selected,
+            _load_reconcile_base_stats(conn),
+            now=(now_fn or (lambda: datetime.now(timezone.utc)))(),
+            interval_s=reconcile_interval_s,
+        )
+
     report = SyncCycleReport(mode=mode, status="ok", bases_scanned=len(selected))
     for missing_bid in missing_requested:
         if require_requested_bases or not selected:
@@ -3377,10 +3535,21 @@ def run_sync_cycle(
                 len(selected),
             )
 
+    def _deferred_base(base: Mapping[str, Any]) -> BaseSyncResult:
+        bid = str(base["id"])
+        return BaseSyncResult(
+            base_id=bid,
+            base_name=str(base.get("name") or bid),
+            target_schema=all_schema_names[bid],
+            status="deferred",
+        )
+
     def _run_one_base(base: Mapping[str, Any], active_conn: Any) -> BaseSyncResult:
         bid = str(base["id"])
         bname = str(base.get("name") or bid)
         canon_schema = canonical_base_schema_name(bid, bname)
+        if not budget.may_start():
+            return _deferred_base(base)
         try:
             return sync_base(
                 client,
@@ -3397,6 +3566,7 @@ def run_sync_cycle(
                 confirm_deletes_via_api=confirm_deletes_via_api,
                 now_fn=now_fn,
                 secrets=secrets,
+                budget=budget,
             )
         except Exception as exc:
             try:
@@ -3419,7 +3589,12 @@ def run_sync_cycle(
     )
 
     if effective_workers == 1:
-        base_results = [_run_one_base(base, conn) for base in selected]
+        base_results = []
+        for done, base in enumerate(selected, start=1):
+            bres = _run_one_base(base, conn)
+            base_results.append(bres)
+            if progress_fn is not None:
+                progress_fn(bres, done, len(selected))
     else:
         # Close the read transaction opened by _load_persisted_base_schemas() so the main
         # connection does not sit idle-in-transaction while worker threads execute.
@@ -3466,27 +3641,41 @@ def run_sync_cycle(
             return res
 
         ordered_results: list[BaseSyncResult | None] = [None] * len(selected)
+        executor = ThreadPoolExecutor(max_workers=effective_workers, thread_name_prefix="airtable-sync")
         try:
-            with ThreadPoolExecutor(max_workers=effective_workers, thread_name_prefix="airtable-sync") as executor:
-                future_to_idx = {
-                    executor.submit(_worker, base): idx for idx, base in enumerate(selected)
-                }
-                for fut in as_completed(future_to_idx):
-                    idx = future_to_idx[fut]
-                    base = selected[idx]
-                    try:
-                        ordered_results[idx] = fut.result()
-                    except Exception as exc:
-                        bid = str(base["id"])
-                        bname = str(base.get("name") or bid)
-                        redacted = redact_secrets(f"{type(exc).__name__}: {exc}", secrets, max_chars=500)
-                        ordered_results[idx] = BaseSyncResult(
-                            base_id=bid,
-                            base_name=bname,
-                            target_schema=all_schema_names[bid],
-                            status="error",
-                            error=redacted,
-                        )
+            future_to_idx = {
+                executor.submit(_worker, base): idx for idx, base in enumerate(selected)
+            }
+            done = 0
+            for fut in as_completed(future_to_idx):
+                idx = future_to_idx[fut]
+                base = selected[idx]
+                try:
+                    ordered_results[idx] = fut.result()
+                except Exception as exc:
+                    bid = str(base["id"])
+                    bname = str(base.get("name") or bid)
+                    redacted = redact_secrets(f"{type(exc).__name__}: {exc}", secrets, max_chars=500)
+                    ordered_results[idx] = BaseSyncResult(
+                        base_id=bid,
+                        base_name=bname,
+                        target_schema=all_schema_names[bid],
+                        status="error",
+                        error=redacted,
+                    )
+                done += 1
+                if progress_fn is not None:
+                    progress_fn(ordered_results[idx], done, len(selected))
+        except BaseException:
+            # Interrupted (e.g. Dagster cancelled the run at max_runtime). A plain
+            # `with ThreadPoolExecutor` would keep draining every queued base after
+            # the run was marked failed (a cancelled run kept writing for 40 min).
+            # Drop the queue and make in-flight tables roll back at their next page.
+            budget.request_stop()
+            executor.shutdown(wait=True, cancel_futures=True)
+            raise
+        else:
+            executor.shutdown(wait=True)
         finally:
             with conns_lock:
                 to_close = list(opened_conns)
@@ -3507,6 +3696,8 @@ def run_sync_cycle(
             report.bases_skipped_dlt_managed += 1
         if bres.status == "ok":
             report.bases_synced += 1
+        elif bres.status == "deferred":
+            report.bases_deferred += 1
         elif bres.status == "error" and bres.error:
             report.errors.append({"base_id": bid, "base_name": bname, "error": bres.error})
 
@@ -3525,6 +3716,8 @@ def run_sync_cycle(
                 report.tables_synced += 1
             elif tres.status == "skipped_excluded":
                 report.tables_excluded += 1
+            elif tres.status == "deferred":
+                report.tables_deferred += 1
             elif tres.status == "error":
                 report.tables_errored += 1
                 report.errors.append(
@@ -3563,6 +3756,13 @@ def run_sync_cycle(
                 }
             )
 
+    if report.bases_deferred or report.tables_deferred:
+        logger.warning(
+            "Airtable %s cycle hit its time budget: %d base(s) and %d table(s) deferred to the next cycle",
+            mode,
+            report.bases_deferred,
+            report.tables_deferred,
+        )
     report.duration_ms = int((time.monotonic() - t0) * 1000)
     if report.errors:
         report.status = "error" if report.tables_synced == 0 and report.bases_synced == 0 else "partial_error"
@@ -3661,8 +3861,18 @@ def run_reconcile(
     secrets: Iterable[str] = (),
     max_workers: int = 1,
     conn_factory: Callable[[], Any] | None = None,
+    budget: SweepBudget | None = None,
+    reconcile_interval_s: float = 86_400,
+    progress_fn: Callable[[BaseSyncResult, int, int], None] | None = None,
 ) -> SyncCycleReport:
-    """Run daily full reconciliation + safe hard-delete detection."""
+    """Run daily full reconciliation + safe hard-delete detection.
+
+    With a ``budget``, bases the budget leaves unswept are reported as deferred and
+    go first next time (most overdue first). Hard-delete safety is per table and
+    unchanged: a record is deleted only after two consecutive reconcile sweeps of
+    its table missed it (or one miss plus a 404), past the 10-minute grace period,
+    and never when more than 5% (and more than 10 rows) of the table would go.
+    """
     return run_sync_cycle(
         client,
         conn,
@@ -3677,6 +3887,9 @@ def run_reconcile(
         secrets=secrets,
         max_workers=max_workers,
         conn_factory=conn_factory,
+        budget=budget,
+        reconcile_interval_s=reconcile_interval_s,
+        progress_fn=progress_fn,
     )
 
 

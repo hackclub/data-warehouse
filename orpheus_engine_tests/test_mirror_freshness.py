@@ -547,10 +547,18 @@ def test_raw_all_bases_hot_cycles_never_hide_a_stalled_warm_cold_cycle(monkeypat
     spec = next(s for s in build_asset_specs() if s.asset_key == LEGACY_RAW_ALL_BASES_ASSET)
     hot_meta = {"meta": _cycle(0, 0)}
     hot = _native_asset("airtable_hot_sync", hot_meta)
-    reconcile = _native_asset("airtable_daily_reconcile", {"meta": _cycle(40, 40)})
+    reconcile_meta = {"meta": {**_cycle(40, 38), "bases_deferred": 2, "tables_deferred": 3}}
+    reconcile = _native_asset("airtable_daily_reconcile", reconcile_meta)
     legacy_time = datetime.now(timezone.utc) - timedelta(hours=13)
 
     with dg.instance_for_test() as instance:
+        # A reconcile whose time budget left bases for the next run did not cover every base.
+        assert dg.materialize([reconcile], instance=instance).success
+        times = {LEGACY_RAW_ALL_BASES_ASSET: legacy_time}
+        apply_raw_all_bases_owner(instance, [spec], times)
+        assert times[LEGACY_RAW_ALL_BASES_ASSET] == legacy_time
+        reconcile_meta["meta"] = {**_cycle(40, 40), "bases_deferred": 0, "tables_deferred": 0}
+
         # (a) An empty hot cycle (no hot base) does not count.
         assert dg.materialize([hot], instance=instance).success
         times = {LEGACY_RAW_ALL_BASES_ASSET: legacy_time}
