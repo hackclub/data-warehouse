@@ -883,11 +883,19 @@ def compute_fields_hash(fields_by_name: Mapping[str, Any]) -> str:
 
 
 def build_incremental_formula(since: datetime) -> str:
-    """Airtable ``filterByFormula`` returning records created or modified after ``since`` (UTC)."""
+    """Airtable ``filterByFormula`` returning records created or modified after ``since`` (UTC).
+
+    ``LAST_MODIFIED_TIME()`` is BLANK for a record nobody has edited since it was created.
+    ``IS_AFTER(BLANK, ...)`` is an ERROR, ``OR`` propagates an ERROR even when another
+    argument is TRUE, and Airtable drops every record whose filter is an ERROR. An
+    unguarded ``IS_AFTER(LAST_MODIFIED_TIME(), ...)`` therefore hid every new, never-edited
+    record from incremental syncs until the daily reconcile. ``IF`` guards the blank case.
+    """
     iso = since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    since_expr = f"DATETIME_PARSE('{iso}')"
     return (
-        f"OR(IS_AFTER(LAST_MODIFIED_TIME(), DATETIME_PARSE('{iso}')), "
-        f"IS_AFTER(CREATED_TIME(), DATETIME_PARSE('{iso}')))"
+        f"OR(IS_AFTER(CREATED_TIME(), {since_expr}), "
+        f"IF(LAST_MODIFIED_TIME(), IS_AFTER(LAST_MODIFIED_TIME(), {since_expr})))"
     )
 
 
