@@ -260,6 +260,10 @@ def test_orphaned_running_rows_are_closed_by_the_next_run_real_postgres(ephemera
     try:
         skipped = sync_airtable_permissions(client, conn, ACCOUNT_ID)
     finally:
+        # Unlock explicitly: close() returns before the server process exits and
+        # drops the lock, so the next run could still find it held.
+        with holder.cursor() as cur:
+            cur.execute("SELECT pg_advisory_unlock(%s)", (permission_lock_key("airtable"),))
         holder.close()
     assert skipped.status == "skipped_locked"
     assert client.calls == [] and client.detail_calls == []
@@ -286,6 +290,7 @@ def test_orphaned_running_rows_are_closed_by_the_next_run_real_postgres(ephemera
     with other.cursor() as cur:
         cur.execute("SELECT pg_try_advisory_lock(%s)", (permission_lock_key("airtable"),))
         assert cur.fetchone()[0] is True
+        cur.execute("SELECT pg_advisory_unlock(%s)", (permission_lock_key("airtable"),))
     other.close()
 
     # The next run finds nothing to close.
