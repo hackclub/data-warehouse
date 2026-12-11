@@ -1043,3 +1043,186 @@ def test_list_schemas_filters_by_prefix_search_and_limit(server, monkeypatch):
     assert answers["limit"] == answers["prefix"][:1]
     assert answers["zero"] == []
     assert "ops" not in answers["hidden"] and "ops" not in answers["all"]
+
+
+# Discovery: list_schema_entries, list_tables, list_columns(search), search_catalog
+
+
+def _seed_discovery(server) -> None:
+    """Schemas shaped like the warehouse's: a curated base, a synced base, a dated copy,
+    a dlt dataset with child and bookkeeping tables, a view, a matview, a partitioned
+    table, comments, and a hidden schema with a matching table."""
+    with server.admin() as conn, conn.cursor() as cur:
+        cur.execute("DROP SCHEMA IF EXISTS disco_marts, base_airtable_disco, base_airtable_disco_sync, "
+                    "base_airtable_disco_may_7_2025, base_disco_dlt CASCADE")
+        cur.execute("CREATE SCHEMA disco_marts")
+        cur.execute("CREATE SCHEMA base_airtable_disco")
+        cur.execute("COMMENT ON SCHEMA base_airtable_disco IS 'Airtable base disco: selected tables loaded by dlt.'")
+        cur.execute("CREATE SCHEMA base_airtable_disco_sync")
+        cur.execute(
+            "COMMENT ON SCHEMA base_airtable_disco_sync IS "
+            "'Airtable base Disco Sync (appTEST0000000000), synced by airtable_sync.'"
+        )
+        cur.execute("CREATE SCHEMA base_airtable_disco_may_7_2025")
+        cur.execute(
+            "COMMENT ON SCHEMA base_airtable_disco_may_7_2025 IS "
+            "'Airtable base Disco (May 7, 2025) (appTEST0000000001), synced by airtable_sync.'"
+        )
+        cur.execute("CREATE TABLE base_airtable_disco_sync.signups (record_id text, signup_email text)")
+        cur.execute("CREATE TABLE base_airtable_disco_may_7_2025.signups (record_id text, signup_email text)")
+
+        cur.execute("CREATE SCHEMA base_disco_dlt")
+        cur.execute("CREATE TABLE base_disco_dlt._dlt_loads (load_id text)")
+        cur.execute(
+            "CREATE TABLE base_disco_dlt.projects (id int, title text, author_email text, "
+            "_dlt_id text, _dlt_load_id text, dropped int)"
+        )
+        cur.execute("ALTER TABLE base_disco_dlt.projects DROP COLUMN dropped")
+        cur.execute("COMMENT ON TABLE base_disco_dlt.projects IS 'Approved projects, one row each.'")
+        cur.execute("COMMENT ON COLUMN base_disco_dlt.projects.title IS 'Project title | as shipped'")
+        cur.execute("CREATE TABLE base_disco_dlt.projects__screenshot (value text, _dlt_parent_id text)")
+        cur.execute("CREATE TABLE base_disco_dlt.projects__screenshot__thumbs (value text)")
+        cur.execute("CREATE TABLE base_disco_dlt.first_name_x (id int)")
+        cur.execute("CREATE TABLE base_disco_dlt.firstxname (id int)")
+        cur.execute("INSERT INTO base_disco_dlt.projects (id, title) SELECT g, 't' || g FROM generate_series(1, 500) g")
+        cur.execute("ANALYZE base_disco_dlt.projects")
+        cur.execute("CREATE VIEW base_disco_dlt.project_titles AS SELECT id, title FROM base_disco_dlt.projects")
+        cur.execute("CREATE MATERIALIZED VIEW base_disco_dlt.project_counts AS SELECT count(*) AS n FROM base_disco_dlt.projects")
+        cur.execute("CREATE TABLE base_disco_dlt.events (id int, at date) PARTITION BY RANGE (at)")
+        cur.execute("CREATE TABLE base_disco_dlt.events_2025 PARTITION OF base_disco_dlt.events "
+                    "FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')")
+        cur.execute("INSERT INTO base_disco_dlt.events SELECT g, '2025-06-01' FROM generate_series(1, 300) g")
+        cur.execute("ANALYZE base_disco_dlt.events_2025")
+
+        cur.execute("CREATE TABLE disco_marts.people (person_id int, email text, country text)")
+        cur.execute("COMMENT ON COLUMN disco_marts.people.country IS 'ISO country code'")
+
+        cur.execute("CREATE SCHEMA IF NOT EXISTS private")
+        cur.execute("CREATE TABLE IF NOT EXISTS private.disco_secret_email (secret_email text)")
+
+
+async def _discovery_answers(database):
+    entries = {e.name: e for e in await database.list_schema_entries()}
+    return {
+        "entries": {name: (e.description, e.unmaterialized) for name, e in entries.items() if "disco" in name},
+        "hidden_listed": sorted(set(entries) & warehouse_db.HIDDEN_SCHEMAS),
+        "tables": await database.list_tables("base_disco_dlt"),
+        "tables_missing": await database.list_tables("base_no_such_schema"),
+        "tables_hidden": await database.list_tables("private"),
+        "columns": await database.list_columns("base_disco_dlt", "projects", search="EMAIL"),
+        "columns_by_comment": await database.list_columns("disco_marts", "people", search="iso"),
+        "columns_all": await database.list_columns("base_disco_dlt", "projects"),
+        "search": await database.search_catalog("email"),
+        "search_dlt": await database.search_catalog("_dlt", include_dlt=True),
+        "search_no_dlt": await database.search_catalog("_dlt"),
+        "search_underscore": await database.search_catalog("first_name", schema_name="base_disco_dlt"),
+        "search_prefix": await database.search_catalog("signup", prefix="base_airtable_disco_s"),
+        "search_hidden": await database.search_catalog("secret", schema_name="private"),
+    }
+
+
+def test_discovery_reads_the_catalog_the_same_as_a_superuser(server, monkeypatch):
+    _seed_discovery(server)
+    as_login = _on_database(server.mcp_url(), monkeypatch, _discovery_answers)
+    as_superuser = _on_database(server.admin_url(), monkeypatch, _discovery_answers)
+    assert as_login == as_superuser
+
+    entries = as_login["entries"]
+    assert entries["base_airtable_disco"] == ("Airtable base disco: selected tables loaded by dlt.", None)
+    assert entries["disco_marts"] == (None, None)
+    assert as_login["hidden_listed"] == []
+
+    tables = {row["table_name"]: row for row in as_login["tables"]}
+    # partitions fold into their parent; views and matviews are listed
+    assert sorted(tables) == [
+        "_dlt_loads", "events", "first_name_x", "firstxname", "project_counts", "project_titles",
+        "projects", "projects__screenshot", "projects__screenshot__thumbs",
+    ]
+    projects = tables["projects"]
+    assert projects["kind"] == "r" and projects["approx_rows"] == 500
+    assert projects["column_count"] == 5, "dropped columns are not counted"
+    assert projects["description"] == "Approved projects, one row each."
+    assert tables["events"]["kind"] == "p" and tables["events"]["approx_rows"] == 300
+    assert tables["project_titles"]["kind"] == "v" and tables["project_titles"]["approx_rows"] is None
+    assert tables["project_counts"]["kind"] == "m"
+    assert as_login["tables_missing"] is None
+    assert as_login["tables_hidden"] is None
+
+    columns, total = as_login["columns"]
+    assert [c["column_name"] for c in columns] == ["author_email"] and total == 1
+    assert as_login["columns"].unfiltered_total == 5
+    by_comment, _ = as_login["columns_by_comment"]
+    assert [(c["column_name"], c["column_comment"]) for c in by_comment] == [("country", "ISO country code")]
+    all_columns, all_total = as_login["columns_all"]
+    assert all_total == 5 and as_login["columns_all"].unfiltered_total == 5
+    assert {c["column_name"]: c["column_comment"] for c in all_columns}["title"] == "Project title | as shipped"
+
+    search = as_login["search"]
+    found = [(r["schema_name"], r["table_name"], r["column_name"]) for r in search["columns"]]
+    assert ("private", "disco_secret_email", "secret_email") not in found
+    disco = [f for f in found if "disco" in f[0]]
+    # SQL ranks marts-like and curated schemas before the per-base syncs
+    assert disco.index(("base_disco_dlt", "projects", "author_email")) < disco.index(
+        ("base_airtable_disco_sync", "signups", "signup_email")
+    )
+    assert search["column_total"] >= len(found) >= 4
+    assert all(r["schema_name"] not in warehouse_db.HIDDEN_SCHEMAS for r in search["tables"])
+
+    dlt_tables = {(r["schema_name"], r["table_name"]) for r in as_login["search_dlt"]["tables"]}
+    assert ("base_disco_dlt", "_dlt_loads") in dlt_tables
+    dlt_columns = {r["column_name"] for r in as_login["search_dlt"]["columns"]}
+    assert {"_dlt_id", "_dlt_load_id", "_dlt_parent_id"} <= dlt_columns
+    assert as_login["search_no_dlt"]["table_total"] == 0
+    assert as_login["search_no_dlt"]["column_total"] == 0
+
+    # "_" is matched literally: first_name finds first_name_x, not firstxname
+    assert [r["table_name"] for r in as_login["search_underscore"]["tables"]] == ["first_name_x"]
+
+    assert [r["schema_name"] for r in as_login["search_prefix"]["tables"]] == ["base_airtable_disco_sync"]
+    assert as_login["search_hidden"] == {"tables": [], "table_total": 0, "columns": [], "column_total": 0}
+
+
+def test_discovery_tools_answer_through_the_server(server, monkeypatch):
+    """The tool replies, end to end on a real database."""
+    _seed_discovery(server)
+    try:
+        import server as mcp_server
+    except ImportError:
+        pytest.skip("needs the tool's environment (mcp)")
+
+    async def use(database):
+        monkeypatch.setattr(mcp_server, "get_database", lambda: database)
+        replies = {}
+        for key, tool, arguments in (
+            ("schemas", "list_schemas", {"search": "disco"}),
+            ("tables", "list_tables", {"schema_name": "base_disco_dlt"}),
+            ("columns", "list_columns", {"schema_name": "base_disco_dlt", "table_name": "projects", "search": "title"}),
+            ("search", "search_catalog", {"search": "signup_email"}),
+        ):
+            replies[key] = (await mcp_server.call_tool(tool, arguments))[0].text
+        return replies
+
+    replies = _on_database(server.mcp_url(), monkeypatch, use)
+    schema_lines = [line for line in replies["schemas"].splitlines() if line.startswith("  - ")]
+    assert schema_lines[0].startswith("  - base_airtable_disco [core source]: Airtable base disco")
+    assert schema_lines[1].startswith("  - base_disco_dlt [core source]")
+    assert schema_lines[2:4] == [
+        "  - base_airtable_disco_sync [per-base sync]: Airtable base Disco Sync (appTEST0000000000)",
+        "  - disco_marts [other]",
+    ]
+    assert schema_lines[4].startswith("  - base_airtable_disco_may_7_2025 [secondary: dated copy]")
+
+    tables = replies["tables"]
+    assert "  - projects (table, ~500 rows, 5 cols, +2 dlt child tables): Approved projects, one row each." in tables
+    assert "  - events (table, ~300 rows, 2 cols)" in tables
+    assert "  - project_titles (view, 2 cols)" in tables
+    assert "Hidden: 1 _dlt_* bookkeeping table and 2 dlt child tables" in tables
+
+    assert "| title | text | YES |  | Project title \\| as shipped |" in replies["columns"]
+    assert "(1-1 of 1 matching; 5 columns in all)" in replies["columns"]
+
+    search_lines = [line for line in replies["search"].splitlines() if line.startswith("  - ")]
+    assert search_lines == [
+        "  - base_airtable_disco_sync.signups.signup_email text [per-base sync]",
+        "  - base_airtable_disco_may_7_2025.signups.signup_email text [secondary: dated copy]",
+    ]

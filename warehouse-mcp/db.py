@@ -13,6 +13,8 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
+from discovery import DLT_COLUMNS, SchemaEntry
+
 logger = logging.getLogger(__name__)
 
 # Client-side TCP keepalives. The warehouse pool can leave a connection sitting
@@ -665,11 +667,37 @@ def _validate_table_name(table_name: str) -> None:
             raise ValueError(f"Invalid table name: {table_name!r}")
 
 
+# Most rows a catalog search or table listing fetches. The replies show far fewer.
+SEARCH_FETCH_LIMIT = 2000
+MAX_SEARCH_CHARS = 200
+
+
+def _validate_search(search: Any) -> Optional[str]:
+    """A trimmed search string, or None for no search. Raises ValueError if not a string."""
+    if search is None:
+        return None
+    if not isinstance(search, str):
+        raise ValueError("search must be a string")
+    search = search.strip()
+    if len(search) > MAX_SEARCH_CHARS:
+        raise ValueError(f"search must be at most {MAX_SEARCH_CHARS} characters")
+    if any(ord(ch) < 32 or ord(ch) == 0x7F for ch in search):
+        raise ValueError("search must not contain control characters")
+    return search or None
+
+
+def like_pattern(text: str, contains: bool = True) -> str:
+    """A LIKE pattern matching ``text`` literally: inside a value, or at its start."""
+    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%" if contains else f"{escaped}%"
+
+
 class ColumnListResult(tuple):
     """2-tuple ``(columns, total)`` carrying optional Orchard/Airtable table status metadata."""
 
     orchard_status: Optional[Dict[str, Any]]
     airtable_status: Optional[Dict[str, Any]]
+    unfiltered_total: int
 
     def __new__(
         cls,
@@ -678,10 +706,12 @@ class ColumnListResult(tuple):
         *,
         orchard_status: Optional[Dict[str, Any]] = None,
         airtable_status: Optional[Dict[str, Any]] = None,
+        unfiltered_total: Optional[int] = None,
     ) -> "ColumnListResult":
         obj = super().__new__(cls, (columns, total))
         obj.orchard_status = orchard_status
         obj.airtable_status = airtable_status
+        obj.unfiltered_total = total if unfiltered_total is None else unfiltered_total
         return obj
 
 
@@ -849,8 +879,12 @@ class Database:
     async def _fetch_unmaterialized_orchard_schemas(
         self,
         materialized_schemas: set[str],
-    ) -> List[str]:
-        """Return formatted labels for unmaterialized ``base_orchard_*`` schemas in ``ops.orchard_sync_table_status``."""
+    ) -> List[SchemaEntry]:
+        """``base_orchard_*`` targets in ``ops.orchard_sync_table_status`` with no schema yet.
+
+        Each entry carries its table count per sync_status. An empty list if the
+        status table is missing or unreadable.
+        """
         status_sql = """
             SELECT target_schema, sync_status, COUNT(*) AS cnt
             FROM ops.orchard_sync_table_status
@@ -873,7 +907,14 @@ class Database:
             if schema in materialized_schemas or is_hidden_schema(schema):
                 continue
             counts_by_schema.setdefault(schema, {})[row["sync_status"]] = int(row["cnt"])
+        return [
+            SchemaEntry(name=schema, unmaterialized=counts_by_schema[schema])
+            for schema in sorted(counts_by_schema)
+        ]
 
+    @staticmethod
+    def _unmaterialized_label(entry: SchemaEntry) -> str:
+        """The name list_schemas() gives an unmaterialized schema: its status counts in brackets."""
         ordered_statuses = (
             "syncing",
             "drift_paused",
@@ -881,15 +922,41 @@ class Database:
             "excluded",
             "error",
         )
-        labels: List[str] = []
-        for schema in sorted(counts_by_schema):
-            counts = counts_by_schema[schema]
-            parts = [f"{st}={counts[st]}" for st in ordered_statuses if st in counts]
-            for st in sorted(counts):
-                if st not in ordered_statuses:
-                    parts.append(f"{st}={counts[st]}")
-            labels.append(f"{schema} (unmaterialized; {', '.join(parts)})")
-        return labels
+        counts = entry.unmaterialized or {}
+        parts = [f"{st}={counts[st]}" for st in ordered_statuses if st in counts]
+        for st in sorted(counts):
+            if st not in ordered_statuses:
+                parts.append(f"{st}={counts[st]}")
+        return f"{entry.name} (unmaterialized; {', '.join(parts)})"
+
+    async def list_schema_entries(self) -> List[SchemaEntry]:
+        """Every visible schema with its comment, plus unmaterialized Orchard targets.
+
+        Hidden internal schemas are left out. The comment comes from pg_description
+        (COMMENT ON SCHEMA), which warehouse_catalog.json and the syncs write.
+        """
+        sql = """
+            SELECT s.schema_name,
+                   pg_catalog.obj_description(n.oid, 'pg_namespace') AS description
+            FROM information_schema.schemata s
+            JOIN pg_catalog.pg_namespace n ON n.nspname = s.schema_name
+            WHERE s.schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+              AND s.schema_name NOT LIKE 'pg_temp_%'
+              AND s.schema_name NOT LIKE 'pg_toast_temp_%'
+            ORDER BY s.schema_name
+        """
+        rows, _ = await self.execute_query(sql)
+        materialized = [
+            SchemaEntry(name=row["schema_name"], description=row["description"])
+            for row in rows
+            if not is_hidden_schema(row["schema_name"])
+        ]
+        unmaterialized = await self._fetch_unmaterialized_orchard_schemas(
+            {entry.name for entry in materialized}
+        )
+        if not unmaterialized:
+            return materialized
+        return sorted(materialized + unmaterialized, key=lambda entry: entry.name)
 
     async def list_schemas(
         self,
@@ -899,9 +966,11 @@ class Database:
     ) -> List[str]:
         """List non-system schemas (plus unmaterialized Orchard targets), except hidden internal ones, with optional filtering.
 
+        Names only, sorted, unmaterialized ones labelled with their status counts.
         ``prefix`` keeps names starting with it and ``search`` keeps names containing
         it (both case-insensitive; empty strings do not filter). ``limit`` caps the
-        result after filtering.
+        result after filtering. The list_schemas tool uses list_schema_entries,
+        which also has the comments it ranks by.
         """
         if prefix is not None and not isinstance(prefix, str):
             raise ValueError("prefix must be a string")
@@ -910,19 +979,12 @@ class Database:
         if limit is not None:
             if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
                 raise ValueError("limit must be a non-negative integer")
-        sql = """
-            SELECT schema_name
-            FROM information_schema.schemata
-            WHERE schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
-              AND schema_name NOT LIKE 'pg_temp_%'
-              AND schema_name NOT LIKE 'pg_toast_temp_%'
-            ORDER BY schema_name;
-        """
-        rows, _ = await self.execute_query(sql)
-        materialized = [row['schema_name'] for row in rows if not is_hidden_schema(row['schema_name'])]
-        unmaterialized = await self._fetch_unmaterialized_orchard_schemas(set(materialized))
-        schemas = sorted(materialized + unmaterialized) if unmaterialized else materialized
-        return filter_schemas(schemas, prefix=prefix, search=search, limit=limit)
+        entries = await self.list_schema_entries()
+        schemas = [
+            self._unmaterialized_label(entry) if entry.unmaterialized is not None else entry.name
+            for entry in entries
+        ]
+        return filter_schemas(sorted(schemas), prefix=prefix, search=search, limit=limit)
 
     async def _fetch_orchard_table_status(
         self,
@@ -1281,53 +1343,78 @@ class Database:
         schema_name: str,
         table_name: str,
         offset: int = 0,
-        limit: int = 100
+        limit: int = 100,
+        search: Optional[str] = None,
     ) -> tuple[list[dict], int]:
         """
-        List all columns for a specific table with pagination.
+        List columns for a specific table with pagination, optionally filtered.
 
         Args:
             schema_name: Name of the schema
             table_name: Name of the table
-            offset: Starting column index
+            offset: Starting column index (among the matching columns)
             limit: Maximum columns to return
+            search: Optional case-insensitive substring of the column name or comment
 
         Returns:
-            Tuple of (columns list, total column count)
+            ColumnListResult ``(columns, total)``: total counts the matching columns;
+            ``unfiltered_total`` counts every column of the table.
         """
         # Validate names to prevent SQL injection (values are also always passed as SQL params)
         if not re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', schema_name):
             raise ValueError(f"Invalid schema name: {schema_name}")
         _validate_table_name(table_name)
+        search = _validate_search(search)
         if is_hidden_schema(schema_name):
             return ColumnListResult([], 0)
+        pattern = like_pattern(search) if search else None
 
-        # Get total count
-        count_sql = """
-            SELECT COUNT(*) as total
-            FROM information_schema.columns
-            WHERE table_schema = %s AND table_name = %s
+        # The comment is found by the table's oid and the column's attnum (ordinal_position).
+        matches = """
+            (%(pattern)s::text IS NULL
+             OR column_name ILIKE %(pattern)s
+             OR pg_catalog.col_description(
+                    pg_catalog.to_regclass(
+                        pg_catalog.quote_ident(%(schema)s) || '.' || pg_catalog.quote_ident(%(table)s)
+                    ),
+                    ordinal_position::int
+                ) ILIKE %(pattern)s)
         """
-        count_rows, _ = await self.execute_query_with_params(count_sql, (schema_name, table_name))
+        params = {
+            "schema": schema_name, "table": table_name, "pattern": pattern,
+            "limit": limit, "offset": offset,
+        }
+        count_sql = f"""
+            SELECT COUNT(*) AS unfiltered_total,
+                   COUNT(*) FILTER (WHERE {matches}) AS total
+            FROM information_schema.columns
+            WHERE table_schema = %(schema)s AND table_name = %(table)s
+        """
+        count_rows, _ = await self.execute_query_with_params(count_sql, params)
         total = count_rows[0]['total'] if count_rows else 0
+        unfiltered_total = count_rows[0]['unfiltered_total'] if count_rows else 0
 
         # Get columns with pagination
-        columns_sql = """
+        columns_sql = f"""
             SELECT
                 column_name,
                 data_type,
                 is_nullable,
                 column_default,
-                character_maximum_length
+                character_maximum_length,
+                pg_catalog.col_description(
+                    pg_catalog.to_regclass(
+                        pg_catalog.quote_ident(%(schema)s) || '.' || pg_catalog.quote_ident(%(table)s)
+                    ),
+                    ordinal_position::int
+                ) AS column_comment
             FROM information_schema.columns
-            WHERE table_schema = %s AND table_name = %s
+            WHERE table_schema = %(schema)s AND table_name = %(table)s
+              AND {matches}
             ORDER BY ordinal_position
-            LIMIT %s OFFSET %s
+            LIMIT %(limit)s OFFSET %(offset)s
         """
-        columns, _ = await self.execute_query_with_params(
-            columns_sql,
-            (schema_name, table_name, limit, offset)
-        )
+        columns, _ = await self.execute_query_with_params(columns_sql, params)
 
         orchard_status = await self._fetch_orchard_table_status(schema_name, table_name)
         airtable_status = await self._fetch_airtable_table_status(schema_name, table_name)
@@ -1336,7 +1423,187 @@ class Database:
             total,
             orchard_status=orchard_status,
             airtable_status=airtable_status,
+            unfiltered_total=unfiltered_total,
         )
+
+    async def list_tables(self, schema_name: str) -> Optional[List[Dict[str, Any]]]:
+        """Tables, views and materialized views in one schema, from pg_catalog alone.
+
+        One row each: table_name, kind (pg_class.relkind), approx_rows
+        (pg_class.reltuples, summed over partitions; -1 if never analyzed, None for a
+        view), column_count and description (the table comment). Partitions are
+        folded into their parent. Only relations the login may SELECT are listed.
+        None if the schema does not exist or is hidden.
+        """
+        if not re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', schema_name):
+            raise ValueError(f"Invalid schema name: {schema_name}")
+        if is_hidden_schema(schema_name):
+            return None
+        sql = """
+            SELECT c.relname AS table_name,
+                   c.relkind::text AS kind,
+                   CASE
+                       WHEN c.relkind IN ('v', 'f') THEN NULL
+                       WHEN c.relkind = 'p' THEN (
+                           SELECT COALESCE(SUM(GREATEST(k.reltuples, 0)), 0)::float8
+                           FROM pg_catalog.pg_inherits i
+                           JOIN pg_catalog.pg_class k ON k.oid = i.inhrelid
+                           WHERE i.inhparent = c.oid
+                       )
+                       ELSE c.reltuples::float8
+                   END AS approx_rows,
+                   (SELECT COUNT(*) FROM pg_catalog.pg_attribute a
+                    WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped) AS column_count,
+                   pg_catalog.obj_description(c.oid, 'pg_class') AS description
+            FROM pg_catalog.pg_namespace n
+            JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid
+            WHERE n.nspname = %s
+              AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+              AND NOT c.relispartition
+              AND pg_catalog.has_table_privilege(c.oid, 'SELECT')
+            ORDER BY c.relname
+        """
+        exists_sql = """
+            SELECT 1 AS present FROM pg_catalog.pg_namespace
+            WHERE nspname = %s AND pg_catalog.has_schema_privilege(oid, 'USAGE')
+        """
+        present, _ = await self.execute_query_with_params(exists_sql, (schema_name,))
+        if not present:
+            return None
+        rows, _ = await self.execute_query_with_params(sql, (schema_name,), max_rows=SEARCH_FETCH_LIMIT)
+        return rows
+
+    async def search_catalog(
+        self,
+        search: str,
+        schema_name: Optional[str] = None,
+        prefix: Optional[str] = None,
+        include_dlt: bool = False,
+        fetch_limit: int = SEARCH_FETCH_LIMIT,
+    ) -> Dict[str, Any]:
+        """Find tables and columns by name across every visible schema.
+
+        Case-insensitive substring match on the table or column name. Returns
+        ``{"tables": rows, "table_total": n, "columns": rows, "column_total": n}``.
+        Rows come roughly best first (marts, then curated base schemas, then the
+        per-base syncs, exact names first); at most ``fetch_limit`` of each are
+        fetched, the totals count every match. Hidden schemas are never searched;
+        dlt bookkeeping tables (_dlt_*) and columns (_dlt_id, ...) only with
+        ``include_dlt``.
+        """
+        search = _validate_search(search)
+        if not search:
+            raise ValueError("search must be a non-empty string")
+        if schema_name is not None:
+            if not isinstance(schema_name, str) or not re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', schema_name):
+                raise ValueError(f"Invalid schema name: {schema_name}")
+        if prefix is not None and not isinstance(prefix, str):
+            raise ValueError("prefix must be a string")
+        if not isinstance(include_dlt, bool):
+            raise ValueError("include_dlt must be true or false")
+        if schema_name is not None and is_hidden_schema(schema_name):
+            return {"tables": [], "table_total": 0, "columns": [], "column_total": 0}
+
+        params = {
+            "excluded": sorted(HIDDEN_SCHEMAS | {"pg_catalog", "information_schema", "pg_toast"}),
+            "schema": schema_name,
+            "prefix": like_pattern(prefix, contains=False) if prefix else None,
+            "pattern": like_pattern(search),
+            "exact": search.lower(),
+            "word": like_pattern(search, contains=False),
+            "word_inside": "%\\_" + like_pattern(search, contains=False),
+            "include_dlt": include_dlt,
+            "dlt_columns": sorted(DLT_COLUMNS),
+            "fetch_limit": fetch_limit,
+        }
+        scope = """
+            c.relkind IN ('r', 'p', 'v', 'm', 'f')
+            AND NOT c.relispartition
+            AND n.nspname <> ALL(%(excluded)s)
+            AND n.nspname NOT LIKE 'pg\\_temp\\_%%'
+            AND n.nspname NOT LIKE 'pg\\_toast\\_temp\\_%%'
+            AND (%(schema)s::text IS NULL OR n.nspname = %(schema)s)
+            AND (%(prefix)s::text IS NULL OR n.nspname ILIKE %(prefix)s)
+            AND (%(include_dlt)s OR c.relname NOT LIKE '\\_dlt\\_%%')
+            AND pg_catalog.has_schema_privilege(n.oid, 'USAGE')
+            AND pg_catalog.has_table_privilege(c.oid, 'SELECT')
+        """
+        # Coarse rank in SQL so the fetched rows are the best ones; server.py refines it.
+        schema_tier = """
+            CASE
+                WHEN n.nspname LIKE 'marts\\_%%' THEN 0
+                WHEN n.nspname LIKE 'derived\\_%%' THEN 1
+                WHEN n.nspname LIKE 'base\\_airtable\\_%%' OR n.nspname LIKE 'base\\_orchard\\_%%' THEN
+                    CASE
+                        WHEN d.description IS NULL
+                          OR d.description LIKE '%%), synced by airtable\\_sync.%%'
+                          OR d.description LIKE '%%, managed by orchard\\_sync (%%'
+                        THEN 3 ELSE 2
+                    END
+                WHEN n.nspname LIKE 'base\\_%%' THEN 2
+                ELSE 3
+            END
+        """
+        schema_description = """
+            LEFT JOIN LATERAL (
+                SELECT pg_catalog.obj_description(n.oid, 'pg_namespace') AS description
+            ) d ON true
+        """
+
+        def quality(column: str) -> str:
+            return f"""
+                CASE
+                    WHEN lower({column}) = %(exact)s THEN 0
+                    WHEN {column} ILIKE %(word)s OR {column} ILIKE %(word_inside)s THEN 1
+                    ELSE 2
+                END
+            """
+
+        tables_sql = f"""
+            SELECT n.nspname AS schema_name,
+                   c.relname AS table_name,
+                   c.relkind::text AS kind,
+                   CASE WHEN c.relkind IN ('v', 'f') THEN NULL ELSE c.reltuples::float8 END AS approx_rows,
+                   (SELECT COUNT(*) FROM pg_catalog.pg_attribute a
+                    WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped) AS column_count,
+                   d.description AS schema_description,
+                   {quality('c.relname')} AS quality,
+                   COUNT(*) OVER () AS total
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            {schema_description}
+            WHERE {scope}
+              AND c.relname ILIKE %(pattern)s
+            ORDER BY {schema_tier}, {quality('c.relname')}, n.nspname, c.relname
+            LIMIT %(fetch_limit)s
+        """
+        columns_sql = f"""
+            SELECT n.nspname AS schema_name,
+                   c.relname AS table_name,
+                   a.attname AS column_name,
+                   pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
+                   d.description AS schema_description,
+                   {quality('a.attname')} AS quality,
+                   COUNT(*) OVER () AS total
+            FROM pg_catalog.pg_attribute a
+            JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            {schema_description}
+            WHERE {scope}
+              AND a.attnum > 0 AND NOT a.attisdropped
+              AND a.attname ILIKE %(pattern)s
+              AND (%(include_dlt)s OR a.attname <> ALL(%(dlt_columns)s))
+            ORDER BY {schema_tier}, {quality('a.attname')}, n.nspname, c.relname, a.attnum
+            LIMIT %(fetch_limit)s
+        """
+        tables, _ = await self.execute_query_with_params(tables_sql, params, max_rows=fetch_limit)
+        columns, _ = await self.execute_query_with_params(columns_sql, params, max_rows=fetch_limit)
+        return {
+            "tables": tables,
+            "table_total": int(tables[0]["total"]) if tables else 0,
+            "columns": columns,
+            "column_total": int(columns[0]["total"]) if columns else 0,
+        }
 
 
 # Global database instance

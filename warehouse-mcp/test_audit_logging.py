@@ -115,3 +115,56 @@ def test_schema_and_column_tools_are_audited(monkeypatch, caplog):
     assert records[1]["schema"] == "sample"
     assert records[1]["table"] == "items"
     assert records[1]["row_count"] == 1
+
+
+def test_discovery_filters_are_audited(monkeypatch, caplog):
+    """list_schemas filters and the discovery tools' arguments land in the audit record."""
+    from db import ColumnListResult
+    from discovery import SchemaEntry
+
+    fake_db = MagicMock()
+    fake_db.list_schema_entries = AsyncMock(return_value=[SchemaEntry("base_hcb"), SchemaEntry("marts_hcb")])
+    fake_db.list_tables = AsyncMock(return_value=[
+        {"table_name": "t", "kind": "r", "approx_rows": 1.0, "column_count": 2, "description": None},
+    ])
+    fake_db.list_columns = AsyncMock(return_value=ColumnListResult([], 0, unfiltered_total=3))
+    fake_db.search_catalog = AsyncMock(
+        return_value={"tables": [], "table_total": 0, "columns": [], "column_total": 0}
+    )
+    monkeypatch.setattr(mcp_server, "get_database", lambda: fake_db)
+
+    calls = [
+        ("list_schemas", {"prefix": "base_", "search": "hcb", "limit": 5, "include_excluded": True}),
+        ("list_schemas", {}),
+        ("list_tables", {"schema_name": "base_hcb", "search": "T", "include_dlt": False, "limit": 10}),
+        ("list_columns", {"schema_name": "base_hcb", "table_name": "t", "search": "country"}),
+        ("search_catalog", {"search": "e" * 600, "prefix": "marts_", "include_dlt": True}),
+    ]
+    with caplog.at_level(logging.INFO, logger=mcp_server.logger.name):
+        for tool, arguments in calls:
+            asyncio.run(mcp_server.call_tool(tool, arguments))
+
+    records = _audit_records(caplog)
+    assert [r["tool"] for r in records] == [tool for tool, _ in calls]
+    filtered, overview, tables, columns, search = records
+    assert filtered["prefix"] == "base_" and filtered["search"] == "hcb"
+    assert filtered["limit"] == 5 and filtered["include_excluded"] is True
+    assert filtered["row_count"] == 1
+    assert "prefix" not in overview and "search" not in overview
+    assert tables["schema"] == "base_hcb" and tables["search"] == "T"
+    assert tables["include_dlt"] is False and tables["limit"] == 10 and tables["row_count"] == 1
+    assert columns["table"] == "t" and columns["search"] == "country"
+    # search_catalog: a 600-character search is cut to 500 in the record
+    assert search["search"] == "e" * 500
+    assert search["prefix"] == "marts_" and search["include_dlt"] is True
+
+
+def test_non_string_filters_are_not_audited(monkeypatch, caplog):
+    fake_db = MagicMock()
+    fake_db.list_schema_entries = AsyncMock(return_value=[])
+    monkeypatch.setattr(mcp_server, "get_database", lambda: fake_db)
+    with caplog.at_level(logging.INFO, logger=mcp_server.logger.name):
+        asyncio.run(mcp_server.call_tool("list_schemas", {"search": 7, "include_excluded": "yes"}))
+    (record,) = _audit_records(caplog)
+    assert record["outcome"] == "value_error"
+    assert "search" not in record and "include_excluded" not in record
