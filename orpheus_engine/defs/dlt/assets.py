@@ -219,6 +219,29 @@ def _dlt_retryable_reason(exc: BaseException) -> Optional[str]:
         return "corrupted_load_package"
     return None
 
+POSTGRES_MAX_IDENTIFIER_LENGTH = 63
+# dlt's own snake_case convention, without its length cap, so we can see how
+# long a name gets after dlt rewrites it.
+_DLT_SNAKE_CASE = SnakeCaseNaming()
+
+
+def _mailing_list_column_too_long_for_dlt(col_name: str, sanitized: str) -> bool:
+    """True when dlt would shorten this Loops mailing list column.
+
+    dlt turns "loopsMailingList_<id>_<name>" into
+    "loops_mailing_list_<id>_<name>", two characters longer. A sanitized name
+    of 62 or 63 characters then goes over Postgres' 63, and dlt shortens it by
+    replacing the middle with a hash. That cuts into the list ID, so
+    loops_audience_mailing_lists_to_warehouse can no longer find the column.
+    (2026-12: some lists were stored that way and had no membership rows.) Such
+    names take the short "loopsMailingList_<id>_<hash>" form instead.
+    """
+    if "loopsMailingList" not in col_name or len(col_name.split("-")) < 3:
+        return False
+    normalized = _DLT_SNAKE_CASE.normalize_identifier(sanitized)
+    return len(normalized) > POSTGRES_MAX_IDENTIFIER_LENGTH
+
+
 def sanitize_postgres_column_name(col_name: str) -> str:
     """
     Sanitize column names for PostgreSQL compatibility.
@@ -263,7 +286,7 @@ def sanitize_postgres_column_name(col_name: str) -> str:
     
     # PostgreSQL has a 63-character limit on identifiers
     # If the name is too long, truncate it and add a hash suffix
-    if len(sanitized) > 63:
+    if len(sanitized) > 63 or _mailing_list_column_too_long_for_dlt(col_name, sanitized):
         # Create a hash of the original name for uniqueness
         name_hash = hashlib.md5(col_name.encode('utf-8')).hexdigest()[:8]
 

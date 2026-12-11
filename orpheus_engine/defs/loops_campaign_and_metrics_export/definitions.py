@@ -2562,6 +2562,52 @@ def loops_campaign_metrics_to_warehouse(
     )
 
 
+def map_mailing_list_columns(
+    mailing_list_ids: List[str], existing_columns
+) -> tuple[Dict[str, List[str]], List[str]]:
+    """Map each mailing list ID to every base_loops.audience column for it.
+
+    The dlt load of base_loops.audience uses write_disposition="replace",
+    which keeps old columns. When a list is renamed in Loops its column name
+    changes ("..._untitled_list" -> "..._voyage"), and the old column stays
+    behind with only NULLs. One list can therefore have several columns. All
+    of them are returned, sorted, so the caller can take the union. Taking
+    one column from an unordered set (the old code) picked the empty column
+    in some runs: on 2026-12-11 Hack Club Announcements
+    (cm03y2mi000ha0lmhff7pczm4) had no rows although its live column was
+    filled.
+
+    Returns ({mailing_list_id: [columns]}, [columns that match no list ID]).
+    Lists with no column are left out of the mapping.
+    """
+    columns = sorted(existing_columns)
+    mapping: Dict[str, List[str]] = {}
+    claimed = set()
+    for mailing_list_id in mailing_list_ids:
+        prefix = f"loops_mailing_list_{mailing_list_id.lower()}_"
+        matches = [col for col in columns if col.startswith(prefix)]
+        if matches:
+            mapping[mailing_list_id] = matches
+            claimed.update(matches)
+    unclaimed = [col for col in columns if col not in claimed]
+    return mapping, unclaimed
+
+
+def mailing_list_membership_query(columns: List[str]):
+    """SELECT the emails that are true in any of a mailing list's columns."""
+    from psycopg2 import sql as pgsql
+
+    if not columns:
+        raise ValueError("mailing_list_membership_query needs at least one column")
+    any_true = pgsql.SQL(" OR ").join(
+        pgsql.SQL("{} IS TRUE").format(pgsql.Identifier(col)) for col in columns
+    )
+    return pgsql.SQL(
+        "SELECT email FROM base_loops.audience "
+        "WHERE ({}) AND email IS NOT NULL AND email != ''"
+    ).format(any_true)
+
+
 @asset(
     compute_kind="sql",
     group_name="loops_campaign_and_metrics_export",
@@ -2644,23 +2690,25 @@ def loops_audience_mailing_lists_to_warehouse(
                 existing_columns = {row[0] for row in cursor.fetchall()}
                 log.info(f"Found {len(existing_columns)} mailing list columns in audience table")
                 
-                # Build mapping of mailing list ID to column name
-                mailing_list_mapping = {}
+                # Map each mailing list ID to all of its columns
+                mailing_list_mapping, unclaimed_columns = map_mailing_list_columns(
+                    [mailing_list_id for mailing_list_id, _ in mailing_lists],
+                    existing_columns,
+                )
+                lists_without_column = []
                 for mailing_list_id, friendly_name in mailing_lists:
-                    # Look for any column that starts with loops_mailing_list_{mailing_list_id}_
-                    matching_columns = [col for col in existing_columns 
-                                     if col.startswith(f"loops_mailing_list_{mailing_list_id}_")]
-                    
-                    if matching_columns:
-                        # Use the first matching column (there should typically be only one)
-                        column_name = matching_columns[0]
-                        mailing_list_mapping[column_name] = mailing_list_id
-                        log.info(f"Found column: {column_name} -> {mailing_list_id} ({friendly_name})")
+                    columns = mailing_list_mapping.get(mailing_list_id)
+                    if columns:
+                        log.info(f"Found columns: {columns} -> {mailing_list_id} ({friendly_name})")
                     else:
+                        lists_without_column.append(mailing_list_id)
                         log.warning(f"No column found for mailing list: {mailing_list_id} ({friendly_name})")
-                        # Log all existing columns for debugging
-                        log.debug(f"Available columns: {sorted(existing_columns)}")
-                
+                if unclaimed_columns:
+                    log.warning(
+                        f"{len(unclaimed_columns)} audience mailing list columns match no "
+                        f"mailing list ID: {unclaimed_columns}"
+                    )
+
                 if not mailing_list_mapping:
                     log.warning("No valid mailing list columns found")
                     return Output(
@@ -2688,19 +2736,11 @@ def loops_audience_mailing_lists_to_warehouse(
                 total_records = 0
                 CHUNK_SIZE = 100_000
                 
-                for col_name, mailing_list_id in mailing_list_mapping.items():
+                for mailing_list_id, col_names in mailing_list_mapping.items():
                     log.info(f"Processing mailing list: {mailing_list_id}")
-                    
+
                     # Query audience data for this mailing list
-                    query = f"""
-                        SELECT email 
-                        FROM base_loops.audience 
-                        WHERE {col_name} = true 
-                        AND email IS NOT NULL 
-                        AND email != ''
-                    """
-                    
-                    cursor.execute(query)
+                    cursor.execute(mailing_list_membership_query(col_names))
                     rows = cursor.fetchall()
                     
                     if not rows:
@@ -2743,6 +2783,9 @@ def loops_audience_mailing_lists_to_warehouse(
             metadata={
                 "num_records": total_records,
                 "num_mailing_lists": len(mailing_list_mapping),
+                "num_lists_without_column": len(lists_without_column),
+                "lists_without_column": MetadataValue.json(lists_without_column),
+                "num_unclaimed_columns": len(unclaimed_columns),
                 "operation": "DELETE + COPY (chunked, one transaction)"
             }
         )
