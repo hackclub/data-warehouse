@@ -58,7 +58,8 @@ class Settings:
     disabled: bool = False
     allowed_networks: tuple[Any, ...] = ()
     trust_forwarded_for: bool = True
-    max_hot_bases: int = 10
+    # Automatic tiering keeps up to 20 bases hot; this leaves room for 5 manual ones.
+    max_hot_bases: int = 25
     public_url: str = ""
     commit: str = ""
     # The read-only login for POST /api/ops/warehouse/query; unset turns it off.
@@ -88,7 +89,7 @@ class Settings:
             source_sslmode=(env.get("ORCHARD_SYNC_SOURCE_SSLMODE") or "require").strip(),
             disabled=_truthy(env.get("WAREHOUSE_OPS_DISABLED")),
             allowed_networks=tuple(networks),
-            max_hot_bases=int(env.get("WAREHOUSE_OPS_MAX_HOT_BASES") or 10),
+            max_hot_bases=int(env.get("WAREHOUSE_OPS_MAX_HOT_BASES") or 25),
             public_url=(env.get("WAREHOUSE_OPS_PUBLIC_URL") or "").strip().rstrip("/"),
             commit=(env.get("SOURCE_COMMIT") or "").strip()[:40],
             query_database_url=query_url,

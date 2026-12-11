@@ -188,7 +188,7 @@ invalid input.
 Hot bases (`ops.airtable_sync_state.tier = 'hot'`) sync every 2-3 minutes; every
 other base syncs in the warm/cold sweep about every 10 minutes. Tiers are set
 automatically before each sweep from observed record changes: a base with changes
-in at least two separate 10-minute windows in the last hour becomes hot (at most 10
+in at least two separate 10-minute windows in the last hour becomes hot (at most 20
 hot bases, most active first; bases that rewrite thousands of rows per window stay
 warm), and goes back to warm after 2 hours without a change, then cold after 7
 days. You do not need these endpoints for normal work.
@@ -198,7 +198,7 @@ days. You do not need these endpoints for normal work.
 - `PUT /api/ops/airtable/hot-bases/{base_id}` (`airtable:write`): make a base
   hot. Body: `{"ops_run_ref": "…", "reason": "…"}`. The base must already be
   tracked (`404` otherwise: approve its tables first). There is a cap on hot
-  bases (`409` when full).
+  bases, 25 by default, counting the automatic ones (`409` when full).
 - `DELETE /api/ops/airtable/hot-bases/{base_id}` (`airtable:write`): back to
   `warm`. Same body.
 

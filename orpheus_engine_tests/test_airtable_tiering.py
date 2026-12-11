@@ -126,6 +126,24 @@ def test_cap_keeps_the_most_active_and_counts_pins():
     assert (d["appLeastActive01"].new_tier, d["appLeastActive01"].reason) == ("warm", "hot_cap")
 
 
+def test_a_hot_base_keeps_its_slot_against_an_equally_active_challenger():
+    policy = TieringPolicy(max_hot_bases=1)
+    d = _decide(
+        _act("appIncumbent0001", "hot", bins=3, rows=30, changed_ago=timedelta(minutes=9)),
+        _act("appChallenger001", bins=3, rows=30, changed_ago=timedelta(minutes=1)),
+        policy=policy,
+    )
+    assert d["appIncumbent0001"].new_tier == "hot" and not d["appIncumbent0001"].changed
+    assert (d["appChallenger001"].new_tier, d["appChallenger001"].reason) == ("warm", "hot_cap")
+    # A strictly more active challenger does take the slot.
+    d = _decide(
+        _act("appIncumbent0001", "hot", bins=3, rows=30, changed_ago=timedelta(minutes=9)),
+        _act("appChallenger001", bins=4, rows=40, changed_ago=timedelta(minutes=1)),
+        policy=policy,
+    )
+    assert d["appChallenger001"].new_tier == "hot" and d["appIncumbent0001"].new_tier == "warm"
+
+
 def test_pins_never_demote_and_a_zero_cap_still_keeps_pins():
     d = _decide(
         _act("appPinnedIdle001", "hot", changed_ago=timedelta(days=60), tier_ago=timedelta(days=60)),
@@ -305,7 +323,7 @@ def test_ops_api_tier_change_is_held_by_auto_tiering_real_postgres(ephemeral_pg)
     )
     run_sync_cycle(client, conn, mode="incremental", now_fn=lambda: t0)
     apply_auto_tiering(conn, POLICY)  # marks the base as automatically managed (warm)
-    airtable_set_tier(conn, BASE_QUIET, True, max_hot_bases=10)
+    airtable_set_tier(conn, BASE_QUIET, True, max_hot_bases=25)
 
     report, _ = apply_auto_tiering(conn, POLICY)
     assert report.manual_holds == 1 and report.demoted == []

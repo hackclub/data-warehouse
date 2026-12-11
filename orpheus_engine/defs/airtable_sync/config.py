@@ -132,7 +132,9 @@ class AirtableSyncSettings:
     hot_promote_bins: int = 2
     hot_idle_s: int = 7_200
     cold_idle_s: int = 604_800
-    max_hot_bases: int = 10
+    # 20 hot bases at ~10 requests a cycle is ~200 requests every 2-3 minutes, ~25 s of
+    # the hot job's 8 req/s. The ops API allows 25 so a few manual promotions still fit.
+    max_hot_bases: int = 20
     hot_max_rows_per_bin: int = 5_000
     change_log_retention_s: int = 691_200
 
