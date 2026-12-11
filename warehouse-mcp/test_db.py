@@ -842,6 +842,9 @@ def test_list_schemas_and_list_columns_fallback_when_status_table_absent(server,
     """list_schemas and list_columns degrade cleanly when ops.orchard_sync_table_status does not exist."""
     with server.admin() as conn, conn.cursor() as cur:
         cur.execute("DROP TABLE IF EXISTS ops.orchard_sync_table_status")
+        # Own fixture: under pytest-xdist the test that also creates it may run on another worker.
+        cur.execute("CREATE SCHEMA IF NOT EXISTS base_orchard_legacy")
+        cur.execute("CREATE TABLE IF NOT EXISTS base_orchard_legacy.items (id int, name text)")
 
     async def use(database):
         schemas = await database.list_schemas()
