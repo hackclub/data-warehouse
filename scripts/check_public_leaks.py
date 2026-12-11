@@ -21,9 +21,14 @@ private:
 
 Names this file must not publish (private repository names, internal hosts,
 internal ports) go in a local, Git-ignored patterns file: one Python regular
-expression per line, ``#`` for comments. It is read from
-``$PUBLIC_LEAK_PATTERNS_FILE`` or, if that is unset, ``.public-leak-patterns``
-at the repository root.
+expression per line, ``#`` for comments. Every one of these that exists is read:
+
+* ``$PUBLIC_LEAK_PATTERNS_FILE``
+* ``.public-leak-patterns`` in this checkout
+* ``.public-leak-patterns`` in the main checkout, when this is a linked Git
+  worktree (agents work in worktrees; the file lives in the main checkout)
+
+``--no-local-patterns`` skips them, to check only the public patterns.
 
 A line that must keep a match (for example, a test fixture) can carry the
 marker ``public-leak-check: allow``. Prod row counts and people's names cannot
@@ -117,13 +122,50 @@ class Finding:
         return f"{self.path}:{self.line}: {self.label}: {self.text.strip()[:160]}"
 
 
-def load_local_patterns(path: Path | None = None) -> list[tuple[str, re.Pattern[str]]]:
-    """Read private patterns from the Git-ignored local file, if there is one."""
-    if path is None:
-        configured = os.environ.get("PUBLIC_LEAK_PATTERNS_FILE")
-        path = Path(configured) if configured else REPO_ROOT / LOCAL_PATTERNS_FILE
-    if not path.is_file():
-        return []
+def main_worktree(repo_root: Path = REPO_ROOT) -> Path | None:
+    """The main checkout of the repository `repo_root` belongs to.
+
+    In a linked worktree this is the original checkout; in the main checkout
+    it is `repo_root` itself. None if Git cannot tell.
+    """
+    try:
+        common_dir = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=repo_root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    if not common_dir:
+        return None
+    return Path(common_dir).parent
+
+
+def local_pattern_files(repo_root: Path = REPO_ROOT) -> list[Path]:
+    """Existing private pattern files, each once, in the order they are read."""
+    candidates = []
+    configured = os.environ.get("PUBLIC_LEAK_PATTERNS_FILE")
+    if configured:
+        candidates.append(Path(configured))
+    candidates.append(repo_root / LOCAL_PATTERNS_FILE)
+    main = main_worktree(repo_root)
+    if main is not None:
+        candidates.append(main / LOCAL_PATTERNS_FILE)
+    files: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        resolved = candidate.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            files.append(candidate)
+    return files
+
+
+def _read_patterns(path: Path) -> list[tuple[str, re.Pattern[str]]]:
     patterns = []
     for raw in path.read_text().splitlines():
         line = raw.strip()
@@ -131,6 +173,18 @@ def load_local_patterns(path: Path | None = None) -> list[tuple[str, re.Pattern[
             continue
         # The label never echoes the private pattern itself.
         patterns.append(("Locally configured private pattern", re.compile(line, re.I)))
+    return patterns
+
+
+def load_local_patterns(
+    path: Path | None = None, repo_root: Path = REPO_ROOT
+) -> list[tuple[str, re.Pattern[str]]]:
+    """Read private patterns from `path`, or from every local pattern file."""
+    files = [path] if path is not None else local_pattern_files(repo_root)
+    patterns = []
+    for file in files:
+        if file.is_file():
+            patterns.extend(_read_patterns(file))
     return patterns
 
 
@@ -217,12 +271,17 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--all", action="store_true", help="scan every tracked file")
     mode.add_argument("--range", help="scan lines added by the commits in a revision range")
+    parser.add_argument(
+        "--no-local-patterns",
+        action="store_true",
+        help="skip the Git-ignored private pattern files; check only the public patterns",
+    )
     parser.add_argument("paths", nargs="*", help="scan these files")
     args = parser.parse_args(argv)
     if args.paths and (args.all or args.range):
         parser.error("give paths, --all or --range, not more than one")
 
-    patterns = PATTERNS + load_local_patterns()
+    patterns = PATTERNS + ([] if args.no_local_patterns else load_local_patterns())
     findings: list[Finding] = []
     for path, lines in sorted(collect(args).items()):
         findings.extend(scan_lines(path, lines, patterns))

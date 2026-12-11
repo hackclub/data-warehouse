@@ -105,12 +105,65 @@ def test_added_lines_from_diff_tracks_line_numbers():
     assert leaks.added_lines_from_diff(diff) == {"a.py": [(4, "first"), (5, "second")]}
 
 
+def _git(cwd, *args):
+    subprocess.run(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+    )
+
+
+@pytest.fixture
+def main_and_linked_worktree(tmp_path, monkeypatch):
+    monkeypatch.delenv("PUBLIC_LEAK_PATTERNS_FILE", raising=False)
+    main = tmp_path / "main"
+    main.mkdir()
+    _git(main, "init", "-q")
+    (main / "README.md").write_text("hello\n")
+    _git(main, "add", "README.md")
+    _git(main, "commit", "-q", "-m", "init")
+    linked = tmp_path / "linked"
+    _git(main, "worktree", "add", "-q", str(linked))
+    return main, linked
+
+
+def test_linked_worktree_reads_the_main_checkouts_patterns(main_and_linked_worktree):
+    main, linked = main_and_linked_worktree
+    (main / leaks.LOCAL_PATTERNS_FILE).write_text("private-ops-name\n")
+
+    assert leaks.main_worktree(linked).resolve() == main.resolve()
+    files = leaks.local_pattern_files(linked)
+    assert [f.resolve() for f in files] == [(main / leaks.LOCAL_PATTERNS_FILE).resolve()]
+    patterns = leaks.load_local_patterns(repo_root=linked)
+    assert _labels("see Private-Ops-Name", patterns) == ["Locally configured private pattern"]
+
+
+def test_pattern_files_are_read_once_and_all_combine(main_and_linked_worktree, tmp_path, monkeypatch):
+    main, linked = main_and_linked_worktree
+    (main / leaks.LOCAL_PATTERNS_FILE).write_text("from-main\n")
+
+    # In the main checkout, its own file and "the main checkout's" file are one file.
+    assert len(leaks.local_pattern_files(main)) == 1
+
+    (linked / leaks.LOCAL_PATTERNS_FILE).write_text("from-linked\n")
+    extra = tmp_path / "extra-patterns"
+    extra.write_text("from-env\n")
+    monkeypatch.setenv("PUBLIC_LEAK_PATTERNS_FILE", str(extra))
+    patterns = leaks.load_local_patterns(repo_root=linked)
+    assert sorted(p.pattern for _, p in patterns) == ["from-env", "from-linked", "from-main"]
+
+
 def test_tracked_files_have_no_leaks():
     result = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "scripts" / "check_public_leaks.py"), "--all"],
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "check_public_leaks.py"),
+            "--all",
+            "--no-local-patterns",
+        ],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
-        env={"PATH": "/usr/bin:/bin", "PUBLIC_LEAK_PATTERNS_FILE": "/nonexistent"},
     )
     assert result.returncode == 0, result.stdout + result.stderr
