@@ -89,17 +89,17 @@ def test_cutover_swaps_the_native_schema_in_and_the_sync_keeps_its_cursor(epheme
     restore_dsn = _wh(ephemeral_pg, "at_cutover_swap_restore")
     conn = psycopg2.connect(dsn)
     _exec(conn, """
-        CREATE ROLE cut_reader NOLOGIN;
-        CREATE ROLE cut_dashboard NOLOGIN;
+        CREATE ROLE "cut-reader" NOLOGIN;
+        CREATE ROLE "cut-dashboard" NOLOGIN;
         CREATE SCHEMA ops;
         CREATE SCHEMA base_airtable_campfire;
         CREATE TABLE base_airtable_campfire._dlt_loads (load_id text);
         CREATE TABLE base_airtable_campfire.event (id text, title text, city text, _dlt_id text);
         CREATE TABLE base_airtable_campfire.event__tags (value text, _dlt_parent_id text);
         INSERT INTO base_airtable_campfire.event VALUES ('recOld', 'Old', 'X', 'd1');
-        GRANT USAGE ON SCHEMA base_airtable_campfire TO cut_reader, cut_dashboard;
-        GRANT SELECT ON ALL TABLES IN SCHEMA base_airtable_campfire TO cut_reader;
-        GRANT SELECT (title, _dlt_id) ON base_airtable_campfire.event TO cut_dashboard;
+        GRANT USAGE ON SCHEMA base_airtable_campfire TO "cut-reader", "cut-dashboard";
+        GRANT SELECT ON ALL TABLES IN SCHEMA base_airtable_campfire TO "cut-reader";
+        GRANT SELECT (title, _dlt_id) ON base_airtable_campfire.event TO "cut-dashboard";
         CREATE TABLE ops.dlt_stg__base_airtable_campfire__event (id text);
         CREATE TABLE ops.dlt_stg__base_airtable_campfire_flagship__rsvps (id text);
     """)
@@ -144,15 +144,17 @@ def test_cutover_swaps_the_native_schema_in_and_the_sync_keeps_its_cursor(epheme
     ]
     # Grants: schema USAGE, full readers get every table and future tables,
     # column grants follow same-named columns only.
-    assert _q(conn, "SELECT has_schema_privilege('cut_reader', 'base_airtable_campfire', 'USAGE')")[0][0]
-    assert _q(conn, "SELECT has_schema_privilege('cut_dashboard', 'base_airtable_campfire', 'USAGE')")[0][0]
-    assert _q(conn, "SELECT has_table_privilege('cut_reader', 'base_airtable_campfire.event', 'SELECT')")[0][0]
-    assert not _q(conn, "SELECT has_table_privilege('cut_dashboard', 'base_airtable_campfire.event', 'SELECT')")[0][0]
-    assert _q(conn, "SELECT has_column_privilege('cut_dashboard', 'base_airtable_campfire.event', 'title', 'SELECT')")[0][0]
-    assert not _q(conn, "SELECT has_column_privilege('cut_dashboard', 'base_airtable_campfire.event', 'city', 'SELECT')")[0][0]
+    assert _q(conn, "SELECT has_schema_privilege('cut-reader', 'base_airtable_campfire', 'USAGE')")[0][0]
+    assert _q(conn, "SELECT has_schema_privilege('cut-dashboard', 'base_airtable_campfire', 'USAGE')")[0][0]
+    assert _q(conn, "SELECT has_table_privilege('cut-reader', 'base_airtable_campfire.event', 'SELECT')")[0][0]
+    assert not _q(conn, "SELECT has_table_privilege('cut-dashboard', 'base_airtable_campfire.event', 'SELECT')")[0][0]
+    assert _q(conn, "SELECT has_column_privilege('cut-dashboard', 'base_airtable_campfire.event', 'title', 'SELECT')")[0][0]
+    assert not _q(conn, "SELECT has_column_privilege('cut-dashboard', 'base_airtable_campfire.event', 'city', 'SELECT')")[0][0]
     assert _q(conn, """
-        SELECT count(*) FROM pg_default_acl d JOIN pg_namespace n ON n.oid = d.defaclnamespace
-        WHERE n.nspname = 'base_airtable_campfire' AND d.defaclacl::text LIKE '%%cut_reader=r/%%'
+        SELECT count(*) FROM pg_default_acl d JOIN pg_namespace n ON n.oid = d.defaclnamespace,
+             aclexplode(d.defaclacl) a
+        WHERE n.nspname = 'base_airtable_campfire' AND a.grantee = 'cut-reader'::regrole
+          AND a.privilege_type = 'SELECT'
     """)[0][0] == 1
     # Only this base's dlt staging tables are dropped.
     assert _q(conn, "SELECT to_regclass('ops.dlt_stg__base_airtable_campfire__event') IS NULL")[0][0]

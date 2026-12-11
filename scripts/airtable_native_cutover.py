@@ -213,7 +213,7 @@ BEGIN
         SELECT DISTINCT a.grantee FROM pg_namespace n, aclexplode(n.nspacl) a
         WHERE n.oid = ns AND a.privilege_type = 'USAGE' AND a.grantee <> n.nspowner AND a.grantee <> 0
       LOOP
-        EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', native, g.grantee::regrole::text);
+        EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', native, (SELECT rolname FROM pg_roles WHERE oid = g.grantee));
       END LOOP;
       -- Table SELECT, onto the native table of the same name.
       FOR g IN
@@ -222,7 +222,7 @@ BEGIN
           AND a.grantee <> c.relowner AND a.grantee <> 0
           AND to_regclass(format('%I.%I', native, c.relname)) IS NOT NULL
       LOOP
-        EXECUTE format('GRANT SELECT ON %I.%I TO %I', native, g.relname, g.grantee::regrole::text);
+        EXECUTE format('GRANT SELECT ON %I.%I TO %I', native, g.relname, (SELECT rolname FROM pg_roles WHERE oid = g.grantee));
       END LOOP;
       -- Column SELECT, onto the native column of the same name.
       FOR g IN
@@ -234,7 +234,7 @@ BEGIN
                       WHERE n2.attrelid = to_regclass(format('%I.%I', native, c.relname))
                         AND n2.attname = att.attname AND n2.attnum > 0 AND NOT n2.attisdropped)
       LOOP
-        EXECUTE format('GRANT SELECT (%I) ON %I.%I TO %I', g.attname, native, g.relname, g.grantee::regrole::text);
+        EXECUTE format('GRANT SELECT (%I) ON %I.%I TO %I', g.attname, native, g.relname, (SELECT rolname FROM pg_roles WHERE oid = g.grantee));
       END LOOP;
       -- A role that could read every old table reads the sync's future tables too.
       FOR g IN
@@ -244,10 +244,10 @@ BEGIN
         GROUP BY a.grantee
         HAVING count(DISTINCT c.oid) = (SELECT count(*) FROM pg_class c2 WHERE c2.relnamespace = ns AND c2.relkind IN ('r', 'p'))
       LOOP
-        EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', native, g.grantee::regrole::text);
+        EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', native, (SELECT rolname FROM pg_roles WHERE oid = g.grantee));
         EXECUTE format(
           'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I GRANT SELECT ON TABLES TO %I',
-          (SELECT nspowner FROM pg_namespace WHERE nspname = native)::regrole::text, native, g.grantee::regrole::text
+          (SELECT r.rolname FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner WHERE n.nspname = native), native, (SELECT rolname FROM pg_roles WHERE oid = g.grantee)
         );
       END LOOP;
 
