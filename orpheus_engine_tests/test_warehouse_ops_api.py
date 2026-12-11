@@ -429,6 +429,207 @@ def test_a_second_catalog_job_while_one_runs_is_409(pg, keys):
         assert c.get(job_url, headers=h(keys["agent"])).json()["status"] == "ok"
 
 
+def test_a_catalog_sync_that_reports_error_is_a_failed_job(pg, keys):
+    class DownOrchard(FakeOrchard):
+        def list_databases(self, org_id=None):
+            raise RuntimeError("Orchard API: service unavailable")
+
+    app = create_app(_settings(pg), orchard_client_factory=lambda: DownOrchard(pg.port))
+    with TestClient(app) as c:
+        resp = c.post("/api/ops/orchard/sync-catalog", headers=h(keys["agent"]),
+                      json={"ops_run_ref": RUN_REF, "wait_seconds": 50})
+        assert resp.status_code == 200, resp.text
+        job = resp.json()
+        assert job["status"] == "error", job
+        assert job["result"]["status"] == "error" and "service unavailable" in job["error"]
+        assert c.get(job["status_url"], headers=h(keys["agent"])).json()["status"] == "error"
+    row = last_audit(pg, "orchard.sync-catalog")
+    assert (row["outcome"], row["http_status"], row["finished"]) == ("error", 500, True)
+    assert "service unavailable" in row["detail"]["error"] and row["detail"]["status"] == "error"
+
+
+def test_jobs_mark_error_reports_failed_and_partial_errors_ok():
+    from warehouse_ops.app import Jobs
+
+    finished = []
+    jobs = Jobs()
+    cases = {
+        "error": ({"status": "error", "error": "boom", "databases_scanned": 0}, "error", "boom"),
+        "partial": ({"status": "partial_error", "error": "db-2: down"}, "ok", None),
+        "ok": ({"status": "ok"}, "ok", None),
+        "not-a-dict": (["status", "error"], "ok", None),
+    }
+    for kind, (result, _, _) in cases.items():
+        job = jobs.start(f"job-{kind}", kind, 1, lambda result=result: result, finished.append)
+        assert job.done.wait(10)
+    for kind, (result, status, err) in cases.items():
+        job = jobs.get(f"job-{kind}")
+        assert (job.status, job.error, job.result) == (status, err, result), kind
+    assert len(finished) == len(cases)
+
+
+def _upsert_catalog_target_schema(pg: Pg, target_schema: str | None) -> None:
+    if target_schema is None:
+        pg.q("DELETE FROM ops.orchard_catalog_databases WHERE database_id = %s", (ORCHARD_DB,))
+        return
+    pg.q(
+        """
+        INSERT INTO ops.orchard_catalog_databases
+            (database_id, project_id, project_slug, db_name, target_schema, first_seen_at, last_seen_at)
+        VALUES (%s, 'proj-ops', 'opsdemo', 'source_app', %s, now(), now())
+        ON CONFLICT (database_id) DO UPDATE SET target_schema = EXCLUDED.target_schema
+        """,
+        (ORCHARD_DB, target_schema),
+    )
+
+
+def test_sample_table_reports_the_cataloged_target_schema(pg, keys):
+    from orpheus_engine.defs.orchard_sync.config import sanitize_target_schema
+    from warehouse_ops.operations import default_connect_source
+
+    held: list[int] = []
+
+    def connect_source(target, *, sslmode):
+        # The catalog lookup's warehouse connection must be closed by now (allowing
+        # for the backend to exit after the client hangs up).
+        for _ in range(40):
+            open_now = pg.q(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE application_name LIKE 'warehouse-ops:orchard-sample-table:%'"
+            )[0][0]
+            if not open_now:
+                break
+            time.sleep(0.05)
+        held.append(open_now)
+        return default_connect_source(target, sslmode=sslmode)
+
+    before = pg.q("SELECT target_schema FROM ops.orchard_catalog_databases WHERE database_id = %s", (ORCHARD_DB,))
+    app = create_app(_settings(pg), orchard_client_factory=lambda: FakeOrchard(pg.port),
+                     connect_source=connect_source)
+    body = {"database_id": ORCHARD_DB, "schema": "public", "table": "users", "include_rows": False}
+    try:
+        with TestClient(app) as c:
+            _upsert_catalog_target_schema(pg, "base_orchard_opsdemo_main")
+            resp = c.post("/api/ops/orchard/sample-table", headers=h(keys["agent"]), json=body)
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["target_schema"] == "base_orchard_opsdemo_main"
+
+            # Uncataloged: the name computed from the Orchard payload.
+            _upsert_catalog_target_schema(pg, None)
+            resp = c.post("/api/ops/orchard/sample-table", headers=h(keys["agent"]), json=body)
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["target_schema"] == sanitize_target_schema("opsdemo", "main")
+    finally:
+        _upsert_catalog_target_schema(pg, before[0][0] if before else None)
+    assert held == [0, 0]
+
+
+def test_sample_table_non_null_column(client, pg, keys):
+    agent = h(keys["agent"])
+    body = {"database_id": ORCHARD_DB, "schema": "public", "table": "users", "limit": 100}
+    resp = client.post("/api/ops/orchard/sample-table", headers=agent, json=body)
+    assert resp.status_code == 200 and resp.json()["row_count"] == 3 and "non_null_column" not in resp.json()
+
+    resp = client.post("/api/ops/orchard/sample-table", headers=agent, json=body | {"non_null_column": "email"})
+    assert resp.status_code == 200, resp.text
+    sample = resp.json()
+    assert sample["non_null_column"] == "email" and sample["row_count"] == 2
+    assert all(r["email"] is not None for r in sample["rows"])
+    row = last_audit(pg, "orchard.sample-table")
+    assert row["detail"]["non_null_column"] == "email" and row["detail"]["row_count"] == 2
+
+    for bad, message in [
+        ("missing_col", "not a column"),
+        ('email" IS NOT NULL OR "id', "not a column"),
+        (["email"], "non_null_column"),
+        ("", "non_null_column"),
+    ]:
+        resp = client.post("/api/ops/orchard/sample-table", headers=agent, json=body | {"non_null_column": bad})
+        assert resp.status_code == 400 and message in resp.json()["error"], resp.text
+
+
+class _CancelCounts:
+    """A source connection whose full-table match-count queries hit a real statement timeout."""
+
+    def __init__(self, conn):
+        object.__setattr__(self, "_conn", conn)
+        object.__setattr__(self, "count_queries", 0)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._conn, name, value)
+
+    def cursor(self, *args, **kwargs):
+        owner, real = self, self._conn.cursor(*args, **kwargs)
+
+        class Cursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                real.close()
+
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def execute(self, query, params=None):
+                text = query.as_string(owner._conn) if hasattr(query, "as_string") else query
+                if "COUNT(*) FILTER" in text:
+                    object.__setattr__(owner, "count_queries", owner.count_queries + 1)
+                    real.execute("SET statement_timeout = '50ms'")
+                    real.execute("SELECT pg_sleep(5)")
+                return real.execute(query, params)
+
+        return Cursor()
+
+
+def test_sample_table_match_count_timeout_returns_the_sample(pg, keys):
+    from warehouse_ops.operations import default_connect_source
+
+    wrapped: list[_CancelCounts] = []
+
+    def connect_source(target, *, sslmode):
+        wrapped.append(_CancelCounts(default_connect_source(target, sslmode=sslmode)))
+        return wrapped[-1]
+
+    rules = [{"pattern": "sk_live_[a-z0-9]+", "replacement": "[REDACTED]", "flags": "g"}]
+    spec = {"note": {"action": "redact_regex", "rules": rules},
+            "email": {"action": "redact_regex", "rules": rules}}
+    app = create_app(_settings(pg), orchard_client_factory=lambda: FakeOrchard(pg.port),
+                     connect_source=connect_source)
+    with TestClient(app) as c:
+        resp = c.post("/api/ops/orchard/sample-table", headers=h(keys["agent"]), json={
+            "database_id": ORCHARD_DB, "schema": "public", "table": "users", "redact_spec": spec})
+    assert resp.status_code == 200, resp.text
+    dry = resp.json()["redact_dry_run"]
+    assert dry["match_counts"] == {"note": None, "email": None}
+    assert dry["match_count_timed_out"] == ["note", "email"]
+    assert resp.json()["row_count"] == 3 and FAKE_TOKEN not in resp.text
+    assert wrapped[0].count_queries == 1  # the second column skipped the repeat scan
+    row = last_audit(pg, "orchard.sample-table")
+    assert row["outcome"] == "ok" and row["detail"]["match_count_timed_out"] == ["note", "email"]
+
+
+def test_sample_source_table_rolls_back_a_timed_out_count_outside_autocommit(pg):
+    from orpheus_engine.defs.orchard_sync.cli import sample_source_table
+
+    conn = psycopg2.connect(pg.url("source_app"))
+    try:
+        assert conn.autocommit is False
+        rules = [{"pattern": "x", "replacement": "y", "flags": "g"}]
+        sample = sample_source_table(_CancelCounts(conn), "public", "users", redact_rules_by_col={"note": rules},
+                                     non_null_column="email")
+        assert sample["row_count"] == 2
+        assert sample["redact_dry_run"]["match_count_timed_out"] == ["note"]
+        with conn.cursor() as cur:  # not left in an aborted transaction
+            cur.execute("SELECT 1")
+            assert cur.fetchone() == (1,)
+    finally:
+        conn.close()
+
+
 # Airtable
 
 
@@ -681,6 +882,11 @@ def test_client_cli_builds_requests_and_never_takes_the_key_on_argv(tmp_path):
         ["orchard", "sample-table", "--database-id", ORCHARD_DB, "--schema", "public", "--table", "t",
          "--redact-spec-file", str(spec_file), "--no-rows"]))
     assert body["redact_spec"] == {"schema_version": 1} and body["include_rows"] is False
+    assert "non_null_column" not in body
+    _, _, body, _ = cli.build_request(p.parse_args(
+        ["orchard", "sample-table", "--database-id", ORCHARD_DB, "--schema", "public", "--table", "t",
+         "--non-null-column", "new_col"]))
+    assert body["non_null_column"] == "new_col"
     method, path, body, _ = cli.build_request(p.parse_args(
         ["airtable", "hot-bases", "set", BASE, "--ops-run-ref", RUN_REF]))
     assert (method, path, body) == ("PUT", f"/api/ops/airtable/hot-bases/{BASE}", {"ops_run_ref": RUN_REF})
@@ -693,6 +899,22 @@ def test_client_cli_builds_requests_and_never_takes_the_key_on_argv(tmp_path):
     key_file = tmp_path / "key"
     key_file.write_text("whops_x\n")
     assert cli.api_key({"WAREHOUSE_OPS_API_KEY_FILE": str(key_file)}) == "whops_x"
+
+
+def test_client_cli_names_the_running_job_on_202(monkeypatch, capsys):
+    cli = _load_client()
+    assert cli.running_job_hint('{"job_id": "abc-123", "status": "running"}').endswith(
+        "bin/warehouse-ops job abc-123")
+    for text in ("not json", "[1, 2]", '{"status": "running"}', '{"job_id": 7}', ""):
+        assert "no job_id" in cli.running_job_hint(text), text
+
+    body = '{"job_id": "abc-123", "status": "running", "status_url": "/api/ops/jobs/abc-123"}'
+    monkeypatch.setenv("WAREHOUSE_OPS_API_KEY", "whops_x")
+    monkeypatch.setattr(cli, "call", lambda *a: (202, body))
+    assert cli.main(["orchard", "sync-catalog", "--ops-run-ref", RUN_REF]) == 0
+    out = capsys.readouterr()
+    assert out.out == body + "\n"
+    assert "bin/warehouse-ops job abc-123" in out.err and "<job_id>" not in out.err
 
 
 def test_client_cli_against_the_running_app(pg, keys, monkeypatch, capsys):

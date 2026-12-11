@@ -179,7 +179,13 @@ class Jobs:
         def run() -> None:
             try:
                 job.result = work()
-                job.status = "ok"
+                # A report that caught its own failure (sync-catalog's status "error") is a
+                # failed job; "partial_error" finished and stays "ok" with its details.
+                if isinstance(job.result, dict) and job.result.get("status") == "error":
+                    job.status = "error"
+                    job.error = str(job.result.get("error") or f"{kind} reported status error")[:2000]
+                else:
+                    job.status = "ok"
             except Exception as exc:  # reported to the caller and the audit row
                 job.status = "error"
                 job.error = _safe_message(exc)
@@ -295,14 +301,19 @@ def _orchard_sample(app: "OpsApp", request: Request, body: dict, rid: str) -> Pr
     app.require_orchard_token()
 
     def call() -> Any:
+        # The cataloged schema name, in its own short connection: closed before the
+        # (possibly slow) source query so a sample never holds a warehouse connection.
+        target_schema = app.with_conn(
+            "orchard-sample-table", rid, lambda c: ops.cataloged_target_schema(c, db_id),
+        )
         with app.orchard_client() as client:
             return ops.orchard_sample_table(
                 client, body, source_sslmode=app.settings.source_sslmode,
-                connect_source=app.connect_source,
+                connect_source=app.connect_source, target_schema=target_schema,
             )
 
     def summarize(result: Any) -> dict[str, Any]:
-        # Counts only: never a sampled value.
+        # Counts and column names only: never a sampled value.
         dry = result.get("redact_dry_run") or {}
         return {
             "row_count": result.get("row_count"),
@@ -310,6 +321,8 @@ def _orchard_sample(app: "OpsApp", request: Request, body: dict, rid: str) -> Pr
             "redacted_columns": dry.get("redacted_columns"),
             "excluded_columns": dry.get("excluded_columns"),
             "match_counts": dry.get("match_counts"),
+            "match_count_timed_out": dry.get("match_count_timed_out"),
+            "non_null_column": result.get("non_null_column"),
             "rows_returned": "rows" in result,
         }
 
@@ -847,7 +860,13 @@ class OpsApp:
                     detail = {}
                 self._finish(rid, started, "ok", 200, detail)
             else:
-                self._finish(rid, started, "error", 500, {"error": job.error})
+                detail: dict[str, Any] = {}
+                if job.result is not None:
+                    try:
+                        detail = prepared.summarize(job.result)
+                    except Exception:
+                        detail = {}
+                self._finish(rid, started, "error", 500, detail | {"error": job.error})
 
         try:
             job = self.jobs.start(rid, prepared.background_kind or "job", key_id, prepared.call, on_done)

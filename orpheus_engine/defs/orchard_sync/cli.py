@@ -14,6 +14,7 @@ from typing import Any, Mapping
 from urllib.parse import unquote, urlsplit
 
 import psycopg2
+import psycopg2.errors
 from psycopg2 import sql
 
 from orpheus_engine.warehouse_catalog import CATALOG_PATH, load_schemas, pinned_schemas
@@ -627,8 +628,18 @@ def sample_source_table(
     max_chars: int = 300,
     redact_rules_by_col: dict[str, list[dict[str, str]]] | None = None,
     excluded_columns: set[str] | frozenset[str] | None = None,
+    non_null_column: str | None = None,
 ) -> dict[str, Any]:
-    """Strictly read-only bounded sample (with optional regex redaction dry-run) of a source table."""
+    """Strictly read-only bounded sample (with optional regex redaction dry-run) of a source table.
+
+    ``non_null_column`` samples only rows where that column is not NULL, so a newly
+    added nullable column is not hidden behind a heap prefix of NULLs.
+
+    Each redacted column's match count scans the whole table. If one hits the source's
+    ``statement_timeout`` its count is ``None`` and it is listed in
+    ``match_count_timed_out``, with every later column (the same full scan): the
+    sample itself is still returned.
+    """
     if is_internal_pg_schema(source_schema):
         raise ValueError(f"Refusing to sample internal Postgres schema {source_schema!r}")
     limit = max(1, min(int(limit), 100))
@@ -641,6 +652,10 @@ def sample_source_table(
     redact_map = redact_rules_by_col or {}
     excluded_set = set(excluded_columns or ())
     col_names = [c.name for c in meta.columns]
+    if non_null_column is not None and non_null_column not in col_names:
+        raise ValueError(
+            f"non_null_column {non_null_column!r} is not a column of {source_schema}.{table_name}"
+        )
     select_exprs: list[sql.Composable] = []
     for col in meta.columns:
         if col.name in excluded_set:
@@ -668,19 +683,31 @@ def sample_source_table(
             )
         )
 
-    query = sql.SQL("SELECT {} FROM {}.{} LIMIT {}").format(
+    where = (
+        sql.SQL(" WHERE {} IS NOT NULL").format(sql.Identifier(non_null_column))
+        if non_null_column is not None
+        else sql.SQL("")
+    )
+    query = sql.SQL("SELECT {} FROM {}.{}{} LIMIT {}").format(
         sql.SQL(", ").join(select_exprs),
         sql.Identifier(source_schema),
         sql.Identifier(table_name),
+        where,
         sql.Literal(limit),
     )
     with src_conn.cursor() as cur:
         cur.execute(query)
         rows = [dict(zip(col_names, r)) for r in cur.fetchall()]
 
-        match_counts: dict[str, int] = {}
+        match_counts: dict[str, int | None] = {}
+        timed_out: list[str] = []
         for col_name, rules in redact_map.items():
             if col_name not in col_names:
+                continue
+            if timed_out:
+                # The same full-table scan just timed out; don't spend another timeout on it.
+                match_counts[col_name] = None
+                timed_out.append(col_name)
                 continue
             redacted_expr: sql.Composable = sql.SQL("{}::text").format(sql.Identifier(col_name))
             for r in rules:
@@ -699,7 +726,15 @@ def sample_source_table(
                 sql.Identifier(source_schema),
                 sql.Identifier(table_name),
             )
-            cur.execute(count_q)
+            try:
+                cur.execute(count_q)
+            except psycopg2.errors.QueryCanceled:
+                # Outside autocommit the transaction is now aborted; clear it.
+                if not src_conn.autocommit:
+                    src_conn.rollback()
+                match_counts[col_name] = None
+                timed_out.append(col_name)
+                continue
             match_counts[col_name] = int(cur.fetchone()[0])
 
     result: dict[str, Any] = {
@@ -713,12 +748,16 @@ def sample_source_table(
         "row_count": len(rows),
         "rows": rows,
     }
+    if non_null_column is not None:
+        result["non_null_column"] = non_null_column
     if redact_map or excluded_set:
         result["redact_dry_run"] = {
             "redacted_columns": sorted(redact_map.keys()),
             "excluded_columns": sorted(excluded_set & set(col_names)),
             "match_counts": match_counts,
         }
+        if timed_out:
+            result["redact_dry_run"]["match_count_timed_out"] = timed_out
     return result
 
 
@@ -793,6 +832,7 @@ def _cmd_sample_table(args: argparse.Namespace) -> int:
                         max_chars=args.max_chars,
                         redact_rules_by_col=redact_rules,
                         excluded_columns=excluded_cols,
+                        non_null_column=args.non_null_column,
                     )
                 finally:
                     src_conn.close()
@@ -817,6 +857,7 @@ def _cmd_sample_table(args: argparse.Namespace) -> int:
                     max_chars=args.max_chars,
                     redact_rules_by_col=redact_rules,
                     excluded_columns=excluded_cols,
+                    non_null_column=args.non_null_column,
                 )
             finally:
                 src_conn.close()
@@ -1060,6 +1101,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--redact-spec-file",
         default=None,
         help="Optional JSON file (or '-' for stdin) with redact_regex rules for dry-run preview & match counts",
+    )
+    sample.add_argument(
+        "--non-null-column",
+        default=None,
+        help="Sample only rows where this column is not NULL (to review a newly added nullable column)",
     )
     sample.add_argument("--ssh-relay", action="store_true", help="Connect to private Orchard DBs via WAREHOUSE_SSH_RELAY")
     sample.add_argument("--ssh-relay-cmd", default=None, help="Override WAREHOUSE_SSH_RELAY command")

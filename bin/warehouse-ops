@@ -6,7 +6,8 @@
     bin/warehouse-ops orchard pending-reviews [--database-id <uuid>]...
     bin/warehouse-ops orchard status [--database-id <uuid>]... [--include-tables]
     bin/warehouse-ops orchard sample-table --database-id <uuid> --schema public --table users \\
-        [--limit 10] [--max-chars 300] [--redact-spec-file spec.json|-] [--no-rows]
+        [--limit 10] [--max-chars 300] [--redact-spec-file spec.json|-] [--no-rows] \\
+        [--non-null-column <col>]
     bin/warehouse-ops orchard apply-approval (--file spec.json | --stdin) [--reason "…"]
     bin/warehouse-ops orchard sync-catalog --ops-run-ref <ref> [--database-id <uuid>]... [--wait 55]
     bin/warehouse-ops job <job-id>
@@ -121,6 +122,8 @@ def build_request(args: argparse.Namespace, stdin_text: str | None = None) -> tu
                     "limit": args.limit, "max_chars": args.max_chars, "include_rows": not args.no_rows}
             if args.redact_spec_file:
                 body["redact_spec"] = read_spec(args.redact_spec_file, False)
+            if args.non_null_column:
+                body["non_null_column"] = args.non_null_column
             return "POST", "/api/ops/orchard/sample-table", with_reason(body), query
         if op == "apply-approval":
             return "POST", "/api/ops/orchard/apply-approval", \
@@ -212,6 +215,7 @@ def parser() -> argparse.ArgumentParser:
     sample.add_argument("--max-chars", type=int, default=300)
     sample.add_argument("--redact-spec-file")
     sample.add_argument("--no-rows", action="store_true", help="columns and match counts only")
+    sample.add_argument("--non-null-column", help="sample only rows where this column is not NULL")
     change_flags(sample)
     apply_o = orchard.add_parser("apply-approval")
     spec_flags(apply_o)
@@ -236,6 +240,17 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
+def running_job_hint(text: str) -> str:
+    """The stderr hint for a 202: how to poll the job the response names."""
+    try:
+        job_id = json.loads(text).get("job_id")
+    except (ValueError, AttributeError):
+        job_id = None
+    if isinstance(job_id, str) and job_id:
+        return f"warehouse-ops: job still running; poll it with: bin/warehouse-ops job {job_id}"
+    return "warehouse-ops: job still running; the response has no job_id to poll"
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
@@ -252,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     sys.stdout.write(text if text.endswith("\n") else text + "\n")
     if status == 202 and args.command == "orchard":
-        print("warehouse-ops: job still running; poll it with: bin/warehouse-ops job <job_id>", file=sys.stderr)
+        print(running_job_hint(text), file=sys.stderr)
     return 0 if 200 <= status < 300 else 1
 
 

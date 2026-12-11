@@ -90,6 +90,7 @@ stored; the audit log keeps only counts.
       "limit": 10,            // 1-100, default 10
       "max_chars": 300,       // per value, 1-2000, default 300
       "include_rows": true,   // false: columns, fingerprint and match counts only
+      "non_null_column": "c", // optional: sample only rows where this column is not NULL
       "redact_spec": { … },   // optional: a full approval spec, a table entry, or {column: rule}
       "ops_run_ref": "…",     // optional
       "reason": "…"           // optional
@@ -98,9 +99,23 @@ stored; the audit log keeps only counts.
 `redact_spec` columns with `"action": "redact_regex"` are previewed (each rule:
 `pattern`, `replacement`, `flags` from `g i n m s x`); columns with
 `"action": "exclude"` come back as `[EXCLUDED]`. The response has `columns`,
-`table_schema_fingerprint`, `row_count`, `rows` (unless `include_rows` is false)
-and, with a spec, `redact_dry_run: {redacted_columns, excluded_columns,
-match_counts}`.
+`table_schema_fingerprint`, `row_count`, `rows` (unless `include_rows` is false),
+`database_id`, `target_schema` and, with a spec, `redact_dry_run:
+{redacted_columns, excluded_columns, match_counts}`.
+
+`non_null_column` must be one of the table's columns (`400` otherwise). Use it to
+review a newly added nullable column: a plain `LIMIT` sample can be all NULL for
+it. The response echoes it as `non_null_column`.
+
+Each match count scans the whole table under the source's 30-second statement
+timeout. If one times out, its count is `null` and the column is listed in
+`redact_dry_run.match_count_timed_out`; later columns are skipped the same way
+(they would repeat the scan). The rows still come back.
+
+`target_schema` is the database's name in `ops.orchard_catalog_databases`
+(multi-database projects include the database label, such as
+`base_orchard_<project>_<db>`). Only an uncataloged database gets the name
+computed from the Orchard API, which lacks that label: run `sync-catalog` first.
 
 Keep sampled values in memory. Never commit or paste them.
 
@@ -162,7 +177,11 @@ finished while waiting. Only one catalog job runs at a time (`409` otherwise).
 ### `GET /api/ops/jobs/{job_id}` (`orchard:write`)
 
 `{job_id, kind, status: running|ok|error, started_at, finished_at, result, error}`.
-Jobs are kept in memory; after a restart, the audit log has the outcome.
+A job is `error` when it raised, or when its result reports `"status": "error"`
+(a catalog sync that scanned nothing); `result` keeps that report and the audit
+row's outcome is `error`. A catalog sync with `"status": "partial_error"` is an
+`ok` job: read `result.database_errors`. Jobs are kept in memory; after a
+restart, the audit log has the outcome.
 
 ## Airtable
 

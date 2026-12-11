@@ -8,6 +8,7 @@ for 404, :class:`Conflict` for 409.
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import uuid
 from typing import Any, Callable, Iterable
@@ -32,6 +33,7 @@ from orpheus_engine.defs.orchard_sync.engine import sanitize_error_message
 
 SYNC_STATE_TABLE = "ops.airtable_sync_state"
 CATALOG_BASES_TABLE = "ops.airtable_catalog_bases"
+CATALOG_DATABASES_TABLE = "ops.orchard_catalog_databases"
 MIRROR_FRESHNESS_VIEW = "marts_ops.mirror_freshness"
 ASSET_FRESHNESS_VIEW = "marts_ops.asset_freshness"
 
@@ -182,11 +184,40 @@ def orchard_sync_catalog(
     return report.as_dict()
 
 
-def resolve_orchard_target(client: Any, db_id: str) -> OrchardSyncTarget:
-    """The database's connection, from the Orchard API (never private.orchard_sync_targets)."""
+def cataloged_target_schema(conn: Any, db_id: str) -> str | None:
+    """The database's ``target_schema`` from ops.orchard_catalog_databases, or None if uncataloged.
+
+    The catalog sync names multi-database projects with the database label
+    (``base_orchard_<project>_<db>``); the Orchard API payload alone cannot.
+    """
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (CATALOG_DATABASES_TABLE,))
+        row = None
+        if cur.fetchone()[0]:
+            cur.execute(
+                f"SELECT target_schema FROM {CATALOG_DATABASES_TABLE} WHERE database_id = %s",
+                (db_id,),
+            )
+            row = cur.fetchone()
+    conn.commit()
+    value = row[0] if row else None
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def resolve_orchard_target(
+    client: Any, db_id: str, *, target_schema: str | None = None,
+) -> OrchardSyncTarget:
+    """The database's connection, from the Orchard API (never private.orchard_sync_targets).
+
+    ``target_schema`` (the cataloged name) wins over the one computed from the
+    payload, which lacks the database label for multi-database projects.
+    """
     meta = client.get_database(db_id, fast=True)
     conn_payload = client.get_database_connection(db_id)
-    return build_target_from_orchard_payload(meta, connection=conn_payload)
+    target = build_target_from_orchard_payload(meta, connection=conn_payload)
+    if target_schema:
+        target = dataclasses.replace(target, target_schema=target_schema)
+    return target
 
 
 def default_connect_source(target: OrchardSyncTarget, *, sslmode: str) -> Any:
@@ -200,12 +231,16 @@ def orchard_sample_table(
     *,
     source_sslmode: str,
     connect_source: Callable[..., Any] = default_connect_source,
+    target_schema: str | None = None,
 ) -> dict[str, Any]:
     """Strictly read-only bounded sample of one Orchard source table.
 
     With ``redact_spec`` it previews ``redact_regex`` rules (applied by the source's
     ``regexp_replace``) and counts how many rows each column's rules change. With
     ``include_rows: false`` it returns only columns, fingerprint and match counts.
+    ``non_null_column`` samples only rows where that column is not NULL.
+    ``target_schema`` is the cataloged name (see :func:`cataloged_target_schema`);
+    without it the name is computed from the Orchard payload.
     Nothing is written anywhere; the audit row keeps only counts.
     """
     db_id = database_id(body.get("database_id"))
@@ -216,6 +251,9 @@ def orchard_sample_table(
     include_rows = body.get("include_rows", True)
     if not isinstance(include_rows, bool):
         raise OpsInputError("include_rows must be true or false")
+    non_null_column = body.get("non_null_column")
+    if non_null_column is not None:
+        non_null_column = pg_name(non_null_column, "non_null_column")
     redact_rules: dict[str, list[dict[str, str]]] | None = None
     excluded: set[str] | None = None
     spec = body.get("redact_spec")
@@ -225,7 +263,7 @@ def orchard_sample_table(
         except ValueError as exc:
             raise OpsInputError(f"redact_spec: {exc}") from exc
 
-    target = resolve_orchard_target(client, db_id)
+    target = resolve_orchard_target(client, db_id, target_schema=target_schema)
     try:
         src = connect_source(target, sslmode=source_sslmode)
         try:
@@ -238,6 +276,7 @@ def orchard_sample_table(
                 max_chars=max_chars,
                 redact_rules_by_col=redact_rules,
                 excluded_columns=excluded,
+                non_null_column=non_null_column,
             )
         finally:
             src.close()
