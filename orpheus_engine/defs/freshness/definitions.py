@@ -485,6 +485,60 @@ def fetch_latest_materializations(
     return result
 
 
+# base_airtable_raw_all_bases has two writers that never run together
+# (orpheus_engine.schedules.airtable_dual_writer_active_reason): the legacy
+# 6-hourly airtable_raw_all_bases_sync and the Dagster-native airtable_sync
+# assets. Once a native schedule or sensor is on, the legacy schedule skips every
+# tick, so the legacy asset never materializes again (2026-12-10: last run
+# 15:35 UTC, native writer on from 23:42 UTC). While the native writer owns the
+# schema, the legacy asset's row takes the newest real native data sync.
+LEGACY_RAW_ALL_BASES_ASSET = "airtable_raw_all_bases_sync"
+NATIVE_RAW_ALL_BASES_WRITERS: tuple[str, ...] = (
+    "airtable_hot_sync",
+    "airtable_warm_cold_sync",
+    "airtable_daily_reconcile",
+)
+# How far back to look past skipped native materializations (lock held, config missing).
+_NATIVE_MATERIALIZATION_LOOKBACK = 50
+
+
+def _latest_unskipped_materialization(instance: dg.DagsterInstance, key: dg.AssetKey) -> datetime | None:
+    """Newest materialization of key that did work (its metadata has no skipped=True)."""
+    records = instance.fetch_materializations(key, limit=_NATIVE_MATERIALIZATION_LOOKBACK).records
+    for record in records:
+        materialization = record.asset_materialization
+        skipped = materialization.metadata.get("skipped") if materialization else None
+        if getattr(skipped, "value", skipped) is True:
+            continue
+        return datetime.fromtimestamp(record.timestamp, tz=timezone.utc)
+    return None
+
+
+def apply_raw_all_bases_owner(
+    instance: dg.DagsterInstance,
+    specs: Sequence[AssetFreshnessSpec],
+    times: dict[str, datetime | None],
+) -> str | None:
+    """Judge the legacy raw_all_bases asset by the native writer when that owns the schema.
+
+    Updates times in place. Returns why the native writer owns the schema, or
+    None when the legacy sync still does (then nothing changes).
+    """
+    from orpheus_engine.schedules import airtable_dual_writer_active_reason
+
+    if not any(s.asset_key == LEGACY_RAW_ALL_BASES_ASSET for s in specs):
+        return None
+    reason = airtable_dual_writer_active_reason(instance)
+    if not reason:
+        return None
+    candidates = [times.get(LEGACY_RAW_ALL_BASES_ASSET)] + [
+        _latest_unskipped_materialization(instance, dg.AssetKey(key))
+        for key in NATIVE_RAW_ALL_BASES_WRITERS
+    ]
+    times[LEGACY_RAW_ALL_BASES_ASSET] = max((t for t in candidates if t is not None), default=None)
+    return reason
+
+
 def discover_warehouse_extra_specs(
     conn: Any,
     tracked_schemas: set[str],
@@ -787,6 +841,12 @@ def warehouse_mirror_freshness(context: AssetExecutionContext) -> Nothing:
 
     specs = build_asset_specs()
     materializations = fetch_latest_materializations(context.instance, specs)
+    raw_owner = apply_raw_all_bases_owner(context.instance, specs, materializations)
+    if raw_owner:
+        context.log.info(
+            f"{LEGACY_RAW_ALL_BASES_ASSET} freshness follows the Dagster-native "
+            f"Airtable sync ({raw_owner})."
+        )
     recorded_at = datetime.now(timezone.utc)
 
     conn = psycopg2.connect(warehouse_url, options=_WAREHOUSE_CONNECT_OPTIONS)

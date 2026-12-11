@@ -32,6 +32,84 @@ def warehouse_coolify_destination() -> postgres:
     return LockSafePostgres(credentials=creds)
 
 
+# --- The dataset a load writes to is the one the code names ---
+#
+# dlt keeps ``dataset_name`` in its pipeline state and stores that state in the
+# destination's ``_dlt_pipeline_state`` table. Every load here starts from an
+# empty working directory, so dlt restores the state from the warehouse, and
+# restoring it overwrites the pipeline's dataset_name with the stored one.
+#
+# The Phase 2 schema rename (2026-12-09, ``airtable_<base>`` -> ``base_airtable_<base>``,
+# ``loops`` -> ``base_loops``) moved each ``_dlt_pipeline_state`` table with
+# its schema. The rows inside still named the old dataset, so after the rename
+# every dlt load ran against the old schema name: dlt created the old schema
+# again and loaded into it, and ``base_*`` stopped changing. A replace load also
+# clears every nested table of the table it loads. Where a nested table had no
+# rows in the load, dlt had not made it in the new copy of the old schema, so
+# ``DELETE FROM "airtable_<base>"."<table>__<field>"`` failed. Those assets failed
+# on every run.
+#
+# open_warehouse_pipeline restores the state first, then sets the dataset name
+# back to the one the code asked for. The next load stores that name in the state,
+# so later runs restore the right name.
+
+
+class DltDatasetMismatch(RuntimeError):
+    """A dlt load went to a different dataset (schema) than the code asked for."""
+
+
+def pin_dataset_name(pipeline: "dlt.Pipeline", dataset_name: str, log: Any = None) -> Optional[str]:
+    """Restore dlt state from the warehouse, then point the pipeline at dataset_name.
+
+    Returns the stale dataset name found in the restored state, or None when it already matched.
+    """
+    pipeline.sync_destination()
+    restored = pipeline.dataset_name
+    if restored == dataset_name:
+        return None
+    if log is not None:
+        log.warning(
+            f"dlt state for pipeline '{pipeline.pipeline_name}' names dataset '{restored}'; "
+            f"loading into '{dataset_name}' instead (the schema was renamed). "
+            "This load stores the new name in the state."
+        )
+    pipeline.dataset_name = dataset_name
+    return restored
+
+
+def open_warehouse_pipeline(
+    pipeline_name: str,
+    dataset_name: str,
+    pipelines_dir: str,
+    log: Any = None,
+) -> tuple["dlt.Pipeline", Optional[str]]:
+    """A dlt pipeline into the warehouse whose dataset is dataset_name, whatever the stored state says.
+
+    Returns the pipeline and the stale dataset name it replaced (None if there was none).
+    """
+    pipeline = dlt.pipeline(
+        pipeline_name=pipeline_name,
+        destination=warehouse_coolify_destination(),
+        dataset_name=dataset_name,
+        progress="log",
+        pipelines_dir=pipelines_dir,
+    )
+    return pipeline, pin_dataset_name(pipeline, dataset_name, log)
+
+
+def check_loaded_dataset(load_info: Any, dataset_name: str) -> None:
+    """Fail the asset if dlt loaded into another schema than dataset_name.
+
+    Without this, a load into the wrong schema reports success and the freshness
+    views call the asset fresh while its real tables stop changing.
+    """
+    loaded = getattr(load_info, "dataset_name", None)
+    if loaded != dataset_name:
+        raise DltDatasetMismatch(
+            f"dlt loaded into dataset '{loaded}', expected '{dataset_name}'."
+        )
+
+
 # --- Run-scoped dlt working directories ---
 #
 # All of these loads are full-refresh ("replace") syncs, so dlt's local working
@@ -588,12 +666,8 @@ def create_airtable_sync_assets(
                 pipelines_dir = _fresh_pipelines_dir(dlt_pipeline_name, context.run_id)
 
                 def _run_load(active_dir: str):
-                    pipeline = dlt.pipeline(
-                        pipeline_name=dlt_pipeline_name,  # Use unique pipeline name
-                        destination=warehouse_coolify_destination(),
-                        dataset_name=dataset_name,
-                        progress="log",
-                        pipelines_dir=active_dir,
+                    pipeline, _ = open_warehouse_pipeline(
+                        dlt_pipeline_name, dataset_name, active_dir, log=context.log
                     )
                     pruned = _prune_dropped_columns_from_stored_schema(
                         pipeline,
@@ -608,7 +682,7 @@ def create_airtable_sync_assets(
                     # Convert to dict iterator - DLT will create child tables for
                     # nested structures. Use insert_values format (PostgreSQL
                     # doesn't support parquet directly).
-                    return pipeline.run(
+                    info = pipeline.run(
                         data=renamed_df.iter_rows(named=True),
                         table_name=table_name_warehouse,
                         write_disposition="replace",
@@ -616,6 +690,8 @@ def create_airtable_sync_assets(
                         primary_key="id",
                         loader_file_format="insert_values",
                     )
+                    check_loaded_dataset(info, dataset_name)
+                    return info
 
                 recovered_from = None
                 try:
@@ -856,21 +932,17 @@ def loops_audience(
     pipelines_dir = _fresh_pipelines_dir(pipeline_name, context.run_id)
 
     def _run_load(active_dir: str):
-        pipeline = dlt.pipeline(
-            pipeline_name=pipeline_name,
-            destination=warehouse_coolify_destination(),
-            dataset_name=dataset_name,
-            progress="log",  # Optional: display progress logs
-            pipelines_dir=active_dir,
-        )
+        pipeline, _ = open_warehouse_pipeline(pipeline_name, dataset_name, active_dir, log=context.log)
         # Convert Polars DataFrame to dict iterator - DLT will handle nested structures
-        return pipeline.run(
+        info = pipeline.run(
             data=sanitized_df.iter_rows(named=True),
             table_name=table_name,
             write_disposition="replace", # Options: "append", "replace", "merge"
             primary_key="email", # Specify primary key for potential merging or indexing
             loader_file_format="insert_values"  # Supports nested structures and datetime
         )
+        check_loaded_dataset(info, dataset_name)
+        return info
 
     try:
         try:

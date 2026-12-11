@@ -41,6 +41,9 @@ sync still running against an old name would recreate it.
     # 4. After the first dlt loads under the new names: drop the old, empty
     #    ops staging tables (named after the old dataset names)
     ... run --step drop-old-dlt-staging --reason "..." [--execute]
+    # 5. Only if dlt made old dataset schemas again (loads before the dataset
+    #    name pin, 2026-12-09 to its deploy): drop them once loads go to base_*
+    ... run --step drop-recreated-dlt-schemas --reason "..." [--execute]
     # Rollback: the reverse (takes the snapshot to recreate the dropped views)
     ... sql --rollback [--snapshot <scratch>/acl-before.json]
 
@@ -71,7 +74,7 @@ SYNC_ROLE = "hc_warehouse_dagster"
 OLD_METADATA_SCHEMA = "warehouse_metadata"
 MARTS_OPS = "marts_ops"
 LEGACY_UNIFIED_YSWS = "airtable_unified_ysws_projects_db_app3a5kjwyqxmlogh"
-STEPS = ("cutover", "drop-old-dlt-staging", "drop-legacy-unified-ysws")
+STEPS = ("cutover", "drop-old-dlt-staging", "drop-recreated-dlt-schemas", "drop-legacy-unified-ysws")
 
 
 def _ident(name: str) -> str:
@@ -317,6 +320,53 @@ def render_drop_old_dlt_staging_sql() -> str:
     ]) + "\n"
 
 
+def render_drop_recreated_dlt_schemas_sql() -> str:
+    """Drop old dlt dataset schemas that dlt made again after the rename.
+
+    Until open_warehouse_pipeline (orpheus_engine/defs/dlt/assets.py), every dlt
+    load restored its old dataset name from ``_dlt_pipeline_state`` and loaded
+    into a new schema under the old name (2026-12-09 to the fix's deploy). Those
+    copies hold only full-refresh rows that the next load writes to the
+    ``base_*`` schema again. Run this after that deploy, once the loads go to
+    ``base_*``. Each drop refuses unless the new schema exists, the sync login
+    owns the old one, and nothing outside it depends on it.
+    """
+    renames = sorted(
+        (s.previous_name, s.name) for s in wc.load_schemas() if s.source == "dlt" and s.renamed_in_phase2
+    )
+    if not renames:
+        raise ValueError("no renamed dlt datasets in warehouse_catalog.json")
+    pairs = _pairs(renames)
+    return "\n".join([
+        "BEGIN;",
+        f"SET LOCAL lock_timeout = {_literal(LOCK_TIMEOUT)};",
+        "DO $$ DECLARE pair record; ns oid; BEGIN",
+        f"  FOR pair IN SELECT * FROM (VALUES {pairs}) AS v(o, n) ORDER BY o LOOP",
+        "    ns := to_regnamespace(quote_ident(pair.o));",
+        "    CONTINUE WHEN ns IS NULL;",
+        "    IF to_regnamespace(quote_ident(pair.n)) IS NULL THEN",
+        "      RAISE EXCEPTION 'schema % exists but % does not: not a dlt copy made after the rename', pair.o, pair.n;",
+        "    END IF;",
+        f"    IF (SELECT nspowner FROM pg_namespace WHERE oid = ns) <> to_regrole({_literal(SYNC_ROLE)}) THEN",
+        f"      RAISE EXCEPTION 'schema % is not owned by {SYNC_ROLE}', pair.o;",
+        "    END IF;",
+        "    IF EXISTS (",
+        "      SELECT 1 FROM pg_depend d",
+        "      JOIN pg_class s ON s.oid = d.refobjid AND d.refclassid = 'pg_class'::regclass",
+        "      JOIN pg_rewrite rw ON rw.oid = d.objid AND d.classid = 'pg_rewrite'::regclass",
+        "      JOIN pg_class v ON v.oid = rw.ev_class",
+        "      WHERE s.relnamespace = ns AND v.relnamespace <> ns",
+        "    ) THEN",
+        "      RAISE EXCEPTION 'a view outside % depends on it', pair.o;",
+        "    END IF;",
+        "    EXECUTE format('DROP SCHEMA %I CASCADE', pair.o);",
+        "    RAISE NOTICE 'dropped %', pair.o;",
+        "  END LOOP;",
+        "END $$;",
+        "COMMIT;",
+    ]) + "\n"
+
+
 def render_drop_legacy_unified_ysws_sql() -> str:
     """For the Metabase follow-up, once no card reads the old Fivetran copy."""
     return "\n".join([
@@ -502,6 +552,8 @@ def _connect_readonly(env_file: Path):
 def _render_step(step: str, only, rollback: bool, snapshot: dict | None) -> str:
     if step == "drop-old-dlt-staging":
         return render_drop_old_dlt_staging_sql()
+    if step == "drop-recreated-dlt-schemas":
+        return render_drop_recreated_dlt_schemas_sql()
     if step == "drop-legacy-unified-ysws":
         return render_drop_legacy_unified_ysws_sql()
     if rollback:

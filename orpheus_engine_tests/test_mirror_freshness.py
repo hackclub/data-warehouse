@@ -469,3 +469,54 @@ def test_no_code_reads_the_dead_fivetran_log():
                 if "_fivetran_log." in code or "source('fivetran_log'" in code:
                     offenders.append(f"{path.relative_to(root)}:{lineno}")
     assert not offenders, offenders
+
+
+def test_raw_all_bases_freshness_follows_the_native_airtable_sync_when_it_owns_the_schema(
+    monkeypatch,
+):
+    """Once the Dagster-native Airtable sync owns base_airtable_raw_all_bases, the
+    legacy schedule skips every tick, so the legacy asset's own materializations
+    stop. Its row then takes the newest native sync that did work."""
+    from orpheus_engine.defs.freshness.definitions import (
+        LEGACY_RAW_ALL_BASES_ASSET,
+        apply_raw_all_bases_owner,
+    )
+    from orpheus_engine.schedules import AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR
+
+    spec = next(s for s in build_asset_specs() if s.asset_key == LEGACY_RAW_ALL_BASES_ASSET)
+    assert spec.schema_name == "base_airtable_raw_all_bases"
+    skip = {"on": False}
+
+    @dg.asset(name="airtable_warm_cold_sync")
+    def warm_cold():
+        if skip["on"]:
+            return dg.MaterializeResult(metadata={"skipped": True, "reason": "lock held"})
+        return dg.MaterializeResult(metadata={"tables_synced": 3})
+
+    legacy_time = datetime.now(timezone.utc) - timedelta(hours=13)
+    with dg.instance_for_test() as instance:
+        # The legacy sync still owns the schema: nothing changes.
+        monkeypatch.delenv(AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR, raising=False)
+        times = {LEGACY_RAW_ALL_BASES_ASSET: legacy_time}
+        assert dg.materialize([warm_cold], instance=instance).success
+        assert apply_raw_all_bases_owner(instance, [spec], times) is None
+        assert times[LEGACY_RAW_ALL_BASES_ASSET] == legacy_time
+
+        # The native writer owns it: the newest native sync counts.
+        monkeypatch.setenv(AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR, "1")
+        assert apply_raw_all_bases_owner(instance, [spec], times)
+        synced = times[LEGACY_RAW_ALL_BASES_ASSET]
+        assert datetime.now(timezone.utc) - synced < timedelta(minutes=1)
+
+        # A skipped native run (another cycle holds the lock) is not a sync.
+        skip["on"] = True
+        assert dg.materialize([warm_cold], instance=instance).success
+        times = {LEGACY_RAW_ALL_BASES_ASSET: legacy_time}
+        apply_raw_all_bases_owner(instance, [spec], times)
+        assert times[LEGACY_RAW_ALL_BASES_ASSET] == synced
+
+    with dg.instance_for_test() as instance:
+        # No native sync has done work yet: the legacy time stands.
+        times = {LEGACY_RAW_ALL_BASES_ASSET: legacy_time}
+        assert apply_raw_all_bases_owner(instance, [spec], times)
+        assert times[LEGACY_RAW_ALL_BASES_ASSET] == legacy_time

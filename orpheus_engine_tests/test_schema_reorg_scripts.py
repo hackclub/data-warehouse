@@ -428,6 +428,55 @@ def test_drop_old_dlt_staging_keeps_the_new_tables(full_warehouse):
     ) == [("dlt_stg__base_airtable_genesis__projects",)]
 
 
+def _recreate_like_dlt(server, schema, owner=SYNC):
+    """What a dlt load that restored its old dataset name left behind."""
+    _exec(server, f"""
+        CREATE SCHEMA "{schema}" AUTHORIZATION "{owner}";
+        CREATE TABLE "{schema}".projects (id text);
+        CREATE TABLE "{schema}"._dlt_pipeline_state (state text);
+        ALTER TABLE "{schema}".projects OWNER TO "{owner}";
+        ALTER TABLE "{schema}"._dlt_pipeline_state OWNER TO "{owner}";
+    """)
+
+
+def _schema_exists(server, schema):
+    return _fetch(server, "SELECT to_regnamespace(%s) IS NOT NULL", (f'"{schema}"',)) == [(True,)]
+
+
+def test_drop_recreated_dlt_schemas_refuses_before_the_rename(full_warehouse):
+    # Before the cutover the old schemas are the real data: base_* does not exist yet.
+    with pytest.raises(psycopg2.errors.RaiseException, match="does not"):
+        _exec(full_warehouse, cutover.render_drop_recreated_dlt_schemas_sql())
+    assert _schema_exists(full_warehouse, "airtable_genesis")
+
+
+def test_drop_recreated_dlt_schemas_drops_only_the_dlt_copies(full_warehouse):
+    _exec(full_warehouse, cutover.render_cutover_sql(cutover.select_renames()))
+    _recreate_like_dlt(full_warehouse, "airtable_genesis")
+    _recreate_like_dlt(full_warehouse, "loops")
+    for _ in range(2):  # idempotent
+        _exec(full_warehouse, cutover.render_drop_recreated_dlt_schemas_sql())
+    assert not _schema_exists(full_warehouse, "airtable_genesis")
+    assert not _schema_exists(full_warehouse, "loops")
+    assert _schema_exists(full_warehouse, "base_airtable_genesis")
+    assert _schema_exists(full_warehouse, "base_loops")
+
+
+def test_drop_recreated_dlt_schemas_refuses_dependents_and_other_owners(full_warehouse):
+    _exec(full_warehouse, cutover.render_cutover_sql(cutover.select_renames()))
+    _recreate_like_dlt(full_warehouse, "airtable_genesis")
+    _exec(full_warehouse, "CREATE VIEW public.reads_old AS SELECT id FROM airtable_genesis.projects")
+    with pytest.raises(psycopg2.errors.RaiseException, match="depends"):
+        _exec(full_warehouse, cutover.render_drop_recreated_dlt_schemas_sql())
+    assert _schema_exists(full_warehouse, "airtable_genesis")
+    _exec(full_warehouse, "DROP VIEW public.reads_old; DROP SCHEMA airtable_genesis CASCADE")
+
+    _recreate_like_dlt(full_warehouse, "airtable_genesis", owner=FIVETRAN)
+    with pytest.raises(psycopg2.errors.RaiseException, match="not owned"):
+        _exec(full_warehouse, cutover.render_drop_recreated_dlt_schemas_sql())
+    assert _schema_exists(full_warehouse, "airtable_genesis")
+
+
 def test_drop_legacy_unified_ysws_is_restrict(full_warehouse):
     with pytest.raises(psycopg2.errors.DependentObjectsStillExist):
         _exec(full_warehouse, cutover.render_drop_legacy_unified_ysws_sql())
@@ -477,6 +526,9 @@ def test_cutover_cli_dry_run(monkeypatch, capsys, tmp_path):
     assert 'ALTER SCHEMA "base_hcb" RENAME TO "hcb";' in capsys.readouterr().out
     assert cutover.main(["sql", "--step", "drop-old-dlt-staging"]) == 0
     assert "dlt_stg__airtable_genesis__" in capsys.readouterr().out
+    assert cutover.main(["sql", "--step", "drop-recreated-dlt-schemas"]) == 0
+    out = capsys.readouterr().out
+    assert "('airtable_campfire', 'base_airtable_campfire')" in out and "('loops', 'base_loops')" in out
     snapshot = tmp_path / "s.json"
     snapshot.write_text(json.dumps({"hcb": {"owner": "x", "grants": ["metabase:USAGE"], "relations": 1}}))
     assert cutover.main(["regrant", "--only", "hcb", "--snapshot", str(snapshot)]) == 0
