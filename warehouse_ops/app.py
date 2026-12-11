@@ -221,6 +221,17 @@ def _count_summary(key: str = "count") -> Callable[[Any], dict[str, Any]]:
     return lambda result: {key: result.get(key)} if isinstance(result, dict) else {}
 
 
+def _flat_summary(result: Any) -> dict[str, Any]:
+    """Scalars as they are and lists as counts: what an apply-approval audit row keeps."""
+    if not isinstance(result, dict):
+        return {}
+    out = {k: v for k, v in result.items() if isinstance(v, (str, int, float, bool)) or v is None}
+    for k, v in result.items():
+        if isinstance(v, list):
+            out[f"{k}_count"] = len(v)
+    return out
+
+
 def _query_list(request: Request, name: str) -> list[str] | None:
     values = [v for v in request.query_params.getlist(name) if v]
     return values or None
@@ -296,19 +307,9 @@ def _orchard_sample(app: "OpsApp", request: Request, body: dict, rid: str) -> Pr
 def _orchard_apply(app: "OpsApp", request: Request, body: dict, rid: str) -> Prepared:
     spec, run_ref = ops.approval_spec(body.get("spec"), ops.ops_run_ref(body.get("ops_run_ref"), required=False))
     target = f"{spec.get('database_id')}:{spec.get('target_schema')}"
-
-    def summarize(result: Any) -> dict[str, Any]:
-        if not isinstance(result, dict):
-            return {}
-        out = {k: v for k, v in result.items() if isinstance(v, (str, int, float, bool)) or v is None}
-        for k, v in result.items():
-            if isinstance(v, list):
-                out[f"{k}_count"] = len(v)
-        return out
-
     return Prepared(
         call=lambda: app.with_conn("orchard-apply-approval", rid, lambda c: ops.orchard_apply_approval(c, spec)),
-        target=target, ops_run_ref=run_ref, reason=ops.reason(body.get("reason")), summarize=summarize,
+        target=target, ops_run_ref=run_ref, reason=ops.reason(body.get("reason")), summarize=_flat_summary,
     )
 
 
@@ -365,19 +366,9 @@ def _airtable_status(app: "OpsApp", request: Request, body: dict, rid: str) -> P
 def _airtable_apply(app: "OpsApp", request: Request, body: dict, rid: str) -> Prepared:
     spec, run_ref = ops.approval_spec(body.get("spec"), ops.ops_run_ref(body.get("ops_run_ref"), required=False))
     ops.base_id(spec.get("base_id"))
-
-    def summarize(result: Any) -> dict[str, Any]:
-        if not isinstance(result, dict):
-            return {}
-        out = {k: v for k, v in result.items() if isinstance(v, (str, int, float, bool)) or v is None}
-        for k, v in result.items():
-            if isinstance(v, list):
-                out[f"{k}_count"] = len(v)
-        return out
-
     return Prepared(
         call=lambda: app.with_conn("airtable-apply-approval", rid, lambda c: ops.airtable_apply_approval(c, spec)),
-        target=spec["base_id"], ops_run_ref=run_ref, reason=ops.reason(body.get("reason")), summarize=summarize,
+        target=spec["base_id"], ops_run_ref=run_ref, reason=ops.reason(body.get("reason")), summarize=_flat_summary,
     )
 
 

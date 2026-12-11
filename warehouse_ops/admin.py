@@ -24,7 +24,7 @@ import uuid
 from typing import Sequence
 
 from .app import OpsApp, Settings, _default
-from .schema import OWN_TABLES, READ_TABLES, WRITE_TABLES
+from .schema import APPEND_TABLES, OWN_TABLES, READ_TABLES, WRITE_TABLES
 from .store import DEFAULT_AGENT_SCOPES, StoreError
 
 
@@ -65,7 +65,7 @@ def check(app: OpsApp) -> list[str]:
                     cur.execute("SELECT has_table_privilege(%s, 'SELECT')", (table,))
                     if not cur.fetchone()[0]:
                         problems.append(f"cannot SELECT {table}")
-            for table in WRITE_TABLES:
+            for table in (*WRITE_TABLES, *APPEND_TABLES):
                 cur.execute("SELECT to_regclass(%s) IS NOT NULL", (table,))
                 if cur.fetchone()[0]:
                     cur.execute("SELECT has_table_privilege(%s, 'INSERT, UPDATE')", (table,))
@@ -89,6 +89,8 @@ def check(app: OpsApp) -> list[str]:
              "UPDATE ops.airtable_sync_state SET row_count = row_count WHERE false"),
             ("write ops.asset_sync_status", "DELETE FROM ops.asset_sync_status WHERE false"),
         ]
+        probes += [(f"delete approval versions in {table}", f"DELETE FROM {table} WHERE false")
+                   for table in APPEND_TABLES]
         if mirrored:
             probes.append((f"read mirrored data ({mirrored[0]})", f"SELECT 1 FROM {mirrored[0]} LIMIT 1"))
         for label, sql in probes:

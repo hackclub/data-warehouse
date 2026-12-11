@@ -247,7 +247,7 @@ def test_docs_are_public_markdown_with_every_endpoint(client):
     assert resp.headers["content-type"].startswith("text/markdown")
     assert "{BASE_URL}" not in resp.text
     for method, path, _ in ENDPOINTS:
-        assert path.replace("{job_id}", "{job_id}") in resp.text, path
+        assert path in resp.text, path
     for scope in SCOPES:
         assert f"`{scope}`" in resp.text
 
@@ -599,6 +599,14 @@ def test_check_flags_a_stray_grant(pg):
         assert problems == ["read mirrored data (base_loops.audience): was allowed"]
     finally:
         pg.q(f"REVOKE ALL ON base_loops.audience FROM {OPS_ROLE}; REVOKE ALL ON SCHEMA base_loops FROM {OPS_ROLE}")
+    assert provision.verify(pg.ops_url) == []
+
+
+def test_approval_versions_cannot_be_deleted_and_regranting_revokes_a_stray_delete(pg):
+    pg.q(f"GRANT DELETE ON ops.orchard_sync_approvals TO {OPS_ROLE}")
+    assert provision.verify(pg.ops_url) == [
+        "delete approval versions in ops.orchard_sync_approvals: was allowed"]
+    pg.q(provision.render_grants_sql())
     assert provision.verify(pg.ops_url) == []
 
 

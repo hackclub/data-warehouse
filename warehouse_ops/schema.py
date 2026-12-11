@@ -49,18 +49,23 @@ READ_TABLES = (
 )
 
 # INSERT, UPDATE and DELETE (and SELECT, above): what sync-catalog and the two
-# apply-approval operations write. Approval versions are never deleted by the
-# library; DELETE covers catalog rows of removed databases and stale status rows.
+# apply-approval operations write. DELETE covers catalog rows of removed
+# databases and stale status rows.
 WRITE_TABLES = (
     "ops.orchard_catalog_databases",
     "ops.orchard_catalog_columns",
     "ops.orchard_catalog_events",
     "ops.orchard_catalog_history",
     "ops.orchard_catalog_sync_runs",
-    "ops.orchard_sync_approvals",
     "ops.orchard_sync_table_status",
-    "ops.airtable_sync_approvals",
     "ops.airtable_sync_table_status",
+)
+
+# INSERT and UPDATE only: approval versions are added and marked not current,
+# never deleted.
+APPEND_TABLES = (
+    "ops.orchard_sync_approvals",
+    "ops.airtable_sync_approvals",
 )
 
 # Column-level UPDATE: the hot-tier endpoints change only these.
@@ -158,6 +163,10 @@ def render_grant_statements(role: str = OPS_ROLE) -> list[str]:
         lines.append(_if_exists(table, f"GRANT SELECT ON {table} TO {r}"))
     for table in WRITE_TABLES:
         lines.append(_if_exists(table, f"GRANT SELECT, INSERT, UPDATE, DELETE ON {table} TO {r}"))
+    for table in APPEND_TABLES:
+        # REVOKE first so a login provisioned before this split loses DELETE.
+        lines.append(_if_exists(table, f"REVOKE DELETE ON {table} FROM {r}"))
+        lines.append(_if_exists(table, f"GRANT SELECT, INSERT, UPDATE ON {table} TO {r}"))
     for table, columns in COLUMN_UPDATES.items():
         cols = ", ".join(columns)
         lines.append(_if_exists(table, f"GRANT UPDATE ({cols}) ON {table} TO {r}"))

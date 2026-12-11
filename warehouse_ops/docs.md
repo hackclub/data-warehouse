@@ -31,11 +31,14 @@ every call answers `401`. Check your key with `GET /api/ops/whoami`.
 
 - Every call is written to the audit log (`ops.ops_api_audit`): key, endpoint,
   target, `ops_run_ref`, reason, outcome, HTTP status, duration and counts. Row
-  values are never written to it.
-- Calls that change something need `ops_run_ref`: your run's ID (for example a
-  review run ID or commit). Approval specs carry it inside the spec;
-  if you also send it in the body, the two must match.
-- Send a short `reason` with every change.
+  values are never written to it. Two exceptions go to the server log only:
+  calls with no valid key past 60 a minute, and calls refused because the key
+  store is down (`503`).
+- Orchard and Airtable calls that change something need `ops_run_ref`: your
+  run's ID (for example a review run ID or commit). Approval specs carry it
+  inside the spec; if you also send it in the body, the two must match.
+- Send a short `reason` with every change. Revoking a key and changing the kill
+  switch refuse to run without one.
 - If the audit row cannot be written, nothing runs (`503`).
 - While the kill switch is engaged, every endpoint except `whoami` and `admin/*`
   answers `503`.

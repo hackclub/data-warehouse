@@ -19,6 +19,7 @@ from orpheus_engine.defs.airtable_sync.approvals import (
 )
 from orpheus_engine.defs.airtable_sync.cli import airtable_status_payload
 from orpheus_engine.defs.orchard_sync.approvals import ApprovalValidationError, apply_approval_spec
+from orpheus_engine.defs.orchard_sync.catalog import _default_connect_source as _catalog_connect_source
 from orpheus_engine.defs.orchard_sync.catalog import load_pending_reviews, sync_orchard_catalog
 from orpheus_engine.defs.orchard_sync.cli import (
     build_target_from_orchard_payload,
@@ -26,7 +27,7 @@ from orpheus_engine.defs.orchard_sync.cli import (
     orchard_status_payload,
     sample_source_table,
 )
-from orpheus_engine.defs.orchard_sync.config import OrchardSyncTarget, application_name, resolve_probe_host
+from orpheus_engine.defs.orchard_sync.config import OrchardSyncTarget
 from orpheus_engine.defs.orchard_sync.engine import sanitize_error_message
 
 SYNC_STATE_TABLE = "ops.airtable_sync_state"
@@ -189,25 +190,8 @@ def resolve_orchard_target(client: Any, db_id: str) -> OrchardSyncTarget:
 
 
 def default_connect_source(target: OrchardSyncTarget, *, sslmode: str) -> Any:
-    import psycopg2
-
-    options = (
-        "-c default_transaction_read_only=on "
-        "-c statement_timeout=30000 "
-        "-c lock_timeout=2000 "
-        "-c idle_in_transaction_session_timeout=15000 "
-        f"-c application_name={application_name()}"
-    )
-    return psycopg2.connect(
-        host=resolve_probe_host(target),
-        port=target.port,
-        dbname=target.db_name,
-        user=target.reader_user,
-        password=target.password,
-        sslmode=sslmode,
-        options=options,
-        connect_timeout=10,
-    )
+    """A read-only session on the source, as the catalog sync opens one."""
+    return _catalog_connect_source(target, source_sslmode=sslmode)
 
 
 def orchard_sample_table(
