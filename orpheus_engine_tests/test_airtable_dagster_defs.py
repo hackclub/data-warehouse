@@ -104,19 +104,24 @@ def test_permissions_sync_runs_on_its_own_job_and_schedule():
 
 
 def test_permissions_schedule_skips_while_previous_run_in_flight():
-    from unittest.mock import MagicMock
+    from dagster._core.storage.dagster_run import DagsterRun
 
-    in_flight_run = MagicMock(run_id="run-1", status=dg.DagsterRunStatus.STARTED)
-    inst = MagicMock()
-    inst.get_runs.return_value = [in_flight_run]
-    ctx = MagicMock(instance=inst)
-    result = at_defs.airtable_permissions_schedule._execution_fn(ctx)
-    assert isinstance(result, dg.SkipReason)
-    filters = inst.get_runs.call_args.kwargs["filters"]
-    assert filters.job_name == "airtable_permissions_sync_job"
+    sched = at_defs.airtable_permissions_schedule
+    with dg.instance_for_test() as instance:
+        assert sched.evaluate_tick(dg.build_schedule_context(instance=instance)).run_requests
 
-    inst.get_runs.return_value = []
-    assert isinstance(at_defs.airtable_permissions_schedule._execution_fn(ctx), dg.RunRequest)
+        # A run of another job does not block the permissions schedule.
+        instance.run_storage.add_run(
+            DagsterRun(job_name="airtable_metadata_sync_job", status=dg.DagsterRunStatus.STARTED)
+        )
+        assert sched.evaluate_tick(dg.build_schedule_context(instance=instance)).run_requests
+
+        instance.run_storage.add_run(
+            DagsterRun(job_name="airtable_permissions_sync_job", status=dg.DagsterRunStatus.STARTED)
+        )
+        result = sched.evaluate_tick(dg.build_schedule_context(instance=instance))
+        assert not result.run_requests
+        assert "still" in result.skip_message
 
 
 @pytest.mark.parametrize(
