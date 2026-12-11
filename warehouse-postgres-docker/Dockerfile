@@ -45,5 +45,10 @@ COPY pgbackrest.conf /etc/pgbackrest/pgbackrest.conf
 # reusable via `include '/etc/postgresql/logging.conf'` in custom configs)
 COPY logging.conf /etc/postgresql/logging.conf
 
+# Performance tuning for the warehouse host (32 threads / 125 GiB). Reference copy
+# only: not included automatically. The running warehouse cluster includes a
+# host-managed copy of the same settings (see README).
+COPY warehouse-tuning.conf /etc/postgresql/warehouse-tuning.conf
+
 # Configure PostgreSQL for WAL archiving and access logging on first init
 COPY conf.sh /docker-entrypoint-initdb.d/conf.sh
