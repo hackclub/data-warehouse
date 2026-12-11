@@ -471,7 +471,6 @@ def test_no_code_reads_the_dead_fivetran_log():
     assert not offenders, offenders
 
 
-
 def _native_asset(name, outcome):
     """A stand-in for a native Airtable sync asset; outcome["meta"] is its next metadata."""
 
