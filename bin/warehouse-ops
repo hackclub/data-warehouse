@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Call the warehouse Ops API (warehouse_ops/) over HTTPS. Standard library only.
+
+    bin/warehouse-ops docs
+    bin/warehouse-ops whoami
+    bin/warehouse-ops orchard pending-reviews [--database-id <uuid>]...
+    bin/warehouse-ops orchard status [--database-id <uuid>]... [--include-tables]
+    bin/warehouse-ops orchard sample-table --database-id <uuid> --schema public --table users \\
+        [--limit 10] [--max-chars 300] [--redact-spec-file spec.json|-] [--no-rows]
+    bin/warehouse-ops orchard apply-approval (--file spec.json | --stdin) [--reason "…"]
+    bin/warehouse-ops orchard sync-catalog --ops-run-ref <ref> [--database-id <uuid>]... [--wait 55]
+    bin/warehouse-ops job <job-id>
+    bin/warehouse-ops airtable pending-reviews|status [--base-id app…]...
+    bin/warehouse-ops airtable apply-approval (--file spec.json | --stdin) [--reason "…"]
+    bin/warehouse-ops airtable hot-bases [list | set app… | unset app…] [--ops-run-ref <ref>] [--reason "…"]
+    bin/warehouse-ops freshness [--schema s] [--status stale] [--stale-only]
+    bin/warehouse-ops freshness-assets [--schema s] [--stale-only]
+
+The key comes from WAREHOUSE_OPS_API_KEY, or the file named by
+WAREHOUSE_OPS_API_KEY_FILE; never from argv. WAREHOUSE_OPS_URL overrides the
+server. Prints the JSON response; exits 0 on 2xx, 1 on an API error, 2 on a
+usage or connection problem.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+DEFAULT_URL = "https://warehouse-ops.warehouse.limited.selfhosted.hackclub.com"
+TIMEOUT_S = 120
+
+
+class Usage(Exception):
+    pass
+
+
+def api_key(env: dict[str, str] | None = None) -> str:
+    env = os.environ if env is None else env
+    key = (env.get("WAREHOUSE_OPS_API_KEY") or "").strip()
+    if not key and env.get("WAREHOUSE_OPS_API_KEY_FILE"):
+        key = Path(env["WAREHOUSE_OPS_API_KEY_FILE"]).read_text(encoding="utf-8").strip()
+    if not key:
+        raise Usage("set WAREHOUSE_OPS_API_KEY (or WAREHOUSE_OPS_API_KEY_FILE)")
+    return key
+
+
+def base_url(env: dict[str, str] | None = None) -> str:
+    env = os.environ if env is None else env
+    url = (env.get("WAREHOUSE_OPS_URL") or DEFAULT_URL).rstrip("/")
+    if not url.startswith("https://") and not url.startswith("http://127.0.0.1") \
+            and not url.startswith("http://localhost"):
+        raise Usage("WAREHOUSE_OPS_URL must be https:// (keys never travel in clear text)")
+    return url
+
+
+def build_request(args: argparse.Namespace, stdin_text: str | None = None) -> tuple[str, str, dict | None, dict]:
+    """(method, path, json body or None, query) for the parsed command."""
+    query: dict[str, list[str]] = {}
+
+    def read_spec(path: str | None, use_stdin: bool) -> dict:
+        raw = stdin_text if use_stdin or path == "-" else Path(path).read_text(encoding="utf-8")
+        if raw is None:
+            raw = sys.stdin.read()
+        try:
+            return json.loads(raw)
+        except ValueError as exc:
+            raise Usage(f"the spec is not valid JSON: {exc}") from None
+
+    def with_reason(body: dict) -> dict:
+        if getattr(args, "reason", None):
+            body["reason"] = args.reason
+        if getattr(args, "ops_run_ref", None):
+            body["ops_run_ref"] = args.ops_run_ref
+        return body
+
+    cmd = args.command
+    if cmd == "docs":
+        return "GET", "/api/ops", None, query
+    if cmd == "whoami":
+        return "GET", "/api/ops/whoami", None, query
+    if cmd == "job":
+        return "GET", f"/api/ops/jobs/{urllib.parse.quote(args.job_id, safe='')}", None, query
+    if cmd in ("freshness", "freshness-assets"):
+        if args.schema:
+            query["schema"] = [args.schema]
+        if getattr(args, "status", None):
+            query["status"] = [args.status]
+        if args.stale_only:
+            query["stale_only"] = ["true"]
+        return "GET", "/api/ops/freshness" + ("/assets" if cmd == "freshness-assets" else ""), None, query
+    if cmd == "orchard":
+        op = args.op
+        if op in ("pending-reviews", "status"):
+            if args.database_id:
+                query["database_id"] = args.database_id
+            if op == "status" and args.include_tables:
+                query["include_tables"] = ["true"]
+            return "GET", f"/api/ops/orchard/{op}", None, query
+        if op == "sample-table":
+            body = {"database_id": args.database_id, "schema": args.schema, "table": args.table,
+                    "limit": args.limit, "max_chars": args.max_chars, "include_rows": not args.no_rows}
+            if args.redact_spec_file:
+                body["redact_spec"] = read_spec(args.redact_spec_file, False)
+            return "POST", "/api/ops/orchard/sample-table", with_reason(body), query
+        if op == "apply-approval":
+            return "POST", "/api/ops/orchard/apply-approval", \
+                with_reason({"spec": read_spec(args.file, args.stdin)}), query
+        if op == "sync-catalog":
+            body = {"wait_seconds": args.wait}
+            if args.database_id:
+                body["database_ids"] = args.database_id
+            return "POST", "/api/ops/orchard/sync-catalog", with_reason(body), query
+    if cmd == "airtable":
+        op = args.op
+        if op in ("pending-reviews", "status"):
+            if args.base_id:
+                query["base_id"] = args.base_id
+            return "GET", f"/api/ops/airtable/{op}", None, query
+        if op == "apply-approval":
+            return "POST", "/api/ops/airtable/apply-approval", \
+                with_reason({"spec": read_spec(args.file, args.stdin)}), query
+        if op == "hot-bases":
+            if args.action == "list":
+                return "GET", "/api/ops/airtable/hot-bases", None, query
+            if not args.base_id_arg:
+                raise Usage(f"hot-bases {args.action} needs a base id")
+            method = "PUT" if args.action == "set" else "DELETE"
+            path = f"/api/ops/airtable/hot-bases/{urllib.parse.quote(args.base_id_arg, safe='')}"
+            return method, path, with_reason({}), query
+    raise Usage(f"unknown command {cmd!r}")
+
+
+def call(method: str, url: str, key: str, body: dict | None) -> tuple[int, str]:
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Authorization", f"Bearer {key}")
+    req.add_header("Accept", "application/json")
+    req.add_header("User-Agent", "warehouse-ops-cli")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
+            return resp.status, resp.read().decode()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode(errors="replace")
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="warehouse-ops", description="Call the warehouse Ops API.")
+    sub = p.add_subparsers(dest="command", required=True)
+    sub.add_parser("docs")
+    sub.add_parser("whoami")
+    job = sub.add_parser("job")
+    job.add_argument("job_id")
+    for name in ("freshness", "freshness-assets"):
+        f = sub.add_parser(name)
+        f.add_argument("--schema")
+        if name == "freshness":
+            f.add_argument("--status")
+        f.add_argument("--stale-only", action="store_true")
+
+    def change_flags(sp: argparse.ArgumentParser, run_ref_required: bool = False) -> None:
+        sp.add_argument("--reason")
+        sp.add_argument("--ops-run-ref", required=run_ref_required)
+
+    def spec_flags(sp: argparse.ArgumentParser) -> None:
+        src = sp.add_mutually_exclusive_group(required=True)
+        src.add_argument("--file")
+        src.add_argument("--stdin", action="store_true")
+
+    orchard = sub.add_parser("orchard").add_subparsers(dest="op", required=True)
+    for op in ("pending-reviews", "status"):
+        sp = orchard.add_parser(op)
+        sp.add_argument("--database-id", action="append")
+        sp.add_argument("--json", action="store_true", help="accepted for compatibility: output is always JSON")
+        if op == "status":
+            sp.add_argument("--include-tables", action="store_true")
+    sample = orchard.add_parser("sample-table")
+    sample.add_argument("--database-id", required=True)
+    sample.add_argument("--schema", required=True)
+    sample.add_argument("--table", required=True)
+    sample.add_argument("--limit", type=int, default=10)
+    sample.add_argument("--max-chars", type=int, default=300)
+    sample.add_argument("--redact-spec-file")
+    sample.add_argument("--no-rows", action="store_true", help="columns and match counts only")
+    change_flags(sample)
+    apply_o = orchard.add_parser("apply-approval")
+    spec_flags(apply_o)
+    change_flags(apply_o)
+    catalog = orchard.add_parser("sync-catalog")
+    catalog.add_argument("--database-id", action="append")
+    catalog.add_argument("--wait", type=int, default=55, help="seconds to wait for the job (0-55)")
+    change_flags(catalog, run_ref_required=True)
+
+    airtable = sub.add_parser("airtable").add_subparsers(dest="op", required=True)
+    for op in ("pending-reviews", "status"):
+        sp = airtable.add_parser(op)
+        sp.add_argument("--base-id", action="append")
+        sp.add_argument("--json", action="store_true", help="accepted for compatibility: output is always JSON")
+    apply_a = airtable.add_parser("apply-approval")
+    spec_flags(apply_a)
+    change_flags(apply_a)
+    hot = airtable.add_parser("hot-bases")
+    hot.add_argument("action", nargs="?", default="list", choices=["list", "set", "unset"])
+    hot.add_argument("base_id_arg", nargs="?")
+    change_flags(hot)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    try:
+        method, path, body, query = build_request(args)
+        url = base_url() + path
+        if query:
+            url += "?" + urllib.parse.urlencode(query, doseq=True)
+        status, text = call(method, url, api_key(), body)
+    except Usage as exc:
+        print(f"warehouse-ops: {exc}", file=sys.stderr)
+        return 2
+    except (OSError, urllib.error.URLError) as exc:
+        print(f"warehouse-ops: could not reach the API: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    sys.stdout.write(text if text.endswith("\n") else text + "\n")
+    if status == 202 and args.command == "orchard":
+        print("warehouse-ops: job still running; poll it with: bin/warehouse-ops job <job_id>", file=sys.stderr)
+    return 0 if 200 <= status < 300 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

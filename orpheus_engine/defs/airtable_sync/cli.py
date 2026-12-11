@@ -271,42 +271,48 @@ def _cmd_apply_approval(args: argparse.Namespace) -> int:
     return 0
 
 
+def airtable_status_payload(conn: Any, base_ids: list[str] | None = None) -> dict[str, Any]:
+    """Per-table sync status counts, the tables, and the last catalog and permission runs."""
+    tables = load_table_statuses(conn, base_ids=base_ids or None)
+    counts: dict[str, int] = {}
+    for t in tables:
+        counts[t["sync_status"]] = counts.get(t["sync_status"], 0) + 1
+    runs: dict[str, Any] = {}
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (CATALOG_SYNC_RUNS_TABLE,))
+        if cur.fetchone()[0]:
+            cur.execute(
+                f"SELECT sync_run_id, status, mode, started_at, finished_at, bases_introspected, events_written "
+                f"FROM {CATALOG_SYNC_RUNS_TABLE} ORDER BY started_at DESC LIMIT 1"
+            )
+            row = cur.fetchone()
+            if row:
+                runs["last_catalog_run"] = dict(zip(
+                    ("sync_run_id", "status", "mode", "started_at", "finished_at", "bases_introspected",
+                     "events_written"), row))
+        cur.execute("SELECT to_regclass('ops.permission_sync_runs') IS NOT NULL")
+        if cur.fetchone()[0]:
+            cur.execute(
+                "SELECT sync_run_id, status, started_at, finished_at, active_grants, grants_added, "
+                "grants_revoked, grants_changed FROM ops.permission_sync_runs "
+                "WHERE source_system = 'airtable' ORDER BY started_at DESC LIMIT 1"
+            )
+            row = cur.fetchone()
+            if row:
+                runs["last_permission_run"] = dict(zip(
+                    ("sync_run_id", "status", "started_at", "finished_at", "active_grants", "grants_added",
+                     "grants_revoked", "grants_changed"), row))
+    conn.commit()
+    return {"status_counts": counts, **runs, "tables": tables}
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
     conn = _connect(args)
     try:
-        tables = load_table_statuses(conn, base_ids=args.base_id or None)
-        counts: dict[str, int] = {}
-        for t in tables:
-            counts[t["sync_status"]] = counts.get(t["sync_status"], 0) + 1
-        runs: dict[str, Any] = {}
-        with conn.cursor() as cur:
-            cur.execute("SELECT to_regclass(%s) IS NOT NULL", (CATALOG_SYNC_RUNS_TABLE,))
-            if cur.fetchone()[0]:
-                cur.execute(
-                    f"SELECT sync_run_id, status, mode, started_at, finished_at, bases_introspected, events_written "
-                    f"FROM {CATALOG_SYNC_RUNS_TABLE} ORDER BY started_at DESC LIMIT 1"
-                )
-                row = cur.fetchone()
-                if row:
-                    runs["last_catalog_run"] = dict(zip(
-                        ("sync_run_id", "status", "mode", "started_at", "finished_at", "bases_introspected",
-                         "events_written"), row))
-            cur.execute("SELECT to_regclass('ops.permission_sync_runs') IS NOT NULL")
-            if cur.fetchone()[0]:
-                cur.execute(
-                    "SELECT sync_run_id, status, started_at, finished_at, active_grants, grants_added, "
-                    "grants_revoked, grants_changed FROM ops.permission_sync_runs "
-                    "WHERE source_system = 'airtable' ORDER BY started_at DESC LIMIT 1"
-                )
-                row = cur.fetchone()
-                if row:
-                    runs["last_permission_run"] = dict(zip(
-                        ("sync_run_id", "status", "started_at", "finished_at", "active_grants", "grants_added",
-                         "grants_revoked", "grants_changed"), row))
-        conn.commit()
+        payload = airtable_status_payload(conn, args.base_id or None)
     finally:
         conn.close()
-    _print({"status_counts": counts, **runs, "tables": tables})
+    _print(payload)
     return 0
 
 

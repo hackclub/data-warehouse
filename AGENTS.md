@@ -11,6 +11,7 @@ Welcome to the Hack Club Data Warehouse. This is a Dagster project, which we dev
 - Tests: `orpheus_engine_tests/`
 - Config: `pyproject.toml` (not setup.py)
 - **Warehouse schemas**: `warehouse_catalog.json` declares every schema (`name`, and `previous_name` before the Phase 2 rename). Raw data goes in `base_<source>`, `base_orchard_<program>` (program databases on Orchard) or `base_airtable_<base>`; dbt models build in `marts_<schema>` (`orpheus_engine_dbt/macros/generate_schema_name.sql`); `ops`, `ops_metabase_uploads`, `private` and `internal` are hidden. A new mirror or dataset needs its catalog entry (`orpheus_engine_tests/test_warehouse_catalog.py` checks).
+- **Ops API**: `warehouse_ops/` is the authenticated HTTP API for Orchard/Airtable review work and freshness (docs: `warehouse_ops/docs.md`, served at `GET /api/ops`). It is its own container with its own login, `hc_warehouse_ops` (grants in `warehouse_ops/schema.py`, provisioning in `scripts/provision_warehouse_ops_login.py`); `bin/warehouse-ops` is the client. Never give it `pg_read_all_data` or the sync login, and never add ops endpoints to `warehouse-mcp`, which stays read-only.
 - **Deployment**: `docker_deploy/` directory contains Docker deployment configs
   - `docker_deploy/Dockerfile` - production Docker setup
   - `docker_deploy/dagster.yaml` - Dagster instance config for production (NOT project root)

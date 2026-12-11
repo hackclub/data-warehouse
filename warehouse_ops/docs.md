@@ -1,0 +1,204 @@
+# Hack Club warehouse Ops API
+
+Base URL: `{BASE_URL}`. These docs: `GET {BASE_URL}/api/ops` (no key needed).
+
+This API runs the warehouse's Orchard and Airtable sync review operations and
+reports freshness. It runs inside the warehouse's own network as its own
+database login, which can touch only the sync bookkeeping tables. The warehouse
+database password, the Orchard API token and the sync encryption key never
+leave the server, and you never need them.
+
+## Authentication
+
+Send an API key on every call:
+
+    Authorization: Bearer whops_…
+
+Keys are scoped and revocable. A key can be revoked or expire at any time; then
+every call answers `401`. Check your key with `GET /api/ops/whoami`.
+
+| Scope | Allows |
+| --- | --- |
+| `orchard:read` | Orchard pending reviews and sync status |
+| `orchard:sample` | Read-only samples of Orchard source tables (returns row values) |
+| `orchard:write` | Orchard `sync-catalog` and `apply-approval`; job status |
+| `airtable:read` | Airtable pending reviews, status and hot bases |
+| `airtable:write` | Airtable `apply-approval` and hot-tier changes |
+| `freshness:read` | Mirror and asset freshness |
+| `admin` | Keys, the kill switch and the audit log |
+
+## Rules
+
+- Every call is written to the audit log (`ops.ops_api_audit`): key, endpoint,
+  target, `ops_run_ref`, reason, outcome, HTTP status, duration and counts. Row
+  values are never written to it.
+- Calls that change something need `ops_run_ref`: your run's ID (for example a
+  review run ID or commit). Approval specs carry it inside the spec;
+  if you also send it in the body, the two must match.
+- Send a short `reason` with every change.
+- If the audit row cannot be written, nothing runs (`503`).
+- While the kill switch is engaged, every endpoint except `whoami` and `admin/*`
+  answers `503`.
+- Errors are JSON: `{"error": "…", "request_id": "…"}`. Quote the `request_id`
+  when you report a problem.
+
+| Status | Meaning |
+| --- | --- |
+| `400` | Your input is invalid (the message says what) |
+| `401` | No key, or the key is unknown, expired or revoked |
+| `403` | The key lacks the scope, or your address is not allowed |
+| `404` | Not found |
+| `409` | Conflict (a job of that kind is running; hot-base cap) |
+| `503` | Turned off, kill switch engaged, or audit log unavailable |
+
+## Orchard
+
+### `GET /api/ops/orchard/pending-reviews` (`orchard:read`)
+
+Tables awaiting initial review or paused by schema drift.
+Query: `database_id` (repeatable, optional).
+
+    curl -sS -H "Authorization: Bearer $WAREHOUSE_OPS_API_KEY" \
+      '{BASE_URL}/api/ops/orchard/pending-reviews?database_id=<uuid>'
+
+Returns `{"count": N, "reviews": [{database_id, target_schema, source_schema,
+table_name, sync_status, status_reason, live_schema_fingerprint, columns: […]}, …]}`.
+
+### `GET /api/ops/orchard/status` (`orchard:read`)
+
+`ops.orchard_sync_state` per database. Query: `database_id` (repeatable),
+`include_tables=true` for per-table strategies and watermarks.
+
+### `POST /api/ops/orchard/sample-table` (`orchard:sample`)
+
+A strictly read-only, bounded sample of one source table, read through a
+read-only session on the Orchard database. Optionally previews `redact_regex`
+rules: the source applies them with `regexp_replace` and the response counts,
+over the whole table, how many rows each column's rules change. Nothing is
+stored; the audit log keeps only counts.
+
+    {
+      "database_id": "<uuid>",
+      "schema": "public",
+      "table": "users",
+      "limit": 10,            // 1-100, default 10
+      "max_chars": 300,       // per value, 1-2000, default 300
+      "include_rows": true,   // false: columns, fingerprint and match counts only
+      "redact_spec": { … },   // optional: a full approval spec, a table entry, or {column: rule}
+      "ops_run_ref": "…",     // optional
+      "reason": "…"           // optional
+    }
+
+`redact_spec` columns with `"action": "redact_regex"` are previewed (each rule:
+`pattern`, `replacement`, `flags` from `g i n m s x`); columns with
+`"action": "exclude"` come back as `[EXCLUDED]`. The response has `columns`,
+`table_schema_fingerprint`, `row_count`, `rows` (unless `include_rows` is false)
+and, with a spec, `redact_dry_run: {redacted_columns, excluded_columns,
+match_counts}`.
+
+Keep sampled values in memory. Never commit or paste them.
+
+### `POST /api/ops/orchard/apply-approval` (`orchard:write`)
+
+Validates and applies one immutable, versioned approval spec. Fail-closed: a
+wrong `schema_version`, missing metadata, a fingerprint mismatch, an unlisted or
+unknown column, or an invalid regex rejects the whole spec (`400`) and changes
+nothing.
+
+    {
+      "spec": {
+        "schema_version": 1,
+        "database_id": "<uuid>",
+        "target_schema": "base_orchard_<program>",
+        "ops_run_ref": "<your run id>",
+        "approved_by": "<who approved>",
+        "db_action": "include",          // or "exclude_db"
+        "tables": { … }                   // per table: table_action, fingerprint, columns
+      },
+      "reason": "…"
+    }
+
+Returns the library's result (approval IDs, versions, table statuses).
+
+### `POST /api/ops/orchard/sync-catalog` (`orchard:write`)
+
+Metadata-only catalog sync (reads `pg_catalog`, never row data) and table
+status refresh. Databases that are Sling mirrors in `warehouse_catalog.json` are
+always skipped. It can take minutes, so it runs as a job:
+
+    {"database_ids": ["<uuid>", …], "ops_run_ref": "…", "reason": "…", "wait_seconds": 30}
+
+`database_ids` is optional (default: every ready database). `wait_seconds`
+(0-55) waits for the job before answering. Answers `202` with
+`{"job_id", "status": "running", "status_url"}`, or `200` with the result if it
+finished while waiting. Only one catalog job runs at a time (`409` otherwise).
+
+### `GET /api/ops/jobs/{job_id}` (`orchard:write`)
+
+`{job_id, kind, status: running|ok|error, started_at, finished_at, result, error}`.
+Jobs are kept in memory; after a restart, the audit log has the outcome.
+
+## Airtable
+
+### `GET /api/ops/airtable/pending-reviews` (`airtable:read`)
+
+Tables awaiting review, paused by drift, or with new fields. Query: `base_id`
+(repeatable).
+
+### `GET /api/ops/airtable/status` (`airtable:read`)
+
+Per-table sync status counts, the tables, and the last catalog and permission
+runs. Query: `base_id` (repeatable).
+
+### `POST /api/ops/airtable/apply-approval` (`airtable:write`)
+
+    {"spec": {"schema_version": 1, "base_id": "app…", "ops_run_ref": "…", "approved_by": "…", …}, "reason": "…"}
+
+Same rules as Orchard: fail-closed, versioned, `400` with the reason on any
+invalid input.
+
+### Hot-tier bases
+
+Hot bases (`ops.airtable_sync_state.tier = 'hot'`) sync every few minutes.
+
+- `GET /api/ops/airtable/hot-bases` (`airtable:read`): the hot bases, with table
+  counts and oldest and newest sync times.
+- `PUT /api/ops/airtable/hot-bases/{base_id}` (`airtable:write`): make a base
+  hot. Body: `{"ops_run_ref": "…", "reason": "…"}`. The base must already be
+  tracked (`404` otherwise: approve its tables first). There is a cap on hot
+  bases (`409` when full).
+- `DELETE /api/ops/airtable/hot-bases/{base_id}` (`airtable:write`): back to
+  `warm`. Same body.
+
+If the sync's own `AIRTABLE_SYNC_HOT_BASE_IDS` setting is ever set, it overrides
+these changes on its next run.
+
+## Freshness
+
+### `GET /api/ops/freshness` (`freshness:read`)
+
+`marts_ops.mirror_freshness`: one row per warehouse schema. Query: `schema`,
+`status` (`fresh`, `stale`, `never_synced`, `paused`, `partially_paused`,
+`untracked`), `stale_only=true`. Returns `{schemas_total, status_counts, count,
+schemas: […]}`; `status_counts` always covers every schema.
+
+### `GET /api/ops/freshness/assets` (`freshness:read`)
+
+`marts_ops.asset_freshness`: one row per tracked asset. Query: `schema`,
+`stale_only=true`.
+
+## Admin (`admin`)
+
+- `GET /api/ops/admin/keys`: every key (never tokens) and the known scopes.
+- `POST /api/ops/admin/keys` with `{"name", "scopes": […], "expires_in_days"?, "reason"?}`:
+  makes a key. The response holds the token once; it cannot be read again.
+- `POST /api/ops/admin/keys/{key_id}/revoke` with `{"reason": "…"}`: revokes at once.
+- `GET /api/ops/admin/kill-switch`, `PUT /api/ops/admin/kill-switch` with
+  `{"engaged": true|false, "reason": "…"}`.
+- `GET /api/ops/admin/audit?limit=100&key_id=&endpoint=`: recent audit rows.
+
+## Other
+
+- `GET /api/ops/whoami` (any key): the key's name, prefix, scopes and expiry,
+  whether the kill switch is engaged, and the deployed commit.
+- `GET /healthz` (no key): `{"ok": true, "database": true, "commit": "…"}`.

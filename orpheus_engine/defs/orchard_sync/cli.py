@@ -764,38 +764,64 @@ def _cmd_apply_approval(args: argparse.Namespace) -> int:
     return 0
 
 
+def orchard_status_payload(
+    conn: Any,
+    database_ids: list[str] | None = None,
+    *,
+    include_tables: bool = True,
+) -> list[dict[str, Any]]:
+    """``ops.orchard_sync_state`` per database, with per-table strategies (read-only)."""
+    states = load_all_db_states(conn)
+    wanted = set(database_ids) if database_ids else None
+    payload = []
+    for db_id, st in states.items():
+        if wanted is not None and db_id not in wanted:
+            continue
+        tables = load_table_states(conn, db_id) if include_tables else {}
+        payload.append({
+            "database_id": db_id,
+            "target_schema": st.target_schema,
+            "activity_tier": st.activity_tier,
+            "last_probed_at": st.last_probed_at,
+            "last_synced_at": st.last_synced_at,
+            "last_reconciled_at": st.last_reconciled_at,
+            "table_count": st.table_count,
+            "rows_synced_last_run": st.rows_synced_last_run,
+            "last_duration_ms": st.last_duration_ms,
+            "consecutive_errors": st.consecutive_errors,
+            "last_error": st.last_error,
+            **({"tables": [
+                {
+                    "source": f"{t.source_schema}.{t.table_name}",
+                    "strategy": t.strategy,
+                    "watermark": t.last_watermark,
+                    "excluded_columns": t.excluded_columns,
+                    "excluded_reason": t.excluded_reason,
+                    "rows_synced_last_run": t.rows_synced_last_run,
+                }
+                for t in sorted(tables.values(), key=lambda x: (x.source_schema, x.table_name))
+            ]} if include_tables else {}),
+        })
+    return payload
+
+
+def extract_sample_rules(
+    spec_data: Any,
+    source_schema: str,
+    table_name: str,
+) -> tuple[dict[str, list[dict[str, str]]], set[str]]:
+    """``(redact_regex rules by column, excluded columns)`` for ``sample-table``'s dry-run."""
+    return (
+        _extract_redact_rules_for_table(spec_data, source_schema, table_name),
+        _extract_excluded_columns_for_table(spec_data, source_schema, table_name),
+    )
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
     warehouse_url = resolve_warehouse_url(args.warehouse_url)
     conn = psycopg2.connect(warehouse_url, options=default_warehouse_session_options())
     try:
-        states = load_all_db_states(conn)
-        payload = []
-        for db_id, st in states.items():
-            tables = load_table_states(conn, db_id)
-            payload.append({
-                "database_id": db_id,
-                "target_schema": st.target_schema,
-                "activity_tier": st.activity_tier,
-                "last_probed_at": st.last_probed_at,
-                "last_synced_at": st.last_synced_at,
-                "last_reconciled_at": st.last_reconciled_at,
-                "table_count": st.table_count,
-                "rows_synced_last_run": st.rows_synced_last_run,
-                "last_duration_ms": st.last_duration_ms,
-                "consecutive_errors": st.consecutive_errors,
-                "last_error": st.last_error,
-                "tables": [
-                    {
-                        "source": f"{t.source_schema}.{t.table_name}",
-                        "strategy": t.strategy,
-                        "watermark": t.last_watermark,
-                        "excluded_columns": t.excluded_columns,
-                        "excluded_reason": t.excluded_reason,
-                        "rows_synced_last_run": t.rows_synced_last_run,
-                    }
-                    for t in sorted(tables.values(), key=lambda x: (x.source_schema, x.table_name))
-                ],
-            })
+        payload = orchard_status_payload(conn)
     finally:
         conn.close()
     print(json.dumps(payload, indent=2, default=str))
