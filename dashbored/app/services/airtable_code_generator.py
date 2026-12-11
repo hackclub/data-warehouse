@@ -1,9 +1,16 @@
-"""Generate Python/YAML code for Airtable-backed programs matching orpheus-engine patterns."""
+"""Generate the warehouse changes for an Airtable-backed program.
+
+The native Airtable sync (orpheus_engine/defs/airtable_sync) already loads every
+base its token can read, so an Airtable program needs no loader code: the PR pins
+the base to base_airtable_<program> in warehouse_catalog.json (the sync renames
+the base's schema to that name), declares the dbt source, and wires the DAU model.
+Table and column names follow the sync's naming (airtable_native_names.py).
+"""
 
 from __future__ import annotations
 import json
-import re
 
+from .airtable_native_names import LIST_FIELD_TYPES, RECORD_ID_COLUMN, column_names, slugify_identifier, table_names
 from .dau_sql import (
     DauSource,
     Flow,
@@ -14,7 +21,6 @@ from .dau_sql import (
     ht_claims,
     opt,
     program_window,
-    py_str,
 )
 
 
@@ -23,6 +29,19 @@ class AirtableCodeGenerator:
         self.state = wizard_state
         self.program = wizard_state.get("program_name", "")
         self.base_id = wizard_state.get("airtable_base_id", "")
+        self.schema_name = f"base_airtable_{self.program}"
+        schema = wizard_state.get("schema") or []
+        # The sync names tables against every table of the base, and columns against
+        # every field of their table, so collisions resolve the way the sync's do.
+        self._native_tables = table_names(
+            (t.get("table_id") or t["name"], t["name"]) for t in schema
+        )
+        self._native_columns = {
+            (t.get("table_id") or t["name"]): column_names(
+                (c.get("field_id") or c["name"], c["name"]) for c in t.get("columns") or []
+            )
+            for t in schema
+        }
 
     def generate(self) -> dict:
         tables = self._selected_tables()
@@ -34,11 +53,10 @@ class AirtableCodeGenerator:
 
         pieces = {
             "source_type": "airtable",
-            "base_config": self._base_config(tables),
-            "dlt_sync_assets": self._dlt_sync_call(tables),
+            "schema_name": self.schema_name,
             "sources_yml": self._sources_yml(tables),
-            "catalog_entry": self._catalog_entry(),
-            "catalog_entry_json": json.dumps(self._catalog_entry(), indent=2),
+            "catalog_pin": self._catalog_pin(),
+            "catalog_entry_json": json.dumps(self._catalog_pin(), indent=2),
             "table_names": [self._table_name(key) for key in tables],
             "airtable_schema": [
                 info for key in tables if (info := self._table_info(key))
@@ -70,12 +88,14 @@ class AirtableCodeGenerator:
         return DauSource(
             program=self.program,
             # dbt source `name:` (matches _sources_yml and orpheus_engine_dbt/models/sources/airtable_*.yml);
-            # the Postgres warehouse schema is `base_airtable_<program>`.
+            # the Postgres warehouse schema is `base_airtable_<program>` (pinned).
             source_name=f"airtable_{self.program}",
             columns_for=self._columns,
             tables=self._selected_tables(),
             table_name=self._table_name,
-            column_name=sanitize_name,
+            column_name=self._column_name,
+            is_list_column=self._is_list_column,
+            record_id_column=RECORD_ID_COLUMN,
         )
 
     def _table_info(self, key: str) -> dict | None:
@@ -104,7 +124,43 @@ class AirtableCodeGenerator:
         return "airtable", key
 
     def _table_name(self, key: str) -> str:
-        return sanitize_name(self._source_name(key))
+        info = self._table_info(key)
+        if info:
+            return self._native_tables[info.get("table_id") or info["name"]]
+        return slugify_identifier(self._source_name(key), digit_prefix="t_")
+
+    def _fields_named(self, column: str) -> list[tuple[dict, dict]]:
+        """(table, field) for every selected table that has a field with this name."""
+        out = []
+        for key in self._selected_tables():
+            info = self._table_info(key)
+            for c in (info or {}).get("columns") or []:
+                if c["name"] == column:
+                    out.append((info, c))
+        return out
+
+    def _column_name(self, column: str) -> str:
+        """The warehouse column of an Airtable field, by field name.
+
+        DAU settings name fields without their table. A name the sync gives
+        different columns in different selected tables cannot be resolved here.
+        """
+        found = {
+            self._native_columns[t.get("table_id") or t["name"]][c.get("field_id") or c["name"]]
+            for t, c in self._fields_named(column)
+        }
+        if len(found) > 1:
+            raise GeneratorError(
+                f'The field "{column}" gets different warehouse names in different tables '
+                f'({", ".join(sorted(found))}); rename it in Airtable or pick a field with a unique name.',
+                step="wizard.dau",
+            )
+        if found:
+            return found.pop()
+        return slugify_identifier(column, digit_prefix="c_")
+
+    def _is_list_column(self, column: str) -> bool:
+        return any((c.get("udt") or "") in LIST_FIELD_TYPES for _, c in self._fields_named(column))
 
     def _columns(self, key: str) -> list[dict]:
         info = self._table_info(key)
@@ -141,12 +197,12 @@ class AirtableCodeGenerator:
         return keys
 
     def _reject_sensitive(self, tables: list[str]) -> None:
-        """Refuse to generate a sync that would carry fields the user excluded.
+        """Refuse a program whose tables carry fields the user excluded.
 
-        AirtableTableConfig carries a table_id and nothing else, and the source
-        asset calls get_all_records_as_polars without its `fields` allowlist, so
-        an Airtable sync is all-fields or no table. There is no exclusion to
-        generate, which leaves refusing.
+        The native Airtable sync loads every table and field of every base it can
+        read, leaving out only fields named for credentials. Excluding any other
+        field takes an approval in ops.airtable_sync_approvals (applied by an
+        operator), which a PR cannot do, so refusing is the honest answer.
         """
         sensitive = self.state.get("sensitive_columns") or {}
         leaked = {
@@ -161,46 +217,12 @@ class AirtableCodeGenerator:
             f'{table}: {", ".join(fields)}' for table, fields in sorted(leaked.items())
         )
         raise GeneratorError(
-            "The Airtable loader syncs every field of every table it is given — there "
-            "is no per-field allowlist to generate — so these fields cannot be excluded "
-            f"the way the table picker says they are: {detail}. Deselect those tables, "
-            "delete the fields from the base, or click each field in the table picker to "
-            "include it deliberately.",
+            "The warehouse's Airtable sync loads every field of the base (only "
+            "credential-named fields are left out), so these fields cannot be excluded "
+            f"the way the table picker says they are: {detail}. Delete the fields from "
+            "the base, ask the warehouse operators for an exclusion approval, or click "
+            "each field in the table picker to include it deliberately.",
             step="wizard.tables",
-        )
-
-    def _base_config(self, tables: list[str]) -> str:
-        lines = [
-            f'        {py_str(self.program)}: AirtableBaseConfig(',
-            f'            base_id={py_str(self.base_id)},',
-            f'            tables={{',
-        ]
-        for key in tables:
-            info = self._table_info(key) or {}
-            table_id = opt(info, "table_id", "tblXXXXXXXXXXXXXX")
-            lines.append(
-                f'                {py_str(self._table_name(key))}: AirtableTableConfig('
-            )
-            lines.append(f'                    table_id={py_str(table_id)}')
-            lines.append(f'                ),')
-        lines.extend([
-            f'            }}',
-            f'        ),',
-        ])
-        return "\n".join(lines)
-
-    def _dlt_sync_call(self, tables: list[str]) -> str:
-        table_list = ", ".join(py_str(self._table_name(k)) for k in tables)
-        description = py_str(
-            f"Loads {self.program} data into the "
-            f"warehouse.base_airtable_{self.program} schema."
-        )
-        return (
-            f'{self.program}_assets = create_airtable_sync_assets(\n'
-            f'    base_name={py_str(self.program)},\n'
-            f'    tables=[{table_list}],\n'
-            f'    description={description}\n'
-            f')'
         )
 
     def _sources_yml(self, tables: list[str]) -> str:
@@ -208,48 +230,24 @@ class AirtableCodeGenerator:
         title = " ".join(w.capitalize() for w in self.program.split("_"))
         source = {
             "name": source_name,
-            # create_airtable_sync_assets writes base_airtable_<base_name>.
-            "schema": f"base_{source_name}",
+            # The native Airtable sync writes the base to the pinned schema.
+            "schema": self.schema_name,
             "tables": [
                 {
                     "name": self._table_name(key),
                     "description": Quoted(f"{title} {self._table_name(key)} table."),
-                    "meta": Flow(
-                        dagster=Flow(
-                            deps=[f"{self.program}_{self._table_name(key)}_warehouse"]
-                        )
-                    ),
                 }
                 for key in tables
             ],
         }
         return dump_source(source)
 
-    def _catalog_entry(self) -> dict:
+    def _catalog_pin(self) -> dict:
+        """The warehouse_catalog.json dynamic_schemas pin for this base."""
         return {
-            "name": f"base_airtable_{self.program}",
-            "layer": "base",
-            "domain": f"airtable_{self.program}",
-            "source": "dlt",
-            "status": "live",
-            "discoverable": True,
-            "access": "agents",
+            "source_id": self.base_id,
+            "schema": self.schema_name,
             "comment": (
-                f"Airtable base {self.program}: selected tables loaded by dlt "
-                "(replace, swapped in without locking readers)."
+                f"Airtable base of the {self.program} program, added through dashbored."
             ),
         }
-
-
-def sanitize_name(name: str) -> str:
-    """Identical to orpheus_engine scripts/generate_airtable_ids.py::sanitize_name.
-
-    That script names the generated_ids class and field constants the dlt sync
-    asset looks up, so the warehouse table/column names follow it exactly.
-    """
-    s = re.sub(r"\W|^(?=\d)", "_", name)
-    s = re.sub(r"([A-Z]+)", r"_\1", s).lower().strip("_")
-    s = re.sub(r"_+", "_", s)
-    if s and s[0].isdigit():
-        s = f"_{s}"
-    return s

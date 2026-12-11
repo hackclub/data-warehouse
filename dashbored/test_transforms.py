@@ -23,13 +23,11 @@ pytest.importorskip(
 
 import yaml
 
-from app.services.airtable_code_generator import AirtableCodeGenerator, sanitize_name
+from app.services.airtable_code_generator import AirtableCodeGenerator
 from app.services.code_generator import ORCHARD_REFUSAL, CodeGenerator, orchard_target_error
 from app.services.dau_sql import GeneratorError
 from app.services.github_pr_creator import (
-    AIRTABLE_DEFINITIONS_PATH,
-    DLT_ASSETS_PATH,
-    GENERATED_IDS_PATH,
+    DAU_MODEL_PATH,
     SOURCES_DIR,
     WAREHOUSE_CATALOG_PATH,
     AirtablePrCreator,
@@ -37,13 +35,11 @@ from app.services.github_pr_creator import (
     GithubPrCreator,
     check_conflicts,
     check_program_file_conflict,
-    patch_airtable_definitions,
     patch_assets_py,
     patch_definitions_py,
-    patch_dlt_assets,
-    patch_generated_ids,
     patch_sources_yml,
     patch_warehouse_catalog,
+    patch_warehouse_catalog_pin,
     sources_file_content,
     _dbt_source_name,
     patch_dau_sql,
@@ -53,8 +49,8 @@ from app.services.github_pr_creator import (
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PROGRAM = "test_program"
 
-# Both patched files already carry this base, so a second one is a repoint of a
-# production sync, not an addition.
+# warehouse_catalog.json already pins this program's schema to a live Airtable
+# base, so a second one would repoint a production schema, not add one.
 EXISTING_PROGRAM = "flavortown"
 
 REFUSALS = (ConflictError, GeneratorError)
@@ -122,7 +118,6 @@ WIZARD_STATE = {
         "start_date": "2026-06-01",
     },
 }
-
 
 
 def airtable_state(program=PROGRAM, **overrides):
@@ -214,16 +209,6 @@ def airtable_generated():
     return AirtableCodeGenerator(airtable_state()).generate()
 
 
-@pytest.fixture(scope="module")
-def airtable_definitions_source():
-    return repo_file(AIRTABLE_DEFINITIONS_PATH)
-
-
-@pytest.fixture(scope="module")
-def dlt_assets_source():
-    return repo_file(DLT_ASSETS_PATH)
-
-
 def assigned_value(source, name):
     for node in ast.parse(source).body:
         if isinstance(node, ast.Assign) and any(
@@ -297,30 +282,6 @@ def undefined_names(source):
         for node in ast.walk(tree)
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
     } - bound
-
-
-def airtable_base_entries(source):
-    """[(base_name, base_id, {table: {kwarg: literal}})] as written, dupes and all."""
-    bases = call_kwarg(assigned_value(source, "airtable_config"), "bases")
-    entries = []
-    for key, value in zip(bases.keys, bases.values):
-        tables = call_kwarg(value, "tables")
-        entries.append((
-            ast.literal_eval(key),
-            ast.literal_eval(call_kwarg(value, "base_id")),
-            {
-                ast.literal_eval(tk): {
-                    kw.arg: ast.literal_eval(kw.value) for kw in tv.keywords
-                }
-                for tk, tv in zip(tables.keys, tables.values)
-            },
-        ))
-    return entries
-
-
-def base_config_module(base_config):
-    """Wrap a bases={} fragment so the same reader works before it is patched in."""
-    return f"airtable_config = AirtableServiceConfig(\n    bases={{\n{base_config}\n    }}\n)"
 
 
 def custom_dau(generated, block):
@@ -524,136 +485,6 @@ def test_validate_locally(generated):
     assert all(r["ok"] for r in results.values()), results
 
 
-def test_airtable_generated_names(airtable_generated):
-    assert airtable_generated["source_type"] == "airtable"
-    assert airtable_generated["dlt_sync_assets"].startswith(
-        "test_program_assets = create_airtable_sync_assets("
-    )
-
-    _, base_id, tables = airtable_base_entries(
-        base_config_module(airtable_generated["base_config"])
-    )[0]
-    assert base_id == "appAAAAAAAAAAAAAA"
-    assert tables == {
-        "users": {"table_id": "tblAAAAAAAAAAAAAA"},
-        "time_logs": {"table_id": "tblBBBBBBBBBBBBBB"},
-    }
-
-
-def test_patch_airtable_definitions_survives_a_second_program(
-    airtable_definitions_source, airtable_generated
-):
-    """The entry this patch inserts has to be a legal neighbour for the next one.
-
-    A single pass only proves the *existing* last entry got its comma, which is
-    the bug that shipped. The comma on the entry we just wrote needs the raw
-    splice below to show up at all: a second patch would re-terminate it for us.
-    """
-    once = patch_airtable_definitions(airtable_definitions_source, airtable_generated)
-    compile(once, AIRTABLE_DEFINITIONS_PATH, "exec")
-
-    second = AirtableCodeGenerator(airtable_state(program="test_program_two")).generate()
-    at = once.index("\n    }\n)")
-    compile(
-        once[:at] + "\n" + second["base_config"].rstrip() + once[at:],
-        AIRTABLE_DEFINITIONS_PATH,
-        "exec",
-    )
-
-    twice = patch_airtable_definitions(once, second)
-    compile(twice, AIRTABLE_DEFINITIONS_PATH, "exec")
-
-    before = [name for name, _, _ in airtable_base_entries(airtable_definitions_source)]
-    after = [name for name, _, _ in airtable_base_entries(twice)]
-    assert after == before + [PROGRAM, "test_program_two"]
-    assert len(after) == len(set(after))
-
-
-def test_patch_dlt_assets(dlt_assets_source, airtable_generated):
-    patched = patch_dlt_assets(dlt_assets_source, airtable_generated)
-    compile(patched, DLT_ASSETS_PATH, "exec")
-
-    assert undefined_names(patched) == undefined_names(dlt_assets_source) == set()
-    assert "all_dlt_airtable_assets" not in patched
-
-    call = assigned_value(patched, "test_program_assets")
-    assert call.func.id == "create_airtable_sync_assets"
-    assert ast.literal_eval(call_kwarg(call, "base_name")) == PROGRAM
-    assert ast.literal_eval(call_kwarg(call, "tables")) == ["users", "time_logs"]
-
-
-def test_airtable_duplicate_program_is_refused(airtable_definitions_source):
-    """A duplicate dict key is legal Python that silently repoints a live base."""
-    generated = AirtableCodeGenerator(airtable_state(program=EXISTING_PROGRAM)).generate()
-    assert EXISTING_PROGRAM in [
-        name for name, _, _ in airtable_base_entries(airtable_definitions_source)
-    ]
-
-    with pytest.raises(REFUSALS):
-        creator = airtable_pr_creator(EXISTING_PROGRAM, generated)
-        creator._check_conflicts()
-        creator._build_tree()
-
-
-def test_airtable_new_program_passes_the_same_gate(airtable_generated):
-    creator = airtable_pr_creator(PROGRAM, airtable_generated)
-    creator._check_conflicts()
-    paths = {e["path"] for e in creator._build_tree()}
-    assert paths >= {
-        AIRTABLE_DEFINITIONS_PATH,
-        GENERATED_IDS_PATH,
-        DLT_ASSETS_PATH,
-    }
-    assert any(p.startswith(SOURCES_DIR) for p in paths)
-
-
-def test_airtable_sensitive_fields_are_excluded_or_refused():
-    """AirtableTableConfig has no field allowlist, so exclusion has to be real."""
-    state = airtable_state(sensitive_columns={"Users": ["Secret Token"]})
-    try:
-        generated = AirtableCodeGenerator(state).generate()
-    except GeneratorError as exc:
-        assert "Secret Token" in str(exc)
-        return
-
-    tables = airtable_base_entries(base_config_module(generated["base_config"]))[0][2]
-    allowed = tables["users"].get("fields")
-    assert allowed, (
-        "no refusal and no fields= allowlist: the loader syncs every field of "
-        "every table it is given, so Secret Token lands in the warehouse"
-    )
-    assert {sanitize_name(f) for f in allowed} == {"email", "hackatime_alias", "created_at"}
-
-
-def test_airtable_hostile_identifiers(airtable_definitions_source, dlt_assets_source):
-    state = airtable_state()
-    state["selected_tables"] = ["on", "Weird Table"]
-    state["schema"] = [
-        {**state["schema"][0], "name": "on"},
-        {**state["schema"][1], "name": "Weird Table"},
-    ]
-    state["dau_config"] = {
-        **state["dau_config"],
-        "ht_mapping_table": "on",
-        "custom_table": "Weird Table",
-    }
-    generated = AirtableCodeGenerator(state).generate()
-
-    compile(
-        patch_airtable_definitions(airtable_definitions_source, generated),
-        AIRTABLE_DEFINITIONS_PATH,
-        "exec",
-    )
-    compile(patch_dlt_assets(dlt_assets_source, generated), DLT_ASSETS_PATH, "exec")
-
-    entry = yaml.safe_load("sources:\n" + generated["sources_yml"])["sources"][0]
-    assert [t["name"] for t in entry["tables"]] == ["on", "weird_table"]
-    assert entry["tables"][0]["meta"]["dagster"]["deps"] == ["test_program_on_warehouse"]
-
-    assert 'a."hours_logged"' in generated["dau_custom_hourly"]
-    assert "source('airtable_test_program', 'weird_table')" in generated["dau_custom_hourly"]
-
-
 def test_postgres_hostile_identifiers(assets_source):
     quoted = 'he said "hi"'
     state = {
@@ -735,35 +566,6 @@ def test_target_schema_cannot_inject_a_defaults_key():
     )
     assert dict_keys(defaults) == ["mode", "object"]
     assert ast.literal_eval(defaults)["mode"] == "full-refresh"
-
-
-def test_airtable_field_name_with_a_newline_stays_inside_its_comment():
-    """Field names are echoed after a `#`; a newline in one would end the comment."""
-    state = airtable_state()
-    state["schema"][0]["columns"][2] = {
-        **state["schema"][0]["columns"][2],
-        "name": "Secret\nToken",
-    }
-    generated = AirtableCodeGenerator(state).generate()
-
-    patched = patch_generated_ids(repo_file(GENERATED_IDS_PATH), generated)
-    compile(patched, GENERATED_IDS_PATH, "exec")
-    assert '            secret_token = "fldA3"  # Name: Secret Token' in patched
-    assert "Token" not in [line.strip() for line in patched.split("\n")]
-
-
-def test_two_airtable_fields_cannot_share_a_generated_ids_constant():
-    """dlt/assets.py renames by constant, so the loser keeps its Airtable name forever."""
-    state = airtable_state()
-    state["schema"][0]["columns"].append(
-        {"name": "created at", "type": "text", "udt": "singleLineText", "field_id": "fldA5"}
-    )
-    generated = AirtableCodeGenerator(state).generate()
-
-    with pytest.raises(REFUSALS) as exc:
-        patch_generated_ids(repo_file(GENERATED_IDS_PATH), generated)
-    assert "'Created At'" in str(exc.value)
-    assert "'created at'" in str(exc.value)
 
 
 def test_hackatime_username_ht_claims():
@@ -853,17 +655,6 @@ def test_hackatime_id_ht_claims():
     assert "source('hackatime_raw'" not in claims
 
 
-def test_validate_locally_airtable(airtable_generated):
-    results = validate_locally(REPO_ROOT, PROGRAM, airtable_generated)
-    assert set(results) >= {
-        "airtable/definitions.py",
-        "dlt/assets.py",
-        "airtable_test_program.yml",
-        "warehouse_catalog.json",
-    }
-    assert all(r["ok"] for r in results.values()), results
-
-
 def test_patch_warehouse_catalog_sling_external(generated):
     catalog_source = repo_file(WAREHOUSE_CATALOG_PATH)
     patched = patch_warehouse_catalog(catalog_source, generated)
@@ -905,22 +696,6 @@ def test_setup_page_does_not_offer_orchard_schemas():
     assert "native Orchard sync" in html
 
 
-def test_patch_warehouse_catalog_airtable(airtable_generated):
-    patched = patch_warehouse_catalog(repo_file(WAREHOUSE_CATALOG_PATH), airtable_generated)
-    doc = json.loads(patched)
-    assert patched == json.dumps(doc, indent=2) + "\n"
-    names = [s["name"] for s in doc["schemas"]]
-    assert names == sorted(names)
-    entry = next(s for s in doc["schemas"] if s["name"] == f"base_airtable_{PROGRAM}")
-    assert entry["layer"] == "base"
-    assert entry["domain"] == f"airtable_{PROGRAM}"
-    assert entry["source"] == "dlt"
-    assert "source_host" not in entry
-    assert entry["status"] == "live"
-    assert entry["discoverable"] is True
-    assert entry["access"] == "agents"
-
-
 def test_patch_warehouse_catalog_refuses_duplicate(generated):
     catalog_source = repo_file(WAREHOUSE_CATALOG_PATH)
     patched = patch_warehouse_catalog(catalog_source, generated)
@@ -952,7 +727,7 @@ def _github_pr_creator(program, generated):
     return creator
 
 
-@pytest.mark.parametrize("kind", ["sling_external", "airtable_dlt"])
+@pytest.mark.parametrize("kind", ["sling_external", "airtable_native"])
 def test_simulated_pr_passes_warehouse_catalog_rules(kind, tmp_path, monkeypatch):
     """A full simulated PR tree passes the real test_warehouse_catalog.py rules."""
     if kind == "sling_external":

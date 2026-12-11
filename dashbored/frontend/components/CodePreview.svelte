@@ -51,11 +51,10 @@
     { key: 'dau_sql', label: 'DAU SQL', lang: 'sql' },
   ]
 
+  // The native Airtable sync loads the base; the PR only pins its schema name.
   const airtableTabs = [
-    { key: 'base_config', label: 'airtable config', lang: 'python' },
-    { key: 'dlt_sync_assets', label: 'dlt assets', lang: 'python' },
     { key: 'sources_yml', label: 'sources.yml', lang: 'yaml' },
-    { key: 'catalog_entry_json', label: 'warehouse_catalog.json', lang: 'json' },
+    { key: 'catalog_entry_json', label: 'warehouse_catalog.json (schema pin)', lang: 'json' },
     { key: 'dau_sql', label: 'DAU SQL', lang: 'sql' },
   ]
 

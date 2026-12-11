@@ -12,31 +12,37 @@ AIRTABLE_META_URL = "https://api.airtable.com/v0/meta"
 CONNECT_TIMEOUT = 5
 READ_TIMEOUT = 10
 
-# What the warehouse actually ends up with. AirtableResource pins
-# count/autoNumber/rating to Int64, number/currency/percent/duration to Float64
-# and checkbox to Boolean, then stringifies everything else -- dates included,
-# they are never parsed. dlt turns those into bigint/double/bool/text. Fields
-# holding more than one value become pl.List(pl.Utf8), which dlt normalizes out
-# into a child table instead of a column on the parent.
+# What the warehouse ends up with: the column types the native Airtable sync
+# gives each field (airtable_type_to_pg in orpheus_engine/defs/airtable_sync/engine.py).
+# Fields that can hold several values are JSONB lists; everything else not listed
+# here is text.
 FIELD_TYPE_MAP = {
     "count": "bigint",
     "autoNumber": "bigint",
-    "rating": "bigint",
+    "rating": "double",
     "number": "double",
     "currency": "double",
     "percent": "double",
     "duration": "double",
     "checkbox": "bool",
-    "multipleSelects": "child table",
-    "multipleCollaborators": "child table",
-    "multipleRecordLinks": "child table",
-    "multipleAttachments": "child table",
+    "date": "date",
+    "dateTime": "timestamptz",
+    "createdTime": "timestamptz",
+    "lastModifiedTime": "timestamptz",
+    "multipleSelects": "jsonb",
+    "multipleCollaborators": "jsonb",
+    "multipleRecordLinks": "jsonb",
+    "multipleAttachments": "jsonb",
+    "multipleLookupValues": "jsonb",
+    "singleCollaborator": "jsonb",
+    "createdBy": "jsonb",
+    "lastModifiedBy": "jsonb",
 }
 
 DEFAULT_FIELD_TYPE = "text"
 
 # Field types whose value type is declared in options.result.type
-RESULT_WRAPPER_FIELD_TYPES = {"formula", "rollup", "multipleLookupValues"}
+RESULT_WRAPPER_FIELD_TYPES = {"formula", "rollup"}
 
 
 class AirtableIntrospector:
@@ -99,7 +105,7 @@ class AirtableIntrospector:
 
     def _fetch_samples(self, base_id: str, table_id: str, fields: list[dict]) -> dict[str, list]:
         """Fetch up to 5 sample values per field for auto-detection."""
-        field_names = [f["name"] for f in fields if _field_type(f) not in ("child table",)]
+        field_names = [f["name"] for f in fields if _field_type(f) != "jsonb"]
         try:
             r = self._get(
                 f"https://api.airtable.com/v0/{base_id}/{table_id}",

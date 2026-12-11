@@ -111,6 +111,10 @@ class DauSource:
     tables: list[str] = field(default_factory=list)
     table_name: Callable[[str], str] = lambda t: t
     column_name: Callable[[str], str] = lambda c: c
+    # Airtable: columns whose warehouse value is a list (links, lookups, rollups),
+    # read through their first value; and the column that holds the record id.
+    is_list_column: Callable[[str], bool] = lambda c: False
+    record_id_column: str | None = None
 
     def ref(self, table: str) -> str:
         return (
@@ -120,7 +124,11 @@ class DauSource:
         )
 
     def col(self, alias: str, column: str) -> str:
-        return f"{alias}.{sql_ident(self.column_name(column))}"
+        ref = f"{alias}.{sql_ident(self.column_name(column))}"
+        if self.is_list_column(column):
+            # orpheus_engine_dbt/macros/airtable_values.sql
+            return "{{ airtable_first(" + jinja_str(ref) + ") }}"
+        return ref
 
     def declared(self, table: str) -> bool:
         """Is `table` one of the tables this program's sources.yml declares?"""
@@ -131,7 +139,7 @@ class DauSource:
         """True when `column` keys rows by user id rather than by email.
 
         Both the source spelling and the warehouse one count, because Airtable's
-        "User ID" only looks like an id after sanitize_name. The type check reads
+        "User ID" only looks like an id after the warehouse names it. The type check reads
         the introspected column under its source spelling and lowercases
         udt-or-type before comparing it to ID_COLUMN_TYPES.
 
@@ -152,7 +160,9 @@ class DauSource:
         return is_id_type
 
     def id_column(self, table: str) -> str:
-        """The column an id-typed user column points at; Airtable always lands `id`."""
+        """The column an id-typed user column points at (Airtable: the record id)."""
+        if self.record_id_column:
+            return self.record_id_column
         return next(
             (
                 c["name"] for c in self.columns_for(table)

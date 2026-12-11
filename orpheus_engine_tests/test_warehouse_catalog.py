@@ -384,18 +384,27 @@ def test_pinned_airtable_schemas():
 
     family = next(f for f in wc.dynamic_schema_families() if f.prefix == engine.AIRTABLE_TARGET_PREFIX)
     pins = family.pinned_schemas
-    assert len(pins) == 24
     ids = [p.source_id for p in pins]
     names = [p.schema for p in pins]
     assert len(set(ids)) == len(ids) and len(set(names)) == len(names)
+    assert names == sorted(names)
+    # The 24 bases the 2026-12 migration took over from dlt and Fivetran.
+    migrated = [p for p in pins if p.replaced]
+    assert len(migrated) == 24
     for pin in pins:
         assert re.fullmatch(r"app[A-Za-z0-9]{14}", pin.source_id), pin
         assert family.owns(pin.schema) and len(pin.schema.encode()) <= wc.MAX_IDENTIFIER_BYTES, pin
         assert pin.schema not in engine.RESERVED_AIRTABLE_SCHEMAS, pin
-        assert pin.replaced in ("dlt", "fivetran") and pin.comment, pin
-        # Listed under schemas for its history, now owned by the native sync.
-        entry = BY_NAME[pin.schema]
-        assert entry.source == "dagster" and entry.status == "live" and entry.layer == "base", pin
+        assert pin.replaced in ("", "dlt", "fivetran") and pin.comment, pin
+        if pin.replaced:
+            # Listed under schemas for its history, now owned by the native sync.
+            entry = BY_NAME[pin.schema]
+            assert entry.source == "dagster" and entry.status == "live" and entry.layer == "base", pin
+        else:
+            # Pinned from the start (dashbored): the dynamic family alone declares it.
+            assert pin.schema not in BY_NAME, pin
+    ids = [p.source_id for p in migrated]
+    names = [p.schema for p in migrated]
     assert engine.load_pinned_airtable_schemas() == {p.source_id: p.schema for p in pins}
     # No pinned schema counts as dlt- or Fivetran-managed any more.
     assert not (engine.load_dlt_managed_airtable_schemas() & set(names))

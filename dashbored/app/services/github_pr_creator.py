@@ -6,10 +6,8 @@ Uses PyYAML to patch sources.yml instead of string manipulation.
 
 from __future__ import annotations
 
-import ast
 import base64
 import json
-import keyword
 import re
 import time
 from pathlib import Path
@@ -17,8 +15,6 @@ from pathlib import Path
 import libcst as cst
 import requests
 import yaml
-
-from .airtable_code_generator import sanitize_name
 
 
 UPSTREAM_REPO = "hackclub/data-warehouse"
@@ -29,9 +25,6 @@ FORK_READY_TIMEOUT = 10
 SLING_ASSETS_PATH = "orpheus_engine/defs/sling/assets.py"
 SLING_DEFINITIONS_PATH = "orpheus_engine/defs/sling/definitions.py"
 SLING_PROGRAMS_DIR = "orpheus_engine/defs/sling/programs"
-AIRTABLE_DEFINITIONS_PATH = "orpheus_engine/defs/airtable/definitions.py"
-GENERATED_IDS_PATH = "orpheus_engine/defs/airtable/generated_ids.py"
-DLT_ASSETS_PATH = "orpheus_engine/defs/dlt/assets.py"
 SOURCES_DIR = "orpheus_engine_dbt/models/sources"
 DAU_MODEL_PATH = "orpheus_engine_dbt/models/summer_2026_analytics/summer_unified_time_log.sql"
 WAREHOUSE_CATALOG_PATH = "warehouse_catalog.json"
@@ -357,64 +350,51 @@ set as `{self.generated['env_var_name']}` in deployment env.
 
 
 class AirtablePrCreator(_GithubPrBase):
-    """Creates PRs for airtable-backed programs."""
+    """Creates PRs for airtable-backed programs.
+
+    The native Airtable sync (orpheus_engine/defs/airtable_sync) already loads
+    every base its token can read, so the PR adds no loader code: it pins the
+    base to base_airtable_<program> in warehouse_catalog.json, declares the dbt
+    source, and wires the DAU model.
+    """
 
     def _commit_message(self) -> str:
-        return f"Add {self.program} airtable sync via dashbored"
+        return f"Add {self.program} airtable program via dashbored"
 
     def _check_conflicts(self):
         super()._check_conflicts()
-        for conflict in (
-            airtable_base_conflict(
-                self._require_file(AIRTABLE_DEFINITIONS_PATH), self.program
-            ),
-            dlt_assets_conflict(self._require_file(DLT_ASSETS_PATH), self.program),
-            generated_ids_conflict(
-                self._require_file(GENERATED_IDS_PATH), self.program
-            ),
-        ):
-            if conflict:
-                raise ConflictError(conflict)
+        conflict = warehouse_catalog_pin_conflict(
+            self._require_file(WAREHOUSE_CATALOG_PATH), self.generated
+        )
+        if conflict:
+            raise ConflictError(conflict)
 
     def _build_tree(self) -> list[dict]:
-        entries = [
-            self._blob(
-                AIRTABLE_DEFINITIONS_PATH,
-                patch_airtable_definitions(
-                    self._require_file(AIRTABLE_DEFINITIONS_PATH), self.generated
-                ),
+        entries = self._sources_tree_entry()
+        entries.append(self._blob(
+            WAREHOUSE_CATALOG_PATH,
+            patch_warehouse_catalog_pin(
+                self._require_file(WAREHOUSE_CATALOG_PATH), self.generated
             ),
-            self._blob(
-                GENERATED_IDS_PATH,
-                patch_generated_ids(
-                    self._require_file(GENERATED_IDS_PATH), self.generated
-                ),
-            ),
-            self._blob(
-                DLT_ASSETS_PATH,
-                patch_dlt_assets(self._require_file(DLT_ASSETS_PATH), self.generated),
-            ),
-        ]
-        entries.extend(self._sources_tree_entry())
-        entries.extend(self._catalog_tree_entry())
+        ))
         entries.extend(self._dau_tree_entries())
         return entries
 
     def _pr_body(self) -> str:
-        tables_list = ", ".join(self.generated.get("table_names") or []) or "see config"
+        tables_list = ", ".join(self.generated.get("table_names") or []) or "see sources.yml"
+        pin = self.generated.get("catalog_pin") or {}
 
         return f"""add `{self.program}` to the warehouse (airtable).
 
 tables: {tables_list}
-sync: full-refresh via DLT
+sync: the native Airtable sync (`orpheus_engine/defs/airtable_sync`) loads every table of base `{pin.get("source_id", "")}` once its token (`AIRTABLE_SYNC_PAT`) can read the base, polled hourly and reconciled daily. this PR adds no loader code.
 
-field IDs for the new base are included in `generated_ids.py`, read from the base schema at wizard time. sync uses the existing `AIRTABLE_PERSONAL_ACCESS_TOKEN`, which needs access to this base before the first materialization.
+schema: `warehouse_catalog.json` pins the base to `{pin.get("schema", "")}`. if the sync already loads the base under another name, it renames that schema to the pinned name on its next run.
 
 {self._dau_section()}
 
 ---
 *via [dashbored](https://dashbored.hackclub.com)*"""
-
 
 
 def check_conflicts(source: str, program: str) -> str | None:
@@ -856,397 +836,6 @@ def _require_anchor(match: re.Match | None, what: str) -> re.Match:
     return match
 
 
-def _base_entries(source: str) -> list[tuple[str, str]]:
-    """Every (program, base_id) in airtable_config.bases, duplicates included.
-
-    Duplicate dict keys are legal Python, so a second entry for a program does
-    not fail to compile — it silently shadows the real one. Reading the pairs
-    out of the AST is the only way to see that happen.
-    """
-    for node in ast.walk(_parse(source, AIRTABLE_DEFINITIONS_PATH)):
-        if not (isinstance(node, ast.Call) and _called_name(node.func) == "AirtableServiceConfig"):
-            continue
-        for kw in node.keywords:
-            if kw.arg == "bases" and isinstance(kw.value, ast.Dict):
-                return [
-                    (key.value, _kwarg_str(value, "base_id") or "")
-                    for key, value in zip(kw.value.keys, kw.value.values)
-                    if isinstance(key, ast.Constant) and isinstance(key.value, str)
-                ]
-    raise ConflictError(
-        f"Could not read the airtable_config bases dict out of "
-        f"{AIRTABLE_DEFINITIONS_PATH}; dashbored's patch needs updating."
-    )
-
-
-def _parse(source: str, path: str) -> ast.Module:
-    try:
-        return ast.parse(source)
-    except SyntaxError as e:
-        raise ConflictError(
-            f"'{path}' is not valid Python ({e.msg} on line {e.lineno}), so dashbored "
-            f"cannot tell whether this program is already in it."
-        ) from e
-
-
-def _called_name(func: ast.expr) -> str:
-    if isinstance(func, ast.Name):
-        return func.id
-    return func.attr if isinstance(func, ast.Attribute) else ""
-
-
-def _kwarg_str(node: ast.expr, name: str) -> str | None:
-    if not isinstance(node, ast.Call):
-        return None
-    for kw in node.keywords:
-        if kw.arg == name and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-            return kw.value.value
-    return None
-
-
-def airtable_base_conflict(source: str, program: str) -> str | None:
-    existing = dict(_base_entries(source))
-    if program not in existing:
-        return None
-    return (
-        f"Program '{program}' already exists in {AIRTABLE_DEFINITIONS_PATH} "
-        f"(base {existing[program] or 'unknown'}). Adding it again would shadow the "
-        f"existing config — pick a different program name, or edit that entry by hand."
-    )
-
-
-def dlt_assets_conflict(source: str, program: str) -> str | None:
-    name = f"{program}_assets"
-    for stmt in _parse(source, DLT_ASSETS_PATH).body:
-        if name in _assigned_names(stmt):
-            return (
-                f"'{name}' is already defined in {DLT_ASSETS_PATH}. Appending another "
-                f"assignment would rebind it and drop the existing {program} sync assets."
-            )
-    return None
-
-
-def generated_ids_conflict(source: str, program: str) -> str | None:
-    if not re.search(rf"^    class {re.escape(program)}:", source, re.MULTILINE):
-        return None
-    return (
-        f"AirtableIDs already carries a '{program}' class in {GENERATED_IDS_PATH}; "
-        f"dashbored will not overwrite it."
-    )
-
-
-def _assigned_names(stmt: ast.stmt) -> set[str]:
-    if not isinstance(stmt, ast.Assign):
-        return set()
-    return {t.id for t in stmt.targets if isinstance(t, ast.Name)}
-
-
-def patch_airtable_definitions(source: str, generated: dict) -> str:
-    """Insert a new AirtableBaseConfig entry into the airtable_config dict."""
-    base_config = generated.get("base_config", "")
-    if not base_config:
-        return source
-
-    program, _, _ = parse_base_config(base_config)
-    conflict = airtable_base_conflict(source, program)
-    if conflict:
-        raise ConflictError(conflict)
-
-    # Insert before the closing "    }\n)" of the bases={...} dict, falling back
-    # to the last closing paren of airtable_config.
-    anchor = re.search(r"\n    \}\n\)", source) or re.search(r"\n\)\s*\n", source)
-    if not anchor:
-        raise ConflictError(
-            f"Could not find the end of the airtable_config bases dict in "
-            f"{AIRTABLE_DEFINITIONS_PATH}; dashbored's patch needs updating."
-        )
-
-    patched = (
-        _comma_terminated(source[:anchor.start()])
-        + "\n"
-        + _comma_terminated(base_config.rstrip())
-        + source[anchor.start():]
-    )
-
-    count = sum(1 for key, _ in _base_entries(patched) if key == program)
-    if count != 1:
-        raise ConflictError(
-            f"Patching {AIRTABLE_DEFINITIONS_PATH} left {count} '{program}' entries in "
-            f"airtable_config.bases; dashbored's patch needs updating."
-        )
-    return patched
-
-
-def _comma_terminated(block: str) -> str:
-    """Give the last dict entry in a block a trailing comma if it lacks one."""
-    lines = block.split("\n")
-    for i in range(len(lines) - 1, -1, -1):
-        code = _strip_comment(lines[i]).rstrip()
-        if not code:
-            continue
-        if not code.endswith((",", "{", "(", "[")):
-            lines[i] = code + "," + lines[i][len(code):]
-        break
-    return "\n".join(lines)
-
-
-def _strip_comment(line: str) -> str:
-    """Drop a trailing # comment, ignoring hashes inside string literals."""
-    quote = ""
-    i = 0
-    while i < len(line):
-        c = line[i]
-        if quote:
-            if c == "\\":
-                i += 1
-            elif c == quote:
-                quote = ""
-        elif c in "\"'":
-            quote = c
-        elif c == "#":
-            return line[:i]
-        i += 1
-    return line
-
-
-def patch_dlt_assets(source: str, generated: dict) -> str:
-    """Append a new create_airtable_sync_assets call to dlt/assets.py.
-
-    dlt/definitions.py collects these with load_assets_from_modules, which picks
-    up any module-level list of assets, so the assignment is all that is needed.
-    """
-    sync_call = generated.get("dlt_sync_assets", "")
-    if not sync_call:
-        return source
-
-    program = _sync_call_program(sync_call)
-    conflict = dlt_assets_conflict(source, program)
-    if conflict:
-        raise ConflictError(conflict)
-
-    patched = _append_sync_call(source, sync_call)
-
-    count = sum(
-        1 for stmt in _parse(patched, DLT_ASSETS_PATH).body
-        if f"{program}_assets" in _assigned_names(stmt)
-    )
-    if count != 1:
-        raise ConflictError(
-            f"Patching {DLT_ASSETS_PATH} left {count} bindings of '{program}_assets'; "
-            f"dashbored's patch needs updating."
-        )
-    return patched
-
-
-def _sync_call_program(sync_call: str) -> str:
-    match = re.search(r"^(\w+)_assets = create_airtable_sync_assets\(", sync_call, re.MULTILINE)
-    if not match:
-        raise ConflictError(
-            "dashbored generated a dlt sync assignment it cannot read back; "
-            "the Airtable code generator and the PR patcher disagree."
-        )
-    return match.group(1)
-
-
-def _append_sync_call(source: str, sync_call: str) -> str:
-    # Insert after the last create_airtable_sync_assets block so the new one
-    # keeps company with its peers rather than landing after unrelated assets.
-    last_match = None
-    for m in re.finditer(r"\n\w+_assets = create_airtable_sync_assets\(", source):
-        last_match = m
-
-    if last_match:
-        paren_end = source.find("\n)\n", last_match.start())
-        if paren_end != -1:
-            insert_at = paren_end + 3
-            return source[:insert_at] + f"\n{sync_call}\n" + source[insert_at:]
-
-    return source.rstrip() + f"\n\n{sync_call}\n"
-
-
-def parse_base_config(base_config: str) -> tuple[str, str, list[tuple[str, str]]]:
-    """(program, base_id, [(table, table_id)]) read back out of the generated entry."""
-    try:
-        module = ast.parse("_ = {\n" + base_config.rstrip().rstrip(",") + ",\n}")
-        entry = module.body[0].value
-        key = entry.keys[0]
-        call = entry.values[0]
-        program = key.value
-        base_id = _kwarg_str(call, "base_id")
-        tables = next(kw.value for kw in call.keywords if kw.arg == "tables")
-        table_ids = [
-            (name.value, _kwarg_str(config, "table_id"))
-            for name, config in zip(tables.keys, tables.values)
-        ]
-    except (SyntaxError, AttributeError, IndexError, StopIteration) as e:
-        raise ConflictError(
-            f"dashbored generated an Airtable base config it cannot read back ({e}); "
-            f"the Airtable code generator and the PR patcher disagree."
-        ) from e
-
-    if not isinstance(program, str) or not base_id or any(not t or not i for t, i in table_ids):
-        raise ConflictError(
-            "The generated Airtable base config is missing a base id or a table id; "
-            "re-run the wizard's base introspection."
-        )
-    return program, base_id, table_ids
-
-
-def patch_generated_ids(source: str, generated: dict) -> str:
-    """Add the new base's field IDs to AirtableIDs.
-
-    dlt/assets.py resolves getattr(AirtableIDs, base_name).<table>.<field> on every
-    materialization to rename Airtable's field names into warehouse columns, so a
-    PR that adds a base without adding it here merges an AttributeError. Regenerating
-    the file is not an option for the reviewer either: the script authenticates with
-    the warehouse's own token, which has no grant on a base the wizard user picked.
-    """
-    base_config = generated.get("base_config", "")
-    if not base_config:
-        return source
-
-    program, base_id, table_ids = parse_base_config(base_config)
-    conflict = generated_ids_conflict(source, program)
-    if conflict:
-        raise ConflictError(conflict)
-
-    schema = generated.get("airtable_schema") or generated.get("schema") or []
-    if not schema:
-        raise ConflictError(
-            f"The generated code does not carry the Airtable base schema, so "
-            f"AirtableIDs.{program} would have no field IDs and the first sync would fail. "
-            f"dashbored needs generated['airtable_schema'] to build this PR."
-        )
-
-    block = build_generated_ids_block(program, base_id, table_ids, schema)
-
-    marker = "\n# fmt: on"
-    at = source.rfind(marker)
-    if at == -1:
-        if "class AirtableIDs:" not in source:
-            raise ConflictError(
-                f"{GENERATED_IDS_PATH} does not look like the generated AirtableIDs file; "
-                f"dashbored's patch needs updating."
-            )
-        patched = source.rstrip("\n") + "\n\n" + block
-    else:
-        patched = source[:at + 1] + block + source[at + 1:]
-
-    try:
-        compile(patched, GENERATED_IDS_PATH, "exec")
-    except SyntaxError as e:
-        raise ConflictError(
-            f"The patched {GENERATED_IDS_PATH} does not compile ({e.msg} on line {e.lineno}); "
-            f"dashbored's patch needs updating."
-        ) from e
-    return patched
-
-
-def build_generated_ids_block(
-    program: str, base_id: str, table_ids: list[tuple[str, str]], schema: list[dict],
-) -> str:
-    """One AirtableIDs.<base> class, spelled the way generate_airtable_ids.py spells it."""
-    by_table_id = {t.get("table_id"): t for t in schema if t.get("table_id")}
-    _check_airtable_id(base_id, "base")
-    _check_class_name(program, "The program name", "pick a different program name")
-
-    lines = [
-        f"    class {program}:",
-        f"        \"\"\"IDs for Base '{program}' (ID: {base_id})\"\"\"",
-        f'        BASE_ID = "{base_id}"',
-        "",
-    ]
-    for table, table_id in table_ids:
-        info = by_table_id.get(table_id)
-        if info is None:
-            raise ConflictError(
-                f"dashbored has no field IDs for table '{table}' ({table_id}), so the "
-                f"AirtableIDs entry the dlt sync reads would be empty. Re-run the wizard "
-                f"so it re-reads the base schema."
-            )
-        _check_airtable_id(table_id, f"table '{table}'")
-        _check_class_name(
-            table,
-            f"The Airtable table '{info.get('name') or table}'",
-            "rename the table in Airtable",
-        )
-        lines += [
-            f"        class {table}:",
-            f"            \"\"\"IDs for Table '{table}' (ID: {table_id})\"\"\"",
-            f'            TABLE_ID = "{table_id}"',
-            "",
-        ]
-        seen: dict[str, str] = {}
-        lines += [_field_constant(table, column, seen) for column in info.get("columns", [])]
-        lines.append("")
-
-    # Two trailing blank lines: what the generator script leaves between bases,
-    # so re-running it against the merged config produces no diff.
-    lines += ["", ""]
-    return "\n".join(lines)
-
-
-def _field_constant(table: str, column: dict, seen: dict[str, str]) -> str:
-    name = column.get("name", "")
-    field_id = column.get("field_id")
-    const = sanitize_name(name)
-    if not field_id:
-        raise ConflictError(
-            f"Field '{name}' on table '{table}' has no Airtable field ID, so the dlt sync "
-            f"could not rename it. Re-run the wizard so it re-reads the base schema."
-        )
-    if not const.isidentifier() or keyword.iskeyword(const):
-        raise ConflictError(
-            f"Field '{name}' on table '{table}' becomes '{const}', which cannot be a "
-            f"generated_ids constant. Rename it in Airtable, then re-run the wizard."
-        )
-    # Two Airtable field names can sanitize to one Python name ('id' and 'ID'), and
-    # the later assignment simply wins — the loser's column keeps its Airtable name
-    # forever, because dlt/assets.py renames by looking the constant up here.
-    if const in seen and seen[const] != name:
-        raise ConflictError(
-            f"Fields '{seen[const]}' and '{name}' on table '{table}' both become the "
-            f"generated_ids constant '{const}', so only one of them would ever be renamed "
-            f"in the warehouse. Rename one in Airtable, then re-run the wizard."
-        )
-    seen[const] = name
-    _check_airtable_id(field_id, f"field '{const}' on table '{table}'")
-    return f'            {const} = "{field_id}"  # Name: {_one_line(name)}'
-
-
-def _check_class_name(name: str, subject: str, fix: str) -> None:
-    """generated_ids.py spells bases and tables as nested classes.
-
-    A name that sanitizes to `class` or `None` is a SyntaxError there, and the
-    only thing downstream is the compile check, whose message blames dashbored
-    for something only the user can fix.
-    """
-    if not (name or "").isidentifier() or keyword.iskeyword(name):
-        raise ConflictError(
-            f"{subject} cannot be a class name in {GENERATED_IDS_PATH} "
-            f"('{name}' is not a usable Python name) — {fix}, then re-run the wizard."
-        )
-
-
-def _check_airtable_id(value: str, what: str) -> None:
-    """Airtable IDs land in a string literal and a docstring, unquoted.
-
-    They come off the meta API for a base the wizard user chose, so anything that
-    is not the documented app/tbl/fld + alphanumerics shape is either Airtable
-    changing its format or someone trying to write Python into generated_ids.py.
-    """
-    if not re.fullmatch(r"[A-Za-z0-9]+", value or ""):
-        raise ConflictError(
-            f"Airtable returned {what} ID {value!r}, which is not an Airtable ID. dashbored "
-            f"will not write it into {GENERATED_IDS_PATH}."
-        )
-
-
-def _one_line(name: str) -> str:
-    """A field name is echoed after a `#`; a newline in it would end the comment."""
-    return re.sub(r"\s+", " ", name).strip()
-
-
 class _EnvVarInserter(cst.CSTTransformer):
     def __init__(self, env_var: str):
         self.env_var = env_var
@@ -1335,7 +924,6 @@ class _ConnectionsListInserter(cst.CSTTransformer):
         return updated.with_changes(elements=elements)
 
 
-
 class _AssetsListInserter(cst.CSTTransformer):
     def __init__(self, entry: str):
         self.entry = entry
@@ -1400,10 +988,6 @@ def _assignment_names(stmt: cst.BaseStatement) -> set[str]:
     return names
 
 
-def _compile_check(patched: str, label: str):
-    compile(patched, label, "exec")
-
-
 def _yaml_check(patched: str, label: str):
     yaml.safe_load(patched)
 
@@ -1451,6 +1035,54 @@ def patch_warehouse_catalog(source: str, generated: dict) -> str:
     return json.dumps(doc, indent=2) + "\n"
 
 
+def _airtable_family(doc: dict) -> dict | None:
+    for family in (doc.get("dynamic_schemas") or {}).get("families", []):
+        if family.get("prefix") == "base_airtable_":
+            return family
+    return None
+
+
+def warehouse_catalog_pin_conflict(source: str, generated: dict) -> str | None:
+    """Why the base's pin cannot go into warehouse_catalog.json, or None."""
+    pin = generated.get("catalog_pin")
+    if not pin:
+        return "dashbored generated no warehouse_catalog.json pin for this Airtable base."
+    name, base_id = pin.get("schema", ""), pin.get("source_id", "")
+    if not _SCHEMA_IDENT_RE.match(name) or len(name.encode("utf-8")) > _MAX_PG_IDENTIFIER_BYTES:
+        return f"Target schema {name!r} is not a valid Postgres identifier for {WAREHOUSE_CATALOG_PATH}."
+    if not re.fullmatch(r"app[A-Za-z0-9]{14}", base_id or ""):
+        return f"{base_id!r} is not an Airtable base id."
+    try:
+        doc = json.loads(source)
+    except json.JSONDecodeError as e:
+        return f"'{WAREHOUSE_CATALOG_PATH}' is not valid JSON ({e})."
+    family = _airtable_family(doc)
+    if family is None:
+        return f"{WAREHOUSE_CATALOG_PATH} has no base_airtable_ dynamic schema family; dashbored's patch needs updating."
+    for existing in family.get("pinned_schemas", []):
+        if existing.get("schema") == name:
+            return f"Schema '{name}' is already pinned to base {existing.get('source_id')} in {WAREHOUSE_CATALOG_PATH}. Pick a different program name."
+        if existing.get("source_id") == base_id:
+            return f"Base {base_id} is already pinned to '{existing.get('schema')}' in {WAREHOUSE_CATALOG_PATH}; it already has a warehouse schema."
+    if name in {s.get("name") for s in doc.get("schemas", []) if isinstance(s, dict)}:
+        return f"Schema '{name}' is already declared in {WAREHOUSE_CATALOG_PATH}. Pick a different program name."
+    return None
+
+
+def patch_warehouse_catalog_pin(source: str, generated: dict) -> str:
+    """Add the base's pin to the base_airtable_ family in warehouse_catalog.json, sorted by schema."""
+    conflict = warehouse_catalog_pin_conflict(source, generated)
+    if conflict:
+        raise ConflictError(conflict)
+    doc = json.loads(source)
+    family = _airtable_family(doc)
+    pins = list(family.get("pinned_schemas", []))
+    pins.append(dict(generated["catalog_pin"]))
+    pins.sort(key=lambda p: p["schema"])
+    family["pinned_schemas"] = pins
+    return json.dumps(doc, indent=2) + "\n"
+
+
 def validate_locally(repo_root: Path | None, program: str, generated: dict) -> dict:
     if repo_root is None:
         return {}
@@ -1458,13 +1090,10 @@ def validate_locally(repo_root: Path | None, program: str, generated: dict) -> d
     results = {}
 
     if generated.get("source_type") == "airtable":
+        # No loader code: the native Airtable sync loads the base. The PR pins it.
         checks = [
-            ("airtable/definitions.py", AIRTABLE_DEFINITIONS_PATH,
-             lambda s: patch_airtable_definitions(s, generated), _compile_check),
-            ("airtable/generated_ids.py", GENERATED_IDS_PATH,
-             lambda s: patch_generated_ids(s, generated), _compile_check),
-            ("dlt/assets.py", DLT_ASSETS_PATH,
-             lambda s: patch_dlt_assets(s, generated), _compile_check),
+            ("warehouse_catalog.json", WAREHOUSE_CATALOG_PATH,
+             lambda s: patch_warehouse_catalog_pin(s, generated), _json_check),
         ]
     else:
         program_file = generated.get("program_file", "")

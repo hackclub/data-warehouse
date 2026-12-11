@@ -86,7 +86,9 @@ def _literal(value: str) -> str:
 
 def pins(only: Sequence[str] | None = None) -> list[wc.PinnedSchema]:
     family = next(f for f in wc.dynamic_schema_families() if f.prefix == AIRTABLE_TARGET_PREFIX)
-    selected = list(family.pinned_schemas)
+    # Only pins that took a name over from an old loader; a base pinned from the
+    # start (dashbored) has its schema renamed by the sync itself.
+    selected = [p for p in family.pinned_schemas if p.replaced]
     if only:
         known = {p.schema for p in selected}
         unknown = sorted(set(only) - known)
