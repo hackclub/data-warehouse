@@ -124,7 +124,7 @@ def _cmd_sync_permissions(args: argparse.Namespace) -> int:
     token, account_id = settings.require_enterprise()
     conn = _connect(args)
     try:
-        with AirtableClient(token, settings) as client:
+        with AirtableClient.for_permissions(token, settings) as client:
             report = sync_airtable_permissions(
                 client,
                 conn,
@@ -132,6 +132,7 @@ def _cmd_sync_permissions(args: argparse.Namespace) -> int:
                 workspace_ids=args.workspace_id or None,
                 allow_empty=args.allow_empty,
                 secrets=settings.secrets,
+                max_workers=settings.permissions_max_workers,
             )
     finally:
         conn.close()

@@ -71,6 +71,16 @@ class AirtableSyncSettings:
     # sync running at once (each 8 workers x 2 req/s = 16 req/s) the token peaks at
     # about 48 req/s, under Airtable's 50 req/s per-token cap.
     reconcile_max_workers: int = 16
+
+    # Enterprise permissions walk: two metadata reads per base (detail, then /shares),
+    # about 2,800 requests for about 1,400 bases. Serially that took about 20 minutes,
+    # long enough for deploys to cancel it mid-run. Its own limiter caps the walk at
+    # 15 req/s (about 3 minutes); 8 workers are enough to keep that bucket full at
+    # Airtable's usual metadata latency. 15 req/s on its own is well under the 50 req/s
+    # per-token cap, and the client's 429 backoff covers the rare hour when every
+    # other cycle is at its peak too.
+    permissions_max_workers: int = 8
+    permissions_global_rate_per_s: float = 15.0
     # After the soft deadline no new base or table starts; bases left over go first
     # next run. At the hard deadline in-flight tables stop at the next page and roll
     # back (nothing is half-written and no delete is counted). Both are measured from
@@ -89,6 +99,7 @@ class AirtableSyncSettings:
             "global_rate_per_s",
             "per_base_rate_per_s",
             "reconcile_per_base_rate_per_s",
+            "permissions_global_rate_per_s",
             "throttle_floor_per_s",
             "throttle_ceiling_after_429_per_s",
             "recovery_factor",
@@ -115,7 +126,7 @@ class AirtableSyncSettings:
                 raise ValueError(f"{name} must be positive")
         if self.max_retries < 0:
             raise ValueError("max_retries must be non-negative")
-        for name in ("max_workers", "reconcile_max_workers"):
+        for name in ("max_workers", "reconcile_max_workers", "permissions_max_workers"):
             value = getattr(self, name)
             if isinstance(value, bool) or not (1 <= value <= 32):
                 raise ValueError(f"{name} must be between 1 and 32")

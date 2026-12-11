@@ -12,7 +12,8 @@ Permissions (hourly at :35, ``airtable_permissions_sync_job``):
 
 - ``airtable_permissions_sync``: Airtable Enterprise workspace/base/group/interface
   access into ``ops.permission_*``. It walks every workspace and base through the
-  Enterprise API, so it takes far longer than the catalog snapshot. It used to share
+  Enterprise API (two reads per base, ``permissions_max_workers`` bases at a time,
+  capped at ``permissions_global_rate_per_s``; about 3 minutes). It used to share
   the 15-minute metadata job, which made that job overrun its cadence and skip
   ticks; it now has its own job, a longer runtime limit and an hourly schedule.
 
@@ -343,12 +344,13 @@ def airtable_permissions_sync(context: dg.AssetExecutionContext) -> dg.Materiali
     token, account_id = settings.require_enterprise()
     conn = _connect_warehouse(settings.require_warehouse_url())
     try:
-        with AirtableClient(token, settings) as client:
+        with AirtableClient.for_permissions(token, settings) as client:
             report = sync_airtable_permissions(
                 client,
                 conn,
                 account_id,
                 secrets=settings.secrets,
+                max_workers=settings.permissions_max_workers,
             )
     finally:
         conn.close()
@@ -363,6 +365,10 @@ def airtable_permissions_sync(context: dg.AssetExecutionContext) -> dg.Materiali
         "grants_unchanged": report.grants_unchanged,
         "metadata_updated": report.metadata_updated,
         "duration_ms": report.duration_ms,
+        "bases_scanned": int(report.stats.get("bases_scanned", 0)),
+        "bases_shares_forbidden": int(report.stats.get("bases_shares_forbidden", 0)),
+        "bases_shares_skipped": int(report.stats.get("bases_shares_skipped", 0)),
+        "orphaned_runs_closed": int(report.stats.get("orphaned_runs_closed", 0)),
     }
     context.log.info(f"Airtable permissions sync: {metadata}")
     if report.status not in {"ok", "skipped_locked"}:
@@ -559,11 +565,12 @@ airtable_metadata_sync_job = dg.define_asset_job(
     },
 )
 
-# The Enterprise permissions walk is slow (tens of minutes). Hourly at :35 keeps it
-# off the :00/:15/:30/:45 metadata ticks and the warm/cold :15 tick. The limit stays
-# under the hourly cadence so a stuck run ends before the next tick; the
-# skip-if-running schedule and the permission_sync:airtable advisory lock still
-# prevent overlap if a run is slow to cancel.
+# The Enterprise permissions walk reads about 1,400 bases in parallel (about 3
+# minutes; it took about 20 serially, and deploys kept cancelling it). Hourly at :35
+# keeps it off the :00/:15/:30/:45 metadata ticks and the warm/cold :15 tick. The
+# limit stays under the hourly cadence so a stuck run ends before the next tick; the
+# skip-if-running schedule and the permission_sync:airtable advisory lock (held for
+# the whole run) still prevent overlap if a run is slow to cancel.
 AIRTABLE_PERMISSIONS_MAX_RUNTIME_S = 50 * 60
 AIRTABLE_PERMISSIONS_CRON = "35 * * * *"
 

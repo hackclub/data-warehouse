@@ -342,6 +342,19 @@ class AirtableClient:
         )
         return cls(token, settings, limiter=limiter, **kwargs)
 
+    @classmethod
+    def for_permissions(cls, token: str, settings: AirtableSyncSettings, **kwargs: Any) -> "AirtableClient":
+        """A client whose token-wide bucket is ``permissions_global_rate_per_s`` (the Enterprise walk)."""
+        rate = settings.permissions_global_rate_per_s
+        limiter_settings = settings.with_overrides(
+            global_rate_per_s=rate,
+            global_burst=max(1, min(settings.global_burst, int(rate))),
+            per_base_rate_per_s=min(settings.per_base_rate_per_s, rate),
+            throttle_floor_per_s=min(settings.throttle_floor_per_s, rate),
+        )
+        limiter = DualRateLimiter(limiter_settings, sleep=kwargs.get("sleep", time.sleep))
+        return cls(token, settings, limiter=limiter, **kwargs)
+
     def __enter__(self) -> "AirtableClient":
         return self
 

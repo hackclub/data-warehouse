@@ -585,10 +585,11 @@ def test_metadata_assets_accept_real_report_dataclasses(monkeypatch):
             duration_ms=123,
         ),
     )
-    monkeypatch.setattr(
-        at_defs,
-        "sync_airtable_permissions",
-        lambda *_a, **_kw: PermissionSyncReport(
+    perm_calls: list[tuple[Any, dict[str, Any]]] = []
+
+    def _fake_permissions(client, *_a, **kw):
+        perm_calls.append((client, kw))
+        return PermissionSyncReport(
             sync_run_id="run-perm-1",
             status="ok",
             active_grants=42,
@@ -598,8 +599,10 @@ def test_metadata_assets_accept_real_report_dataclasses(monkeypatch):
             grants_unchanged=39,
             metadata_updated=0,
             duration_ms=456,
-        ),
-    )
+            stats={"bases_scanned": 1395, "bases_shares_forbidden": 0, "orphaned_runs_closed": 2},
+        )
+
+    monkeypatch.setattr(at_defs, "sync_airtable_permissions", _fake_permissions)
 
     cat_res = at_defs.airtable_catalog_sync(dg.build_asset_context())
     assert isinstance(cat_res, dg.MaterializeResult)
@@ -611,6 +614,13 @@ def test_metadata_assets_accept_real_report_dataclasses(monkeypatch):
     assert isinstance(perm_res, dg.MaterializeResult)
     assert perm_res.metadata["sync_run_id"] == "run-perm-1"
     assert perm_res.metadata["active_grants"] == 42
+    assert perm_res.metadata["bases_scanned"] == 1395
+    assert perm_res.metadata["orphaned_runs_closed"] == 2
+    assert perm_res.metadata["bases_shares_skipped"] == 0
+    # The parallel walk runs on its own rate-capped client with the configured workers.
+    (client, kw), = perm_calls
+    assert kw["max_workers"] == AirtableSyncSettings().permissions_max_workers
+    assert client.limiter.global_bucket.rate == AirtableSyncSettings().permissions_global_rate_per_s
 
 
 def test_daily_reconcile_time_budget_ends_well_inside_the_job_max_runtime():

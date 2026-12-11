@@ -874,6 +874,60 @@ def _apply_group_memberships(
 
 # --- Run log --------------------------------------------------------------------------
 
+# A run killed from outside (a deploy cancels every run in flight, a container is
+# killed) never reaches ``finish_permission_run``; its row is closed as this status.
+ORPHANED_RUN_STATUS = "abandoned"
+
+
+def try_permission_run_lock(conn: Any, source_system: str) -> bool:
+    """Take the ``permission_sync:<source>`` advisory lock for this session; False if another session has it.
+
+    Session-level, so it survives the run's commits and is held for the whole run. It is
+    the key ``apply_permission_snapshot`` takes per transaction; advisory locks are
+    re-entrant within a session, so the holder's own apply still gets it. Postgres
+    drops the lock with the session, so a run killed from outside never leaves it held.
+    """
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_try_advisory_lock(%s)", (permission_lock_key(source_system),))
+        acquired = bool(cur.fetchone()[0])
+    conn.commit()
+    return acquired
+
+
+def release_permission_run_lock(conn: Any, source_system: str) -> None:
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_unlock(%s)", (permission_lock_key(source_system),))
+    conn.commit()
+
+
+def close_orphaned_permission_runs(conn: Any, source_system: str) -> list[str]:
+    """Close ``status='running'`` rows of ``source_system`` left by runs that died; returns their ids.
+
+    Call only while holding ``try_permission_run_lock``: every live run holds that lock
+    for its whole life, so with it held no other ``running`` row of this source is alive.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            UPDATE {RUNS_TABLE} SET
+                status = %s,
+                finished_at = NOW(),
+                error = COALESCE(error, %s)
+            WHERE source_system = %s AND status = 'running'
+            RETURNING sync_run_id::text
+            """,
+            (
+                ORPHANED_RUN_STATUS,
+                "run ended without recording a result (cancelled or killed from outside); "
+                "closed by a later run",
+                source_system,
+            ),
+        )
+        closed = sorted(r[0] for r in cur.fetchall())
+    conn.commit()
+    return closed
+
+
 def start_permission_run(conn: Any, run_id: str, source_system: str, org_scope: str | None) -> None:
     with conn.cursor() as cur:
         cur.execute(

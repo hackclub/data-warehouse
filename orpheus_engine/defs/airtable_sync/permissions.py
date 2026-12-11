@@ -12,7 +12,10 @@ Sources, all read with ``AIRTABLE_ENTERPRISE_PAT``:
 * ``GET /v0/meta/bases/{id}/shares`` — enabled share links, recorded as
   ``resource_type='share_link'`` for ``principal_email='public:share_link'``. A
   share id is a bearer URL, so the row's id is a one-way hash (``share:<16 hex>``);
-  the raw ``shr…`` id is never stored;
+  the raw ``shr…`` id is never stored. Needs ``workspacesAndBases.shares:manage``;
+  without it ``/shares`` returns ``403``, share links are kept as they are, and the
+  run logs a structured ``airtable_share_read_forbidden`` warning naming the scope
+  (after ``SHARES_FORBIDDEN_TRIP`` 403s and no success it stops calling ``/shares``);
 * ``GET /v0/meta/groups/{id}`` — group members into ``ops.permission_group_members``.
   A ``403`` (the token lacks ``enterprise.groups:read``) logs a structured warning
   and the run completes; that group's memberships are left untouched.
@@ -24,6 +27,11 @@ collaborator or invite link listed on a workspace (``baseCollaborators``,
 ``baseInviteLinks``, each with a ``baseId``) grants that one base only. Each
 ``(principal, resource)`` keeps its highest role (``owner > create > edit >
 comment > read``); every contributing path is listed in ``details.sources``.
+
+The two per-base reads (about 2,800 requests) run on ``permissions_max_workers``
+threads over one thread-safe ``AirtableClient``, whose limiter caps the whole walk at
+``permissions_global_rate_per_s``. Each run holds the ``permission_sync:airtable``
+advisory lock throughout and closes ``running`` rows left by runs that died.
 """
 
 from __future__ import annotations
@@ -31,8 +39,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 
@@ -42,12 +52,16 @@ from orpheus_engine.permission_grants import (
     GroupMembership,
     PermissionGrant,
     PermissionSyncReport,
+    ORPHANED_RUN_STATUS,
     apply_permission_snapshot,
     canonical_details,
+    close_orphaned_permission_runs,
     ensure_permission_schema,
     finish_permission_run,
     normalize_email,
+    release_permission_run_lock,
     start_permission_run,
+    try_permission_run_lock,
 )
 
 from .client import AirtableApiError
@@ -454,19 +468,162 @@ def _group_ids_seen(account: Mapping[str, Any], workspaces: Mapping[str, Any], b
     return sorted(ids)
 
 
+DEFAULT_MAX_WORKERS = 8
+SHARES_SCOPE = "workspacesAndBases.shares:manage"
+# This many /shares 403s before any /shares success means the token lacks
+# SHARES_SCOPE: stop calling /shares for the rest of the run.
+SHARES_FORBIDDEN_TRIP = 25
+PROGRESS_EVERY = 250
+
+
+def _fatal(exc: AirtableApiError) -> bool:
+    """Errors that end the run: bad token, rate limits past retries, Airtable outages."""
+    return exc.status_code in (401, 429, None) or (exc.status_code or 0) >= 500
+
+
+class _ShareGate:
+    """Thread-safe count of ``/shares`` outcomes; trips after ``SHARES_FORBIDDEN_TRIP`` 403s and no success."""
+
+    def __init__(self, trip_after: int = SHARES_FORBIDDEN_TRIP):
+        self.trip_after = trip_after
+        self.ok = 0
+        self.forbidden = 0
+        self.skipped = 0
+        self.tripped = False
+        self._lock = threading.Lock()
+
+    def should_skip(self) -> bool:
+        with self._lock:
+            if self.tripped:
+                self.skipped += 1
+            return self.tripped
+
+    def record_ok(self) -> None:
+        with self._lock:
+            self.ok += 1
+
+    def record_forbidden(self) -> None:
+        with self._lock:
+            self.forbidden += 1
+            if not self.tripped and self.ok == 0 and self.forbidden >= self.trip_after:
+                self.tripped = True
+
+
+@dataclass
+class _BaseRead:
+    detail: dict[str, Any] | None = None       # None with no error: the base is gone (404)
+    error: dict[str, Any] | None = None        # detail unreadable: preserve the base's grants
+    shares: list[dict[str, Any]] | None = None
+    shares_error: dict[str, Any] | None = None  # /shares unreadable: keep its share links
+
+
+def _read_one_base(client: Any, base_id: str, gate: _ShareGate, secrets: tuple[str, ...]) -> _BaseRead:
+    def failure(exc: AirtableApiError) -> dict[str, Any]:
+        return {"base_id": base_id, "status_code": exc.status_code,
+                "error": redact_secrets(exc.message, secrets, max_chars=200)}
+
+    try:
+        detail = client.get_base_collaborators(base_id)
+    except AirtableApiError as exc:
+        if exc.status_code == 404:
+            return _BaseRead()
+        if _fatal(exc):
+            raise
+        return _BaseRead(error=failure(exc))
+    if gate.should_skip():
+        return _BaseRead(detail=detail, shares_error={
+            "base_id": base_id, "status_code": 403,
+            "error": f"not read: /shares returned 403 for every base so far ({SHARES_SCOPE} missing)",
+        })
+    try:
+        base_shares = client.list_base_shares(base_id)
+    except AirtableApiError as exc:
+        if _fatal(exc):
+            raise
+        if exc.status_code == 403:
+            gate.record_forbidden()
+        return _BaseRead(detail=detail, shares_error=failure(exc))
+    gate.record_ok()
+    return _BaseRead(detail=detail, shares=base_shares)
+
+
+def _read_bases(
+    client: Any,
+    base_ids: list[str],
+    *,
+    max_workers: int,
+    gate: _ShareGate,
+    secrets: tuple[str, ...],
+) -> dict[str, _BaseRead]:
+    """Read each base's detail and ``/shares`` on up to ``max_workers`` threads.
+
+    The client is thread-safe and its limiter (one token-wide bucket plus one bucket per
+    base) paces every request, so more workers never means more than the configured
+    rate. The first fatal error stops new bases from starting and is raised once the
+    reads in flight have returned.
+    """
+    workers = max(1, min(int(max_workers), len(base_ids) or 1))
+    if workers == 1:
+        return {base_id: _read_one_base(client, base_id, gate, secrets) for base_id in base_ids}
+
+    stop = threading.Event()
+
+    def task(base_id: str) -> _BaseRead | None:
+        if stop.is_set():
+            return None
+        return _read_one_base(client, base_id, gate, secrets)
+
+    results: dict[str, _BaseRead] = {}
+    started = time.monotonic()
+    executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="airtable-permissions")
+    interrupted = False
+    try:
+        futures = {executor.submit(task, base_id): base_id for base_id in base_ids}
+        first_error: BaseException | None = None
+        for future in as_completed(futures):
+            try:
+                read = future.result()
+            except BaseException as exc:  # noqa: BLE001 - re-raised below, after the pool drains
+                if first_error is None:
+                    first_error = exc
+                    stop.set()
+                continue
+            if read is not None:
+                results[futures[future]] = read
+                if len(results) % PROGRESS_EVERY == 0:
+                    logger.info("Airtable permissions: read %d of %d bases in %.0fs",
+                                len(results), len(base_ids), time.monotonic() - started)
+        if first_error is not None:
+            raise first_error
+    except BaseException as exc:
+        stop.set()
+        # Interrupted (a Dagster cancel, Ctrl-C): don't wait on reads in flight.
+        interrupted = not isinstance(exc, Exception)
+        raise
+    finally:
+        executor.shutdown(wait=not interrupted, cancel_futures=True)
+    return results
+
+
 def collect_airtable_permissions(
     client: Any,
     account_id: str,
     *,
     workspace_ids: Iterable[str] | None = None,
     secrets: Iterable[str] = (),
+    max_workers: int | None = None,
 ) -> CollectedAirtablePermissions:
     """Fetch everything and resolve it. Any failure that could drop real grants raises.
 
+    Per-base reads (detail and ``/shares``) run on ``max_workers`` threads (default
+    ``client.settings.permissions_max_workers``), paced by the client's rate limiter.
     A base whose detail cannot be read (other than ``404``, a deleted base) is listed in
     ``preserve_resources`` so its existing grants are kept, not revoked. A base whose
     detail was read but whose ``/shares`` was not keeps its collaborator grants from
-    this run and its existing share links (``stats["share_unreadable_bases"]``).
+    this run and its existing share links (``stats["share_unreadable_bases"]``). If
+    ``/shares`` returns ``403`` for the first ``SHARES_FORBIDDEN_TRIP`` bases and never
+    succeeds, the token lacks ``workspacesAndBases.shares:manage``: the run stops calling
+    ``/shares`` and logs one ``airtable_share_read_forbidden`` warning naming the scope.
     """
     secret_list = tuple(s for s in secrets if s)
     account = client.get_enterprise_account(account_id)
@@ -482,33 +639,43 @@ def collect_airtable_permissions(
     workspaces = {ws_id: client.get_workspace(ws_id) for ws_id in all_ws}
     base_ids = sorted({str(b) for ws in workspaces.values() for b in ws.get("baseIds") or []})
 
+    if max_workers is None:
+        max_workers = getattr(getattr(client, "settings", None), "permissions_max_workers", None) or DEFAULT_MAX_WORKERS
+    gate = _ShareGate()
+    reads = _read_bases(client, base_ids, max_workers=max_workers, gate=gate, secrets=secret_list)
+
     bases: dict[str, dict[str, Any]] = {}
     shares: dict[str, list[dict[str, Any]]] = {}
     unreadable: list[dict[str, Any]] = []
     shares_unreadable: list[dict[str, Any]] = []
-
-    def fatal(exc: AirtableApiError) -> bool:
-        return exc.status_code in (401, 429, None) or (exc.status_code or 0) >= 500
-
-    for base_id in base_ids:
-        try:
-            bases[base_id] = client.get_base_collaborators(base_id)
-        except AirtableApiError as exc:
-            if exc.status_code == 404:
-                continue  # deleted between the workspace read and now
-            if fatal(exc):
-                raise
-            unreadable.append({"base_id": base_id, "status_code": exc.status_code,
-                               "error": redact_secrets(exc.message, secret_list, max_chars=200)})
+    for base_id in base_ids:  # sorted, so resolution never depends on thread timing
+        read = reads[base_id]
+        if read.error is not None:
+            unreadable.append(read.error)
             continue
-        try:
-            shares[base_id] = client.list_base_shares(base_id)
-        except AirtableApiError as exc:
-            if fatal(exc):
-                raise
+        if read.detail is None:
+            continue  # 404: deleted between the workspace read and now
+        bases[base_id] = read.detail
+        if read.shares_error is not None:
             # The base's collaborators were read: keep them; keep its share links as they are.
-            shares_unreadable.append({"base_id": base_id, "status_code": exc.status_code,
-                                      "error": redact_secrets(exc.message, secret_list, max_chars=200)})
+            shares_unreadable.append(read.shares_error)
+        else:
+            shares[base_id] = read.shares or []
+
+    if gate.forbidden:
+        forbidden_ids = sorted(u["base_id"] for u in shares_unreadable if u.get("status_code") == 403)
+        logger.warning(json.dumps({
+            "event": "airtable_share_read_forbidden",
+            "status_code": 403,
+            "bases_forbidden": gate.forbidden,
+            "bases_shares_read": gate.ok,
+            "bases_skipped": gate.skipped,
+            "systematic": gate.tripped,
+            "base_ids": forbidden_ids[:20],
+            "effect": "share links on these bases kept as they are; their collaborator grants still refreshed"
+                      + ("; /shares calls stopped for the rest of this run" if gate.tripped else ""),
+            "fix": f"AIRTABLE_SYNC_PAT (or AIRTABLE_ENTERPRISE_PAT) needs the {SHARES_SCOPE} scope",
+        }, sort_keys=True))
 
     groups: dict[str, dict[str, Any]] = {}
     forbidden: list[str] = []
@@ -542,6 +709,9 @@ def collect_airtable_permissions(
         "bases_scanned": len(bases),
         "bases_unreadable": len(unreadable),
         "bases_shares_unreadable": len(shares_unreadable),
+        "bases_shares_forbidden": gate.forbidden,
+        "bases_shares_skipped": gate.skipped,
+        "permissions_max_workers": max_workers,
         "groups_read": len(groups),
         "groups_forbidden": len(forbidden),
     })
@@ -582,17 +752,70 @@ def sync_airtable_permissions(
     workspace_ids: Iterable[str] | None = None,
     allow_empty: bool = False,
     secrets: Iterable[str] = (),
+    max_workers: int | None = None,
 ) -> PermissionSyncReport:
-    """Collect Airtable grants and apply them atomically; records one ``ops.permission_sync_runs`` row."""
+    """Collect Airtable grants and apply them atomically; records one ``ops.permission_sync_runs`` row.
+
+    The whole run holds the ``permission_sync:airtable`` advisory lock. If another run
+    holds it, this one records a ``skipped_locked`` row and reads nothing. With the lock
+    held, any other ``running`` Airtable row belongs to a run that died without finishing
+    (a deploy cancelled it, its container was killed), so it is closed as ``abandoned``
+    before this run starts. A run interrupted in this process (a Dagster cancel) records
+    ``cancelled`` on its way out.
+    """
     secret_list = tuple(s for s in secrets if s)
     ensure_permission_schema(conn)
     scope = sorted(set(workspace_ids or []))
     run_id = str(uuid.uuid4())
     started = time.monotonic()
-    start_permission_run(conn, run_id, SOURCE_SYSTEM_AIRTABLE, ",".join(scope) or None)
+    org_scope = ",".join(scope) or None
+    if not try_permission_run_lock(conn, SOURCE_SYSTEM_AIRTABLE):
+        start_permission_run(conn, run_id, SOURCE_SYSTEM_AIRTABLE, org_scope)
+        report = PermissionSyncReport(sync_run_id=run_id, status="skipped_locked")
+        report.duration_ms = int((time.monotonic() - started) * 1000)
+        finish_permission_run(conn, report)
+        logger.info("Airtable permissions sync skipped: another run holds the permission_sync:airtable lock")
+        return report
+    try:
+        orphaned = close_orphaned_permission_runs(conn, SOURCE_SYSTEM_AIRTABLE)
+        if orphaned:
+            logger.warning(json.dumps({
+                "event": "airtable_permission_runs_orphaned",
+                "status": ORPHANED_RUN_STATUS,
+                "sync_run_ids": orphaned,
+                "effect": "rows left 'running' by runs that died without finishing are closed",
+            }, sort_keys=True))
+        start_permission_run(conn, run_id, SOURCE_SYSTEM_AIRTABLE, org_scope)
+        report = _run_locked(
+            client, conn, account_id, run_id=run_id, started=started, scope=scope,
+            allow_empty=allow_empty, secret_list=secret_list, max_workers=max_workers,
+        )
+        report.stats["orphaned_runs_closed"] = len(orphaned)
+        return report
+    finally:
+        try:
+            release_permission_run_lock(conn, SOURCE_SYSTEM_AIRTABLE)
+        except Exception as exc:  # a dead connection drops the lock with the session anyway
+            logger.warning("Could not release the permission_sync:airtable lock: %s", type(exc).__name__)
+
+
+def _run_locked(
+    client: Any,
+    conn: Any,
+    account_id: str,
+    *,
+    run_id: str,
+    started: float,
+    scope: list[str],
+    allow_empty: bool,
+    secret_list: tuple[str, ...],
+    max_workers: int | None,
+) -> PermissionSyncReport:
     collected: CollectedAirtablePermissions | None = None
     try:
-        collected = collect_airtable_permissions(client, account_id, workspace_ids=scope, secrets=secret_list)
+        collected = collect_airtable_permissions(
+            client, account_id, workspace_ids=scope, secrets=secret_list, max_workers=max_workers,
+        )
         unreadable_ids = [u["base_id"] for u in collected.stats.get("unreadable_bases", [])]  # type: ignore[union-attr]
         share_ids = [u["base_id"] for u in collected.stats.get("share_unreadable_bases", [])]  # type: ignore[union-attr]
         preserve = (
@@ -613,13 +836,13 @@ def sync_airtable_permissions(
             group_memberships=collected.memberships,
             group_ids=collected.groups_read,
         )
-    except Exception as exc:
+    except BaseException as exc:  # noqa: BLE001 - recorded, then re-raised
         try:
             conn.rollback()
         except Exception:
             pass
         report = PermissionSyncReport(
-            sync_run_id=run_id, status="error",
+            sync_run_id=run_id, status="error" if isinstance(exc, Exception) else "cancelled",
             error=redact_secrets(f"{type(exc).__name__}: {exc}", secret_list, max_chars=500),
         )
         report.duration_ms = int((time.monotonic() - started) * 1000)
