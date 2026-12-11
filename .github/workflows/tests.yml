@@ -34,7 +34,7 @@ jobs:
           fi
       # pyproject.toml defaults to 12 pytest-xdist workers; the runner has 4 cores.
       - name: orpheus_engine_tests
-        run: uv run --frozen pytest orpheus_engine_tests -q -n 4
+        run: uv run --frozen --extra dev pytest orpheus_engine_tests -q -n 4
 
   warehouse-mcp:
     runs-on: ubuntu-latest
