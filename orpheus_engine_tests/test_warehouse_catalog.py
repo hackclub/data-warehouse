@@ -526,7 +526,7 @@ def test_no_code_uses_a_previous_name():
         "scripts/schema_reorg_cutover.py", "scripts/phase1_schema_prep.py",
         # warehouse-mcp's hints for queries that still use an old name, and their tests.
         "warehouse-mcp/schema_renames.py", "warehouse-mcp/test_schema_renames.py",
-        "warehouse-mcp/test_db.py",
+        "warehouse-mcp/test_db.py", "warehouse-mcp/test_query_tool.py",
     }
     offenders = []
     roots = [REPO_ROOT / "orpheus_engine", REPO_ROOT / "orpheus_engine_dbt" / "models",
