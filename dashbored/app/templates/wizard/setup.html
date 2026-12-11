@@ -66,7 +66,8 @@
             <summary class="collapsible-summary">specify a custom warehouse schema name? (probably not!)</summary>
             <div class="collapsible-body">
               <input type="text" name="target_schema" value="{{ ws.get('target_schema', '') }}"
-                     placeholder="blank: base_&lt;program&gt;; Orchard databases: base_orchard_&lt;program&gt;" class="webtv-input webtv-input-fixed">
+                     placeholder="blank: base_&lt;program&gt;" class="webtv-input webtv-input-fixed">
+              <br><span class="field-hint">Orchard databases aren't added here: the native Orchard sync copies every one into <code>base_orchard_&lt;project&gt;</code> once its tables are approved through warehouse_ops.</span>
             </div>
           </details>
         </td></tr>

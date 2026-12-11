@@ -24,7 +24,7 @@ pytest.importorskip(
 import yaml
 
 from app.services.airtable_code_generator import AirtableCodeGenerator, sanitize_name
-from app.services.code_generator import CodeGenerator
+from app.services.code_generator import ORCHARD_REFUSAL, CodeGenerator, orchard_target_error
 from app.services.dau_sql import GeneratorError
 from app.services.github_pr_creator import (
     AIRTABLE_DEFINITIONS_PATH,
@@ -881,18 +881,28 @@ def test_patch_warehouse_catalog_sling_external(generated):
     assert entry["access"] == "agents"
 
 
-def test_patch_warehouse_catalog_sling_orchard():
-    state = {**WIZARD_STATE, "target_schema": f"base_orchard_{PROGRAM}"}
-    gen = CodeGenerator(state).generate()
-    patched = patch_warehouse_catalog(repo_file(WAREHOUSE_CATALOG_PATH), gen)
-    doc = json.loads(patched)
-    entry = next(s for s in doc["schemas"] if s["name"] == f"base_orchard_{PROGRAM}")
-    assert entry["source"] == "sling"
-    assert entry["source_host"] == "orchard"
-    assert "Orchard Postgres" in entry["comment"]
-    assert f'"object": "base_orchard_{PROGRAM}.{{stream_table}}"' in gen["replication_config"]
-    parsed_src = yaml.safe_load("version: 2\nsources:\n" + gen["sources_yml"])
-    assert parsed_src["sources"][0]["schema"] == f"base_orchard_{PROGRAM}"
+@pytest.mark.parametrize("schema", [f"base_orchard_{PROGRAM}", f"  Base_Orchard_{PROGRAM} "])
+def test_orchard_targets_are_refused(schema):
+    """Orchard databases belong to the native Orchard sync: no Sling config, no Sling catalog entry."""
+    assert orchard_target_error(schema) == ORCHARD_REFUSAL
+    with pytest.raises(GeneratorError) as excinfo:
+        CodeGenerator({**WIZARD_STATE, "target_schema": schema}).generate()
+    assert excinfo.value.step == "wizard.setup"
+    message = str(excinfo.value)
+    assert "native Orchard sync" in message and "apply-approval" in message
+
+
+def test_non_orchard_targets_are_not_refused():
+    for schema in (None, "", f"base_{PROGRAM}", f"base_orchardish_{PROGRAM}"):
+        assert orchard_target_error(schema) is None
+    entry = CodeGenerator(WIZARD_STATE).generate()["catalog_entry"]
+    assert entry["source_host"] == "external" and "Orchard" not in entry["comment"]
+
+
+def test_setup_page_does_not_offer_orchard_schemas():
+    html = (Path(__file__).resolve().parent / "app" / "templates" / "wizard" / "setup.html").read_text()
+    assert "Orchard databases: base_orchard_" not in html
+    assert "native Orchard sync" in html
 
 
 def test_patch_warehouse_catalog_airtable(airtable_generated):
@@ -942,14 +952,11 @@ def _github_pr_creator(program, generated):
     return creator
 
 
-@pytest.mark.parametrize("kind", ["sling_external", "sling_orchard", "airtable_dlt"])
+@pytest.mark.parametrize("kind", ["sling_external", "airtable_dlt"])
 def test_simulated_pr_passes_warehouse_catalog_rules(kind, tmp_path, monkeypatch):
     """A full simulated PR tree passes the real test_warehouse_catalog.py rules."""
     if kind == "sling_external":
         gen = CodeGenerator(WIZARD_STATE).generate()
-        creator = _github_pr_creator(PROGRAM, gen)
-    elif kind == "sling_orchard":
-        gen = CodeGenerator({**WIZARD_STATE, "target_schema": f"base_orchard_{PROGRAM}"}).generate()
         creator = _github_pr_creator(PROGRAM, gen)
     else:
         gen = AirtableCodeGenerator(airtable_state()).generate()
@@ -1005,9 +1012,46 @@ def test_simulated_pr_passes_warehouse_catalog_rules(kind, tmp_path, monkeypatch
             twc.test_entry_values_are_valid(schema)
             twc.test_phase2_naming_rules(schema)
         twc.test_every_sling_target_is_declared()
-        twc.test_k8s_programs_are_orchard()
+        twc.test_no_sling_program_reads_an_orchard_database()
         twc.test_orchard_and_external_counts()
         twc.test_every_dlt_dataset_is_declared_and_its_old_staging_schema_is_dropped()
         twc.test_phase2_renames_are_complete()
     finally:
         wc.load_catalog_document.cache_clear()
+
+
+@pytest.fixture
+def wizard_client(monkeypatch, tmp_path):
+    monkeypatch.setenv("SECRET_KEY", "test-only")
+    monkeypatch.setenv("SESSION_FILE_DIR", str(tmp_path / "sessions"))
+    from app import create_app
+    from app import wizard as wizard_mod
+
+    monkeypatch.setattr(wizard_mod, "_authorized", lambda: True)
+    dialed = []
+    monkeypatch.setattr(wizard_mod, "DbIntrospector", lambda url: dialed.append(url))
+    app = create_app()
+    app.config.update(TESTING=True, SESSION_COOKIE_SECURE=False)
+    client = app.test_client()
+    with client.session_transaction() as sess:
+        sess["user"] = {"login": "tester"}
+        sess["github_token"] = "test-token"
+    return client, dialed
+
+
+def test_setup_refuses_an_orchard_schema_before_connecting(wizard_client):
+    client, dialed = wizard_client
+    response = client.post(
+        "/wizard/introspect",
+        data={
+            "program_name": PROGRAM,
+            "source_type": "postgres",
+            "connection_url": "postgres://reader:pw@db.example.com:5432/app",
+            "target_schema": f"base_orchard_{PROGRAM}",
+        },
+    )
+    assert response.status_code == 302 and "/wizard/" in response.headers["Location"]
+    assert dialed == []
+    with client.session_transaction() as sess:
+        flashes = sess.get("_flashes") or []
+    assert any("native Orchard sync" in message for _, message in flashes)

@@ -10,7 +10,7 @@ from .api import checked_connection_url, CONNECT_FAILED
 from .auth import _authorized, refresh_airtable_token
 from .services.db_introspector import DbIntrospector, ConnectionError as DbConnectionError
 from .services.airtable_introspector import AirtableIntrospector, AirtableError
-from .services.code_generator import CodeGenerator
+from .services.code_generator import CodeGenerator, orchard_target_error
 from .services.airtable_code_generator import AirtableCodeGenerator
 from .services.github_pr_creator import GithubPrCreator, AirtablePrCreator, ConflictError
 from .services.dau_sql import GeneratorError
@@ -161,6 +161,12 @@ def _introspect_postgres(program_name):
     connection_url = (request.form.get("connection_url") or "").strip()
     target_schema = (request.form.get("target_schema") or "").strip()
 
+    refusal = orchard_target_error(target_schema)
+    if refusal:
+        save_wizard(target_schema="", step="setup")
+        flash(refusal, "alert")
+        return redirect(_url("wizard.setup"))
+
     dial_url, invalid = checked_connection_url(connection_url)
     if invalid:
         save_wizard(target_schema=target_schema, step="setup")
@@ -303,6 +309,10 @@ def update_sync_config():
         sync_configs = {}
 
     target_schema = (request.form.get("target_schema") or "").strip()
+    refusal = orchard_target_error(target_schema)
+    if refusal:
+        flash(refusal, "alert")
+        return redirect(_url("wizard.sync_config"))
     if target_schema:
         save_wizard(sync_configs=sync_configs, target_schema=target_schema, step="dau")
     else:

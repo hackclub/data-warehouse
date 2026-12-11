@@ -19,18 +19,39 @@ from .dau_sql import (
 )
 
 
+ORCHARD_SCHEMA_PREFIX = "base_orchard_"
+ORCHARD_REFUSAL = (
+    "Orchard databases aren't added here. The native Orchard sync finds every "
+    "Orchard database by itself and copies it into base_orchard_<project> once its "
+    "tables are approved (warehouse_ops: POST /api/ops/orchard/sync-catalog, then "
+    "GET /api/ops/orchard/pending-reviews and POST /api/ops/orchard/apply-approval). "
+    "Use this wizard for a database hosted elsewhere, and leave the schema name blank "
+    "or use base_<program>."
+)
+
+
+def orchard_target_error(target_schema: str | None) -> str | None:
+    """The message refusing an Orchard target, or None for any other schema."""
+    if (target_schema or "").strip().lower().startswith(ORCHARD_SCHEMA_PREFIX):
+        return ORCHARD_REFUSAL
+    return None
+
+
 class CodeGenerator:
     def __init__(self, wizard_state: dict):
         self.state = wizard_state
         self.program = wizard_state.get("program_name", "")
         self.program_upper = self.program.upper()
         self.program_title = _to_title(self.program)
-        # Warehouse naming (warehouse_catalog.json): base_<program>, or
-        # base_orchard_<program> for a database on Orchard (set it on the setup page).
+        # Warehouse naming (warehouse_catalog.json): base_<program>. Orchard
+        # databases (base_orchard_*) belong to the native Orchard sync, not Sling.
         self.target_schema = opt(wizard_state, "target_schema", f"base_{self.program}")
         self._names: dict[tuple[str, str], str] | None = None
 
     def generate(self) -> dict:
+        refusal = orchard_target_error(self.target_schema)
+        if refusal:
+            raise GeneratorError(refusal, step="wizard.setup")
         src = self._dau_source()
         dau = self.state.get("dau_config") or {}
 
@@ -307,8 +328,6 @@ class CodeGenerator:
         return dump_source(source)
 
     def _catalog_entry(self) -> dict:
-        is_orchard = self.target_schema.startswith("base_orchard_")
-        host_label = "Orchard Postgres" if is_orchard else "Postgres"
         return {
             "name": self.target_schema,
             "layer": "base",
@@ -317,8 +336,8 @@ class CodeGenerator:
             "status": "live",
             "discoverable": True,
             "access": "agents",
-            "comment": f"{self.program_title}: faithful mirror of the program's {host_label} database (Sling).",
-            "source_host": "orchard" if is_orchard else "external",
+            "comment": f"{self.program_title}: faithful mirror of the program's Postgres database (Sling).",
+            "source_host": "external",
         }
 
     def _stream_entry(self, key: str) -> list[str]:
