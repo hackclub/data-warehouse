@@ -307,15 +307,6 @@ def test_worst_of_rollup_untracked_discovery_and_reader_access(server):
         assert rollup["legacy_unmanaged"][5] is not None
 
 
-def test_flavortown_post_ship_events_uses_full_refresh():
-    """Keep the small post_ship_events table on full-refresh so hard deletes propagate."""
-    from orpheus_engine.defs.sling.programs.flavortown import flavortown_replication_config
-
-    assert flavortown_replication_config["defaults"]["mode"] == "full-refresh"
-    stream_cfg = flavortown_replication_config["streams"].get("public.post_ship_events")
-    assert stream_cfg is None or stream_cfg.get("mode") == "full-refresh"
-
-
 def test_scheduled_cadences_match_cron():
     """The hand-written cadence for each schedule must equal its cron interval."""
     from dagster._utils.schedules import get_smallest_cron_interval

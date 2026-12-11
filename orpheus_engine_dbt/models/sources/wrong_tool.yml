@@ -6,37 +6,37 @@ sources:
     tables:
       - name: active_storage_attachments
         description: "Wrong Tool active_storage_attachments table."
-        meta: {dagster: {deps: [wrong_tool_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: active_storage_blobs
         description: "Wrong Tool active_storage_blobs table."
-        meta: {dagster: {deps: [wrong_tool_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: active_storage_variant_records
         description: "Wrong Tool active_storage_variant_records table."
-        meta: {dagster: {deps: [wrong_tool_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: buddy_pomodoros
         description: "Wrong Tool buddy_pomodoros table."
-        meta: {dagster: {deps: [wrong_tool_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: metric_snapshots
         description: "Wrong Tool metric_snapshots table."
-        meta: {dagster: {deps: [wrong_tool_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: nudges
         description: "Wrong Tool nudges table."
-        meta: {dagster: {deps: [wrong_tool_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: pairs
         description: "Wrong Tool pairs table."
-        meta: {dagster: {deps: [wrong_tool_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: projects
         description: "Wrong Tool projects table."
-        meta: {dagster: {deps: [wrong_tool_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: rewards
         description: "Wrong Tool rewards table."
-        meta: {dagster: {deps: [wrong_tool_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: ships
         description: "Wrong Tool ships table."
-        meta: {dagster: {deps: [wrong_tool_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: streak_activities
         description: "Wrong Tool streak_activities table."
-        meta: {dagster: {deps: [wrong_tool_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: users
         description: "Wrong Tool users table."
-        meta: {dagster: {deps: [wrong_tool_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}

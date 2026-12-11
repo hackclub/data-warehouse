@@ -26,6 +26,7 @@ from .approvals import (
     TableApproval,
     TableStatusRecord,
     apply_approval_to_metadata,
+    drop_inventory_secret_columns,
     compute_drift_diff,
     delete_table_status,
     ensure_approvals_schema,
@@ -779,6 +780,64 @@ def _ensure_target_schema_exists(
         logger.warning("Cannot set the comment on schema %s: not its owner", target_schema)
 
 
+_TABLE_GRANTS_SQL = """
+SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee) END,
+       a.privilege_type,
+       a.is_grantable
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) a
+WHERE n.nspname = %(schema)s AND c.relname = %(table)s AND a.grantee <> c.relowner
+UNION
+SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_catalog.pg_get_userbyid(a.grantee) END,
+       a.privilege_type,
+       a.is_grantable
+FROM pg_catalog.pg_default_acl d
+JOIN pg_catalog.pg_namespace n ON n.oid = d.defaclnamespace
+CROSS JOIN LATERAL pg_catalog.aclexplode(d.defaclacl) a
+WHERE n.nspname = %(schema)s
+  AND d.defaclobjtype = 'r'
+  AND d.defaclrole = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user)
+  AND a.grantee <> d.defaclrole
+ORDER BY 1, 2
+"""
+
+
+def _grants_to_keep(cur: Any, target_schema: str, tgt_table: str) -> list[tuple[str, str, bool]]:
+    """Privileges a rebuilt ``target_schema.tgt_table`` must carry over.
+
+    A rebuild builds the table in ``ops`` and moves it in, so the target schema's
+    default privileges (``ALTER DEFAULT PRIVILEGES IN SCHEMA``) never apply and
+    the replaced table's own grants go with it. Returns ``(grantee, privilege,
+    grantable)`` for both: the old table's grants to roles other than its owner,
+    and this login's default table privileges in the target schema (a Metabase
+    read grant, for example).
+    """
+    cur.execute(_TABLE_GRANTS_SQL, {"schema": target_schema, "table": tgt_table})
+    return [(str(r[0]), str(r[1]), bool(r[2])) for r in cur.fetchall()]
+
+
+_TABLE_PRIVILEGES = frozenset(
+    {"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN"}
+)
+
+
+def _apply_grants(cur: Any, target_schema: str, tgt_table: str, grants: list[tuple[str, str, bool]]) -> None:
+    for grantee, privilege, grantable in grants:
+        if privilege not in _TABLE_PRIVILEGES:
+            raise ValueError(f"Unexpected table privilege {privilege!r} on {target_schema}.{tgt_table}")
+        role = sql.SQL("PUBLIC") if grantee == "PUBLIC" else sql.Identifier(grantee)
+        cur.execute(
+            sql.SQL("GRANT {} ON TABLE {}.{} TO {}{}").format(
+                sql.SQL(privilege),
+                sql.Identifier(target_schema),
+                sql.Identifier(tgt_table),
+                role,
+                sql.SQL(" WITH GRANT OPTION") if grantable else sql.SQL(""),
+            )
+        )
+
+
 def _rebuild_via_ops_staging(
     src_conn: Any,
     wh_conn: Any,
@@ -818,6 +877,7 @@ def _rebuild_via_ops_staging(
                 dest_cols,
                 buf,
             )
+            grants = _grants_to_keep(cur, target_schema, tgt_table)
             # Drop the old table BEFORE moving the staged table into target_schema
             # (inside the same transaction, so atomic to readers) so PK index names
             # never collide across repeated schema-change rebuilds.
@@ -850,6 +910,7 @@ def _rebuild_via_ops_staging(
                         sql.Identifier(desired_pkey),
                     )
                 )
+            _apply_grants(cur, target_schema, tgt_table, grants)
     wh_conn.commit()
     return copied
 
@@ -1398,7 +1459,11 @@ def _sync_one_table(
 
     if raw_meta is None:
         raw_meta = introspect_table(src_conn, stats.schema_name, stats.table_name)
-    meta = apply_approval_to_metadata(raw_meta, approval)
+    meta = drop_inventory_secret_columns(
+        apply_approval_to_metadata(raw_meta, approval),
+        target.target_schema,
+        tgt_table,
+    )
     plan: StrategyPlan = choose_table_strategy(
         meta,
         stats,

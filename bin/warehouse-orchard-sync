@@ -10,6 +10,7 @@
     bin/warehouse-orchard-sync --elevated --reason "why" run-once --database-id <uuid>
     bin/warehouse-orchard-sync --elevated --reason "why" sync-permissions
     bin/warehouse-orchard-sync --elevated --reason "why" status
+    bin/warehouse-orchard-sync --elevated --reason "why" sling-cutover [--apply [--drop-leftovers]]
 
 Runs this checkout's orpheus_engine/defs/orchard_sync/ and warehouse_catalog.json,
 so a branch is tried before any merge. Uses SSH to the host; the warehouse password
@@ -56,6 +57,7 @@ ELEVATED_COMMANDS: dict[str, tuple[str, ...]] = {
     "run-once": ("ORCHARD_SYNC_ENCRYPTION_KEY",),
     "sync-permissions": ("ORCHARD_API_TOKEN",),
     "status": (),
+    "sling-cutover": (),
 }
 OPTIONAL_ENV: dict[str, tuple[str, ...]] = {
     "discover-targets": ("ORCHARD_API_URL",),

@@ -315,6 +315,9 @@ def test_discover_and_upsert_targets_filters_stopped_and_disambiguates(monkeypat
     upserted = []
     monkeypatch.setattr("orpheus_engine.defs.orchard_sync.cli.ensure_orchard_sync_schema", lambda _conn: None)
     monkeypatch.setattr(
+        "orpheus_engine.defs.orchard_sync.cli._schemas_held_for_excluded_databases", lambda _conn: {}
+    )
+    monkeypatch.setattr(
         "orpheus_engine.defs.orchard_sync.cli.upsert_sync_target",
         lambda _conn, target, _key: upserted.append(target),
     )
@@ -364,11 +367,11 @@ def test_load_sling_managed_orchard_schemas_reads_only_sling_base_orchard(tmp_pa
     assert load_sling_managed_orchard_schemas(catalog) == frozenset({"base_orchard_legacy_app"})
 
 
-def test_default_catalog_declares_sling_orchard_mirrors():
+def test_default_catalog_has_no_sling_orchard_mirrors():
+    """Every Orchard mirror moved to the native sync (2026-12); the guard stays for any new one."""
     assert DEFAULT_CATALOG_PATH.name == "warehouse_catalog.json"
     assert DEFAULT_CATALOG_PATH.is_file()
-    managed = load_sling_managed_orchard_schemas()
-    assert managed and all(name.startswith("base_orchard_") for name in managed)
+    assert load_sling_managed_orchard_schemas() == frozenset()
 
 
 def test_load_sling_managed_orchard_schemas_fails_closed(tmp_path):
@@ -403,6 +406,9 @@ class _SlingFakeClient:
 def _patch_state(monkeypatch):
     upserted = []
     monkeypatch.setattr("orpheus_engine.defs.orchard_sync.cli.ensure_orchard_sync_schema", lambda _conn: None)
+    monkeypatch.setattr(
+        "orpheus_engine.defs.orchard_sync.cli._schemas_held_for_excluded_databases", lambda _conn: {}
+    )
     monkeypatch.setattr(
         "orpheus_engine.defs.orchard_sync.cli.upsert_sync_target",
         lambda _conn, target, _key: upserted.append(target),
@@ -439,7 +445,7 @@ def test_discover_include_sling_managed_opts_in(monkeypatch, tmp_path):
         object(),  # type: ignore[arg-type]
         generate_encryption_key(),
         include_sling_managed=True,
-        catalog_path=tmp_path / "never-read.json",
+        catalog_path=_write_catalog(tmp_path, [{"name": "base_orchard_legacy_app", "source": "sling"}]),
     )
     assert sorted(t.target_schema for t in upserted) == ["base_orchard_legacy_app", "base_orchard_new_app"]
     assert summary["skipped_sling_managed"] == 0 and summary["skipped"] == []

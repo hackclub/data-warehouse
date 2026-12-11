@@ -28,11 +28,11 @@ def test_reader_is_not_the_column_grant_reader():
 
 
 def test_drift_check_skips_orchard_reader(monkeypatch):
-    monkeypatch.setenv("SAVE_POINT_K8S_URL", por.reader_url(OWNER_URL, "x"))
+    monkeypatch.setenv("FORGE_COOLIFY_URL", por.reader_url(OWNER_URL, "x"))
     import os
 
     _, skipped = _discover_reader_programs(os.environ)
-    assert skipped["save_point"] == f"does not log in as {READER_ROLE}"
+    assert skipped["forge"] == f"does not log in as {READER_ROLE}"
 
 
 def test_set_env_line_replaces_existing_value():

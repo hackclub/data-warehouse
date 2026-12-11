@@ -5,7 +5,7 @@ import os
 import psycopg2
 import pytest
 
-from orpheus_engine_tests import local_postgres
+from orpheus_engine_tests import local_postgres, sling_reader_fixtures
 from dagster_sling import SlingResource
 
 from orpheus_engine.defs.sling.assets import _isolate_missing_program_connection
@@ -15,7 +15,7 @@ from orpheus_engine_tests.test_sling_program_exclusions import (
 )
 from orpheus_engine.defs.sling.reader_grants import _replication_reader_grants
 from scripts.provision_warehouse_reader import (
-    PROGRAM_ENV_VARS,
+    program_env_var,
     _build_reader_url,
     _check_row_count_parity,
     _quote_ident,
@@ -28,19 +28,20 @@ from scripts.provision_warehouse_reader import (
 )
 
 
-@pytest.mark.parametrize(
-    "program",
-    [
-        "attend", "fallen", "horizons", "midnight", "half_life", "forge",
-        "macondo", "theseus", "haven", "haven_booking", "atlantis", "pixl",
-        "cubed", "mipmap", "contd", "coral", "grandma", "stern", "out_to_c",
-        "scraps", "trmnt", "three_am", "canvas", "club_starter_grant",
-        "dyad", "embassy", "jame_gam", "save_point", "scare", "ari", "expedition", "taiyaki", "player_two", "haggle",
-    ],
-)
+@pytest.fixture(autouse=True)
+def _frozen_program_modules(monkeypatch):
+    """Fallen and Midnight moved to the native Orchard sync; the reader tooling
+    is still tested against their last Sling configs."""
+    sling_reader_fixtures.install(monkeypatch)
+
+
+# The Sling programs whose connection strips sslrootcert=system for Sling.
+@pytest.mark.parametrize("program", ["forge"])
 @pytest.mark.parametrize("configured", [False, True])
-def test_orchard_connection(monkeypatch, program, configured):
-    env = PROGRAM_ENV_VARS.get(program, f"{program.upper()}_K8S_URL")
+def test_program_connection(monkeypatch, program, configured):
+    env = program_env_var(
+        importlib.import_module(f"orpheus_engine.defs.sling.programs.{program}"), program
+    )
     monkeypatch.delenv(env, raising=False)
     monkeypatch.delenv(f"{env}_SLING", raising=False)
     # An invalid Auth key must have no effect on either direct connection.
@@ -155,13 +156,12 @@ def test_offline_sql_quoting_and_scram_verifier():
 @pytest.mark.parametrize(
     ("program", "expected_total", "expected_table_grants", "expected_col_grants"),
     [
-        ("attend", 37, 22, 15),
         ("fallen", 18, 14, 4),
-        ("horizons", 26, 21, 5),
         ("midnight", 4, 0, 4),
+        ("forge", 41, 33, 8),
     ],
 )
-def test_reader_grants_and_sql_for_four_programs(
+def test_reader_grants_and_sql(
     program, expected_total, expected_table_grants, expected_col_grants
 ):
     mod = importlib.import_module(f"orpheus_engine.defs.sling.programs.{program}")
@@ -185,12 +185,6 @@ def test_reader_grants_and_sql_for_four_programs(
     for stream_name, excluded_cols in excluded_map.items():
         granted_cols = grants[stream_name]
         assert granted_cols is not None, (program, stream_name)
-        if program == "horizons" and stream_name == "public.user_sessions":
-            # Horizons hashes user_sessions.id on the source server, so the
-            # database login needs SELECT on the 4 source columns while Sling
-            # writes only id_sha256 to the warehouse.
-            assert granted_cols == ("id", "user_id", "expires_at", "created_at")
-            continue
         for excluded_col in excluded_cols:
             assert excluded_col not in granted_cols, (program, stream_name, excluded_col)
 

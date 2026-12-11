@@ -69,7 +69,14 @@ from .config import (
 from .engine import is_target_due, run_cycle, sanitize_error_message, sync_eligible_target_where_sql
 from .orchard_api import OrchardApiClient
 from .permissions import sync_orchard_permissions
-from .state import DB_STATE_TABLE, TABLE_STATE_TABLE, TARGETS_TABLE, DbSyncState
+from .state import (
+    DATA_SYNC_LOCK_NAME,
+    DB_STATE_TABLE,
+    TABLE_STATE_TABLE,
+    TARGETS_TABLE,
+    DbSyncState,
+    cycle_advisory_lock_key,
+)
 
 GROUP_NAME = "orchard_sync"
 
@@ -85,8 +92,6 @@ ORCHARD_METADATA_ASSET_KEYS: tuple[dg.AssetKey, ...] = (
 )
 ORCHARD_ASSET_KEYS: tuple[dg.AssetKey, ...] = (*ORCHARD_METADATA_ASSET_KEYS, ORCHARD_DATA_SYNC_KEY)
 
-# Name of the warehouse advisory lock held for a whole orchard_data_sync cycle.
-DATA_SYNC_LOCK_NAME = "orchard_data_sync"
 
 # Backoff after a failed orchard_data_sync_job run so a persistent pre-probe
 # error (for example a bad decryption key on one target) does not launch a new
@@ -155,8 +160,7 @@ def _connect_warehouse(url: str) -> Any:
 
 def _advisory_lock_key(lock_name: str) -> int:
     """A stable signed 64-bit key for pg_advisory_lock, derived from a name."""
-    digest = hashlib.sha256(f"orchard_sync_cycle:{lock_name}".encode("utf-8")).digest()
-    return int.from_bytes(digest[:8], "big", signed=True)
+    return cycle_advisory_lock_key(lock_name)
 
 
 @contextmanager

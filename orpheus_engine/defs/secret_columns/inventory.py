@@ -7,8 +7,10 @@ all of them. Each column below gets one treatment:
 
 - EXCLUDE_AT_SOURCE: a live sync copies the table. Its config leaves the column
   out (a Sling `-col`, a positive select list without it, a disabled stream, the
-  dlt Airtable `drop_columns` list, or the Loops audience load dropping every
-  base_loops.audience column listed here), and the purge job drops any copy already in the
+  dlt Airtable `drop_columns` list, the Loops audience load dropping every
+  base_loops.audience column listed here, or the native Orchard sync, which
+  leaves out every column listed here for its schema and table whatever the
+  table's approval says), and the purge job drops any copy already in the
   warehouse. A full refresh cannot bring it back, because the sync no longer reads
   it. orpheus_engine_tests/test_secret_columns.py checks every config.
 - DROP_FROZEN_COPY: nothing syncs the table any more (an ended program's mirror,
@@ -42,7 +44,8 @@ TREATMENTS = (EXCLUDE_AT_SOURCE, DROP_FROZEN_COPY, HIDE_ROWS)
 SLING = "sling"
 DLT_AIRTABLE = "dlt_airtable"
 DLT_LOOPS = "dlt_loops"
-SYNCS = (SLING, DLT_AIRTABLE, DLT_LOOPS)
+ORCHARD_SYNC = "orchard_sync"
+SYNCS = (SLING, DLT_AIRTABLE, DLT_LOOPS, ORCHARD_SYNC)
 
 
 @dataclass(frozen=True)
@@ -61,6 +64,10 @@ class SecretColumn:
 
 def _sling(schema, table, column, kind):
     return SecretColumn(schema, table, column, EXCLUDE_AT_SOURCE, kind, SLING)
+
+
+def _orchard(schema, table, column, kind):
+    return SecretColumn(schema, table, column, EXCLUDE_AT_SOURCE, kind, ORCHARD_SYNC)
 
 
 def _dlt(schema, table, column, kind):
@@ -104,22 +111,11 @@ SECRET_COLUMNS: tuple[SecretColumn, ...] = (
     _sling("base_blueprint", "users", "hcb_access_token", "HCB OAuth token"),
     _sling("base_blueprint", "users", "hcb_refresh_token", "HCB OAuth token"),
     _sling("base_blueprint", "users", "identity_vault_access_token", "identity vault token"),
-    _sling("base_orchard_fabricate", "users", "session_token", "login session token"),
-    _sling("base_orchard_fabricate", "users", "slack_user_token", "Slack OAuth token"),
-    _sling("base_orchard_flavortown", "report_review_tokens", "token", "review link token"),
-    _sling("base_orchard_flavortown", "users", "api_key", "API key"),
-    _sling("base_orchard_flavortown", "users", "magic_link_token", "sign-in link token"),
-    _sling("base_orchard_flavortown", "users", "session_token", "login session token"),
     _sling("base_hackatime_legacy", "users", "api_key", "API key"),
     _sling("base_hackatime_legacy", "users", "password", "password hash"),
     _sling("base_hackatime_legacy", "users", "reset_token", "password reset token"),
     _sling("base_hackatime_legacy", "users", "wakatime_api_key", "WakaTime API key"),
-    _sling("base_orchard_haggle", "rsvp_rsvp", "hackatime_token", "Hackatime API key"),
     _sling("base_journey", "users", "identity_vault_access_token", "identity vault token"),
-    _sling("base_orchard_phantom", "oauth_states", "code_verifier", "OAuth PKCE verifier"),
-    _sling("base_orchard_phantom", "oauth_states", "state", "OAuth state"),
-    _sling("base_orchard_save_point", "users", "hca_access_token", "Hack Club Auth token"),
-    _sling("base_orchard_save_point", "users", "hca_refresh_token", "Hack Club Auth token"),
     _sling("base_shipwrecked_the_bay", "Account", "access_token", "OAuth access token"),
     _sling("base_shipwrecked_the_bay", "Account", "id_token", "OIDC ID token"),
     _sling("base_shipwrecked_the_bay", "Account", "refresh_token", "OAuth refresh token"),
@@ -132,6 +128,18 @@ SECRET_COLUMNS: tuple[SecretColumn, ...] = (
     _sling("base_summer_of_making_2025", "magic_links", "token", "sign-in link token"),
     _sling("base_summer_of_making_2025", "users", "identity_vault_access_token", "identity vault token"),
     _sling("base_summer_of_making_2025", "users", "wrapped_share_token", "share link token"),
+    # --- Orchard program databases (native Orchard sync; Sling mirrors until 2026-12) ---
+    _orchard("base_orchard_fabricate", "users", "session_token", "login session token"),
+    _orchard("base_orchard_fabricate", "users", "slack_user_token", "Slack OAuth token"),
+    _orchard("base_orchard_flavortown", "report_review_tokens", "token", "review link token"),
+    _orchard("base_orchard_flavortown", "users", "api_key", "API key"),
+    _orchard("base_orchard_flavortown", "users", "magic_link_token", "sign-in link token"),
+    _orchard("base_orchard_flavortown", "users", "session_token", "login session token"),
+    _orchard("base_orchard_haggle", "rsvp_rsvp", "hackatime_token", "Hackatime API key"),
+    _orchard("base_orchard_phantom", "oauth_states", "code_verifier", "OAuth PKCE verifier"),
+    _orchard("base_orchard_phantom", "oauth_states", "state", "OAuth state"),
+    _orchard("base_orchard_save_point", "users", "hca_access_token", "Hack Club Auth token"),
+    _orchard("base_orchard_save_point", "users", "hca_refresh_token", "Hack Club Auth token"),
     # --- Airtable bases synced by dlt ---
     _dlt("base_airtable_campfire", "participants", "checkin_token", "event check-in token"),
     _dlt("base_airtable_milkyway", "users__otp", "value", "one-time password"),

@@ -306,7 +306,7 @@ def render_drop_old_dlt_staging_sql() -> str:
     prefixes = sorted(
         staging_table_prefix(s.previous_name)
         for s in wc.load_schemas()
-        if s.source == "dlt" and s.renamed_in_phase2
+        if wc.loaded_by_in_phase2(s) == "dlt" and s.renamed_in_phase2
     )
     array = ", ".join(_literal(p) for p in prefixes)
     return "\n".join([
@@ -336,7 +336,9 @@ def render_drop_recreated_dlt_schemas_sql() -> str:
     owns the old one, and nothing outside it depends on it.
     """
     renames = sorted(
-        (s.previous_name, s.name) for s in wc.load_schemas() if s.source == "dlt" and s.renamed_in_phase2
+        (s.previous_name, s.name)
+        for s in wc.load_schemas()
+        if wc.loaded_by_in_phase2(s) == "dlt" and s.renamed_in_phase2
     )
     if not renames:
         raise ValueError("no renamed dlt datasets in warehouse_catalog.json")
@@ -525,7 +527,7 @@ def check_catalog(cur, phase: str = "after") -> list[str]:
 
     A live schema the catalog does not list one by one passes when a native
     sync family (``dynamic_schemas``) registers it. A schema both listed and
-    registered fails: two syncs would write it.
+    registered fails (two syncs would write it) unless the family pins it.
     """
     cur.execute("SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'")
     live = {r[0] for r in cur.fetchall()}
@@ -543,7 +545,10 @@ def check_catalog(cur, phase: str = "after") -> list[str]:
     failures = []
     undeclared = sorted(live - expected - dynamic - phase3)
     missing = sorted(expected - live)
-    collisions = sorted(dynamic & {s.name for s in schemas})
+    # A pinned schema (warehouse_catalog.json dynamic_schemas pinned_schemas) is
+    # listed for its history and registered by the native sync that owns it.
+    pinned = {p.schema for family in wc.dynamic_schema_families() for p in family.pinned_schemas}
+    collisions = sorted((dynamic & {s.name for s in schemas}) - pinned)
     if undeclared:
         failures.append(f"live schemas not in warehouse_catalog.json ({phase} Phase 2): {undeclared}")
     if missing:

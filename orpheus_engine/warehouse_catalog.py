@@ -27,7 +27,7 @@ The three data layers match the personal data warehouse and HCB CRM:
 
 Names
 -----
-``base_orchard_<name>`` for Sling mirrors of Orchard-hosted program databases,
+``base_orchard_<name>`` for Orchard-hosted program databases,
 ``base_airtable_<base>`` for Airtable data, ``base_<name>`` for other sources,
 ``derived_<name>`` for the dbt models' tables (dbt writes ``derived_<schema>``
 through ``orpheus_engine_dbt/macros/generate_schema_name.sql``),
@@ -49,6 +49,17 @@ run time. They are declared as families under ``dynamic_schemas`` rather than
 one by one: a live schema belongs to a family when its name has the family's
 prefix and one of its registry tables (``ops.airtable_sync_state``,
 ``ops.orchard_sync_state``, ``ops.orchard_sync_table_status``) names it.
+
+A family's ``pinned_schemas`` fix the schema name of particular source bases.
+The Airtable family uses them for bases that per-base dlt loads or Fivetran
+wrote before the native sync took over: the native sync keeps their old names
+(``base_airtable_unified_ysws_projects_db``, not a name derived from the base's
+current title), so every reader keeps its schema.
+
+The Orchard family pins the program databases that Sling mirrored until the
+native Orchard sync took them over (2026-12): each Orchard database ID keeps its
+``base_orchard_<program>`` name (``base_orchard_ari``, not ``base_orchard_ari_1``
+derived from the Orchard project slug).
 """
 
 from __future__ import annotations
@@ -168,6 +179,20 @@ class SchemaRegistry:
 
 
 @dataclass(frozen=True)
+class PinnedSchema:
+    """A source base whose schema keeps a fixed name instead of the one the sync would derive.
+
+    ``replaced`` names the old loader whose schema had that name before the native
+    sync took it over (``dlt``, ``fivetran`` or ``sling``).
+    """
+
+    source_id: str
+    schema: str
+    replaced: str
+    comment: str
+
+
+@dataclass(frozen=True)
 class DynamicSchemaFamily:
     """Schemas a Dagster-native sync creates at run time, one per source base or database."""
 
@@ -179,6 +204,7 @@ class DynamicSchemaFamily:
     registries: tuple[SchemaRegistry, ...]
     comment: str
     source_host: Optional[str] = None
+    pinned_schemas: tuple[PinnedSchema, ...] = ()
 
     def owns(self, schema: str) -> bool:
         return schema.startswith(self.prefix) and len(schema) > len(self.prefix)
@@ -192,10 +218,32 @@ def dynamic_schema_families(path: Path = CATALOG_PATH) -> tuple[DynamicSchemaFam
             **{
                 **family,
                 "registries": tuple(SchemaRegistry(**r) for r in family["registries"]),
+                "pinned_schemas": tuple(PinnedSchema(**p) for p in family.get("pinned_schemas", [])),
             }
         )
         for family in families
     )
+
+
+def loaded_by_in_phase2(schema: CatalogSchema, path: Path = CATALOG_PATH) -> str:
+    """Who loaded the schema at the Phase 2 cutover (2026-12-09).
+
+    A pinned schema's own ``source`` is the native sync that took it over later;
+    its pin records the loader it replaced (``dlt``, ``fivetran`` or ``sling``).
+    """
+    for family in dynamic_schema_families(path):
+        for pin in family.pinned_schemas:
+            if pin.schema == schema.name:
+                return pin.replaced
+    return schema.source
+
+
+def pinned_schemas(prefix: str, path: Path = CATALOG_PATH) -> dict[str, str]:
+    """Source id -> fixed schema name, for the dynamic family with this prefix."""
+    for family in dynamic_schema_families(path):
+        if family.prefix == prefix:
+            return {p.source_id: p.schema for p in family.pinned_schemas}
+    return {}
 
 
 def phase2_steps(path: Path = CATALOG_PATH) -> dict:

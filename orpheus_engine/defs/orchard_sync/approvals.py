@@ -442,6 +442,43 @@ def apply_approval_to_metadata(meta: TableMetadata, approval: TableApproval) -> 
     )
 
 
+def drop_inventory_secret_columns(
+    meta: TableMetadata,
+    target_schema: str,
+    warehouse_table: str,
+) -> TableMetadata:
+    """Leave out the credential columns ``secret_columns/inventory.py`` lists for this table.
+
+    Applied after the approval, whatever it says: an approval that includes a
+    recorded credential column (by mistake, or carried over from an old one) never
+    copies it, and the hourly purge job never fights the sync over it. The
+    inventory names columns by warehouse schema and table.
+    """
+    from orpheus_engine.defs.secret_columns.inventory import excluded_columns
+
+    secret = set(excluded_columns(target_schema, warehouse_table))
+    if not secret or not any(c.name in secret for c in meta.columns):
+        return meta
+    kept = tuple(c for c in meta.columns if c.name not in secret)
+    excluded = dict(meta.excluded_columns)
+    for col in meta.columns:
+        if col.name in secret:
+            excluded[col.name] = "secret_column_inventory"
+    kept_names = {c.name for c in kept}
+    pk_columns = meta.pk_columns if all(c in kept_names for c in meta.pk_columns) else ()
+    return TableMetadata(
+        schema_name=meta.schema_name,
+        table_name=meta.table_name,
+        columns=kept,
+        excluded_columns=excluded,
+        pk_columns=pk_columns,
+        indexed_leading_columns=meta.indexed_leading_columns & kept_names,
+        schema_hash=compute_schema_hash(kept, pk_columns),
+        table_schema_fingerprint=meta.table_schema_fingerprint,
+        redacted_columns=tuple(c for c in meta.redacted_columns if c in kept_names),
+    )
+
+
 def _validate_regex_rule(cur: Any, col_name: str, rule: Any) -> dict[str, str]:
     if not isinstance(rule, dict):
         raise ApprovalValidationError(f"Column {col_name!r}: each redact_regex rule must be an object")

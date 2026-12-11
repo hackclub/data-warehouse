@@ -8,25 +8,25 @@ sources:
     tables:
       - name: hackatime_link
         description: "Half Life hackatime_link table."
-        meta: {dagster: {deps: [half_life_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: post
         description: "Half Life post table."
-        meta: {dagster: {deps: [half_life_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: program_settings
         description: "Half Life program_settings table."
-        meta: {dagster: {deps: [half_life_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: session_timelapse
         description: "Half Life session_timelapse table."
-        meta: {dagster: {deps: [half_life_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: theme_project
         description: "Half Life theme_project table."
-        meta: {dagster: {deps: [half_life_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: user
         description: "Half Life user table."
-        meta: {dagster: {deps: [half_life_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: user_day
         description: "Half Life user_day table: DAUs tracking ≥15 minutes a day."
-        meta: {dagster: {deps: [half_life_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: work_session
         description: "Half Life work_session table."
-        meta: {dagster: {deps: [half_life_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}

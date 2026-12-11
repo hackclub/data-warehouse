@@ -6,58 +6,58 @@ sources:
     tables:
       - name: audit_events
         description: "Phantom audit_events table."
-        meta: {dagster: {deps: [phantom_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: job_runs
         description: "Phantom job_runs table."
-        meta: {dagster: {deps: [phantom_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: ledger_accounts
         description: "Phantom ledger_accounts table."
-        meta: {dagster: {deps: [phantom_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: ledger_entries
         description: "Phantom ledger_entries table."
-        meta: {dagster: {deps: [phantom_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: oauth_states
         description: "Phantom oauth_states table."
-        meta: {dagster: {deps: [phantom_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: order_transitions
         description: "Phantom order_transitions table."
-        meta: {dagster: {deps: [phantom_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: orders
         description: "Phantom orders table."
-        meta: {dagster: {deps: [phantom_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: outbox_events
         description: "Phantom outbox_events table."
-        meta: {dagster: {deps: [phantom_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: product_categories
         description: "Phantom product_categories table."
-        meta: {dagster: {deps: [phantom_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: product_revisions
         description: "Phantom product_revisions table."
-        meta: {dagster: {deps: [phantom_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: products
         description: "Phantom products table."
-        meta: {dagster: {deps: [phantom_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: project_showcase
         description: "Phantom project_showcase table."
-        meta: {dagster: {deps: [phantom_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: projects
         description: "Phantom projects table."
-        meta: {dagster: {deps: [phantom_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: provider_accounts
         description: "Phantom provider_accounts table."
-        meta: {dagster: {deps: [phantom_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: sessions
         description: "Phantom sessions table."
-        meta: {dagster: {deps: [phantom_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: site_settings
         description: "Phantom site_settings table."
-        meta: {dagster: {deps: [phantom_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: submission_transitions
         description: "Phantom submission_transitions table."
-        meta: {dagster: {deps: [phantom_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: users
         description: "Phantom users table."
-        meta: {dagster: {deps: [phantom_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: submissions
         description: "Phantom submissions table."
-        meta: {dagster: {deps: [phantom_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}

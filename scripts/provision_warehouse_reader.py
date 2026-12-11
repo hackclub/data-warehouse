@@ -32,14 +32,13 @@ from orpheus_engine.defs.sling.reader_grants import (
     _replication_reader_grants,
 )
 
-PROGRAM_ENV_VARS: dict[str, str] = {
-    "half_life": "HALF_LIFE_DATABASE_URL",
-    "attend": "ATTEND_COOLIFY_URL",
-    "forge": "FORGE_COOLIFY_URL",
-    "fallen": "FALLEN_K8S_URL",
-    "horizons": "HORIZONS_K8S_URL",
-    "midnight": "MIDNIGHT_K8S_URL",
-}
+def program_env_var(module, program: str) -> str:
+    """The env var a program module's Sling connection reads (``<PROGRAM>_DATABASE_URL`` if none)."""
+    conn = getattr(module, f"{program}_db_connection", None)
+    name = getattr(getattr(conn, "connection_string", None), "env_var_name", None)
+    if name:
+        return name[: -len("_SLING")] if name.endswith("_SLING") else name
+    return f"{program.upper()}_DATABASE_URL"
 
 _SCRAM_RE = re.compile(
     r"^SCRAM-SHA-256\$\d+:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$"
@@ -579,7 +578,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     mod = importlib.import_module(f"orpheus_engine.defs.sling.programs.{args.program}")
     config = getattr(mod, f"{args.program}_replication_config")
-    env_var = args.env_var or PROGRAM_ENV_VARS.get(args.program, f"{args.program.upper()}_K8S_URL")
+    env_var = args.env_var or program_env_var(mod, args.program)
     env_map = _parse_env_text(args.env_file.read_text(encoding="utf-8")) if args.env_file else {}
 
     if args.check or args.render_sql_file or args.refresh_grants_sql_file or args.verify_reader:

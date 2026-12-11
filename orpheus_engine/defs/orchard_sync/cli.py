@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import logging
 import os
+import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 from urllib.parse import unquote, urlsplit
 
 import psycopg2
 from psycopg2 import sql
 
-from orpheus_engine.warehouse_catalog import CATALOG_PATH, load_schemas
+from orpheus_engine.warehouse_catalog import CATALOG_PATH, load_schemas, pinned_schemas
 
 from .approvals import (
     ALLOWED_REGEX_FLAGS,
+    APPROVALS_TABLE,
     ApprovalValidationError,
     apply_approval_spec,
     ensure_approvals_schema,
@@ -38,12 +41,14 @@ from .config import (
     resolve_probe_host,
     resolve_warehouse_url,
     sanitize_target_schema,
+    truncate_pg_identifier,
 )
 from .engine import run_cycle, sanitize_error_message
 from .introspect import introspect_table, is_internal_pg_schema
 from .orchard_api import OrchardApiClient
 from .permissions import sync_orchard_permissions
 from .state import (
+    TARGETS_TABLE,
     ensure_orchard_sync_schema,
     load_all_db_states,
     load_enabled_targets,
@@ -77,6 +82,73 @@ def load_sling_managed_orchard_schemas(catalog_path: Path | None = None) -> froz
     )
 
 
+def load_pinned_orchard_schemas(catalog_path: Path | None = None) -> dict[str, str]:
+    """Orchard database ID -> fixed ``base_orchard_*`` schema, from ``warehouse_catalog.json``.
+
+    The program databases Sling mirrored before the native sync took them over keep
+    their ``base_orchard_<program>`` names (``dynamic_schemas`` > ``pinned_schemas``).
+    """
+    path = Path(catalog_path) if catalog_path is not None else DEFAULT_CATALOG_PATH
+    pins = pinned_schemas(ORCHARD_TARGET_PREFIX, path)
+    for database_id, schema in pins.items():
+        if not schema.startswith(ORCHARD_TARGET_PREFIX):
+            raise ValueError(f"Pinned Orchard schema {schema!r} for {database_id!r} lacks {ORCHARD_TARGET_PREFIX!r}")
+    if len(set(pins.values())) != len(pins):
+        raise ValueError("Two Orchard databases are pinned to one schema in warehouse_catalog.json")
+    return pins
+
+
+def pinned_target_schema(
+    database_id: str,
+    derived_schema: str,
+    pins: Mapping[str, str],
+) -> str:
+    """The schema a database syncs into: its pin, else the derived name.
+
+    A database never takes another database's pinned name: if its derived name is
+    pinned to someone else, it gets that name plus its own ID's first 8 characters.
+    """
+    pinned = pins.get(database_id)
+    if pinned:
+        return pinned
+    if derived_schema in set(pins.values()):
+        suffix = re.sub(r"[^a-z0-9]+", "", database_id.lower())[:8] or "db"
+        return truncate_pg_identifier(f"{derived_schema}_{suffix}")
+    return derived_schema
+
+
+def _schemas_held_for_excluded_databases(conn: Any) -> dict[str, str]:
+    """Enrolled databases whose whole-database approval is ``exclude_db``, with their schema.
+
+    The data sync drops a table of the same name in an excluded database's target
+    schema. Moving such a database to a pinned schema (one a Sling mirror still
+    fills, until ``sling-cutover`` runs) would therefore drop the Sling tables, so
+    discovery leaves its schema where it is. ``sling-cutover`` moves it, under the
+    data sync's lock, in the same step that replaces the exclusion.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT to_regclass(%s) IS NOT NULL AND to_regclass(%s) IS NOT NULL",
+            (TARGETS_TABLE, APPROVALS_TABLE),
+        )
+        if not cur.fetchone()[0]:
+            conn.commit()
+            return {}
+        cur.execute(
+            f"""
+            SELECT t.database_id, t.target_schema
+            FROM {TARGETS_TABLE} t
+            JOIN {APPROVALS_TABLE} a
+              ON a.database_id = t.database_id
+             AND a.source_schema = '*' AND a.table_name = '*'
+             AND a.is_current AND a.db_action = 'exclude_db'
+            """
+        )
+        rows = cur.fetchall()
+    conn.commit()
+    return {str(r[0]): str(r[1]) for r in rows}
+
+
 def discover_and_upsert_targets(
     client: OrchardApiClient,
     conn: Any,
@@ -98,7 +170,10 @@ def discover_and_upsert_targets(
         frozenset() if include_sling_managed else load_sling_managed_orchard_schemas(catalog_path)
     )
     ensure_orchard_sync_schema(conn)
+    pins = load_pinned_orchard_schemas(catalog_path)
+    held_schemas = _schemas_held_for_excluded_databases(conn)
     skipped_sling_managed = 0
+    held_back = 0
     skipped: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
 
@@ -149,7 +224,18 @@ def discover_and_upsert_targets(
                 payload,
                 connection=conn_payload,
                 include_db_label=include_db_label or slug_counts.get(slug, 0) > 1,
+                pins=pins,
             )
+            held = held_schemas.get(target.database_id)
+            if held is not None and held != target.target_schema:
+                logger.info(
+                    "Keeping Orchard database %s in %s (excluded); sling-cutover moves it to %s",
+                    target.database_id,
+                    held,
+                    target.target_schema,
+                )
+                target = dataclasses.replace(target, target_schema=held)
+                held_back += 1
             if target.target_schema in sling_managed:
                 logger.warning(
                     "Skipping Orchard database %s (project %s): %s is a Sling mirror in "
@@ -184,6 +270,7 @@ def discover_and_upsert_targets(
         "enrolled": enrolled,
         "skipped": skipped,
         "skipped_sling_managed": skipped_sling_managed,
+        "held_back": held_back,
         "errors": errors,
     }
 
@@ -198,8 +285,12 @@ def build_target_from_orchard_payload(
     *,
     connection: dict[str, Any] | None = None,
     include_db_label: bool = False,
+    pins: Mapping[str, str] | None = None,
 ) -> OrchardSyncTarget:
-    """Convert Orchard ``get_database`` (+ optional ``get_database_connection``) payloads into an ``OrchardSyncTarget``."""
+    """Convert Orchard ``get_database`` (+ optional ``get_database_connection``) payloads into an ``OrchardSyncTarget``.
+
+    ``pins`` (database ID -> schema) defaults to ``warehouse_catalog.json``'s pinned Orchard schemas.
+    """
     conn = connection or {}
     project = payload.get("project") or {}
     project_slug = project.get("slug") or project.get("name") or payload.get("namespace") or ""
@@ -258,10 +349,14 @@ def build_target_from_orchard_payload(
             f"Orchard database {payload.get('id')!r} has a masked password; fetch credentials via get_database_connection"
         )
 
-    target_schema = sanitize_target_schema(
-        project_slug,
-        payload.get("name"),
-        include_db_label=include_db_label,
+    target_schema = pinned_target_schema(
+        str(payload["id"]),
+        sanitize_target_schema(
+            project_slug,
+            payload.get("name"),
+            include_db_label=include_db_label,
+        ),
+        load_pinned_orchard_schemas() if pins is None else pins,
     )
     return OrchardSyncTarget(
         database_id=str(payload["id"]),
@@ -828,6 +923,43 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_sling_cutover(args: argparse.Namespace) -> int:
+    from .sling_cutover import apply_plans, plan_all
+
+    warehouse_url = resolve_warehouse_url(args.warehouse_url)
+    conn = psycopg2.connect(warehouse_url, options=default_warehouse_session_options())
+    try:
+        pins = load_pinned_orchard_schemas()
+        plans = plan_all(conn, pins, database_ids=args.database_id or None)
+        if args.apply:
+            results = apply_plans(
+                conn,
+                plans,
+                drop_leftovers=args.drop_leftovers,
+                lock_wait_s=args.lock_wait_s,
+            )
+        else:
+            results = [p.summary() for p in plans]
+            if args.show_spec:
+                for entry, plan in zip(results, plans):
+                    entry["approval_spec"] = plan.approval_spec
+    finally:
+        conn.close()
+    counts: dict[str, int] = {}
+    for entry in results:
+        counts[entry["status"]] = counts.get(entry["status"], 0) + 1
+    payload = {
+        "mode": "apply" if args.apply else "dry-run",
+        "drop_leftovers": bool(args.drop_leftovers),
+        "databases": len(results),
+        "by_status": counts,
+        "errors": sum(1 for r in results if r.get("error")),
+        "results": results,
+    }
+    print(json.dumps(payload, indent=2, default=str))
+    return 1 if payload["errors"] else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Orchard real-time deterministic Postgres sync")
     parser.add_argument(
@@ -936,6 +1068,30 @@ def build_parser() -> argparse.ArgumentParser:
     apply_src.add_argument("--stdin", action="store_true", help="Read approval JSON spec from stdin")
 
     sub.add_parser("status", help="Show ops.orchard_sync_state and per-table strategies")
+
+    cutover = sub.add_parser(
+        "sling-cutover",
+        help=(
+            "Move the Orchard databases Sling mirrored onto the native sync: approvals from "
+            "sling_migration.py, schemas pinned in warehouse_catalog.json (dry run unless --apply)"
+        ),
+    )
+    cutover.add_argument("--database-id", action="append", default=[], help="Only this pinned database (repeatable)")
+    cutover_mode = cutover.add_mutually_exclusive_group()
+    cutover_mode.add_argument("--dry-run", action="store_true", help="Plan only; write nothing (the default)")
+    cutover_mode.add_argument("--apply", action="store_true", help="Move schemas and record the approvals")
+    cutover.add_argument(
+        "--drop-leftovers",
+        action="store_true",
+        help="With --apply, also drop the old Sling tables no approved table replaces",
+    )
+    cutover.add_argument("--show-spec", action="store_true", help="With a dry run, print each approval spec")
+    cutover.add_argument(
+        "--lock-wait-s",
+        type=float,
+        default=900.0,
+        help="How long --apply waits for a running orchard_data_sync cycle to finish (default 900)",
+    )
     return parser
 
 
@@ -957,6 +1113,7 @@ def main(argv: list[str] | None = None) -> int:
         "run-once": _cmd_run_once,
         "sync-permissions": _cmd_sync_permissions,
         "status": _cmd_status,
+        "sling-cutover": _cmd_sling_cutover,
     }
     return dispatch[args.command](args)
 

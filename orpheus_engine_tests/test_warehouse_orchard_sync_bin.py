@@ -77,6 +77,8 @@ print(json.dumps({{
     "catalog": str(cli.DEFAULT_CATALOG_PATH),
     "catalog_exists": cli.DEFAULT_CATALOG_PATH.is_file(),
     "sling_managed": len(cli.load_sling_managed_orchard_schemas()),
+    "pinned": len(cli.load_pinned_orchard_schemas()),
+    "cutover_imports": bool(__import__("orpheus_engine.defs.orchard_sync.sling_cutover", fromlist=["x"]).plan_all),
     "dagster_loaded": "dagster" in sys.modules,
     "pythonpath": os.environ.get("PYTHONPATH"),
     "unbuffered": os.environ.get("PYTHONUNBUFFERED"),
@@ -198,7 +200,7 @@ def test_refuses_other_commands(host, command):
     assert result.returncode == 2
     assert (
         "--elevated runs only apply-approval, discover-targets, init-schema, "
-        "pending-reviews, run-once, sample-table, status, sync-catalog, sync-permissions"
+        "pending-reviews, run-once, sample-table, sling-cutover, status, sync-catalog, sync-permissions"
     ) in result.stderr
     assert host.logged() == ""
 
@@ -256,7 +258,9 @@ def test_discover_targets_runs_the_uploaded_tree_in_the_container(host):
     # The uploaded package imports on its own and finds the uploaded catalog.
     assert report["cli_file"].startswith(work_dir)
     assert report["catalog"] == os.path.join(work_dir, "warehouse_catalog.json")
-    assert report["catalog_exists"] and report["sling_managed"] > 0
+    # Every Orchard mirror moved to the native sync under a pinned name.
+    assert report["catalog_exists"] and report["sling_managed"] == 0 and report["pinned"] == 44
+    assert report["cutover_imports"] is True
     assert report["dagster_loaded"] is False
     assert report["pythonpath"].split(os.pathsep)[0] == work_dir
     assert report["unbuffered"] == "1"
@@ -271,6 +275,22 @@ def test_discover_targets_runs_the_uploaded_tree_in_the_container(host):
     assert f'"exec", "-i", "{APP_CONTAINER}-20261106", "/app/.venv/bin/python", "-"' in host.logged()
     _assert_no_secrets(host, result.stdout, result.stderr)
     assert list(host.container_tmp.iterdir()) == []
+
+
+def test_sling_cutover_runs_keylessly(host):
+    """sling-cutover reads and writes only the warehouse: no Orchard token, no key."""
+    result = host.run(
+        "--elevated", "--reason", "sling cutover dry run",
+        "sling-cutover", "--dry-run",
+        ORCHARD_API_TOKEN=None, ORCHARD_SYNC_ENCRYPTION_KEY=None,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = _report(result)
+    assert report["command"] == "sling-cutover"
+    assert report["rest"] == ["--verbose", "sling-cutover", "--dry-run"]
+    assert not report["has_key"] and not report["has_token"]
+    assert report["dagster_loaded"] is False
+    _assert_no_secrets(host, result.stdout, result.stderr)
 
 
 def test_commands_get_only_the_secrets_they_need(host):

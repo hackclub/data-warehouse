@@ -6,10 +6,10 @@ sources:
     tables:
       - name: users
         description: "Terra users table (id, deleted_at only)."
-        meta: {dagster: {deps: [terra_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: hackatime_accounts
         description: "Terra hackatime_accounts table: player to Hackatime user id."
-        meta: {dagster: {deps: [terra_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}
       - name: ysws_projects
         description: "Terra ysws_projects table: weekly projects and their Hackatime aliases."
-        meta: {dagster: {deps: [terra_warehouse_mirror]}}
+        meta: {dagster: {deps: [orchard_data_sync]}}

@@ -5,13 +5,18 @@ import pytest
 
 from orpheus_engine import warehouse_catalog as wc
 
-PROGRAMS = [
+# Programs still mirrored by Sling, and the Orchard programs whose Sling configs
+# became approvals for the native Orchard sync (orpheus_engine/defs/orchard_sync/
+# sling_migration.py). The same exclusions are checked against both.
+SLING_PROGRAMS = ["forge"]
+ORCHARD_PROGRAMS = [
     "haven", "haven_booking", "atlantis", "pixl", "cubed", "mipmap", "contd",
     "coral", "grandma", "stern", "out_to_c", "scraps", "trmnt", "three_am",
-    "canvas", "club_starter_grant", "dyad", "embassy", "jame_gam",
+    "club_starter_grant", "dyad", "embassy", "jame_gam",
     "save_point", "scare", "fallen", "ari", "expedition", "taiyaki",
-    "player_two", "forge", "haggle",
+    "player_two", "haggle",
 ]
+PROGRAMS = SLING_PROGRAMS + ORCHARD_PROGRAMS
 
 # Tables that hold login state, bearer secrets, caches or one-off backups.
 # Fallen's timer_sessions and huddle_sessions are work-timer and coworking
@@ -43,7 +48,6 @@ UNMIRRORED_TABLES = {
         "public._prisma_migrations",
     ],
     "player_two": ["public.jobs", "drizzle.__drizzle_migrations"],
-    "canvas": ["drizzle.__drizzle_migrations"],
     "club_starter_grant": ["public.sessions", "public.knex_migrations", "public.knex_migrations_lock"],
     "dyad": ["public._sqlx_migrations", "public.wrong_friend_code"],
     "embassy": [
@@ -186,11 +190,6 @@ EXCLUDED_COLUMNS = {
         "public.admin_messages": ["error"],
         "public.ships": ["ari_error", "airtable_error"],
         "public.audit_log": ["meta"],
-    },
-    "canvas": {
-        "public.users": ["hca", "hackatime", "referral_code"],
-        "public.shop_orders": ["address"],
-        "public.bot_log": ["details"],
     },
     "club_starter_grant": {
         "public.users": [
@@ -499,51 +498,17 @@ def _config(program):
     return getattr(module, f"{program}_replication_config")
 
 
-def _copied_output_columns(stream_options, sample_source_columns):
-    """Return the set of column names written to the warehouse for a stream."""
-    opts = stream_options or {}
-    if "sql" in opts:
-        sql_text = " ".join(opts["sql"].strip().split())
-        match = re.match(r"^select\s+(.+?)\s+from\s+[A-Za-z0-9_.]+\s*$", sql_text, re.IGNORECASE)
-        assert match, f"Unparseable sql stream: {sql_text}"
-        projection = match.group(1)
-        assert "*" not in projection, sql_text
-        # Split top-level comma-separated expressions (ignoring commas inside parens).
-        exprs = []
-        depth = 0
-        current = []
-        for ch in projection:
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-            elif ch == "," and depth == 0:
-                exprs.append("".join(current).strip())
-                current = []
-                continue
-            current.append(ch)
-        if current:
-            exprs.append("".join(current).strip())
+def _mirror(program):
+    from orpheus_engine.defs.orchard_sync.sling_migration import SLING_MIRRORS
 
-        output_cols = set()
-        for expr in exprs:
-            alias_match = re.search(r"\bas\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", expr, re.IGNORECASE)
-            if alias_match:
-                output_cols.add(alias_match.group(1))
-            else:
-                assert re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", expr), (
-                    f"Complex sql expression must be aliased: {expr}"
-                )
-                output_cols.add(expr)
-        return output_cols
+    mirror = SLING_MIRRORS[f"base_orchard_{program}"]
+    assert mirror.program == program
+    return mirror
 
-    select = opts.get("select")
-    assert select, "Table with excluded columns must specify select or sql"
-    if all(col.startswith("-") for col in select):
-        excluded = {col[1:] for col in select}
-        return {col for col in sample_source_columns if col not in excluded}
-    assert not any(col.startswith("-") for col in select), select
-    return set(select)
+
+def _copied_by_rule(rule, sample_source_columns):
+    excluded = set(rule.excluded_columns(list(sample_source_columns)))
+    return {c for c in sample_source_columns if c not in excluded}
 
 
 def test_every_excluded_column_entry_is_checked():
@@ -551,17 +516,16 @@ def test_every_excluded_column_entry_is_checked():
     assert set(CUSTOM_EXCLUDED_COLUMNS) == {"attend", "horizons", "midnight"}
 
 
-@pytest.mark.parametrize("program", PROGRAMS)
+@pytest.mark.parametrize("program", SLING_PROGRAMS)
 def test_streams_are_listed_explicitly(program):
     config = _config(program)
     assert config["source"] == f"{program.upper()}_DB"
     assert config["target"] == "WAREHOUSE_DB"
     assert config["defaults"]["mode"] == "full-refresh"
     assert config["streams"]
-    # warehouse_catalog.json: base_orchard_<program> on Orchard, base_<program> elsewhere.
+    # warehouse_catalog.json: base_<program> for a Sling mirror (not on Orchard).
     schema = config["defaults"]["object"].split(".", 1)[0]
-    assert schema in (f"base_orchard_{program}", f"base_{program}")
-    # A disabled mirror that never wrote its schema (canvas) is not in the catalog.
+    assert schema == f"base_{program}"
     assert wc.phase2_name_map().get(program, schema) == schema
     assert config["defaults"]["object"] == f"{schema}.{{stream_table}}"
     for stream, options in config["streams"].items():
@@ -576,7 +540,23 @@ def test_streams_are_listed_explicitly(program):
             assert column.startswith("-"), (stream, column)
 
 
-@pytest.mark.parametrize("program", PROGRAMS)
+@pytest.mark.parametrize("program", ORCHARD_PROGRAMS)
+def test_orchard_approvals_list_tables_explicitly(program):
+    """The native sync copies only the tables the program's Sling config listed."""
+    mirror = _mirror(program)
+    assert mirror.tables and not mirror.all_public_tables
+    for stream, rule in mirror.tables.items():
+        assert "*" not in stream
+        table = stream.split(".", 1)[1]
+        assert not UNMIRRORED_TABLE.search(table), stream
+        assert stream not in UNMIRRORED_TABLES.get(program, []), stream
+        # Exclusion lists only: a new column is reviewed by adding it here.
+        assert rule.only is None, stream
+    # A table the config did not list is not copied.
+    assert mirror.rule_for("public", "unlisted_secret_table") is None
+
+
+@pytest.mark.parametrize("program", SLING_PROGRAMS)
 def test_secret_columns_are_excluded(program):
     streams = _config(program)["streams"]
     for stream, columns in EXCLUDED_COLUMNS[program].items():
@@ -586,28 +566,32 @@ def test_secret_columns_are_excluded(program):
             assert f"-{column}" in select, (stream, column)
 
 
+@pytest.mark.parametrize("program", ORCHARD_PROGRAMS)
+def test_orchard_approvals_exclude_secret_columns(program):
+    mirror = _mirror(program)
+    for stream, columns in EXCLUDED_COLUMNS[program].items():
+        assert stream in mirror.tables, stream
+        for column in columns:
+            assert column in mirror.tables[stream].exclude, (stream, column)
+
+
 @pytest.mark.parametrize("program", sorted(CUSTOM_EXCLUDED_COLUMNS))
 def test_custom_program_excluded_columns_never_in_copied_set(program):
-    config = _config(program)
-    streams = config["streams"]
-    assert streams
-    for stream in streams:
-        assert "*" not in stream, (program, stream)
-
+    mirror = _mirror(program)
     for stream, excluded_columns in CUSTOM_EXCLUDED_COLUMNS[program].items():
-        assert stream in streams, (program, stream)
-        opts = streams[stream] or {}
+        assert stream in mirror.tables, (program, stream)
+        rule = mirror.tables[stream]
         sample_source_cols = list(
             dict.fromkeys(
-                [col.lstrip("-") for col in opts.get("select", [])]
+                list(rule.only or rule.exclude)
                 + ["id", "user_id", "created_at", "updated_at", "expires_at"]
                 + list(excluded_columns)
             )
         )
-        copied = _copied_output_columns(opts, sample_source_cols)
+        copied = _copied_by_rule(rule, sample_source_cols)
         assert copied, (program, stream)
         for excluded_col in excluded_columns:
             assert excluded_col not in copied, (program, stream, excluded_col)
         if stream == "public.user_sessions" and program == "horizons":
-            assert "id_sha256" in copied
-            assert "sha256" in opts["sql"].lower()
+            # Sling copied a hash of the session cookie; the native sync leaves it out.
+            assert copied == {"user_id", "created_at", "expires_at"}

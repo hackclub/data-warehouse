@@ -27,6 +27,7 @@ DBT_MODELS = REPO_ROOT / "orpheus_engine_dbt" / "models"
 SCHEMAS = wc.load_schemas()
 BY_NAME = {s.name: s for s in SCHEMAS}
 DOCUMENT = wc.load_catalog_document()
+PINNED = {p.schema for f in wc.dynamic_schema_families() for p in f.pinned_schemas}
 
 _SLING_OBJECT_RE = re.compile(r'"object":\s*f?"([a-z0-9_]+)\.')
 _PHASE2_RE = re.compile(r"^(base|derived|marts)_[a-z0-9]+(?:_[a-z0-9]+)*$")
@@ -60,7 +61,8 @@ def test_entry_values_are_valid(schema):
     assert isinstance(schema.discoverable, bool)
     assert schema.comment and schema.comment.strip() == schema.comment
     assert schema.domain
-    if schema.source == "sling":
+    # A Sling mirror records its host; it keeps it once a native sync took it over.
+    if wc.loaded_by_in_phase2(schema) == "sling":
         assert schema.source_host in wc.SOURCE_HOSTS, schema.name
     else:
         assert schema.source_host is None, schema.name
@@ -119,7 +121,7 @@ def test_phase2_naming_rules(schema):
             assert target.startswith("marts_"), schema.name
         if schema.layer == "derived":
             assert target.startswith("derived_"), schema.name
-    if schema.source == "sling" and schema.layer == "base":
+    if wc.loaded_by_in_phase2(schema) == "sling" and schema.layer == "base":
         if schema.source_host == "orchard":
             assert target.startswith("base_orchard_"), schema.name
         else:
@@ -129,7 +131,9 @@ def test_phase2_naming_rules(schema):
             expected = f"base_orchard_{old}" if schema.source_host == "orchard" else f"base_{old}"
             assert target == expected, schema.name
     if target.startswith("base_orchard_"):
-        assert schema.source == "sling" and schema.source_host == "orchard"
+        assert wc.loaded_by_in_phase2(schema) == "sling" and schema.source_host == "orchard"
+        # Every Orchard mirror is now synced by the native Orchard sync under a pinned name.
+        assert schema.source == "dagster" and target in PINNED, schema.name
     if schema.source == "dlt" and schema.layer == "base":
         if schema.domain.startswith("airtable_"):
             assert target == f"base_{schema.domain}", schema.name
@@ -265,10 +269,10 @@ def _sling_targets() -> dict[str, bool]:
 
 def test_every_sling_target_is_declared():
     targets = _sling_targets()
-    assert len(targets) >= 60
+    assert len(targets) >= 20
     for schema, enabled in targets.items():
         if not enabled and schema not in BY_NAME:
-            continue  # a disabled mirror that never created its schema (canvas)
+            continue  # a disabled mirror that never created its schema
         assert schema in BY_NAME, f"Sling writes {schema!r}; declare it in warehouse_catalog.json"
         entry = BY_NAME[schema]
         assert entry.source == "sling", schema
@@ -278,35 +282,63 @@ def test_every_sling_target_is_declared():
     assert declared <= set(targets), declared - set(targets)
 
 
-def test_k8s_programs_are_orchard():
-    """A program that connects through an Orchard (Kubernetes) URL must be base_orchard_*."""
+def test_no_sling_program_reads_an_orchard_database():
+    """The native Orchard sync copies every Orchard program database; Sling keeps
+    only the programs hosted elsewhere (no ``*_K8S_URL`` connection)."""
     for path in sorted((SLING_DIR / "programs").glob("*.py")):
         text = path.read_text()
-        if "__disabled__ = True" in text:
-            continue
-        schemas = set(_SLING_OBJECT_RE.findall(text))
-        if "_K8S_URL" in text:
-            for schema in schemas:
-                assert BY_NAME[schema].source_host == "orchard", schema
+        assert "_K8S_URL" not in text, path.name
+        for schema in _SLING_OBJECT_RE.findall(text):
+            assert not schema.startswith("base_orchard_"), (path.name, schema)
 
 
 def test_orchard_and_external_counts():
-    """Classified by each program's production host on 2026-12-09."""
+    """Classified by each program's production host on 2026-12-09; the Orchard
+    mirrors moved to the native Orchard sync in 2026-12."""
     live_sling = [s for s in SCHEMAS if s.source == "sling" and s.status == "live"]
-    orchard = sorted(s.name for s in live_sling if s.source_host == "orchard")
-    external = sorted(s.name for s in live_sling if s.source_host == "external")
+    assert {s.source_host for s in live_sling} == {"external"}
     live_targets = {schema for schema, enabled in _sling_targets().items() if enabled}
-    assert set(orchard) | set(external) == live_targets
-    assert len(orchard) >= 44
-    assert {f"base_orchard_{n}" for n in (
-        "ari", "attend", "club_shop", "club_starter_grant", "crescent", "fallen", "flavortown",
-        "flavortown_ahoy", "haggle", "haven", "haven_booking", "terra", "theseus", "thirdspace",
-    )} <= set(orchard)
+    assert {s.name for s in live_sling} == live_targets
     assert {f"base_{n}" for n in (
         "hcb", "hackatime", "hackatime_legacy", "auth", "stardance", "stardance_ahoy", "blueprint",
         "forge", "fraud_joe", "siege", "summer_of_making_2025",
-    )} <= set(external)
-    assert len(external) >= 21
+    )} <= live_targets
+    former_orchard = sorted(
+        s.name for s in SCHEMAS if wc.loaded_by_in_phase2(s) == "sling" and s.source_host == "orchard"
+    )
+    assert len(former_orchard) == 44
+    assert {f"base_orchard_{n}" for n in (
+        "ari", "attend", "club_shop", "club_starter_grant", "crescent", "fallen", "flavortown",
+        "flavortown_ahoy", "haggle", "haven", "haven_booking", "terra", "theseus", "thirdspace",
+    )} <= set(former_orchard)
+
+
+def test_pinned_orchard_schemas():
+    """Orchard databases whose schema keeps the name its Sling mirror wrote
+    (dynamic_schemas pinned_schemas); the native Orchard sync loads them there."""
+    from orpheus_engine.defs.orchard_sync import config as orchard_config
+    from orpheus_engine.defs.orchard_sync.cli import load_pinned_orchard_schemas
+    from orpheus_engine.defs.orchard_sync.sling_migration import SLING_MIRRORS
+
+    family = next(
+        f for f in wc.dynamic_schema_families() if f.prefix == orchard_config.ORCHARD_TARGET_PREFIX
+    )
+    pins = family.pinned_schemas
+    assert len(pins) == 44
+    ids = [p.source_id for p in pins]
+    names = [p.schema for p in pins]
+    assert len(set(ids)) == len(ids) and len(set(names)) == len(names)
+    assert names == sorted(names)
+    for pin in pins:
+        assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", pin.source_id), pin
+        assert family.owns(pin.schema) and len(pin.schema.encode()) <= wc.MAX_IDENTIFIER_BYTES, pin
+        assert pin.replaced == "sling" and pin.comment, pin
+        entry = BY_NAME[pin.schema]
+        assert entry.source == "dagster" and entry.status == "live" and entry.layer == "base", pin
+        assert entry.source_host == "orchard" and entry.previous_name, pin
+    assert load_pinned_orchard_schemas() == {p.source_id: p.schema for p in pins}
+    # The migration spec covers exactly the pinned schemas.
+    assert set(SLING_MIRRORS) == set(names)
 
 
 def _dlt_datasets() -> set[str]:

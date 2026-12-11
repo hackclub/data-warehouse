@@ -291,6 +291,17 @@ def load_enabled_targets(
     return targets
 
 
+# Name of the warehouse advisory lock held for a whole orchard_data_sync cycle
+# (orpheus_engine/defs/orchard_sync/definitions.py) and by sling-cutover.
+DATA_SYNC_LOCK_NAME = "orchard_data_sync"
+
+
+def cycle_advisory_lock_key(lock_name: str) -> int:
+    """A stable signed 64-bit key for a named session-level warehouse advisory lock."""
+    digest = hashlib.sha256(f"orchard_sync_cycle:{lock_name}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
 def _db_advisory_lock_key(database_id: str) -> int:
     """Deterministic signed 64-bit Postgres advisory lock key for one Orchard DB."""
     digest = hashlib.sha256(f"orchard_sync:{database_id}".encode("utf-8")).digest()[:8]

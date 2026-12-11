@@ -831,11 +831,11 @@
       "previous_name": "ari",
       "layer": "base",
       "domain": "ari",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Ari: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Ari: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -843,11 +843,11 @@
       "previous_name": "atlantis",
       "layer": "base",
       "domain": "atlantis",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Atlantis: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Atlantis: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -855,11 +855,11 @@
       "previous_name": "attend",
       "layer": "base",
       "domain": "attend",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Attend: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Attend: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -867,11 +867,11 @@
       "previous_name": "club_shop",
       "layer": "base",
       "domain": "club_shop",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Club Shop: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Club Shop: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -879,11 +879,11 @@
       "previous_name": "club_starter_grant",
       "layer": "base",
       "domain": "club_starter_grant",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Club Starter Grant: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Club Starter Grant: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -891,11 +891,11 @@
       "previous_name": "contd",
       "layer": "base",
       "domain": "contd",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Contd: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Contd: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -903,11 +903,11 @@
       "previous_name": "coral",
       "layer": "base",
       "domain": "coral",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Coral: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Coral: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -915,11 +915,11 @@
       "previous_name": "crescent",
       "layer": "base",
       "domain": "crescent",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Crescent: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Crescent: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -927,11 +927,11 @@
       "previous_name": "cubed",
       "layer": "base",
       "domain": "cubed",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Cubed: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Cubed: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -939,11 +939,11 @@
       "previous_name": "dyad",
       "layer": "base",
       "domain": "dyad",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Dyad: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Dyad: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -951,11 +951,11 @@
       "previous_name": "embassy",
       "layer": "base",
       "domain": "embassy",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Embassy: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Embassy: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -963,11 +963,11 @@
       "previous_name": "expedition",
       "layer": "base",
       "domain": "expedition",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Expedition: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Expedition: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -975,11 +975,11 @@
       "previous_name": "explorables",
       "layer": "base",
       "domain": "explorables",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Explorables: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Explorables: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -987,11 +987,11 @@
       "previous_name": "fabricate",
       "layer": "base",
       "domain": "fabricate",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Fabricate: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Fabricate: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -999,11 +999,11 @@
       "previous_name": "fallen",
       "layer": "base",
       "domain": "fallen",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Fallen: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Fallen: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1011,11 +1011,11 @@
       "previous_name": "flavortown",
       "layer": "base",
       "domain": "flavortown",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Flavortown: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Flavortown: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1023,11 +1023,11 @@
       "previous_name": "flavortown_ahoy",
       "layer": "base",
       "domain": "flavortown_ahoy",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Flavortown's Ahoy visit/event tables: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Flavortown's Ahoy visit/event tables: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1035,11 +1035,11 @@
       "previous_name": "grandma",
       "layer": "base",
       "domain": "grandma",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Grandma: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Grandma: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1047,11 +1047,11 @@
       "previous_name": "haggle",
       "layer": "base",
       "domain": "haggle",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Haggle: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Haggle: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1059,11 +1059,11 @@
       "previous_name": "half_life",
       "layer": "base",
       "domain": "half_life",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Half Life: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Half Life: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1071,11 +1071,11 @@
       "previous_name": "haven",
       "layer": "base",
       "domain": "haven",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Haven: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Haven: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1083,11 +1083,11 @@
       "previous_name": "haven_booking",
       "layer": "base",
       "domain": "haven_booking",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Haven booking: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Haven booking: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1095,11 +1095,11 @@
       "previous_name": "horizons",
       "layer": "base",
       "domain": "horizons",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Horizons: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Horizons: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1107,11 +1107,11 @@
       "previous_name": "jame_gam",
       "layer": "base",
       "domain": "jame_gam",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Jame Gam: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Jame Gam: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1119,11 +1119,11 @@
       "previous_name": "macondo",
       "layer": "base",
       "domain": "macondo",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Macondo: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Macondo: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1131,11 +1131,11 @@
       "previous_name": "midnight",
       "layer": "base",
       "domain": "midnight",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Midnight: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Midnight: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1143,11 +1143,11 @@
       "previous_name": "mipmap",
       "layer": "base",
       "domain": "mipmap",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Mipmap: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Mipmap: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1155,11 +1155,11 @@
       "previous_name": "out_to_c",
       "layer": "base",
       "domain": "out_to_c",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Out to C: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Out to C: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1167,11 +1167,11 @@
       "previous_name": "phantom",
       "layer": "base",
       "domain": "phantom",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Phantom: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Phantom: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1179,11 +1179,11 @@
       "previous_name": "pixl",
       "layer": "base",
       "domain": "pixl",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Pixl: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Pixl: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1191,11 +1191,11 @@
       "previous_name": "player_two",
       "layer": "base",
       "domain": "player_two",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Player Two: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Player Two: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1203,11 +1203,11 @@
       "previous_name": "playground",
       "layer": "base",
       "domain": "playground",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Playground: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Playground: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1215,11 +1215,11 @@
       "previous_name": "save_point",
       "layer": "base",
       "domain": "save_point",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Save Point: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Save Point: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1227,11 +1227,11 @@
       "previous_name": "scare",
       "layer": "base",
       "domain": "scare",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Scare: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Scare: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1239,11 +1239,11 @@
       "previous_name": "scraps",
       "layer": "base",
       "domain": "scraps",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Scraps: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Scraps: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1251,11 +1251,11 @@
       "previous_name": "shrink",
       "layer": "base",
       "domain": "shrink",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Shrink: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Shrink: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1263,11 +1263,11 @@
       "previous_name": "stern",
       "layer": "base",
       "domain": "stern",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Stern: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Stern: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1275,11 +1275,11 @@
       "previous_name": "taiyaki",
       "layer": "base",
       "domain": "taiyaki",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Taiyaki: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Taiyaki: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1287,11 +1287,11 @@
       "previous_name": "terra",
       "layer": "base",
       "domain": "terra",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Terra: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Terra: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1299,11 +1299,11 @@
       "previous_name": "theseus",
       "layer": "base",
       "domain": "theseus",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Theseus: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Theseus: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1311,11 +1311,11 @@
       "previous_name": "thirdspace",
       "layer": "base",
       "domain": "thirdspace",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Thirdspace: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Thirdspace: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1323,11 +1323,11 @@
       "previous_name": "three_am",
       "layer": "base",
       "domain": "three_am",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "3 AM: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "3 AM: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1335,11 +1335,11 @@
       "previous_name": "trmnt",
       "layer": "base",
       "domain": "trmnt",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Trmnt: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Trmnt: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1347,11 +1347,11 @@
       "previous_name": "wrong_tool",
       "layer": "base",
       "domain": "wrong_tool",
-      "source": "sling",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Wrong Tool: faithful mirror of the program's Orchard Postgres database (Sling).",
+      "comment": "Wrong Tool: the program's Orchard Postgres database, synced by the native Orchard sync under this pinned name (a Sling mirror until 2026-12).",
       "source_host": "orchard"
     },
     {
@@ -1922,7 +1922,273 @@
             "column": "target_schema"
           }
         ],
-        "comment": "One schema per Orchard Postgres database, named and created by the Dagster-native Orchard sync (orpheus_engine/defs/orchard_sync). A table syncs only after a human approval. The sync records each database's schema in ops.orchard_sync_state.target_schema and each table's status in ops.orchard_sync_table_status; marts_ops.mirror_freshness reports its freshness and table sync status."
+        "comment": "One schema per Orchard Postgres database, named and created by the Dagster-native Orchard sync (orpheus_engine/defs/orchard_sync). A table syncs only after a human approval. The sync records each database's schema in ops.orchard_sync_state.target_schema and each table's status in ops.orchard_sync_table_status; marts_ops.mirror_freshness reports its freshness and table sync status. pinned_schemas keeps the base_orchard_<program> name of each program database Sling mirrored before the native sync took it over (2026-12).",
+        "pinned_schemas": [
+          {
+            "source_id": "de97b5b3-7d43-48cc-ba9e-e8fe441f9506",
+            "schema": "base_orchard_ari",
+            "replaced": "sling",
+            "comment": "Ari"
+          },
+          {
+            "source_id": "53eabd93-41a8-4302-9118-7c6fa6e59ee1",
+            "schema": "base_orchard_atlantis",
+            "replaced": "sling",
+            "comment": "Atlantis"
+          },
+          {
+            "source_id": "33d3b7bb-bbc2-4667-99ba-1a8c1bd1a73e",
+            "schema": "base_orchard_attend",
+            "replaced": "sling",
+            "comment": "Attend"
+          },
+          {
+            "source_id": "c24c583e-eba2-4efa-b6fa-2180b779024b",
+            "schema": "base_orchard_club_shop",
+            "replaced": "sling",
+            "comment": "Club Shop"
+          },
+          {
+            "source_id": "02efaf55-7a54-49a0-b4a4-93656a4da57a",
+            "schema": "base_orchard_club_starter_grant",
+            "replaced": "sling",
+            "comment": "Club Starter Grant"
+          },
+          {
+            "source_id": "76f3383f-10c7-4ce4-a029-be2aa5d6cac2",
+            "schema": "base_orchard_contd",
+            "replaced": "sling",
+            "comment": "Contd"
+          },
+          {
+            "source_id": "469b9b5b-73f4-4345-b1ee-9230ddee6f36",
+            "schema": "base_orchard_coral",
+            "replaced": "sling",
+            "comment": "Coral"
+          },
+          {
+            "source_id": "b9c0975b-4d33-4a52-a931-a9900925d1b3",
+            "schema": "base_orchard_crescent",
+            "replaced": "sling",
+            "comment": "Crescent"
+          },
+          {
+            "source_id": "f2aa37e3-3ff2-4d15-acb4-ff8b99b43b8e",
+            "schema": "base_orchard_cubed",
+            "replaced": "sling",
+            "comment": "Cubed"
+          },
+          {
+            "source_id": "0a9bd92f-8c1d-47a9-99ad-fe63a3752c70",
+            "schema": "base_orchard_dyad",
+            "replaced": "sling",
+            "comment": "Dyad"
+          },
+          {
+            "source_id": "ac603028-e3ea-4828-aaa6-b3c235b23bff",
+            "schema": "base_orchard_embassy",
+            "replaced": "sling",
+            "comment": "Embassy"
+          },
+          {
+            "source_id": "cd7ca522-47dc-4379-ab0c-a2e0330d445d",
+            "schema": "base_orchard_expedition",
+            "replaced": "sling",
+            "comment": "Expedition"
+          },
+          {
+            "source_id": "275c14a4-114d-4317-ad6b-1a6082b44549",
+            "schema": "base_orchard_explorables",
+            "replaced": "sling",
+            "comment": "Explorables"
+          },
+          {
+            "source_id": "250fd4c5-9eae-4303-9a6f-37230172b299",
+            "schema": "base_orchard_fabricate",
+            "replaced": "sling",
+            "comment": "Fabricate"
+          },
+          {
+            "source_id": "83a482a0-707b-4ce3-9065-75eec206a94c",
+            "schema": "base_orchard_fallen",
+            "replaced": "sling",
+            "comment": "Fallen"
+          },
+          {
+            "source_id": "aaa041d1-3d3d-4dd8-b474-4c1f7d8cf087",
+            "schema": "base_orchard_flavortown",
+            "replaced": "sling",
+            "comment": "Flavortown"
+          },
+          {
+            "source_id": "cfac7753-9b8d-4254-b700-36b3e9c9822f",
+            "schema": "base_orchard_flavortown_ahoy",
+            "replaced": "sling",
+            "comment": "Flavortown's Ahoy visit/event tables"
+          },
+          {
+            "source_id": "afe93bea-1b01-4616-9f68-abcd24da8511",
+            "schema": "base_orchard_grandma",
+            "replaced": "sling",
+            "comment": "Grandma"
+          },
+          {
+            "source_id": "7cfdc373-03c7-439f-9371-3e3c4f6a1d75",
+            "schema": "base_orchard_haggle",
+            "replaced": "sling",
+            "comment": "Haggle"
+          },
+          {
+            "source_id": "dc840a65-ff7c-421f-9c77-f294e73ed930",
+            "schema": "base_orchard_half_life",
+            "replaced": "sling",
+            "comment": "Half Life"
+          },
+          {
+            "source_id": "a6b1f23d-b0af-48bc-acbb-f5d3082fef22",
+            "schema": "base_orchard_haven",
+            "replaced": "sling",
+            "comment": "Haven"
+          },
+          {
+            "source_id": "c365f82a-2562-4bc9-85c4-d58ef131315a",
+            "schema": "base_orchard_haven_booking",
+            "replaced": "sling",
+            "comment": "Haven booking"
+          },
+          {
+            "source_id": "9e80c117-14f7-468c-af80-6b3ca9d54b5e",
+            "schema": "base_orchard_horizons",
+            "replaced": "sling",
+            "comment": "Horizons"
+          },
+          {
+            "source_id": "6b2b2ba0-4a64-462f-81d9-ac14b525ea4d",
+            "schema": "base_orchard_jame_gam",
+            "replaced": "sling",
+            "comment": "Jame Gam"
+          },
+          {
+            "source_id": "d5af8f74-3ba0-4051-8485-1b732db2061d",
+            "schema": "base_orchard_macondo",
+            "replaced": "sling",
+            "comment": "Macondo"
+          },
+          {
+            "source_id": "35945002-e65f-4a65-9d5f-020e6d883543",
+            "schema": "base_orchard_midnight",
+            "replaced": "sling",
+            "comment": "Midnight"
+          },
+          {
+            "source_id": "0d2a9ca1-4414-44ea-bdcd-ee461626cfe9",
+            "schema": "base_orchard_mipmap",
+            "replaced": "sling",
+            "comment": "Mipmap"
+          },
+          {
+            "source_id": "1c298632-0901-4dc3-b53f-db98b53f87e2",
+            "schema": "base_orchard_out_to_c",
+            "replaced": "sling",
+            "comment": "Out to C"
+          },
+          {
+            "source_id": "065747da-7e0c-4010-b628-9484e675bb9a",
+            "schema": "base_orchard_phantom",
+            "replaced": "sling",
+            "comment": "Phantom"
+          },
+          {
+            "source_id": "3fc36715-1c48-4f9a-9b50-4936fd16a731",
+            "schema": "base_orchard_pixl",
+            "replaced": "sling",
+            "comment": "Pixl"
+          },
+          {
+            "source_id": "e7943641-adfd-4145-8370-12e6176b92c3",
+            "schema": "base_orchard_player_two",
+            "replaced": "sling",
+            "comment": "Player Two"
+          },
+          {
+            "source_id": "2ee9bb6a-55d4-44bd-9ca6-f1c7ee6be4c8",
+            "schema": "base_orchard_playground",
+            "replaced": "sling",
+            "comment": "Playground"
+          },
+          {
+            "source_id": "4454dd70-510c-4e1b-bda9-4f6d33beb7ba",
+            "schema": "base_orchard_save_point",
+            "replaced": "sling",
+            "comment": "Save Point"
+          },
+          {
+            "source_id": "57551e5d-79b3-4837-9a8f-447931258c76",
+            "schema": "base_orchard_scare",
+            "replaced": "sling",
+            "comment": "Scare"
+          },
+          {
+            "source_id": "e5dcad00-860e-4ea6-9f55-c362b983d924",
+            "schema": "base_orchard_scraps",
+            "replaced": "sling",
+            "comment": "Scraps"
+          },
+          {
+            "source_id": "390aca7c-9f60-41ab-96d5-fa257acb6b2c",
+            "schema": "base_orchard_shrink",
+            "replaced": "sling",
+            "comment": "Shrink"
+          },
+          {
+            "source_id": "43747e86-5d06-4cef-b326-7f74cb0694b3",
+            "schema": "base_orchard_stern",
+            "replaced": "sling",
+            "comment": "Stern"
+          },
+          {
+            "source_id": "9863ad9e-5a5b-4cec-8870-7c914724d734",
+            "schema": "base_orchard_taiyaki",
+            "replaced": "sling",
+            "comment": "Taiyaki"
+          },
+          {
+            "source_id": "5c95b1f6-e848-4aad-8194-895dbfe313a0",
+            "schema": "base_orchard_terra",
+            "replaced": "sling",
+            "comment": "Terra"
+          },
+          {
+            "source_id": "4661deda-7424-4a1f-a2e5-3fadb3566801",
+            "schema": "base_orchard_theseus",
+            "replaced": "sling",
+            "comment": "Theseus"
+          },
+          {
+            "source_id": "8ab9cd4c-be4a-4713-8d75-b3745f851f35",
+            "schema": "base_orchard_thirdspace",
+            "replaced": "sling",
+            "comment": "Thirdspace"
+          },
+          {
+            "source_id": "98c8a89b-2767-4976-89f4-3cb618943c4c",
+            "schema": "base_orchard_three_am",
+            "replaced": "sling",
+            "comment": "3 AM"
+          },
+          {
+            "source_id": "222231af-b53a-4709-ab57-c033b67cbf4c",
+            "schema": "base_orchard_trmnt",
+            "replaced": "sling",
+            "comment": "Trmnt"
+          },
+          {
+            "source_id": "ef74b231-e479-45fc-b2ad-d1c5437d6bd8",
+            "schema": "base_orchard_wrong_tool",
+            "replaced": "sling",
+            "comment": "Wrong Tool"
+          }
+        ]
       }
     ]
   },
