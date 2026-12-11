@@ -1,9 +1,11 @@
 import hashlib
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 import dagster as dg
+from psycopg2.extras import execute_values
 
 from orpheus_engine.defs.shared.zoom import ZoomFatalError, ZoomResource
 from orpheus_engine.defs.zoom.db import (
@@ -490,6 +492,161 @@ def _qos_row(p: dict, meeting_uuid: str, run_ts: datetime) -> tuple:
     )
 
 
+QOS_VALUE_TEMPLATE = "(" + ", ".join(["%s"] * 12 + ["%s::jsonb", "%s::jsonb", "%s"]) + ")"
+
+# The QoS endpoint is far slower than the other per-meeting endpoints: about
+# 6 seconds per meeting against about 0.25 for participants or details, so a
+# full pass over the 180-day window takes far longer than the job limit. The asset used to restart that pass from the oldest meeting on every
+# run (it never wrote the `latest_meeting_end` that _resolve_start reads), so
+# the 4-hour job limit killed it every day and it never materialized.
+#
+# Now each meeting is checkpointed once its QoS rows are saved, the newest
+# meetings go first, and the loop stops at a time budget that leaves the job
+# limit untouched. A backlog drains over several runs; each run materializes.
+QOS_SYNC_STATE_SCHEMA_NAME = "ops"
+QOS_SYNC_STATE_TABLE_NAME = "zoom_meeting_participant_qos_sync_state"
+QOS_SYNC_STATE_TABLE = f"{QOS_SYNC_STATE_SCHEMA_NAME}.{QOS_SYNC_STATE_TABLE_NAME}"
+
+# Must match the dagster/max_runtime tag on materialize_zoom_job in
+# schedules.py (a test checks this).
+ZOOM_JOB_MAX_RUNTIME_SECONDS = 4 * 60 * 60
+# Soft deadline: no new meeting starts later than this before the job limit.
+QOS_RUN_SAFETY_MARGIN_SECONDS = 30 * 60
+# Hard stop: a meeting still paging this close to the job limit is cut off
+# (its rows are kept, it is not checkpointed). The gap between the two lets
+# a meeting started just before the soft deadline finish.
+QOS_HARD_STOP_MARGIN_SECONDS = 10 * 60
+# The asset's own budget from the step start. The soft deadline is the earlier
+# of this and the job limit less QOS_RUN_SAFETY_MARGIN_SECONDS.
+QOS_DEFAULT_TIME_BUDGET_SECONDS = 3 * 60 * 60
+# Write the checkpoint at least this often, so meetings with no QoS rows are
+# saved too.
+QOS_CHECKPOINT_EVERY_MEETINGS = 25
+# A meeting's QoS is only checkpointed once it ended this long before the run.
+# Meetings that ended more recently are fetched again next run.
+QOS_SETTLE_AFTER = OVERLAP
+
+# Wall clock for the QoS deadline; a module attribute so tests can replace it.
+_clock = time.time
+
+
+class ZoomQosSyncConfig(ZoomMeetingSyncConfig):
+    # Seconds this asset may spend fetching; None uses the default budget.
+    # The run-level deadline (job max_runtime less a safety margin) still applies.
+    time_budget_seconds: Optional[int] = None
+
+
+def _ensure_qos_sync_state_table(conn) -> None:
+    """Create the QoS checkpoint table in ops; seed it from QoS rows already stored.
+
+    Rows reach meeting_participant_qos only after a meeting's pages are all
+    fetched, so any meeting that has rows and ended a day before they were
+    saved is complete. Seeding saves re-fetching those meetings once.
+    """
+    with conn.cursor() as cur:
+        cur.execute(f"CREATE SCHEMA IF NOT EXISTS {QOS_SYNC_STATE_SCHEMA_NAME}")
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (QOS_SYNC_STATE_TABLE,))
+        existed = cur.fetchone()[0]
+        cur.execute(f"""
+            CREATE TABLE IF NOT EXISTS {QOS_SYNC_STATE_TABLE} (
+                meeting_uuid    TEXT PRIMARY KEY,
+                status          TEXT NOT NULL,
+                record_count    INTEGER NOT NULL,
+                synced_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        if not existed:
+            cur.execute(f"""
+                INSERT INTO {QOS_SYNC_STATE_TABLE} (meeting_uuid, status, record_count, synced_at)
+                SELECT q.meeting_uuid, 'ok', count(*), max(q._synced_at)
+                FROM {SCHEMA_NAME}.meeting_participant_qos q
+                JOIN {SCHEMA_NAME}.meetings m ON m.uuid = q.meeting_uuid
+                GROUP BY q.meeting_uuid, m.end_time
+                HAVING m.end_time IS NOT NULL
+                   AND m.end_time < min(q._synced_at) - %s
+                ON CONFLICT (meeting_uuid) DO NOTHING
+            """, (QOS_SETTLE_AFTER,))
+    conn.commit()
+
+
+def _get_pending_qos_meetings(start: datetime) -> List[tuple]:
+    """(uuid, end_time) for meetings since ``start`` with no QoS checkpoint, newest first."""
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT m.uuid, m.end_time FROM {SCHEMA_NAME}.meetings m "
+                f"WHERE m.start_time >= %s AND NOT EXISTS ("
+                f"SELECT 1 FROM {QOS_SYNC_STATE_TABLE} s WHERE s.meeting_uuid = m.uuid) "
+                f"ORDER BY m.start_time DESC",
+                (start,),
+            )
+            return [(row[0], row[1]) for row in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def _save_qos_checkpoints(conn, checkpoints: List[tuple]) -> None:
+    if not checkpoints:
+        return
+    with conn.cursor() as cur:
+        execute_values(
+            cur,
+            f"INSERT INTO {QOS_SYNC_STATE_TABLE} (meeting_uuid, status, record_count, synced_at) "
+            f"VALUES %s ON CONFLICT (meeting_uuid) DO UPDATE SET "
+            f"status = EXCLUDED.status, record_count = EXCLUDED.record_count, "
+            f"synced_at = EXCLUDED.synced_at",
+            checkpoints,
+        )
+    conn.commit()
+
+
+def _run_start_epoch(context: dg.AssetExecutionContext, log) -> Optional[float]:
+    """Epoch seconds the Dagster run started, or None if it cannot be read."""
+    try:
+        run_record = context.instance.get_run_record_by_id(context.run.run_id)
+        return run_record.start_time if run_record else None
+    except Exception as e:
+        log.warning(f"Could not read run start time, using the asset budget only: {e}")
+        return None
+
+
+def _qos_deadlines(context: dg.AssetExecutionContext, config: ZoomQosSyncConfig,
+                   now: float, log) -> tuple[float, float]:
+    """(soft, hard) epoch deadlines for the QoS loop.
+
+    soft: no new meeting starts after it. It is the earlier of the asset's own
+    budget and the job's max_runtime (from the run start) less a margin.
+    hard: a meeting still paging after it is cut off.
+    """
+    budget = config.time_budget_seconds or QOS_DEFAULT_TIME_BUDGET_SECONDS
+    soft = now + budget
+    run_start = _run_start_epoch(context, log)
+    if run_start:
+        soft = min(soft, run_start + ZOOM_JOB_MAX_RUNTIME_SECONDS - QOS_RUN_SAFETY_MARGIN_SECONDS)
+    hard = soft + QOS_RUN_SAFETY_MARGIN_SECONDS - QOS_HARD_STOP_MARGIN_SECONDS
+    return soft, hard
+
+
+def _is_settled(end_time, run_ts: datetime) -> bool:
+    if end_time is None:
+        return False
+    if isinstance(end_time, str):
+        end_time = datetime.fromisoformat(end_time.replace("Z", "+00:00"))
+    if end_time.tzinfo is None:
+        end_time = end_time.replace(tzinfo=timezone.utc)
+    return end_time < run_ts - QOS_SETTLE_AFTER
+
+
+def _client_error_status(e: Exception) -> Optional[int]:
+    """HTTP status for a 4xx Zoom response (bad or inaccessible meeting), else None."""
+    response = getattr(e, "response", None)
+    status = getattr(response, "status_code", None)
+    if isinstance(status, int) and 400 <= status < 500:
+        return status
+    return None
+
+
 @dg.asset(
     compute_kind="zoom_api",
     group_name="zoom",
@@ -498,12 +655,17 @@ def _qos_row(p: dict, meeting_uuid: str, run_ts: datetime) -> tuple:
 )
 def zoom_meeting_participant_qos(
     context: dg.AssetExecutionContext,
-    config: ZoomMeetingSyncConfig,
+    config: ZoomQosSyncConfig,
     zoom: ZoomResource,
 ) -> dg.MaterializeResult:
     log = context.log
     run_ts = datetime.now(timezone.utc)
-    start = _resolve_start(context, config, log)
+    soft_deadline, hard_deadline = _qos_deadlines(context, config, _clock(), log)
+    if config.start_date_override:
+        start = datetime.fromisoformat(config.start_date_override).replace(tzinfo=timezone.utc)
+        log.info(f"Using manual start_date override: {config.start_date_override}")
+    else:
+        start = run_ts - LOOKBACK
 
     conn = get_db_connection()
     try:
@@ -526,56 +688,101 @@ def zoom_meeting_participant_qos(
         """, [
             f"CREATE INDEX IF NOT EXISTS idx_zoom_qos_mtg ON {SCHEMA_NAME}.meeting_participant_qos (meeting_uuid)",
         ])
+        _ensure_qos_sync_state_table(conn)
     finally:
         conn.close()
 
-    meeting_uuids = _get_meeting_uuids_since(start)
-    log.info(f"Fetching QoS for {len(meeting_uuids)} meetings")
+    pending = _get_pending_qos_meetings(start)
+    log.info(
+        f"Fetching QoS for {len(pending)} meetings without a checkpoint since {start.date()}, "
+        f"newest first; no new meeting after {datetime.fromtimestamp(soft_deadline, timezone.utc).isoformat()}"
+    )
 
     batch: List[tuple] = []
+    checkpoints: List[tuple] = []
     total = 0
     errors = 0
+    processed = 0
+    checkpointed = 0
+    out_of_time = False
 
-    for i, uuid in enumerate(meeting_uuids):
-        try:
-            for p in zoom.fetch_meeting_participant_qos(meeting_id=uuid, log=log):
-                batch.append(_qos_row(p, uuid, run_ts))
-        except ZoomFatalError:
-            raise
-        except Exception as e:
-            errors += 1
-            if errors <= 5:
-                log.warning(f"Failed to fetch QoS for {uuid}: {e}")
-
-        if len(batch) >= BATCH_SIZE:
-            conn = get_db_connection()
-            try:
-                upsert_rows(conn, "meeting_participant_qos", QOS_COLUMNS, batch,
-                            "qos_id", [c for c in QOS_COLUMNS if c != "qos_id"],
-                            "(" + ", ".join(["%s"] * 12 + ["%s::jsonb", "%s::jsonb", "%s"]) + ")")
-            finally:
-                conn.close()
-            total += len(batch)
-            batch = []
-
-        if (i + 1) % 50 == 0:
-            log.info(f"Processed {i + 1}/{len(meeting_uuids)} meetings, {total + len(batch)} QoS records")
-
-    if batch:
+    def _flush() -> int:
+        nonlocal batch, checkpoints, total, checkpointed
+        if not batch and not checkpoints:
+            return 0
+        rows, marks = batch, checkpoints
         conn = get_db_connection()
         try:
-            upsert_rows(conn, "meeting_participant_qos", QOS_COLUMNS, batch,
+            # Rows first, then checkpoints: a crash between the two only costs
+            # a re-fetch, never a checkpoint for rows that were not saved.
+            upsert_rows(conn, "meeting_participant_qos", QOS_COLUMNS, rows,
                         "qos_id", [c for c in QOS_COLUMNS if c != "qos_id"],
-                        "(" + ", ".join(["%s"] * 12 + ["%s::jsonb", "%s::jsonb", "%s"]) + ")")
+                        QOS_VALUE_TEMPLATE)
+            _save_qos_checkpoints(conn, marks)
         finally:
             conn.close()
-        total += len(batch)
+        batch, checkpoints = [], []
+        total += len(rows)
+        checkpointed += len(marks)
+        return len(rows)
 
-    log.info(f"Sync complete: {total} QoS records ({errors} errors)")
+    with flush_partial_on_abort(_flush, log, "QoS records"):
+        for uuid, end_time in pending:
+            if _clock() >= soft_deadline:
+                out_of_time = True
+                break
+            meeting_rows: List[tuple] = []
+            status: Optional[str] = "ok"
+            cut_off = False
+            try:
+                for p in zoom.fetch_meeting_participant_qos(meeting_id=uuid, log=log):
+                    meeting_rows.append(_qos_row(p, uuid, run_ts))
+                    if _clock() >= hard_deadline:
+                        cut_off = True
+                        break
+            except ZoomFatalError:
+                raise
+            except Exception as e:
+                errors += 1
+                if errors <= 5:
+                    log.warning(f"Failed to fetch QoS for {uuid}: {e}")
+                # A 4xx (for example "Can not access webinar info") will not
+                # change on retry, so checkpoint it. Other errors retry next run.
+                http_status = _client_error_status(e)
+                status = f"http_{http_status}" if http_status else None
+
+            # Rows from a meeting cut off by the hard stop are kept (upserts
+            # are keyed), but the meeting is not checkpointed.
+            batch.extend(meeting_rows)
+            if cut_off:
+                out_of_time = True
+                break
+            processed += 1
+            if status and _is_settled(end_time, run_ts):
+                checkpoints.append((uuid, status, len(meeting_rows), run_ts))
+
+            if len(batch) >= BATCH_SIZE or len(checkpoints) >= QOS_CHECKPOINT_EVERY_MEETINGS:
+                _flush()
+
+            if processed % 50 == 0:
+                log.info(f"Processed {processed}/{len(pending)} meetings, {total + len(batch)} QoS records")
+        _flush()
+
+    remaining = len(pending) - processed
+    if out_of_time:
+        log.info(
+            f"Time budget reached after {processed}/{len(pending)} meetings; "
+            f"{remaining} remain for the next run"
+        )
+    log.info(f"Sync complete: {total} QoS records, {checkpointed} meetings checkpointed ({errors} errors)")
 
     return dg.MaterializeResult(metadata={
         "qos_records_synced": dg.MetadataValue.int(total),
-        "meetings_processed": dg.MetadataValue.int(len(meeting_uuids)),
+        "meetings_processed": dg.MetadataValue.int(processed),
+        "meetings_checkpointed": dg.MetadataValue.int(checkpointed),
+        "meetings_pending_at_start": dg.MetadataValue.int(len(pending)),
+        "meetings_remaining": dg.MetadataValue.int(remaining),
+        "stopped_at_time_budget": dg.MetadataValue.bool(out_of_time),
         "errors": dg.MetadataValue.int(errors),
     })
 

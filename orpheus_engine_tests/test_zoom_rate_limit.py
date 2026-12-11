@@ -226,10 +226,18 @@ def test_per_meeting_zoom_assets_never_swallow_quota_or_auth_errors(monkeypatch,
     monkeypatch.setattr(meetings, "get_db_connection", lambda: MagicMock())
     monkeypatch.setattr(meetings, "ensure_table", lambda *a, **kw: None)
     monkeypatch.setattr(meetings, "_get_meeting_uuids_since", lambda start: ["mtg-1"])
+    # The QoS asset reads its own checkpointed work list.
+    monkeypatch.setattr(meetings, "_ensure_qos_sync_state_table", lambda conn: None)
+    monkeypatch.setattr(meetings, "_get_pending_qos_meetings", lambda start: [("mtg-1", None)])
 
     ctx = dg.build_asset_context()
     with pytest.raises(exc_cls):
-        asset_fn(context=ctx, config=meetings.ZoomMeetingSyncConfig(), zoom=FakeZoom())
+        config = (
+            meetings.ZoomQosSyncConfig()
+            if asset_fn is meetings.zoom_meeting_participant_qos
+            else meetings.ZoomMeetingSyncConfig()
+        )
+        asset_fn(context=ctx, config=config, zoom=FakeZoom())
 
 
 @pytest.mark.parametrize("exc_cls", [ZoomDailyQuotaError, ZoomAuthError])
