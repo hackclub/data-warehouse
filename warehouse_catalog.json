@@ -1555,7 +1555,7 @@
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Hackatime daily and hourly activity rollups.",
+      "comment": "Hackatime daily and hourly activity rollups, and a users table (id, Slack ID, sign-up time).",
       "dbt_schema": "hackatime_analytics"
     },
     {
