@@ -379,6 +379,15 @@ def test_orchard_flow_catalog_review_sample_approve_status(client, pg, keys):
         (1, RUN_REF)]
     row = last_audit(pg, "orchard.apply-approval")
     assert row["outcome"] == "ok" and row["ops_run_ref"] == RUN_REF and row["reason"] == "review"
+    assert row["detail"]["approvals_count"] == 1 and row["detail"]["unchanged_count"] == 0
+
+    # Re-applying the same spec writes no new version, and the audit row says so.
+    resp = client.post("/api/ops/orchard/apply-approval", headers=agent, json={"spec": spec, "reason": "re-apply"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["approvals"] == [] and [u["version"] for u in resp.json()["unchanged"]] == [1]
+    assert pg.q("SELECT version FROM ops.orchard_sync_approvals WHERE table_name = 'users'") == [(1,)]
+    row = last_audit(pg, "orchard.apply-approval")
+    assert row["detail"]["approvals_count"] == 0 and row["detail"]["unchanged_count"] == 1
 
     resp = client.get(f"/api/ops/orchard/pending-reviews?database_id={ORCHARD_DB}", headers=agent)
     assert all(r["table_name"] != "users" for r in resp.json()["reviews"])

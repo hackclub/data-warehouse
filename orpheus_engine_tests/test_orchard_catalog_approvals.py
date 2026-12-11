@@ -1849,3 +1849,395 @@ def test_orchard_healthy_table_provenance_comment_idempotency_and_drift_transiti
     finally:
         src.close()
         wh.close()
+
+
+# ---------------------------------------------------------------------------
+# Idempotent re-apply of a full-database approval spec
+# ---------------------------------------------------------------------------
+
+
+def _include_table_spec(cols, table: str, *, rationale: str = "", overrides: dict | None = None) -> dict:
+    table_cols = [c for c in cols if c.table_name == table]
+    columns = {c.column_name: {"action": "include"} for c in table_cols}
+    columns.update(overrides or {})
+    return {
+        "table_action": "include",
+        "table_schema_fingerprint": compute_table_schema_fingerprint(table_cols),
+        "rationale": rationale,
+        "columns": columns,
+    }
+
+
+def _versions(wh, database_id: str) -> dict[str, list[tuple[int, bool]]]:
+    with wh.cursor() as cur:
+        cur.execute(
+            f"SELECT table_name, version, is_current FROM {APPROVALS_TABLE} "
+            "WHERE database_id = %s ORDER BY table_name, version",
+            (database_id,),
+        )
+        rows = cur.fetchall()
+    wh.commit()
+    out: dict[str, list[tuple[int, bool]]] = {}
+    for table_name, version, is_current in rows:
+        out.setdefault(table_name, []).append((version, is_current))
+    return out
+
+
+def test_full_spec_reapply_after_one_table_drifts_only_resyncs_that_table(pg18, monkeypatch):
+    from orpheus_engine.defs.orchard_sync import engine as engine_mod
+
+    src_dsn, wh_dsn = _create_db_pair(pg18, "idem_drift")
+    src = psycopg2.connect(src_dsn)
+    wh = psycopg2.connect(wh_dsn)
+    try:
+        with src.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE alpha (id SERIAL PRIMARY KEY, name TEXT);
+                CREATE TABLE beta (id SERIAL PRIMARY KEY, note TEXT, secret TEXT);
+                CREATE TABLE gamma (id SERIAL PRIMARY KEY, body TEXT);
+                CREATE TABLE delta (id SERIAL PRIMARY KEY, raw TEXT);
+                INSERT INTO alpha (name) VALUES ('a1'), ('a2');
+                INSERT INTO beta (note, secret) VALUES ('token sk_abc123', 'x');
+                INSERT INTO gamma (body) VALUES ('g1');
+                INSERT INTO delta (raw) VALUES ('d1');
+                """
+            )
+            cur.execute("SELECT pg_stat_force_next_flush()")
+        src.commit()
+        time.sleep(0.3)
+
+        target = _make_target(
+            pg18,
+            db_name="idem_drift_src",
+            database_id="db-idem-drift",
+            project_slug="idem-drift",
+            target_schema="base_orchard_idem_drift",
+        )
+        settings = _make_settings(wh_dsn)
+        db_info = CatalogDatabaseInfo(
+            target.database_id, target.project_id, target.project_slug, target.db_name, target.target_schema
+        )
+
+        def _full_spec(cols, run_ref: str) -> dict:
+            return {
+                "schema_version": 1,
+                "database_id": target.database_id,
+                "target_schema": target.target_schema,
+                "ops_run_ref": run_ref,
+                "approved_by": "agent:test",
+                "db_action": "include",
+                "tables": {
+                    "public.alpha": _include_table_spec(cols, "alpha", rationale="Alpha"),
+                    "public.beta": _include_table_spec(
+                        cols,
+                        "beta",
+                        rationale="Beta",
+                        overrides={
+                            "secret": {"action": "exclude", "reason": "secret"},
+                            "note": {
+                                "action": "redact_regex",
+                                "reason": "tokens",
+                                "rules": [{"pattern": "sk_[a-z0-9]+", "replacement": "[REDACTED]", "flags": "g"}],
+                            },
+                        },
+                    ),
+                    "public.gamma": _include_table_spec(cols, "gamma", rationale="Gamma"),
+                    "public.delta": {"table_action": "exclude", "rationale": "Raw dump"},
+                },
+            }
+
+        cols_v1 = introspect_database_columns(src)
+        apply_database_catalog_snapshot(wh, db_info, cols_v1)
+        res1 = apply_approval_spec(wh, _full_spec(cols_v1, "runs/idem@1"))
+        assert len(res1["approvals"]) == 4 and res1["unchanged"] == []
+
+        # Re-applying the identical spec immediately writes nothing.
+        res_same = apply_approval_spec(wh, _full_spec(cols_v1, "runs/idem@1b"))
+        assert res_same["approvals"] == []
+        assert sorted(u["table_name"] for u in res_same["unchanged"]) == ["alpha", "beta", "delta", "gamma"]
+        assert {u["version"] for u in res_same["unchanged"]} == {1}
+
+        full_syncs: list[str] = []
+        real_full = engine_mod._sync_full_in_place
+
+        def _tracking_full(read_conn, wh_conn, target_schema, tgt_table, meta, **kw):
+            full_syncs.append(tgt_table)
+            return real_full(read_conn, wh_conn, target_schema, tgt_table, meta, **kw)
+
+        monkeypatch.setattr(engine_mod, "_sync_full_in_place", _tracking_full)
+
+        t0 = datetime(2026, 12, 10, 15, 0, 0, tzinfo=timezone.utc)
+        rep1 = sync_target(target, settings, now=t0)
+        assert rep1.status == "ok"
+        assert {r.table_name: r.action for r in rep1.table_results} == {
+            "alpha": "synced", "beta": "synced", "gamma": "synced", "delta": "skipped_excluded",
+        }
+        rep2 = sync_target(target, settings, now=t0 + timedelta(minutes=1))
+        assert {r.table_name: r.action for r in rep2.table_results if r.table_name != "delta"} == {
+            "alpha": "skipped_unchanged", "beta": "skipped_unchanged", "gamma": "skipped_unchanged",
+        }
+
+        # alpha drifts at source; the catalog notices; the engine pauses it.
+        with src.cursor() as cur:
+            cur.execute("ALTER TABLE alpha ADD COLUMN extra TEXT")
+        src.commit()
+        cols_v2 = introspect_database_columns(src)
+        apply_database_catalog_snapshot(wh, db_info, cols_v2)
+        rep3 = sync_target(target, settings, now=t0 + timedelta(minutes=2))
+        assert {r.table_name: r.action for r in rep3.table_results}["alpha"] == "drift_paused"
+
+        # The reviewer re-applies the whole database's spec with alpha updated.
+        before = load_current_approvals(wh, target.database_id)[1]
+        res2 = apply_approval_spec(wh, _full_spec(cols_v2, "runs/idem@2"))
+        assert [(a["table_name"], a["version"]) for a in res2["approvals"]] == [("alpha", 2)]
+        assert sorted((u["table_name"], u["version"]) for u in res2["unchanged"]) == [
+            ("beta", 1), ("delta", 1), ("gamma", 1),
+        ]
+        after = load_current_approvals(wh, target.database_id)[1]
+        for name in ("beta", "gamma", "delta"):
+            assert after[("public", name)].approval_id == before[("public", name)].approval_id
+            assert after[("public", name)].ops_run_ref == "runs/idem@1"
+        assert _versions(wh, target.database_id) == {
+            "alpha": [(1, False), (2, True)],
+            "beta": [(1, True)],
+            "delta": [(1, True)],
+            "gamma": [(1, True)],
+        }
+
+        full_syncs.clear()
+        rep4 = sync_target(target, settings, now=t0 + timedelta(minutes=3))
+        assert rep4.status == "ok"
+        assert {r.table_name: r.action for r in rep4.table_results} == {
+            "alpha": "synced",
+            "beta": "skipped_unchanged",
+            "gamma": "skipped_unchanged",
+            "delta": "skipped_excluded",
+        }
+        assert full_syncs == ["alpha"]
+    finally:
+        src.close()
+        wh.close()
+
+
+def test_reapply_repairs_unsteady_status_and_bumps_on_rationale_change(pg18):
+    _, wh_dsn = _create_db_pair(pg18, "idem_repair")
+    wh = psycopg2.connect(wh_dsn)
+    try:
+        db_id = "db-idem-repair"
+        names = ["t_error", "t_drift", "t_pending", "t_missing", "t_calm", "t_excl"]
+        cols = [CatalogColumn("public", n, "id", "integer", False, 1) for n in names]
+        apply_database_catalog_snapshot(
+            wh, CatalogDatabaseInfo(db_id, "proj-r", "repair-app", "appdb", "base_orchard_repair_app"), cols
+        )
+
+        def _spec(run_ref: str, *, calm_rationale: str = "Calm", excl_rationale: str = "Not needed") -> dict:
+            tables = {f"public.{n}": _include_table_spec(cols, n, rationale=n) for n in names[:4]}
+            tables["public.t_calm"] = _include_table_spec(cols, "t_calm", rationale=calm_rationale)
+            tables["public.t_excl"] = {"table_action": "exclude", "rationale": excl_rationale}
+            return {
+                "schema_version": 1,
+                "database_id": db_id,
+                "target_schema": "base_orchard_repair_app",
+                "ops_run_ref": run_ref,
+                "approved_by": "agent:test",
+                "db_action": "include",
+                "tables": tables,
+            }
+
+        res1 = apply_approval_spec(wh, _spec("runs/repair@1"))
+        assert len(res1["approvals"]) == 6
+
+        # Knock four tables out of their steady state.
+        with wh.cursor() as cur:
+            for name, status in (("t_error", "error"), ("t_drift", STATUS_DRIFT_PAUSED),
+                                 ("t_pending", STATUS_PENDING_INITIAL_REVIEW)):
+                cur.execute(
+                    f"UPDATE {TABLE_STATUS_TABLE} SET sync_status = %s WHERE database_id = %s AND table_name = %s",
+                    (status, db_id, name),
+                )
+            cur.execute(
+                f"DELETE FROM {TABLE_STATUS_TABLE} WHERE database_id = %s AND table_name = 't_missing'",
+                (db_id,),
+            )
+        wh.commit()
+
+        res2 = apply_approval_spec(wh, _spec("runs/repair@2"))
+        assert sorted(a["table_name"] for a in res2["approvals"]) == ["t_drift", "t_error", "t_missing", "t_pending"]
+        assert sorted(u["table_name"] for u in res2["unchanged"]) == ["t_calm", "t_excl"]
+        statuses = load_table_statuses(wh, db_id)
+        for name in names[:4]:
+            assert statuses[("public", name)].sync_status == STATUS_SYNCING
+            assert statuses[("public", name)].approval_version == 2
+        assert statuses[("public", "t_calm")].approval_version == 1
+        assert statuses[("public", "t_excl")].sync_status == STATUS_EXCLUDED
+
+        # Changing only a rationale is a new approval version (include and exclude alike).
+        res3 = apply_approval_spec(
+            wh, _spec("runs/repair@3", calm_rationale="Calm, re-reviewed", excl_rationale="Still not needed")
+        )
+        assert sorted((a["table_name"], a["version"]) for a in res3["approvals"]) == [("t_calm", 2), ("t_excl", 2)]
+        assert len(res3["unchanged"]) == 4
+        assert load_current_approvals(wh, db_id)[1][("public", "t_calm")].rationale == "Calm, re-reviewed"
+
+        # Changing a column rule is a new version too.
+        spec4 = _spec("runs/repair@4", calm_rationale="Calm, re-reviewed", excl_rationale="Still not needed")
+        spec4["tables"]["public.t_calm"]["columns"]["id"] = {"action": "include", "reason": "primary key"}
+        res4 = apply_approval_spec(wh, spec4)
+        assert [(a["table_name"], a["version"]) for a in res4["approvals"]] == [("t_calm", 3)]
+    finally:
+        wh.close()
+
+
+def test_reapply_still_rejects_stale_or_invalid_unchanged_tables(pg18):
+    _, wh_dsn = _create_db_pair(pg18, "idem_failclosed")
+    wh = psycopg2.connect(wh_dsn)
+    try:
+        db_id = "db-idem-fc"
+        db_info = CatalogDatabaseInfo(db_id, "proj-fc", "fc-app", "appdb", "base_orchard_fc_app")
+        cols_v1 = [
+            CatalogColumn("public", "one", "id", "integer", False, 1),
+            CatalogColumn("public", "two", "id", "integer", False, 1),
+            CatalogColumn("public", "two", "note", "text", True, 2),
+        ]
+        apply_database_catalog_snapshot(wh, db_info, cols_v1)
+
+        def _spec(cols, run_ref: str) -> dict:
+            return {
+                "schema_version": 1,
+                "database_id": db_id,
+                "target_schema": "base_orchard_fc_app",
+                "ops_run_ref": run_ref,
+                "approved_by": "agent:test",
+                "db_action": "include",
+                "tables": {
+                    "public.one": _include_table_spec(cols, "one"),
+                    "public.two": _include_table_spec(cols, "two"),
+                },
+            }
+
+        apply_approval_spec(wh, _spec(cols_v1, "runs/fc@1"))
+        baseline = _versions(wh, db_id)
+
+        # "two" drifts in the catalog. A spec that still carries two's old fingerprint is
+        # rejected even though nothing else changed, and nothing is written for "one".
+        cols_v2 = cols_v1 + [CatalogColumn("public", "two", "extra", "text", True, 3)]
+        apply_database_catalog_snapshot(wh, db_info, cols_v2)
+        stale = _spec(cols_v1, "runs/fc@2")
+        with pytest.raises(ApprovalValidationError, match="fingerprint mismatch"):
+            apply_approval_spec(wh, stale)
+        assert _versions(wh, db_id) == baseline
+
+        # An invalid regex on an otherwise-unchanged table also rejects the whole spec,
+        # including the valid change to "two".
+        bad = _spec(cols_v2, "runs/fc@3")
+        bad["tables"]["public.one"]["columns"]["id"] = {
+            "action": "redact_regex",
+            "rules": [{"pattern": "[unclosed", "replacement": "x", "flags": "g"}],
+        }
+        with pytest.raises(ApprovalValidationError, match="Postgres rejected regex"):
+            apply_approval_spec(wh, bad)
+        assert _versions(wh, db_id) == baseline
+
+        # A table missing from the catalog is still rejected.
+        missing = _spec(cols_v2, "runs/fc@4")
+        missing["tables"]["public.ghost"] = {
+            "table_action": "include",
+            "table_schema_fingerprint": "0" * 64,
+            "columns": {"id": {"action": "include"}},
+        }
+        with pytest.raises(ApprovalValidationError, match="not present"):
+            apply_approval_spec(wh, missing)
+        assert _versions(wh, db_id) == baseline
+
+        res = apply_approval_spec(wh, _spec(cols_v2, "runs/fc@5"))
+        assert [(a["table_name"], a["version"]) for a in res["approvals"]] == [("two", 2)]
+        assert [(u["table_name"], u["version"]) for u in res["unchanged"]] == [("one", 1)]
+    finally:
+        wh.close()
+
+
+def test_exclude_db_reapply_is_a_noop_only_when_nothing_changed(pg18):
+    _, wh_dsn = _create_db_pair(pg18, "idem_excl_db")
+    wh = psycopg2.connect(wh_dsn)
+    try:
+        db_id = "db-idem-excl"
+        db_info = CatalogDatabaseInfo(db_id, "proj-x", "excl-app", "appdb", "base_orchard_excl_app")
+        cols = [
+            CatalogColumn("public", "alpha", "id", "integer", False, 1),
+            CatalogColumn("public", "beta", "id", "integer", False, 1),
+        ]
+        apply_database_catalog_snapshot(wh, db_info, cols)
+
+        def _excl(run_ref: str, rationale: str = "Staging only") -> dict:
+            return {
+                "schema_version": 1,
+                "database_id": db_id,
+                "target_schema": "base_orchard_excl_app",
+                "ops_run_ref": run_ref,
+                "approved_by": "agent:test",
+                "db_action": "exclude_db",
+                "db_rationale": rationale,
+            }
+
+        res1 = apply_approval_spec(wh, _excl("runs/x@1"))
+        assert [(a["table_name"], a["version"]) for a in res1["approvals"]] == [("*", 1)]
+        assert res1["unchanged"] == []
+
+        res2 = apply_approval_spec(wh, _excl("runs/x@2"))
+        assert res2["approvals"] == []
+        assert [(u["table_name"], u["version"], u["db_action"]) for u in res2["unchanged"]] == [("*", 1, "exclude_db")]
+        assert _versions(wh, db_id) == {"*": [(1, True)]}
+
+        # A new rationale is a new version.
+        res3 = apply_approval_spec(wh, _excl("runs/x@3", "Staging only, confirmed"))
+        assert [(a["table_name"], a["version"]) for a in res3["approvals"]] == [("*", 2)]
+
+        # A table that is no longer excluded under the current approval is repaired.
+        with wh.cursor() as cur:
+            cur.execute(
+                f"UPDATE {TABLE_STATUS_TABLE} SET sync_status = 'error' WHERE database_id = %s AND table_name = 'beta'",
+                (db_id,),
+            )
+        wh.commit()
+        res4 = apply_approval_spec(wh, _excl("runs/x@4", "Staging only, confirmed"))
+        assert [(a["table_name"], a["version"]) for a in res4["approvals"]] == [("*", 3)]
+        statuses = load_table_statuses(wh, db_id)
+        assert {k[1]: (s.sync_status, s.approval_version) for k, s in statuses.items()} == {
+            "alpha": (STATUS_EXCLUDED, 3),
+            "beta": (STATUS_EXCLUDED, 3),
+        }
+
+        # A newly cataloged table is excluded under the current approval by the catalog
+        # refresh, so re-applying is still a no-op...
+        apply_database_catalog_snapshot(wh, db_info, cols + [CatalogColumn("public", "gamma", "id", "integer", False, 1)])
+        gamma = load_table_statuses(wh, db_id)[("public", "gamma")]
+        assert (gamma.sync_status, gamma.approval_version) == (STATUS_EXCLUDED, 3)
+        res5 = apply_approval_spec(wh, _excl("runs/x@5", "Staging only, confirmed"))
+        assert res5["approvals"] == []
+        # ...but a table without a status row is not steady.
+        with wh.cursor() as cur:
+            cur.execute(f"DELETE FROM {TABLE_STATUS_TABLE} WHERE database_id = %s AND table_name = 'gamma'", (db_id,))
+        wh.commit()
+        res5b = apply_approval_spec(wh, _excl("runs/x@5b", "Staging only, confirmed"))
+        assert [(a["table_name"], a["version"]) for a in res5b["approvals"]] == [("*", 4)]
+        assert load_table_statuses(wh, db_id)[("public", "gamma")].sync_status == STATUS_EXCLUDED
+
+        # Re-including the database writes new versions for every table, since exclude_db closed them.
+        res6 = apply_approval_spec(
+            wh,
+            {
+                "schema_version": 1,
+                "database_id": db_id,
+                "target_schema": "base_orchard_excl_app",
+                "ops_run_ref": "runs/x@6",
+                "approved_by": "agent:test",
+                "db_action": "include",
+                "tables": {"public.alpha": _include_table_spec(cols, "alpha")},
+            },
+        )
+        assert [(a["table_name"], a["version"]) for a in res6["approvals"]] == [("alpha", 1)]
+        db_app, _ = load_current_approvals(wh, db_id)
+        assert db_app is not None and db_app.db_action == "include" and db_app.version == 5
+    finally:
+        wh.close()

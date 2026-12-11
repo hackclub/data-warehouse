@@ -124,7 +124,27 @@ nothing.
       "reason": "…"
     }
 
-Returns the library's result (approval IDs, versions, table statuses).
+Returns `{database_id, target_schema, db_action, ops_run_ref, approvals,
+unchanged}`. `approvals` lists the tables that got a new approval version (ID,
+version, table action, fingerprint, excluded and redacted columns).
+`unchanged` lists, in the same shape, the tables that kept their current
+version.
+
+Re-applying is safe. Every table in the spec is validated first, so a stale or
+invalid table still rejects the whole spec. Then a table keeps its current
+version, and the sync does not copy it again, only when both are true:
+
+- Its current approval already has the same table action, fingerprint, column
+  rules and rationale.
+- Its status is already steady under that approval: `syncing` (or `excluded`)
+  at the approved fingerprint.
+
+A table in `error`, `drift_paused` or `pending_initial_review`, or one with no
+status row, gets a new version. So does any change, a new rationale included.
+So after one table drifts, apply the whole database's spec again: only that
+table gets a new version and a full copy. An `exclude_db` re-apply with the same
+`db_rationale`, when every table is already excluded, writes nothing either.
+The audit row records `approvals_count` and `unchanged_count`.
 
 ### `POST /api/ops/orchard/sync-catalog` (`orchard:write`)
 

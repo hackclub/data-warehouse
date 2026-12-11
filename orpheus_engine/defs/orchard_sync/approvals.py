@@ -548,13 +548,220 @@ def _approval_lock_key(database_id: str) -> int:
     return int.from_bytes(digest, byteorder="big", signed=True)
 
 
+def _rules_equal(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    """Compare column rules the way they are stored (JSONB round trip, key order ignored)."""
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def _approval_matches(
+    current: TableApproval | None,
+    *,
+    target_schema: str,
+    db_action: str,
+    table_action: str,
+    table_schema_fingerprint: str | None,
+    column_rules: Mapping[str, Any],
+    rationale: str,
+) -> bool:
+    return (
+        current is not None
+        and current.target_schema == target_schema
+        and current.db_action == db_action
+        and current.table_action == table_action
+        and current.table_schema_fingerprint == table_schema_fingerprint
+        and _rules_equal(current.column_rules, column_rules)
+        and current.rationale == rationale
+    )
+
+
+def _status_is_steady(
+    status: TableStatusRecord | None,
+    approval: TableApproval,
+    *,
+    target_schema: str,
+    sync_status: str,
+    live_schema_fingerprint: str | None,
+    approved_schema_fingerprint: str | None,
+) -> bool:
+    """True when the status row already reflects ``approval`` in its steady state.
+
+    A row in ``error``, ``drift_paused`` or ``pending_initial_review``, a missing row, or one
+    that points at another approval or fingerprint is not steady: re-applying repairs it.
+    """
+    return (
+        status is not None
+        and status.sync_status == sync_status
+        and status.target_schema == target_schema
+        and status.approval_id == approval.approval_id
+        and status.approval_version == approval.version
+        and status.live_schema_fingerprint == live_schema_fingerprint
+        and status.approved_schema_fingerprint == approved_schema_fingerprint
+    )
+
+
+def _approval_record(approval: TableApproval, **extra: Any) -> dict[str, Any]:
+    return {
+        "source_schema": approval.source_schema,
+        "table_name": approval.table_name,
+        "approval_id": approval.approval_id,
+        "version": approval.version,
+        **extra,
+    }
+
+
+@dataclass(frozen=True)
+class _PlannedTable:
+    """One validated table from an ``include`` spec, before anything is written."""
+
+    source_schema: str
+    table_name: str
+    table_action: str
+    rationale: str
+    fingerprint: str | None
+    column_rules: dict[str, dict[str, Any]] = field(default_factory=dict)
+    excluded_columns: tuple[str, ...] = ()
+    redacted_columns: tuple[str, ...] = ()
+
+
+def _validate_table_spec(
+    cur: Any,
+    *,
+    database_id: str,
+    full_table_key: Any,
+    table_spec: Any,
+    catalog_by_table: Mapping[tuple[str, str], Mapping[str, str]],
+) -> _PlannedTable:
+    """Fail-closed validation of one table entry of an ``include`` spec."""
+    if not isinstance(full_table_key, str) or "." not in full_table_key:
+        raise ApprovalValidationError(
+            f"Table key {full_table_key!r} must be '<source_schema>.<table_name>'"
+        )
+    src_schema, tbl_name = full_table_key.split(".", 1)
+    if not src_schema or not tbl_name:
+        raise ApprovalValidationError(
+            f"Table key {full_table_key!r} must have non-empty schema and table name"
+        )
+    if not isinstance(table_spec, dict):
+        raise ApprovalValidationError(f"Table spec for {full_table_key!r} must be an object")
+
+    table_action = table_spec.get("table_action")
+    if table_action not in VALID_TABLE_ACTIONS:
+        raise ApprovalValidationError(
+            f"Table {full_table_key!r}: invalid table_action {table_action!r}; "
+            f"must be one of {sorted(VALID_TABLE_ACTIONS)}"
+        )
+    rationale = str(table_spec.get("rationale") or "")
+    catalog_cols = catalog_by_table.get((src_schema, tbl_name))
+
+    if table_action == "exclude":
+        live_fp = (
+            compute_table_schema_fingerprint(catalog_cols.items())
+            if catalog_cols
+            else table_spec.get("table_schema_fingerprint")
+        )
+        return _PlannedTable(
+            source_schema=src_schema,
+            table_name=tbl_name,
+            table_action="exclude",
+            rationale=rationale,
+            fingerprint=live_fp,
+        )
+
+    # table_action == "include": strict fail-closed validation against live catalog.
+    if not catalog_cols:
+        raise ApprovalValidationError(
+            f"Table {full_table_key!r} is not present in ops.orchard_catalog_columns "
+            f"for database {database_id!r}; run sync-catalog first"
+        )
+    catalog_fp = compute_table_schema_fingerprint(catalog_cols.items())
+    spec_fp = table_spec.get("table_schema_fingerprint")
+    if not isinstance(spec_fp, str) or spec_fp != catalog_fp:
+        raise ApprovalValidationError(
+            f"Table {full_table_key!r}: table_schema_fingerprint mismatch "
+            f"(spec={spec_fp!r}, catalog={catalog_fp!r})"
+        )
+
+    raw_columns = table_spec.get("columns")
+    if not isinstance(raw_columns, dict) or not raw_columns:
+        raise ApprovalValidationError(
+            f"Table {full_table_key!r}: 'columns' must be a non-empty mapping covering every catalog column"
+        )
+
+    catalog_col_names = set(catalog_cols.keys())
+    spec_col_names = set(raw_columns.keys())
+    missing_cols = sorted(catalog_col_names - spec_col_names)
+    if missing_cols:
+        raise ApprovalValidationError(
+            f"Table {full_table_key!r}: missing column rules for catalog columns: {missing_cols}"
+        )
+    unknown_cols = sorted(spec_col_names - catalog_col_names)
+    if unknown_cols:
+        raise ApprovalValidationError(
+            f"Table {full_table_key!r}: unknown columns not in catalog: {unknown_cols}"
+        )
+
+    normalized_rules: dict[str, dict[str, Any]] = {}
+    excluded_col_list: list[str] = []
+    redacted_col_list: list[str] = []
+
+    for col_name in sorted(catalog_col_names):
+        col_spec = raw_columns[col_name]
+        if not isinstance(col_spec, dict):
+            raise ApprovalValidationError(
+                f"Table {full_table_key!r}, column {col_name!r}: rule must be an object"
+            )
+        col_action = col_spec.get("action")
+        if col_action not in VALID_COLUMN_ACTIONS:
+            raise ApprovalValidationError(
+                f"Table {full_table_key!r}, column {col_name!r}: invalid action {col_action!r}; "
+                f"must be one of {sorted(VALID_COLUMN_ACTIONS)}"
+            )
+        entry: dict[str, Any] = {
+            "action": col_action,
+            "pg_type": catalog_cols[col_name],
+        }
+        if col_spec.get("reason"):
+            entry["reason"] = str(col_spec["reason"])
+        if col_action == "exclude":
+            excluded_col_list.append(col_name)
+        elif col_action == "redact_regex":
+            rules = col_spec.get("rules")
+            if not isinstance(rules, list) or not rules:
+                raise ApprovalValidationError(
+                    f"Table {full_table_key!r}, column {col_name!r}: "
+                    "redact_regex requires a non-empty 'rules' list"
+                )
+            validated_rules = [_validate_regex_rule(cur, col_name, r) for r in rules]
+            entry["rules"] = validated_rules
+            redacted_col_list.append(col_name)
+        normalized_rules[col_name] = entry
+
+    return _PlannedTable(
+        source_schema=src_schema,
+        table_name=tbl_name,
+        table_action="include",
+        rationale=rationale,
+        fingerprint=catalog_fp,
+        column_rules=normalized_rules,
+        excluded_columns=tuple(sorted(excluded_col_list)),
+        redacted_columns=tuple(sorted(redacted_col_list)),
+    )
+
+
 def apply_approval_spec(conn: Any, spec: dict[str, Any]) -> dict[str, Any]:
     """Validate and apply an immutable versioned approval JSON spec (schema_version == 1).
 
     Fail-closed: rejects schema_version != 1, missing metadata, fingerprint mismatches,
     unlisted or unknown columns, invalid regex flags, or Postgres-invalid regexes.
+    Every table in the spec is validated before anything is written.
     Never mutates or deletes prior approval versions (only flips ``is_current = FALSE``).
     Updates ``ops.orchard_sync_table_status`` immediately in the same transaction.
+
+    Idempotent per table: a table whose current approval already matches the spec
+    (action, fingerprint, column rules and rationale) and whose status row is already in
+    its steady state for that approval keeps its approval version, so the sync engine does
+    not re-copy it. Such tables are returned under ``"unchanged"``; tables that got a new
+    approval version are returned under ``"approvals"``.
     """
     ensure_approvals_schema(conn)
 
@@ -580,6 +787,7 @@ def apply_approval_spec(conn: Any, spec: dict[str, Any]) -> dict[str, Any]:
     db_rationale = str(spec.get("db_rationale") or "")
 
     applied_records: list[dict[str, Any]] = []
+    unchanged_records: list[dict[str, Any]] = []
     try:
         with conn.cursor() as cur:
             # Serialize concurrent approvals and catalog snapshots for this database.
@@ -615,18 +823,65 @@ def apply_approval_spec(conn: Any, spec: dict[str, Any]) -> dict[str, Any]:
                 for src_schema, tbl_name, col_name, pg_type in cur.fetchall():
                     catalog_by_table.setdefault((src_schema, tbl_name), {})[col_name] = pg_type
 
-            # Load existing table statuses to preserve last_synced_at.
-            cur.execute(
-                f"""
-                SELECT source_schema, table_name, last_synced_at
-                FROM {TABLE_STATUS_TABLE}
-                WHERE database_id = %s
-                """,
-                (database_id,),
-            )
-            existing_last_synced = {(r[0], r[1]): r[2] for r in cur.fetchall()}
+            # Current approvals and table statuses, read under the advisory lock in this
+            # transaction: they decide which tables are already approved as specified.
+            current_db_approval, current_table_approvals = load_current_approvals(conn, database_id)
+            existing_statuses = load_table_statuses(conn, database_id)
+
+            def _last_synced(key: tuple[str, str]) -> datetime | None:
+                existing = existing_statuses.get(key)
+                return existing.last_synced_at if existing else None
 
             if db_action == "exclude_db":
+                all_tables = set(catalog_by_table.keys()) | set(existing_statuses.keys())
+                live_fps = {
+                    key: (
+                        compute_table_schema_fingerprint(catalog_by_table[key].items())
+                        if catalog_by_table.get(key)
+                        else None
+                    )
+                    for key in all_tables
+                }
+
+                # No-op re-apply: already exclude_db for the same reason, no per-table approval
+                # left open, and every known table already excluded under that approval.
+                if (
+                    _approval_matches(
+                        current_db_approval,
+                        target_schema=target_schema,
+                        db_action="exclude_db",
+                        table_action="exclude",
+                        table_schema_fingerprint=None,
+                        column_rules={},
+                        rationale=db_rationale,
+                    )
+                    and not current_table_approvals
+                    and all(
+                        _status_is_steady(
+                            existing_statuses.get(key),
+                            current_db_approval,
+                            target_schema=target_schema,
+                            sync_status=STATUS_EXCLUDED,
+                            live_schema_fingerprint=live_fps[key],
+                            approved_schema_fingerprint=None,
+                        )
+                        for key in all_tables
+                    )
+                ):
+                    assert current_db_approval is not None
+                    unchanged_records.append(
+                        _approval_record(current_db_approval, db_action="exclude_db", table_action="exclude")
+                    )
+                    conn.commit()
+                    return {
+                        "database_id": database_id,
+                        "target_schema": target_schema,
+                        "db_action": db_action,
+                        "ops_run_ref": ops_run_ref,
+                        "approvals": applied_records,
+                        "unchanged": unchanged_records,
+                    }
+
                 # Close all current per-table approvals (preserving prior rows immutably for audit
                 # history) so re-including the DB later never silently reactivates stale approvals.
                 cur.execute(
@@ -662,14 +917,7 @@ def apply_approval_spec(conn: Any, spec: dict[str, Any]) -> dict[str, Any]:
                     "table_action": "exclude",
                 })
                 # Mark all cataloged or status-tracked tables for this DB as excluded.
-                all_tables = set(catalog_by_table.keys()) | set(existing_last_synced.keys())
                 for src_schema, tbl_name in sorted(all_tables):
-                    live_cols = catalog_by_table.get((src_schema, tbl_name))
-                    live_fp = (
-                        compute_table_schema_fingerprint(live_cols.items())
-                        if live_cols
-                        else None
-                    )
                     _upsert_table_status_cur(
                         cur,
                         TableStatusRecord(
@@ -680,13 +928,13 @@ def apply_approval_spec(conn: Any, spec: dict[str, Any]) -> dict[str, Any]:
                             warehouse_table_name=target_table_name(src_schema, tbl_name),
                             sync_status=STATUS_EXCLUDED,
                             status_reason=db_rationale or "Database excluded by approval",
-                            live_schema_fingerprint=live_fp,
+                            live_schema_fingerprint=live_fps[(src_schema, tbl_name)],
                             approved_schema_fingerprint=None,
                             drift_detected_at=None,
                             drift_diff_json=None,
                             excluded_columns=(),
                             redacted_columns=(),
-                            last_synced_at=existing_last_synced.get((src_schema, tbl_name)),
+                            last_synced_at=_last_synced((src_schema, tbl_name)),
                             approval_id=approval_id,
                             approval_version=version,
                             ops_run_ref=ops_run_ref,
@@ -699,19 +947,28 @@ def apply_approval_spec(conn: Any, spec: dict[str, Any]) -> dict[str, Any]:
                     "db_action": db_action,
                     "ops_run_ref": ops_run_ref,
                     "approvals": applied_records,
+                    "unchanged": unchanged_records,
                 }
 
+            tables = spec.get("tables")
+            if not isinstance(tables, dict) or not tables:
+                raise ApprovalValidationError("db_action='include' requires a non-empty 'tables' mapping")
+
+            # Pass 1: validate every table before deciding anything or writing anything.
+            planned = [
+                _validate_table_spec(
+                    cur,
+                    database_id=database_id,
+                    full_table_key=full_table_key,
+                    table_spec=table_spec,
+                    catalog_by_table=catalog_by_table,
+                )
+                for full_table_key, table_spec in tables.items()
+            ]
+
             # db_action == "include": if DB was previously excluded, record a new 'include' DB-level version.
-            cur.execute(
-                f"""
-                SELECT db_action
-                FROM {APPROVALS_TABLE}
-                WHERE database_id = %s AND source_schema = '*' AND table_name = '*' AND is_current = TRUE
-                """,
-                (database_id,),
-            )
-            db_row = cur.fetchone()
-            if db_row and db_row[0] == "exclude_db":
+            # (exclude_db closed every per-table approval, so every table below gets a new version.)
+            if current_db_approval is not None and current_db_approval.db_action == "exclude_db":
                 _insert_approval_version(
                     cur,
                     database_id=database_id,
@@ -727,197 +984,88 @@ def apply_approval_spec(conn: Any, spec: dict[str, Any]) -> dict[str, Any]:
                     rationale=db_rationale,
                 )
 
-            tables = spec.get("tables")
-            if not isinstance(tables, dict) or not tables:
-                raise ApprovalValidationError("db_action='include' requires a non-empty 'tables' mapping")
-
-            for full_table_key, table_spec in tables.items():
-                if not isinstance(full_table_key, str) or "." not in full_table_key:
-                    raise ApprovalValidationError(
-                        f"Table key {full_table_key!r} must be '<source_schema>.<table_name>'"
-                    )
-                src_schema, tbl_name = full_table_key.split(".", 1)
-                if not src_schema or not tbl_name:
-                    raise ApprovalValidationError(
-                        f"Table key {full_table_key!r} must have non-empty schema and table name"
-                    )
-                if not isinstance(table_spec, dict):
-                    raise ApprovalValidationError(f"Table spec for {full_table_key!r} must be an object")
-
-                table_action = table_spec.get("table_action")
-                if table_action not in VALID_TABLE_ACTIONS:
-                    raise ApprovalValidationError(
-                        f"Table {full_table_key!r}: invalid table_action {table_action!r}; "
-                        f"must be one of {sorted(VALID_TABLE_ACTIONS)}"
-                    )
-                rationale = str(table_spec.get("rationale") or "")
-                catalog_cols = catalog_by_table.get((src_schema, tbl_name))
-
-                if table_action == "exclude":
-                    live_fp = (
-                        compute_table_schema_fingerprint(catalog_cols.items())
-                        if catalog_cols
-                        else table_spec.get("table_schema_fingerprint")
-                    )
-                    approval_id, version = _insert_approval_version(
-                        cur,
-                        database_id=database_id,
-                        target_schema=target_schema,
-                        source_schema=src_schema,
-                        table_name=tbl_name,
-                        approved_by=approved_by,
-                        ops_run_ref=ops_run_ref,
-                        db_action="include",
-                        table_action="exclude",
-                        table_schema_fingerprint=live_fp,
-                        column_rules_json={},
-                        rationale=rationale,
-                    )
-                    _upsert_table_status_cur(
-                        cur,
-                        TableStatusRecord(
-                            database_id=database_id,
-                            target_schema=target_schema,
-                            source_schema=src_schema,
-                            table_name=tbl_name,
-                            warehouse_table_name=target_table_name(src_schema, tbl_name),
-                            sync_status=STATUS_EXCLUDED,
-                            status_reason=rationale or "Excluded by approval",
-                            live_schema_fingerprint=live_fp,
-                            approved_schema_fingerprint=live_fp,
-                            drift_detected_at=None,
-                            drift_diff_json=None,
-                            excluded_columns=(),
-                            redacted_columns=(),
-                            last_synced_at=existing_last_synced.get((src_schema, tbl_name)),
-                            approval_id=approval_id,
-                            approval_version=version,
-                            ops_run_ref=ops_run_ref,
-                        ),
-                    )
-                    applied_records.append({
-                        "source_schema": src_schema,
-                        "table_name": tbl_name,
-                        "approval_id": approval_id,
-                        "version": version,
-                        "table_action": "exclude",
-                    })
-                    continue
-
-                # table_action == "include": strict fail-closed validation against live catalog.
-                if not catalog_cols:
-                    raise ApprovalValidationError(
-                        f"Table {full_table_key!r} is not present in ops.orchard_catalog_columns "
-                        f"for database {database_id!r}; run sync-catalog first"
-                    )
-                catalog_fp = compute_table_schema_fingerprint(catalog_cols.items())
-                spec_fp = table_spec.get("table_schema_fingerprint")
-                if not isinstance(spec_fp, str) or spec_fp != catalog_fp:
-                    raise ApprovalValidationError(
-                        f"Table {full_table_key!r}: table_schema_fingerprint mismatch "
-                        f"(spec={spec_fp!r}, catalog={catalog_fp!r})"
-                    )
-
-                raw_columns = table_spec.get("columns")
-                if not isinstance(raw_columns, dict) or not raw_columns:
-                    raise ApprovalValidationError(
-                        f"Table {full_table_key!r}: 'columns' must be a non-empty mapping covering every catalog column"
-                    )
-
-                catalog_col_names = set(catalog_cols.keys())
-                spec_col_names = set(raw_columns.keys())
-                missing_cols = sorted(catalog_col_names - spec_col_names)
-                if missing_cols:
-                    raise ApprovalValidationError(
-                        f"Table {full_table_key!r}: missing column rules for catalog columns: {missing_cols}"
-                    )
-                unknown_cols = sorted(spec_col_names - catalog_col_names)
-                if unknown_cols:
-                    raise ApprovalValidationError(
-                        f"Table {full_table_key!r}: unknown columns not in catalog: {unknown_cols}"
-                    )
-
-                normalized_rules: dict[str, dict[str, Any]] = {}
-                excluded_col_list: list[str] = []
-                redacted_col_list: list[str] = []
-
-                for col_name in sorted(catalog_col_names):
-                    col_spec = raw_columns[col_name]
-                    if not isinstance(col_spec, dict):
-                        raise ApprovalValidationError(
-                            f"Table {full_table_key!r}, column {col_name!r}: rule must be an object"
-                        )
-                    col_action = col_spec.get("action")
-                    if col_action not in VALID_COLUMN_ACTIONS:
-                        raise ApprovalValidationError(
-                            f"Table {full_table_key!r}, column {col_name!r}: invalid action {col_action!r}; "
-                            f"must be one of {sorted(VALID_COLUMN_ACTIONS)}"
-                        )
-                    entry: dict[str, Any] = {
-                        "action": col_action,
-                        "pg_type": catalog_cols[col_name],
+            # Pass 2: write a new version only for tables whose approval or status differs.
+            for plan in planned:
+                key = (plan.source_schema, plan.table_name)
+                current = current_table_approvals.get(key)
+                if plan.table_action == "exclude":
+                    steady_status = STATUS_EXCLUDED
+                    extra: dict[str, Any] = {"table_action": "exclude"}
+                else:
+                    steady_status = STATUS_SYNCING
+                    extra = {
+                        "table_action": "include",
+                        "table_schema_fingerprint": plan.fingerprint,
+                        "excluded_columns": list(plan.excluded_columns),
+                        "redacted_columns": list(plan.redacted_columns),
                     }
-                    if col_spec.get("reason"):
-                        entry["reason"] = str(col_spec["reason"])
-                    if col_action == "exclude":
-                        excluded_col_list.append(col_name)
-                    elif col_action == "redact_regex":
-                        rules = col_spec.get("rules")
-                        if not isinstance(rules, list) or not rules:
-                            raise ApprovalValidationError(
-                                f"Table {full_table_key!r}, column {col_name!r}: "
-                                "redact_regex requires a non-empty 'rules' list"
-                            )
-                        validated_rules = [_validate_regex_rule(cur, col_name, r) for r in rules]
-                        entry["rules"] = validated_rules
-                        redacted_col_list.append(col_name)
-                    normalized_rules[col_name] = entry
+
+                if _approval_matches(
+                    current,
+                    target_schema=target_schema,
+                    db_action="include",
+                    table_action=plan.table_action,
+                    table_schema_fingerprint=plan.fingerprint,
+                    column_rules=plan.column_rules,
+                    rationale=plan.rationale,
+                ) and _status_is_steady(
+                    existing_statuses.get(key),
+                    current,
+                    target_schema=target_schema,
+                    sync_status=steady_status,
+                    live_schema_fingerprint=plan.fingerprint,
+                    approved_schema_fingerprint=plan.fingerprint,
+                ):
+                    assert current is not None
+                    unchanged_records.append(_approval_record(current, **extra))
+                    continue
 
                 approval_id, version = _insert_approval_version(
                     cur,
                     database_id=database_id,
                     target_schema=target_schema,
-                    source_schema=src_schema,
-                    table_name=tbl_name,
+                    source_schema=plan.source_schema,
+                    table_name=plan.table_name,
                     approved_by=approved_by,
                     ops_run_ref=ops_run_ref,
                     db_action="include",
-                    table_action="include",
-                    table_schema_fingerprint=catalog_fp,
-                    column_rules_json=normalized_rules,
-                    rationale=rationale,
+                    table_action=plan.table_action,
+                    table_schema_fingerprint=plan.fingerprint,
+                    column_rules_json=plan.column_rules,
+                    rationale=plan.rationale,
                 )
+                if plan.table_action == "exclude":
+                    status_reason: str | None = plan.rationale or "Excluded by approval"
+                else:
+                    status_reason = None
                 _upsert_table_status_cur(
                     cur,
                     TableStatusRecord(
                         database_id=database_id,
                         target_schema=target_schema,
-                        source_schema=src_schema,
-                        table_name=tbl_name,
-                        warehouse_table_name=target_table_name(src_schema, tbl_name),
-                        sync_status=STATUS_SYNCING,
-                        status_reason=None,
-                        live_schema_fingerprint=catalog_fp,
-                        approved_schema_fingerprint=catalog_fp,
+                        source_schema=plan.source_schema,
+                        table_name=plan.table_name,
+                        warehouse_table_name=target_table_name(plan.source_schema, plan.table_name),
+                        sync_status=steady_status,
+                        status_reason=status_reason,
+                        live_schema_fingerprint=plan.fingerprint,
+                        approved_schema_fingerprint=plan.fingerprint,
                         drift_detected_at=None,
                         drift_diff_json=None,
-                        excluded_columns=tuple(sorted(excluded_col_list)),
-                        redacted_columns=tuple(sorted(redacted_col_list)),
-                        last_synced_at=existing_last_synced.get((src_schema, tbl_name)),
+                        excluded_columns=plan.excluded_columns,
+                        redacted_columns=plan.redacted_columns,
+                        last_synced_at=_last_synced(key),
                         approval_id=approval_id,
                         approval_version=version,
                         ops_run_ref=ops_run_ref,
                     ),
                 )
                 applied_records.append({
-                    "source_schema": src_schema,
-                    "table_name": tbl_name,
+                    "source_schema": plan.source_schema,
+                    "table_name": plan.table_name,
                     "approval_id": approval_id,
                     "version": version,
-                    "table_action": "include",
-                    "table_schema_fingerprint": catalog_fp,
-                    "excluded_columns": sorted(excluded_col_list),
-                    "redacted_columns": sorted(redacted_col_list),
+                    **extra,
                 })
 
         conn.commit()
@@ -931,6 +1079,7 @@ def apply_approval_spec(conn: Any, spec: dict[str, Any]) -> dict[str, Any]:
         "db_action": db_action,
         "ops_run_ref": ops_run_ref,
         "approvals": applied_records,
+        "unchanged": unchanged_records,
     }
 
 
