@@ -40,6 +40,7 @@ def program_env_var(module, program: str) -> str:
         return name[: -len("_SLING")] if name.endswith("_SLING") else name
     return f"{program.upper()}_DATABASE_URL"
 
+
 _SCRAM_RE = re.compile(
     r"^SCRAM-SHA-256\$\d+:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$"
 )

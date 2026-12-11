@@ -165,7 +165,7 @@ class _FakeClient:
         return {"user": "u_demo", "password": "synthetic-password-xyz", "database": "app_prod"}
 
 
-def _discover(monkeypatch, tmp_path, held):
+def _discover(monkeypatch, tmp_path, held, pins=None):
     upserted = []
     monkeypatch.setattr("orpheus_engine.defs.orchard_sync.cli.ensure_orchard_sync_schema", lambda _c: None)
     monkeypatch.setattr(
@@ -179,7 +179,7 @@ def _discover(monkeypatch, tmp_path, held):
         _FakeClient([PINNED_DB]),
         object(),  # type: ignore[arg-type]
         generate_encryption_key(),
-        catalog_path=_write_pinned_catalog(tmp_path, {PINNED_DB: PIN}),
+        catalog_path=_write_pinned_catalog(tmp_path, {PINNED_DB: PIN} if pins is None else pins),
     )
     return summary, upserted
 
@@ -196,6 +196,15 @@ def test_discovery_keeps_an_excluded_database_off_its_pin(monkeypatch, tmp_path)
     assert [t.target_schema for t in upserted] == [DERIVED]
     assert summary["held_back"] == 1
     assert "synthetic-password-xyz" not in json.dumps(summary)
+
+
+def test_discovery_holds_back_only_pinned_databases(monkeypatch, tmp_path):
+    """An excluded database with no pin still follows its derived name."""
+    summary, upserted = _discover(
+        monkeypatch, tmp_path, held={PINNED_DB: "base_orchard_flavortown_old"}, pins={}
+    )
+    assert [t.target_schema for t in upserted] == ["base_orchard_flavortown"]
+    assert summary["held_back"] == 0
 
 
 # --- Migration spec ---------------------------------------------------------------
@@ -559,6 +568,10 @@ def test_end_to_end_cutover_on_real_postgres(pg, monkeypatch):
         cur.execute("SELECT pg_advisory_lock(%s)", (cycle_advisory_lock_key(DATA_SYNC_LOCK_NAME),))
     with pytest.raises(RuntimeError, match="orchard_data_sync"):
         sling_cutover.apply_plans(wh, [plan], lock_wait_s=0)
+    # Unlock explicitly: close() returns before the server ends the session and
+    # frees the lock, so the next lock_wait_s=0 apply could still find it held.
+    with holder.cursor() as cur:
+        cur.execute("SELECT pg_advisory_unlock(%s)", (cycle_advisory_lock_key(DATA_SYNC_LOCK_NAME),))
     holder.close()
     assert _target_schemas() == [(DERIVED,)]
 

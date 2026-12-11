@@ -631,9 +631,9 @@ def test_data_sync_fails_when_a_target_errors(instance, configured, monkeypatch)
 
 
 def test_lock_key_is_stable_and_distinct():
-    assert od._advisory_lock_key("orchard_data_sync") == od._advisory_lock_key("orchard_data_sync")
-    assert od._advisory_lock_key("orchard_data_sync") != od._advisory_lock_key("hcb_warehouse_mirror")
-    assert -(2**63) <= od._advisory_lock_key("orchard_data_sync") < 2**63
+    assert od.cycle_advisory_lock_key("orchard_data_sync") == od.cycle_advisory_lock_key("orchard_data_sync")
+    assert od.cycle_advisory_lock_key("orchard_data_sync") != od.cycle_advisory_lock_key("hcb_warehouse_mirror")
+    assert -(2**63) <= od.cycle_advisory_lock_key("orchard_data_sync") < 2**63
 
 
 def test_daemon_artifacts_are_gone():

@@ -158,11 +158,6 @@ def _connect_warehouse(url: str) -> Any:
     )
 
 
-def _advisory_lock_key(lock_name: str) -> int:
-    """A stable signed 64-bit key for pg_advisory_lock, derived from a name."""
-    return cycle_advisory_lock_key(lock_name)
-
-
 @contextmanager
 def _try_warehouse_lock(url: str, lock_name: str) -> Iterator[bool]:
     """Hold a session-level warehouse advisory lock; yield False if another session has it.
@@ -181,7 +176,7 @@ def _try_warehouse_lock(url: str, lock_name: str) -> Iterator[bool]:
         keepalives_interval=10,
         keepalives_count=3,
     )
-    key = _advisory_lock_key(lock_name)
+    key = cycle_advisory_lock_key(lock_name)
     acquired = False
     try:
         conn.autocommit = True

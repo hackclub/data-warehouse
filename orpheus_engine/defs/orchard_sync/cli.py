@@ -226,7 +226,7 @@ def discover_and_upsert_targets(
                 include_db_label=include_db_label or slug_counts.get(slug, 0) > 1,
                 pins=pins,
             )
-            held = held_schemas.get(target.database_id)
+            held = held_schemas.get(target.database_id) if target.database_id in pins else None
             if held is not None and held != target.target_schema:
                 logger.info(
                     "Keeping Orchard database %s in %s (excluded); sling-cutover moves it to %s",
