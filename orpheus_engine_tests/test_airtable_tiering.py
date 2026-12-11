@@ -120,10 +120,19 @@ def test_cap_keeps_the_most_active_and_counts_pins():
         pinned=["appPinned0000001"],
     )
     assert d["appPinned0000001"].new_tier == "hot" and d["appPinned0000001"].reason == "pinned"
-    assert d["appMostActive001"].new_tier == "hot"
-    # Over the cap: a hot base is demoted, a warm one is not promoted.
-    assert (d["appLessActive001"].new_tier, d["appLessActive001"].reason) == ("warm", "hot_cap")
+    # The hot base still meets the bar and keeps the one free slot; warm ones wait.
+    assert d["appLessActive001"].new_tier == "hot" and not d["appLessActive001"].changed
+    assert (d["appMostActive001"].new_tier, d["appMostActive001"].reason) == ("warm", "hot_cap")
     assert (d["appLeastActive01"].new_tier, d["appLeastActive01"].reason) == ("warm", "hot_cap")
+    # With no incumbent, the most active wins the slot.
+    d = _decide(
+        _act("appPinned0000001", changed_ago=None),
+        _act("appMostActive001", bins=6, rows=60, changed_ago=timedelta(minutes=1)),
+        _act("appLeastActive01", bins=2, rows=20, changed_ago=timedelta(minutes=1)),
+        policy=policy,
+        pinned=["appPinned0000001"],
+    )
+    assert d["appMostActive001"].new_tier == "hot" and d["appLeastActive01"].new_tier == "warm"
 
 
 def test_a_hot_base_keeps_its_slot_against_an_equally_active_challenger():
@@ -135,13 +144,21 @@ def test_a_hot_base_keeps_its_slot_against_an_equally_active_challenger():
     )
     assert d["appIncumbent0001"].new_tier == "hot" and not d["appIncumbent0001"].changed
     assert (d["appChallenger001"].new_tier, d["appChallenger001"].reason) == ("warm", "hot_cap")
-    # A strictly more active challenger does take the slot.
+    # An incumbent still meeting the promotion bar keeps its slot even against a busier one.
     d = _decide(
-        _act("appIncumbent0001", "hot", bins=3, rows=30, changed_ago=timedelta(minutes=9)),
-        _act("appChallenger001", bins=4, rows=40, changed_ago=timedelta(minutes=1)),
+        _act("appIncumbent0001", "hot", bins=2, rows=20, changed_ago=timedelta(minutes=9)),
+        _act("appChallenger001", bins=5, rows=50, changed_ago=timedelta(minutes=1)),
         policy=policy,
     )
-    assert d["appChallenger001"].new_tier == "hot" and d["appIncumbent0001"].new_tier == "warm"
+    assert d["appIncumbent0001"].new_tier == "hot" and d["appChallenger001"].new_tier == "warm"
+    # One that has slowed below the bar (but is not idle yet) gives the slot up.
+    d = _decide(
+        _act("appIncumbent0001", "hot", bins=1, rows=10, changed_ago=timedelta(minutes=9)),
+        _act("appChallenger001", bins=2, rows=20, changed_ago=timedelta(minutes=1)),
+        policy=policy,
+    )
+    assert d["appChallenger001"].new_tier == "hot"
+    assert (d["appIncumbent0001"].new_tier, d["appIncumbent0001"].reason) == ("warm", "hot_cap")
 
 
 def test_pins_never_demote_and_a_zero_cap_still_keeps_pins():

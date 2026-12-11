@@ -12,9 +12,9 @@ reads that log and sets ``ops.airtable_sync_state.tier`` per base:
   ``hot_max_rows_per_bin`` rows per window are bulk rewrites (scripts, synced
   tables); polling them every 2 minutes would spend the token's budget, so they stay
   in the warm/cold sweep. At most ``max_hot_bases`` bases are hot (pinned ones
-  included), most active first. A hot base keeps its slot against a challenger
-  that is only as active, so the hot set does not churn when more bases qualify
-  than there are slots.
+  included), most active first. A hot base that still meets the promotion bar keeps
+  its slot; challengers only take slots from hot bases that no longer do, so the
+  hot set does not churn when more bases qualify than there are slots.
 * A hot base goes back to **warm** after ``hot_idle_s`` (2 hours) with no change.
 * **cold**: no change for ``cold_idle_s`` (7 days). Warm and cold bases are both
   swept every warm/cold run (every few minutes); warm bases go first.
@@ -199,11 +199,13 @@ def decide_tiers(
             reason = "bulk_changes" if bulk and base.active_bins >= policy.hot_promote_bins else "activity"
         decisions[base.base_id] = _non_hot(base, tier, reason, now, cold_idle)
 
-    # Most active first: more active windows; on a tie the base already hot keeps its
-    # slot, then the latest change, then id.
+    # Hot bases that still meet the promotion bar keep their slots. The rest go by
+    # activity (more active windows; on a tie the base already hot), then the latest
+    # change, then id.
     epoch = datetime.min.replace(tzinfo=timezone.utc)
     candidates.sort(
         key=lambda b: (
+            0 if b.tier == "hot" and b.active_bins >= policy.hot_promote_bins else 1,
             -b.active_bins,
             0 if b.tier == "hot" else 1,
             -(_aware(b.last_changed_at) or epoch).timestamp(),
