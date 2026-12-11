@@ -2,6 +2,7 @@ import hashlib
 import polars as pl
 import os
 import re
+import sys
 import requests
 import json
 from datetime import datetime, timezone, timedelta
@@ -2047,9 +2048,10 @@ async def _run_parallel_mention_searches(record_ids: list, script_path: str, log
         try:
             logger.info(f"🚀 Starting search for record {record_id}")
             
-            # Create subprocess to run the script
+            # Create subprocess to run the script with this interpreter: the
+            # production image has no project for `uv run` to sync.
             process = await asyncio.create_subprocess_exec(
-                "uv", "run", "python", script_path, record_id,
+                sys.executable, script_path, record_id,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=os.getcwd()

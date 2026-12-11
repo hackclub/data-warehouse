@@ -1,22 +1,26 @@
 #!/usr/bin/env sh
 set -e
 
+# Run the image's virtualenv tools directly: `uv run` adds startup overhead
+# to every call. Override VENV_BIN to use another environment.
+VENV_BIN="${VENV_BIN:-/app/.venv/bin}"
+
 echo "Starting Dagster deployment with orphaned run cleanup..."
 
 # Start webserver first so GraphQL is available for cleanup
 echo "Starting Dagster webserver..."
-uv run dagster-webserver -h 0.0.0.0 -p 3000 &
+"$VENV_BIN/dagster-webserver" -h 0.0.0.0 -p 3000 &
 WS_PID=$!
 
 # Run cleanup once webserver is responsive
 echo "Running orphaned run cleanup..."
-uv run python /app/scripts/cancel_orphaned_runs.py || {
+"$VENV_BIN/python" /app/scripts/cancel_orphaned_runs.py || {
     echo "WARNING: Run cleanup failed, but continuing with startup..."
 }
 
 # Now start the daemon
 echo "Starting Dagster daemon..."
-uv run dagster-daemon run &
+"$VENV_BIN/dagster-daemon" run &
 DAEMON_PID=$!
 
 echo "All services started! Webserver PID: $WS_PID, Daemon PID: $DAEMON_PID"

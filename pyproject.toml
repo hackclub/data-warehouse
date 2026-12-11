@@ -24,7 +24,10 @@ dependencies = [
     "cryptography>=42.0.0",
     "psycopg2-binary",
     "python-dotenv",
-    "polars[all]",
+    # Only the polars extras the code uses: to_pandas() previews,
+    # read_database_uri (connectorx) and read_database (SQLAlchemy).
+    # polars[all] added deltalake, pyiceberg, gevent, Excel and plotting libraries.
+    "polars[pandas,pyarrow,connectorx,sqlalchemy]",
     "requests",
     "dlt[postgres]",
     "googlemaps",
@@ -33,18 +36,10 @@ dependencies = [
     "dbt-core>=1.7.0,<2.0.0",
     "dbt-postgres>=1.7.0,<2.0.0",
     "PyYAML",
-    "jupyter>=1.1.1",
     "pandas>=2.2.3",
     "connectorx>=0.3.3",
-    "pyod>=2.0.5",
-    "scikit-learn>=1.6.1",
-    "joblib>=1.5.0",
-    "scipy>=1.13.1",
-    "tqdm>=4.67.1",
     "python-rapidjson>=1.20",
     "tldextract>=5.3.0",
-    "metaod>=0.0.2",
-    "seaborn>=0.13.2",
     "openai>=1.75.0",
     "pydantic>=2.11.3",
     "aiohttp>=3.11.16",
@@ -74,9 +69,22 @@ dev = [
     "pytest",
     # Runs the suite in parallel (see [tool.pytest.ini_options]).
     "pytest-xdist",
-    "jupyter",
+]
+# Notebook and analysis libraries for local exploration in playground/.
+# Nothing in orpheus_engine imports them, so the production image leaves
+# them out. Install with: uv sync --extra playground
+playground = [
+    "polars[all]",
+    "jupyter>=1.1.1",
     "ipykernel",
     "notebook",
+    "pyod>=2.0.5",
+    "scikit-learn>=1.6.1",
+    "joblib>=1.5.0",
+    "scipy>=1.13.1",
+    "tqdm>=4.67.1",
+    "metaod>=0.0.2",
+    "seaborn>=0.13.2",
 ]
 
 [build-system]

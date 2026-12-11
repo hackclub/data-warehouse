@@ -2890,38 +2890,40 @@ dependencies = [
     { name = "filelock" },
     { name = "google-re2" },
     { name = "googlemaps" },
-    { name = "joblib" },
-    { name = "jupyter" },
     { name = "litellm" },
-    { name = "metaod" },
     { name = "meteorjson", extra = ["orjson"] },
     { name = "openai" },
     { name = "pandas" },
-    { name = "polars", extra = ["all"] },
+    { name = "polars", extra = ["connectorx", "pandas", "pyarrow", "sqlalchemy"] },
     { name = "psycopg2-binary" },
     { name = "pyairtable" },
     { name = "pydantic" },
-    { name = "pyod" },
     { name = "pypandoc-binary" },
     { name = "python-dotenv" },
     { name = "python-rapidjson" },
     { name = "pyyaml" },
     { name = "requests" },
-    { name = "scikit-learn" },
-    { name = "scipy" },
-    { name = "seaborn" },
     { name = "setuptools" },
     { name = "tldextract" },
-    { name = "tqdm" },
 ]
 
 [package.optional-dependencies]
 dev = [
-    { name = "ipykernel" },
-    { name = "jupyter" },
-    { name = "notebook" },
     { name = "pytest" },
     { name = "pytest-xdist" },
+]
+playground = [
+    { name = "ipykernel" },
+    { name = "joblib" },
+    { name = "jupyter" },
+    { name = "metaod" },
+    { name = "notebook" },
+    { name = "polars", extra = ["all"] },
+    { name = "pyod" },
+    { name = "scikit-learn" },
+    { name = "scipy" },
+    { name = "seaborn" },
+    { name = "tqdm" },
 ]
 
 [package.metadata]
@@ -2947,21 +2949,21 @@ requires-dist = [
     { name = "filelock", specifier = ">=3.20.3" },
     { name = "google-re2", specifier = "==1.1.20251105" },
     { name = "googlemaps" },
-    { name = "ipykernel", marker = "extra == 'dev'" },
-    { name = "joblib", specifier = ">=1.5.0" },
-    { name = "jupyter", specifier = ">=1.1.1" },
-    { name = "jupyter", marker = "extra == 'dev'" },
+    { name = "ipykernel", marker = "extra == 'playground'" },
+    { name = "joblib", marker = "extra == 'playground'", specifier = ">=1.5.0" },
+    { name = "jupyter", marker = "extra == 'playground'", specifier = ">=1.1.1" },
     { name = "litellm", specifier = ">=1.66.1" },
-    { name = "metaod", specifier = ">=0.0.2" },
+    { name = "metaod", marker = "extra == 'playground'", specifier = ">=0.0.2" },
     { name = "meteorjson", extras = ["orjson"], specifier = ">=3.12,<4" },
-    { name = "notebook", marker = "extra == 'dev'" },
+    { name = "notebook", marker = "extra == 'playground'" },
     { name = "openai", specifier = ">=1.75.0" },
     { name = "pandas", specifier = ">=2.2.3" },
-    { name = "polars", extras = ["all"] },
+    { name = "polars", extras = ["all"], marker = "extra == 'playground'" },
+    { name = "polars", extras = ["pandas", "pyarrow", "connectorx", "sqlalchemy"] },
     { name = "psycopg2-binary" },
     { name = "pyairtable" },
     { name = "pydantic", specifier = ">=2.11.3" },
-    { name = "pyod", specifier = ">=2.0.5" },
+    { name = "pyod", marker = "extra == 'playground'", specifier = ">=2.0.5" },
     { name = "pypandoc-binary", specifier = ">=1.13" },
     { name = "pytest", marker = "extra == 'dev'" },
     { name = "pytest-xdist", marker = "extra == 'dev'" },
@@ -2969,14 +2971,14 @@ requires-dist = [
     { name = "python-rapidjson", specifier = ">=1.20" },
     { name = "pyyaml" },
     { name = "requests" },
-    { name = "scikit-learn", specifier = ">=1.6.1" },
-    { name = "scipy", specifier = ">=1.13.1" },
-    { name = "seaborn", specifier = ">=0.13.2" },
+    { name = "scikit-learn", marker = "extra == 'playground'", specifier = ">=1.6.1" },
+    { name = "scipy", marker = "extra == 'playground'", specifier = ">=1.13.1" },
+    { name = "seaborn", marker = "extra == 'playground'", specifier = ">=0.13.2" },
     { name = "setuptools", specifier = ">=78.1.1,<81" },
     { name = "tldextract", specifier = ">=5.3.0" },
-    { name = "tqdm", specifier = ">=4.67.1" },
+    { name = "tqdm", marker = "extra == 'playground'", specifier = ">=4.67.1" },
 ]
-provides-extras = ["dev"]
+provides-extras = ["dev", "playground"]
 
 [[package]]
 name = "overrides"
@@ -3224,6 +3226,21 @@ all = [
     { name = "tzdata", marker = "sys_platform == 'win32'" },
     { name = "xlsx2csv" },
     { name = "xlsxwriter" },
+]
+connectorx = [
+    { name = "connectorx" },
+]
+pandas = [
+    { name = "pandas" },
+    { name = "pyarrow" },
+]
+pyarrow = [
+    { name = "pyarrow" },
+]
+sqlalchemy = [
+    { name = "pandas" },
+    { name = "pyarrow" },
+    { name = "sqlalchemy" },
 ]
 
 [[package]]
