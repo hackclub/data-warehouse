@@ -28,3 +28,7 @@ prompt.txt
 
 # Agent scratch space: scripts, queries, results and notes. Never commit.
 /work/
+
+# Private patterns for scripts/check_public_leaks.py (private repo names,
+# internal hosts and ports). Never commit.
+.public-leak-patterns

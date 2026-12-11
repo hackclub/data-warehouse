@@ -10,7 +10,7 @@
               "dev"
           ],
           "subProcess": true,
-          "python": "/home/zrl/.asdf/shims/python",
+          "python": "${workspaceFolder}/.venv/bin/python",
           "pythonArgs": ["-Xfrozen_modules=off"]
       }
   ]
