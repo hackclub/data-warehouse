@@ -1,10 +1,13 @@
 # Build context for the images built from the repository root:
 #   docker build -f docker_deploy/Dockerfile .   (Dagster)
 #   docker build -f warehouse_ops/Dockerfile .   (warehouse-ops)
-# Both copy only from pyproject.toml, uv.lock, warehouse_catalog.json,
-# docker_deploy/, orpheus_engine/, orpheus_engine_dbt/, scripts/ and
-# warehouse_ops/. Leave those in; keep everything else out so .git, local
-# environments, secrets and scratch work never reach a build.
+#   docker build -f dashbored/Dockerfile .       (dashbored)
+# They copy only from pyproject.toml, uv.lock, warehouse_catalog.json,
+# docker_deploy/, orpheus_engine/, orpheus_engine_dbt/, scripts/,
+# warehouse_ops/ and dashbored/. Leave those in; keep everything else out so
+# .git, local environments, secrets and scratch work never reach a build.
+# orpheus_engine_tests/test_dockerignore.py fails if this file leaves out a
+# path one of those Dockerfiles copies.
 # warehouse-mcp/ and warehouse-postgres-docker/ build from their own folders.
 
 # Version control, editors, agents
@@ -43,6 +46,13 @@ orpheus_engine_dbt/target
 orpheus_engine_dbt/logs
 orpheus_engine_dbt/dbt_packages
 **/dbt.log
+# dashbored installs and builds these inside the image (see dashbored/.dockerignore)
+**/node_modules
+dashbored/app/static/vite
+dashbored/app/static/assets
+dashbored/app/static/.vite
+dashbored/tmp
+dashbored/age-key.txt
 
 # Data files
 **/*.csv
@@ -57,7 +67,6 @@ orpheus_engine_dbt/dbt_packages
 
 # Not used by the root-context images
 orpheus_engine_tests
-dashbored
 playground
 bin
 warehouse-mcp
