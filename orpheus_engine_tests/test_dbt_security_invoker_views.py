@@ -121,6 +121,7 @@ def _options(cur, name):
     return rows[0]
 
 
+@pytest.mark.spread_across_workers  # a cold dbt run
 def test_views_get_security_invoker_and_nothing_else_changes(scratch_project, pg_url):
     project, profiles = scratch_project
     for _ in range(2):  # the second run replaces the existing views and tables
@@ -161,6 +162,7 @@ def test_row_level_security_applies_through_the_view(scratch_project, pg_url):
             cur.execute("DROP ROLE IF EXISTS si_reader")
 
 
+@pytest.mark.spread_across_workers  # a cold dbt run
 def test_real_project_parses_and_compiles_with_the_macro(tmp_path, pg_url):
     profiles = _profiles(tmp_path, pg_url, "orpheus_engine_dbt")
     env = {"HACK_CLUBBERS_LOCATION_SALT": "test-salt"}

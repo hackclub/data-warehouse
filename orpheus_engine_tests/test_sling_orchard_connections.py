@@ -1,13 +1,11 @@
 import importlib
 import json
 import os
-import shutil
-import socket
-import subprocess
-from pathlib import Path
 
 import psycopg2
 import pytest
+
+from orpheus_engine_tests import local_postgres
 from dagster_sling import SlingResource
 
 from orpheus_engine.defs.sling.assets import _isolate_missing_program_connection
@@ -552,59 +550,18 @@ def test_grant_refresh_cli_writes_no_env_and_rejects_full_setup_flag(tmp_path, c
         )
 
 
-def _find_pg_bin(binary_name: str) -> str | None:
-    found = shutil.which(binary_name)
-    if found:
-        return found
-    candidates = sorted(
-        Path("/usr/lib/postgresql").glob(f"*/bin/{binary_name}"), reverse=True
-    )
-    return str(candidates[0]) if candidates else None
-
-
 def test_live_loopback_postgres_end_to_end_provision_verify_and_counts(
     tmp_path, capsys, monkeypatch
 ):
-    initdb_bin = _find_pg_bin("initdb")
-    pg_ctl_bin = _find_pg_bin("pg_ctl")
-    if not initdb_bin or not pg_ctl_bin:
+    if not local_postgres.available():
         pytest.skip("local PostgreSQL binaries (initdb/pg_ctl) not installed")
 
-    pgdata = tmp_path / "pgdata"
-    log_file = tmp_path / "postgres.log"
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-
-    subprocess.run(
-        [
-            initdb_bin,
-            "-D",
-            str(pgdata),
-            "-U",
-            "postgres",
-            "-A",
-            "trust",
-            "--no-instructions",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
+    server = local_postgres.start(
+        tmp_path / "pg",
+        hba_append=["host all hc_warehouse_reader 127.0.0.1/32 scram-sha-256"],
+        options="-c password_encryption=scram-sha-256",
     )
-    with (pgdata / "pg_hba.conf").open("a", encoding="utf-8") as hba:
-        hba.write("host all hc_warehouse_reader 127.0.0.1/32 scram-sha-256\n")
-
-    pg_opts = (
-        f"-F -p {port} -h 127.0.0.1 -k '' "
-        "-c ssl=off -c password_encryption=scram-sha-256"
-    )
-    subprocess.run(
-        [pg_ctl_bin, "-D", str(pgdata), "-l", str(log_file), "-o", pg_opts, "-w", "start"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    port = server.port
     try:
         admin_conn = psycopg2.connect(
             host="127.0.0.1", port=port, user="postgres", dbname="postgres"
@@ -917,11 +874,6 @@ def test_live_loopback_postgres_end_to_end_provision_verify_and_counts(
         src_admin.close()
         wh_admin.close()
     finally:
-        subprocess.run(
-            [pg_ctl_bin, "-D", str(pgdata), "-m", "immediate", "stop"],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
+        server.stop()
 
 

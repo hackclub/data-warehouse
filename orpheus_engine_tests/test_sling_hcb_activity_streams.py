@@ -19,14 +19,13 @@ from __future__ import annotations
 import copy
 import json
 import os
-import shutil
-import socket
 import subprocess
 from contextlib import closing
-from pathlib import Path
 
 import psycopg2
 import pytest
+
+from orpheus_engine_tests import local_postgres
 import yaml
 
 from orpheus_engine.defs.sling import assets as sling_assets
@@ -126,14 +125,6 @@ def test_mirror_indexes_the_new_streams_id_and_watermark(table):
 # --- End to end through Sling ---
 
 
-def _pg_bin(name: str) -> str | None:
-    found = shutil.which(name)
-    if found:
-        return found
-    candidates = sorted(Path("/usr/lib/postgresql").glob(f"*/bin/{name}"), reverse=True)
-    return str(candidates[0]) if candidates else None
-
-
 def _sling_bin() -> str | None:
     try:
         import sling
@@ -155,25 +146,13 @@ ACTIVITY_ROWS = 300_000
 
 @pytest.fixture(scope="module")
 def cluster(tmp_path_factory):
-    initdb, pg_ctl, sling_bin = _pg_bin("initdb"), _pg_bin("pg_ctl"), _sling_bin()
-    if not initdb or not pg_ctl:
+    if not local_postgres.available():
         pytest.skip("local PostgreSQL binaries (initdb/pg_ctl) not installed")
+    sling_bin = _sling_bin()
     if not sling_bin:
         pytest.skip("Sling binary not installed")
-    root = tmp_path_factory.mktemp("pg")
-    pgdata = root / "pgdata"
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    subprocess.run(
-        [initdb, "-D", str(pgdata), "-U", "postgres", "-A", "trust", "--no-instructions"],
-        check=True, capture_output=True,
-    )
-    options = f"-F -p {port} -h 127.0.0.1 -k '' -c ssl=off"
-    subprocess.run(
-        [pg_ctl, "-D", str(pgdata), "-l", str(root / "log"), "-o", options, "-w", "start"],
-        check=True, capture_output=True,
-    )
+    pg = local_postgres.start(tmp_path_factory.mktemp("pg"))
+    root, port = pg.root, pg.port
 
     def connect(dbname: str, user: str = "postgres"):
         conn = psycopg2.connect(host="127.0.0.1", port=port, user=user, dbname=dbname)
@@ -241,7 +220,7 @@ def cluster(tmp_path_factory):
             cur.execute(schema_reader.render_grants_sql(reader))
         yield {"port": port, "sling": sling_bin, "connect": connect, "root": root}
     finally:
-        subprocess.run([pg_ctl, "-D", str(pgdata), "-m", "immediate", "-w", "stop"], capture_output=True, check=False)
+        pg.stop()
 
 
 def _run_sling(

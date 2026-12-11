@@ -7,54 +7,30 @@ subtracted; draft orders must not be.
 Skipped when initdb/pg_ctl are not installed.
 """
 
-import glob
 import json
 import os
 import shutil
-import subprocess
 import tempfile
 
 import psycopg2
 import pytest
+
+from orpheus_engine_tests import local_postgres
 
 from orpheus_engine.defs.zenventory_inventory_airtable_sync.definitions import (
     INVENTORY_QUERY,
 )
 
 
-def _pg_bin_dir():
-    initdb = shutil.which("initdb")
-    if initdb and shutil.which("pg_ctl"):
-        return os.path.dirname(initdb)
-    for bindir in sorted(glob.glob("/usr/lib/postgresql/*/bin"), reverse=True):
-        if os.path.exists(os.path.join(bindir, "initdb")):
-            return bindir
-    return None
-
-
 @pytest.fixture(scope="module")
 def pg_conn():
-    bindir = _pg_bin_dir()
-    if not bindir:
+    if not local_postgres.available():
         pytest.skip("initdb/pg_ctl not installed")
 
     tmp = tempfile.mkdtemp(prefix="zen_inv_pg_")
-    datadir = os.path.join(tmp, "data")
-    subprocess.run(
-        [os.path.join(bindir, "initdb"), "-D", datadir, "-U", "postgres", "--auth=trust"],
-        check=True,
-        capture_output=True,
-    )
     # Unix socket only: no TCP listener.
-    subprocess.run(
-        [
-            os.path.join(bindir, "pg_ctl"), "-D", datadir, "-w",
-            "-l", os.path.join(tmp, "log"),
-            "-o", f"-c listen_addresses='' -k {tmp}",
-            "start",
-        ],
-        check=True,
-        capture_output=True,
+    server = local_postgres.start(
+        os.path.join(tmp, "cluster"), socket_dir=tmp, port=5432, options="-c listen_addresses=''"
     )
     conn = psycopg2.connect(host=tmp, user="postgres", dbname="postgres")
     conn.autocommit = True
@@ -62,10 +38,7 @@ def pg_conn():
         yield conn
     finally:
         conn.close()
-        subprocess.run(
-            [os.path.join(bindir, "pg_ctl"), "-D", datadir, "-m", "immediate", "stop"],
-            capture_output=True,
-        )
+        server.stop()
         shutil.rmtree(tmp, ignore_errors=True)
 
 

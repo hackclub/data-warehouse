@@ -15,6 +15,11 @@ dependencies = [
     "python-dotenv>=1.0.0",
 ]
 
+[tool.pytest.ini_options]
+# Stops pytest here when run from warehouse-mcp/, so the repo root's options
+# (pytest-xdist, which this environment does not install) do not apply.
+testpaths = ["."]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

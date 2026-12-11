@@ -1,12 +1,10 @@
-import shutil
-import socket
-import subprocess
-from pathlib import Path
 from types import SimpleNamespace
 
 import dagster as dg
 import psycopg2
 import pytest
+
+from orpheus_engine_tests import local_postgres
 
 from orpheus_engine.defs.sling import reader_grant_drift as drift
 from orpheus_engine.defs.sling.reader_grant_drift import (
@@ -254,43 +252,13 @@ def test_real_programs_are_discovered_and_scoped():
     assert "public.tickets" not in drift._col_streams(haven_replication_config)
 
 
-def _pg_bin(name):
-    found = shutil.which(name)
-    if found:
-        return found
-    candidates = sorted(Path("/usr/lib/postgresql").glob(f"*/bin/{name}"), reverse=True)
-    return str(candidates[0]) if candidates else None
-
-
 @pytest.fixture
 def loopback_postgres(tmp_path):
     """A throwaway server on loopback with synthetic tables; removed with tmp_path."""
-    initdb, pg_ctl = _pg_bin("initdb"), _pg_bin("pg_ctl")
-    if not initdb or not pg_ctl:
+    if not local_postgres.available():
         pytest.skip("local PostgreSQL binaries (initdb/pg_ctl) not installed")
-    pgdata = tmp_path / "pgdata"
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    subprocess.run(
-        [initdb, "-D", str(pgdata), "-U", "postgres", "-A", "trust", "--no-instructions"],
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        [
-            pg_ctl, "-D", str(pgdata), "-l", str(tmp_path / "pg.log"),
-            "-o", f"-F -p {port} -h 127.0.0.1 -k '' -c ssl=off", "-w", "start",
-        ],
-        check=True,
-        capture_output=True,
-    )
-    try:
-        yield port
-    finally:
-        subprocess.run(
-            [pg_ctl, "-D", str(pgdata), "-m", "immediate", "stop"], check=False, capture_output=True
-        )
+    with local_postgres.start(tmp_path / "pg") as server:
+        yield server.port
 
 
 def test_real_catalog_query_and_refresh_against_column_grants(loopback_postgres):

@@ -1,9 +1,11 @@
 """Compile and execute every Summer singular test on synthetic PostgreSQL data.
 
 Run with uv run --extra dev pytest orpheus_engine_tests/test_summer_2026_singular_sql.py.
-Docker is required. No warehouse credentials or production connections are used.
+Uses a local PostgreSQL (initdb/pg_ctl/psql) when installed, otherwise Docker.
+No warehouse credentials or production connections are used.
 Data-test findings are allowed here; invalid SQL is not, even at warn severity.
 """
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -12,13 +14,34 @@ import time
 
 import pytest
 
+from orpheus_engine_tests import local_postgres
+
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = ROOT / "orpheus_engine_dbt"
 
 
-@pytest.fixture(scope="module")
-def compiled_tests(tmp_path_factory):
-    directory = tmp_path_factory.mktemp("dbt")
+@contextmanager
+def _local_server(tmp_path_factory):
+    """A local cluster with a psql runner, or None without initdb/psql."""
+    psql = local_postgres.pg_bin("psql")
+    if not local_postgres.available() or not psql:
+        yield None
+        return
+    with local_postgres.start(tmp_path_factory.mktemp("pg")) as server:
+        def sql(statement):
+            result = subprocess.run([
+                psql, "-X", "-h", "127.0.0.1", "-p", str(server.port), "-U", "postgres",
+                "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-At",
+            ], input=statement, text=True, capture_output=True)
+            assert result.returncode == 0, result.stderr
+            return result.stdout.strip()
+
+        yield server.port, sql
+
+
+@contextmanager
+def _docker_server():
+    """The fallback where PostgreSQL is not installed: a postgres:17 container."""
     container = subprocess.check_output([
         "docker", "run", "-d", "--rm", "-p", "127.0.0.1::5432",
         "-e", "POSTGRES_HOST_AUTH_METHOD=trust", "postgres:17-alpine",
@@ -40,10 +63,24 @@ def compiled_tests(tmp_path_factory):
             assert result.returncode == 0, result.stderr
             return result.stdout.strip()
 
-        sql((ROOT / "orpheus_engine_tests/fixtures/summer_2026/singular_tests.sql").read_text())
         port = subprocess.check_output([
             "docker", "port", container, "5432/tcp",
         ], text=True).strip().rsplit(":", 1)[1]
+        yield port, sql
+    finally:
+        subprocess.run(["docker", "stop", container], check=True, capture_output=True)
+
+
+@pytest.fixture(scope="module")
+def compiled_tests(tmp_path_factory):
+    directory = tmp_path_factory.mktemp("dbt")
+    with ExitStack() as stack:
+        server = stack.enter_context(_local_server(tmp_path_factory))
+        if server is None:
+            server = stack.enter_context(_docker_server())
+        port, sql = server
+
+        sql((ROOT / "orpheus_engine_tests/fixtures/summer_2026/singular_tests.sql").read_text())
         (directory / "profiles.yml").write_text(f"""orpheus_engine_dbt:
   target: fixture
   outputs:
@@ -72,8 +109,6 @@ def compiled_tests(tmp_path_factory):
                  and node["original_file_path"].startswith("tests/summer_2026")}
         assert set(tests) == {path.stem for path in (PROJECT / "tests").glob("summer_2026*.sql")}
         yield tests, sql
-    finally:
-        subprocess.run(["docker", "stop", container], check=True, capture_output=True)
 
 
 def test_every_summer_singular_test_executes(compiled_tests):

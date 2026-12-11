@@ -22,15 +22,14 @@ from __future__ import annotations
 import copy
 import json
 import os
-import shutil
-import socket
 import subprocess
 from contextlib import closing
-from pathlib import Path
 
 import dagster as dg
 import psycopg2
 import pytest
+
+from orpheus_engine_tests import local_postgres
 import yaml
 
 from orpheus_engine import schedules
@@ -237,7 +236,9 @@ class TestOverlapProtection:
         class _Sling:
             def replicate(self, context, replication_config):
                 events.append("replicate")
-                assert replication_config is hcb_replication_config
+                # The module's current config: test_sling_orchard_connections
+                # reloads sling.assets, which can leave this file's import stale.
+                assert replication_config is sling_assets.hcb_replication_config
                 return iter(())
 
         monkeypatch.setattr(sling_assets, "_exclusive_warehouse_sync", _Lock)
@@ -278,14 +279,6 @@ class TestOverlapProtection:
 # --- Throwaway Postgres (and Sling) ---
 
 
-def _pg_bin(name: str) -> str | None:
-    found = shutil.which(name)
-    if found:
-        return found
-    candidates = sorted(Path("/usr/lib/postgresql").glob(f"*/bin/{name}"), reverse=True)
-    return str(candidates[0]) if candidates else None
-
-
 def _sling_bin() -> str | None:
     try:
         import sling
@@ -298,23 +291,10 @@ def _sling_bin() -> str | None:
 
 @pytest.fixture(scope="module")
 def cluster(tmp_path_factory):
-    initdb, pg_ctl = _pg_bin("initdb"), _pg_bin("pg_ctl")
-    if not initdb or not pg_ctl:
+    if not local_postgres.available():
         pytest.skip("local PostgreSQL binaries (initdb/pg_ctl) not installed")
-    root = tmp_path_factory.mktemp("pg")
-    pgdata = root / "pgdata"
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    subprocess.run(
-        [initdb, "-D", str(pgdata), "-U", "postgres", "-A", "trust", "--no-instructions"],
-        check=True, capture_output=True,
-    )
-    options = f"-F -p {port} -h 127.0.0.1 -k '' -c ssl=off"
-    subprocess.run(
-        [pg_ctl, "-D", str(pgdata), "-l", str(root / "log"), "-o", options, "-w", "start"],
-        check=True, capture_output=True,
-    )
+    pg = local_postgres.start(tmp_path_factory.mktemp("pg"))
+    root, port = pg.root, pg.port
 
     def url(dbname: str) -> str:
         return f"postgresql://postgres@127.0.0.1:{port}/{dbname}"
@@ -330,7 +310,7 @@ def cluster(tmp_path_factory):
             cur.execute("CREATE DATABASE warehouse")
         yield {"port": port, "root": root, "url": url, "connect": connect}
     finally:
-        subprocess.run([pg_ctl, "-D", str(pgdata), "-m", "immediate", "-w", "stop"], capture_output=True, check=False)
+        pg.stop()
 
 
 class TestAdvisoryLock:

@@ -8,13 +8,12 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 import os
-import shutil
-import socket
-import subprocess
 import time
 
 import psycopg2
 import pytest
+
+from orpheus_engine_tests import local_postgres
 
 from orpheus_engine.defs.orchard_sync.approvals import (
     STATUS_DRIFT_PAUSED,
@@ -740,55 +739,14 @@ def test_adaptive_cadence_and_reconcile_rules():
 # --- Real Postgres end-to-end integration test ---------------------------------
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
-
-
 @pytest.fixture(scope="module")
-def ephemeral_pg():
-    if shutil.which("docker") is None:
-        pytest.skip("docker not available for real-Postgres orchard_sync integration test")
-    port = _free_port()
-    name = f"orchard-sync-test-{os.getpid()}-{port}"
+def ephemeral_pg(tmp_path_factory):
+    """A throwaway local PostgreSQL that, like the postgres image, needs a password."""
+    if not local_postgres.available():
+        pytest.skip("local PostgreSQL binaries (initdb/pg_ctl) not installed")
     pw = "test_orchard_sync_pw"
-    res = subprocess.run(
-        [
-            "docker",
-            "run",
-            "-d",
-            "--rm",
-            "--name",
-            name,
-            "-e",
-            f"POSTGRES_PASSWORD={pw}",
-            "-p",
-            f"127.0.0.1:{port}:5432",
-            "postgres:18-alpine",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if res.returncode != 0:
-        pytest.skip(f"Could not start postgres:18-alpine container: {res.stderr.strip()}")
-    dsn = f"postgresql://postgres:{pw}@127.0.0.1:{port}/postgres"
-    deadline = time.monotonic() + 25.0
-    while time.monotonic() < deadline:
-        try:
-            conn = psycopg2.connect(dsn, connect_timeout=2)
-            conn.close()
-            break
-        except Exception:
-            time.sleep(0.3)
-    else:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
-        pytest.fail("Timed out waiting for ephemeral Postgres container")
-
-    try:
-        yield {"port": port, "password": pw, "admin_dsn": dsn}
-    finally:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+    with local_postgres.start_with_password(tmp_path_factory.mktemp("orchard_pg"), pw) as server:
+        yield {"port": server.port, "password": pw, "admin_dsn": server.dsn(password=pw)}
 
 
 def test_end_to_end_real_postgres_sync_and_rls(ephemeral_pg):

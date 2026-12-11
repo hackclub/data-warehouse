@@ -72,6 +72,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest",
+    # Runs the suite in parallel (see [tool.pytest.ini_options]).
+    "pytest-xdist",
     "jupyter",
     "ipykernel",
     "notebook",
@@ -84,6 +86,15 @@ build-backend = "setuptools.build_meta"
 [tool.dagster]
 module_name = "orpheus_engine.definitions"
 code_location_name = "orpheus_engine"
+
+[tool.pytest.ini_options]
+# Twelve workers: each holds the Dagster, dbt and dlt imports (~500 MB). On a
+# 24-core, 32 GB machine 8 took 48-51 s, 12 took 44 s and 16 took 42 s, while
+# -n auto (24) ran out of memory next to other work. loadgroup with the
+# root conftest.py keeps each module on one worker, so a module's throwaway
+# Postgres (orpheus_engine_tests/local_postgres.py) and module-scoped fixtures
+# are built once. Pass -n0 to run in one process.
+addopts = "-n 12 --dist loadgroup"
 
 [tool.uv]
 # Never install the vulnerable orjson; meteorjson[orjson] serves its imports.

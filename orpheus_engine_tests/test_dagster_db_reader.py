@@ -643,6 +643,14 @@ def real_postgres(tmp_path, monkeypatch):
         )
         yield name, superuser_sql, socket_dir
     finally:
+        # The image chowns the mounted socket directory to its postgres user and
+        # sets the sticky bit, so pytest could never delete it afterwards (one
+        # warning per leftover file on every later run). Hand it back first.
+        subprocess.run(
+            ["docker", "exec", "-u", "0", name, "sh", "-c",
+             f"chown -R {os.getuid()}:{os.getgid()} /var/run/postgresql && chmod -R u+rwX,-t /var/run/postgresql"],
+            capture_output=True,
+        )
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
 
 

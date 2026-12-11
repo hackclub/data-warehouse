@@ -17,7 +17,6 @@ import json
 import os
 import shlex
 import shutil
-import socket
 import stat
 import subprocess
 import sys
@@ -29,6 +28,8 @@ from unittest import mock
 
 import psycopg2
 import pytest
+
+from orpheus_engine_tests import local_postgres
 from psycopg2 import errors
 
 from scripts import provision_warehouse_agent_login as provision
@@ -105,28 +106,14 @@ class Server:
 
 @pytest.fixture(scope="module")
 def server(tmp_path_factory):
-    initdb, pg_ctl = _pg_bin("initdb"), _pg_bin("pg_ctl")
-    if not initdb or not pg_ctl:
+    if not local_postgres.available():
         pytest.skip("local PostgreSQL binaries (initdb/pg_ctl) not installed")
-    root = tmp_path_factory.mktemp("pg")
-    pgdata = root / "pgdata"
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    subprocess.run(
-        [initdb, "-D", str(pgdata), "-U", "postgres", "-A", "trust", "--no-instructions"],
-        check=True, capture_output=True,
+    pg = local_postgres.start(
+        tmp_path_factory.mktemp("pg"),
+        hba_prepend=[f"host all {provision.AGENT_ROLE},{provision.MCP_ROLE} 127.0.0.1/32 scram-sha-256"],
+        options="-c password_encryption=scram-sha-256",
     )
-    hba = pgdata / "pg_hba.conf"
-    hba.write_text(
-        f"host all {provision.AGENT_ROLE},{provision.MCP_ROLE} 127.0.0.1/32 scram-sha-256\n"
-        + hba.read_text()
-    )
-    options = f"-F -p {port} -h 127.0.0.1 -k '' -c ssl=off -c password_encryption=scram-sha-256"
-    subprocess.run(
-        [pg_ctl, "-D", str(pgdata), "-l", str(root / "log"), "-o", options, "-w", "start"],
-        check=True, capture_output=True,
-    )
+    port = pg.port
     try:
         running = Server(port)
         conn = psycopg2.connect(host="127.0.0.1", port=port, user="postgres", dbname="postgres")
@@ -147,7 +134,7 @@ def server(tmp_path_factory):
             cur.execute("INSERT INTO synced_later.after_role VALUES (7)")
         yield running
     finally:
-        subprocess.run([pg_ctl, "-D", str(pgdata), "-m", "immediate", "-w", "stop"], capture_output=True)
+        pg.stop()
 
 
 # The login
@@ -917,6 +904,7 @@ def test_profile_holds_only_references_and_usage_data_is_off():
     assert env["DBT_SEND_ANONYMOUS_USAGE_STATS"] == "false"
 
 
+@pytest.mark.spread_across_workers  # a cold dbt run
 def test_local_compile_succeeds_under_the_new_role_and_needs_the_salt(host, server, project):
     host.dotenv.write_text(
         f"WAREHOUSE_COOLIFY_URL={server.agent_url()}\nHACK_CLUBBERS_LOCATION_SALT={SALT}\n"
@@ -964,6 +952,7 @@ def test_elevated_requires_a_reason_and_rejects_other_commands(host, project):
     assert host.logged() == ""
 
 
+@pytest.mark.spread_across_workers  # a cold dbt run
 def test_dbt_test_fails_under_the_new_role_because_of_the_hook(host, server, project):
     """Pins why `dbt test` is elevated even though its tests only read."""
     profiles = host.root / "profiles"
@@ -986,6 +975,7 @@ def test_dbt_test_fails_under_the_new_role_because_of_the_hook(host, server, pro
     assert "cannot execute GRANT in a read-only transaction" in result.stdout, result.stdout
 
 
+@pytest.mark.spread_across_workers  # a cold dbt run
 def test_elevated_builds_the_uploaded_tree_tests_it_and_cleans_up(host, server, project):
     (project / "target").mkdir()
     (project / "target" / "stale.txt").write_text("must not upload")
@@ -1030,6 +1020,7 @@ def test_elevated_upload_leaves_out_target_and_logs(host, project, monkeypatch):
     assert not [name for name in names if name.startswith(("target", "logs"))]
 
 
+@pytest.mark.spread_across_workers  # a cold dbt run
 def test_elevated_returns_dbt_failure_and_still_cleans_up(host, server, project):
     built = host.run(WAREHOUSE_DBT, "--elevated", "--reason", "x", "run")
     assert built.returncode == 0, built.stdout + built.stderr
@@ -1040,6 +1031,7 @@ def test_elevated_returns_dbt_failure_and_still_cleans_up(host, server, project)
         cur.execute("DROP TABLE public.only_in_upload")
 
 
+@pytest.mark.spread_across_workers  # a cold dbt run
 def test_elevated_prefers_the_container_env_salt_and_refuses_with_none(host, server, project):
     host.set_salt_file(None)
     refused = host.run(WAREHOUSE_DBT, "--elevated", "--reason", "x", "compile")
@@ -1065,6 +1057,7 @@ def test_elevated_refuses_unless_one_app_container_matches(host, project, contai
     assert "exec" not in host.logged()
 
 
+@pytest.mark.spread_across_workers  # a cold dbt run
 def test_elevated_commands_carry_no_arguments_on_the_command_line(host, server, project):
     secret_looking = "select-arg-only-in-payload"
     host.run(WAREHOUSE_DBT, "--elevated", "--reason", "x", "compile", "-s", secret_looking)

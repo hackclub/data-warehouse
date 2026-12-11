@@ -1,9 +1,12 @@
 """Exercise the authorization bridge through the MCP HTTP endpoint."""
 
 import asyncio
+import importlib.util
 from html import escape
 import json
 import os
+import sys
+from pathlib import Path
 import time
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs, urlsplit
@@ -27,11 +30,41 @@ from migrate import MIGRATIONS, apply_auth_migrations
 from oauth import pkce
 
 
-@pytest.fixture
-def auth_database():
+def _load_local_postgres():
+    """orpheus_engine_tests/local_postgres.py, loaded by path.
+
+    It needs only the standard library, so warehouse-mcp's own environment can
+    use it without the repo's packages on sys.path.
+    """
+    path = Path(__file__).resolve().parents[1] / "orpheus_engine_tests" / "local_postgres.py"
+    name = "warehouse_mcp_local_postgres"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module  # dataclasses look the module up by name
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+@pytest.fixture(scope="module")
+def _auth_database_url(tmp_path_factory):
+    """TEST_MCP_AUTH_DATABASE_URL, or else a throwaway local PostgreSQL."""
     dsn = os.environ.get("TEST_MCP_AUTH_DATABASE_URL")
-    if not dsn:
-        pytest.skip("Requires a disposable test Postgres database")
+    if dsn:
+        yield dsn
+        return
+    local_postgres = _load_local_postgres()
+    if not local_postgres.available():
+        pytest.skip("Requires a disposable test Postgres database (or initdb/pg_ctl)")
+    with local_postgres.start(tmp_path_factory.mktemp("mcp_auth_pg")) as cluster:
+        with psycopg.connect(cluster.dsn(), autocommit=True) as conn:
+            conn.execute("CREATE DATABASE warehouse_mcp_test")
+        yield cluster.dsn("warehouse_mcp_test")
+
+
+@pytest.fixture
+def auth_database(_auth_database_url):
+    dsn = _auth_database_url
     with psycopg.connect(dsn, autocommit=True) as conn:
         assert conn.execute("SELECT current_database()").fetchone() == ("warehouse_mcp_test",)
         assert conn.execute("SELECT to_regnamespace('mcp_auth')").fetchone() == (None,)

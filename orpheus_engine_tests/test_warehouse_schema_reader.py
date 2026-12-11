@@ -8,15 +8,14 @@ schema and read one view there, and the agents' login reads everything.
 
 from __future__ import annotations
 
-import shutil
 import socket
 import stat
-import subprocess
 from contextlib import closing
-from pathlib import Path
 
 import psycopg2
 import pytest
+
+from orpheus_engine_tests import local_postgres
 from psycopg2 import errors
 
 from scripts import provision_warehouse_agent_login as agent_login
@@ -29,14 +28,6 @@ PASSWORD = "reader-test-password"
 AGENT_PASSWORD = "agent-test-password"
 SUPERUSER_PASSWORD = "superuser-test-password"
 SYNC_ROLE = "hc_warehouse_dagster"
-
-
-def _pg_bin(name: str) -> str | None:
-    found = shutil.which(name)
-    if found:
-        return found
-    candidates = sorted(Path("/usr/lib/postgresql").glob(f"*/bin/{name}"), reverse=True)
-    return str(candidates[0]) if candidates else None
 
 
 class Server:
@@ -80,27 +71,14 @@ class Server:
 
 @pytest.fixture(scope="module")
 def server(tmp_path_factory):
-    initdb, pg_ctl = _pg_bin("initdb"), _pg_bin("pg_ctl")
-    if not initdb or not pg_ctl:
+    if not local_postgres.available():
         pytest.skip("local PostgreSQL binaries (initdb/pg_ctl) not installed")
-    root = tmp_path_factory.mktemp("pg")
-    pgdata = root / "pgdata"
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    subprocess.run(
-        [initdb, "-D", str(pgdata), "-U", "postgres", "-A", "trust", "--no-instructions"],
-        check=True, capture_output=True,
+    pg = local_postgres.start(
+        tmp_path_factory.mktemp("pg"),
+        hba_prepend=[f"host all {ROLE},{agent_login.AGENT_ROLE} 127.0.0.1/32 scram-sha-256"],
+        options="-c password_encryption=scram-sha-256",
     )
-    hba = pgdata / "pg_hba.conf"
-    hba.write_text(
-        f"host all {ROLE},{agent_login.AGENT_ROLE} 127.0.0.1/32 scram-sha-256\n" + hba.read_text()
-    )
-    options = f"-F -p {port} -h 127.0.0.1 -k '' -c ssl=off -c password_encryption=scram-sha-256"
-    subprocess.run(
-        [pg_ctl, "-D", str(pgdata), "-l", str(root / "log"), "-o", options, "-w", "start"],
-        check=True, capture_output=True,
-    )
+    port = pg.port
     try:
         conn = psycopg2.connect(host="127.0.0.1", port=port, user="postgres", dbname="postgres")
         conn.autocommit = True
@@ -136,7 +114,7 @@ def server(tmp_path_factory):
         running.apply(provision.render_setup_sql(READER, _scram_sha256_verifier(PASSWORD)))
         yield running
     finally:
-        subprocess.run([pg_ctl, "-D", str(pgdata), "-m", "immediate", "-w", "stop"], capture_output=True)
+        pg.stop()
 
 
 # Rendered SQL

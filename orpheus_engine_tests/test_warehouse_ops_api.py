@@ -13,7 +13,6 @@ import importlib.util
 import json
 import re
 import socket
-import subprocess
 import time
 from contextlib import closing
 from pathlib import Path
@@ -37,7 +36,7 @@ from orpheus_engine.defs.orchard_sync.approvals import ensure_approvals_schema a
 from orpheus_engine.defs.orchard_sync.catalog import ensure_catalog_schema as or_ensure_catalog
 from orpheus_engine.defs.orchard_sync.state import ensure_orchard_sync_schema
 from orpheus_engine.permission_grants import ensure_permission_schema
-from orpheus_engine_tests.test_warehouse_agent_login import _pg_bin
+from orpheus_engine_tests import local_postgres
 from scripts import provision_warehouse_ops_login as provision
 from scripts.provision_warehouse_reader import _scram_sha256_verifier
 from warehouse_ops import admin as ops_admin
@@ -154,21 +153,14 @@ def _setup_sync_tables(pg: Pg) -> None:
 
 @pytest.fixture(scope="module")
 def pg(tmp_path_factory):
-    initdb, pg_ctl = _pg_bin("initdb"), _pg_bin("pg_ctl")
-    if not initdb or not pg_ctl:
+    if not local_postgres.available():
         pytest.skip("local PostgreSQL binaries (initdb/pg_ctl) not installed")
-    root = tmp_path_factory.mktemp("opspg")
-    pgdata = root / "pgdata"
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    subprocess.run([initdb, "-D", str(pgdata), "-U", "postgres", "-A", "trust", "--no-instructions"],
-                   check=True, capture_output=True)
-    hba = pgdata / "pg_hba.conf"
-    hba.write_text(f"host all {OPS_ROLE} 127.0.0.1/32 scram-sha-256\n" + hba.read_text())
-    options = f"-F -p {port} -h 127.0.0.1 -k '' -c ssl=off -c password_encryption=scram-sha-256"
-    subprocess.run([pg_ctl, "-D", str(pgdata), "-l", str(root / "log"), "-o", options, "-w", "start"],
-                   check=True, capture_output=True)
+    server = local_postgres.start(
+        tmp_path_factory.mktemp("opspg"),
+        hba_prepend=[f"host all {OPS_ROLE} 127.0.0.1/32 scram-sha-256"],
+        options="-c password_encryption=scram-sha-256",
+    )
+    port = server.port
     try:
         running = Pg(port)
         with running.admin("postgres") as conn, conn.cursor() as cur:
@@ -193,7 +185,7 @@ def pg(tmp_path_factory):
             cur.execute(provision.render_setup_sql(_scram_sha256_verifier(OPS_PASSWORD)))
         yield running
     finally:
-        subprocess.run([pg_ctl, "-D", str(pgdata), "-m", "immediate", "-w", "stop"], capture_output=True)
+        server.stop()
 
 
 def _settings(pg: Pg, **overrides) -> Settings:

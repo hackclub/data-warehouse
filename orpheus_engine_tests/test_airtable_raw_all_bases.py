@@ -2,6 +2,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
+
+from orpheus_engine_tests import local_postgres
 from dagster import build_asset_context
 
 from orpheus_engine.defs.airtable_raw_all_bases import definitions as sync
@@ -69,11 +71,9 @@ def test_discovered_names_reach_base_rows(monkeypatch, schema_fails):
 # --- Values Postgres jsonb rejects --------------------------------------------
 # One such record used to fail a whole mixed batch and drop other bases' rows.
 
-import glob
 import json
 import os
 import shutil
-import subprocess
 import tempfile
 from datetime import datetime, timezone
 
@@ -106,45 +106,19 @@ def test_literal_backslash_u0000_text_stays_valid_json():
     assert json.loads(dumped) == {"f": text}
 
 
-def _pg_bin_dir():
-    initdb = shutil.which("initdb")
-    if initdb and shutil.which("pg_ctl"):
-        return os.path.dirname(initdb)
-    for bindir in sorted(glob.glob("/usr/lib/postgresql/*/bin"), reverse=True):
-        if os.path.exists(os.path.join(bindir, "initdb")):
-            return bindir
-    return None
-
-
 @pytest.fixture(scope="module")
 def pg_socket_dir():
-    bindir = _pg_bin_dir()
-    if not bindir:
+    if not local_postgres.available():
         pytest.skip("initdb/pg_ctl not installed")
     tmp = tempfile.mkdtemp(prefix="at_raw_pg_")
-    datadir = os.path.join(tmp, "data")
-    subprocess.run(
-        [os.path.join(bindir, "initdb"), "-D", datadir, "-U", "postgres", "--auth=trust"],
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        [
-            os.path.join(bindir, "pg_ctl"), "-D", datadir, "-w",
-            "-l", os.path.join(tmp, "log"),
-            "-o", f"-c listen_addresses='' -k {tmp}",
-            "start",
-        ],
-        check=True,
-        capture_output=True,
+    # Unix socket only: no TCP listener.
+    server = local_postgres.start(
+        os.path.join(tmp, "cluster"), socket_dir=tmp, port=5432, options="-c listen_addresses=''"
     )
     try:
         yield tmp
     finally:
-        subprocess.run(
-            [os.path.join(bindir, "pg_ctl"), "-D", datadir, "-m", "immediate", "stop"],
-            capture_output=True,
-        )
+        server.stop()
         shutil.rmtree(tmp, ignore_errors=True)
 
 

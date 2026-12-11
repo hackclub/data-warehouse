@@ -1,7 +1,6 @@
 from dagster import ConfigurableResource, InitResourceContext, resource
 from pydantic import BaseModel
 from typing import Type
-import litellm
 import os
 
 # Ensure necessary API keys (e.g., OPENAI_API_KEY) are set in the environment
@@ -39,6 +38,11 @@ class AIResource(ConfigurableResource):
                         cannot be parsed, or if the API call fails in a known way.
             Exception: Propagates underlying exceptions from the LiteLLM library or API calls.
         """
+        # Imported here, not at module level: litellm takes about 2 s to import
+        # and every Dagster definitions load (webserver, daemon, each run
+        # worker and the test suite) would pay for it even when no AI asset runs.
+        import litellm
+
         try:
             # Directly pass the Pydantic model class to response_format
             response = litellm.completion(

@@ -13,6 +13,7 @@ so this file never ships.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import sys
 import time
 from pathlib import Path
@@ -20,6 +21,19 @@ from pathlib import Path
 import pytest
 
 pytest.importorskip("psycopg_pool")
+
+# The fixture builds the logins with the repo's real role SQL, which needs the
+# root environment (psycopg2, dagster). warehouse-mcp's own environment has
+# neither, so a `pytest` run from warehouse-mcp/ skips this file instead of
+# failing to import it. Only a missing package skips: any other import error
+# in the root environment still fails the run.
+for _root_only in ("psycopg2", "dagster"):
+    if importlib.util.find_spec(_root_only) is None:
+        pytest.skip(
+            f"needs the repo-root environment ({_root_only} is not installed); "
+            "run it from the repo root as the module docstring shows",
+            allow_module_level=True,
+        )
 
 import psycopg
 from psycopg import errors

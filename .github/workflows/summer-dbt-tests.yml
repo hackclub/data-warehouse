@@ -19,6 +19,6 @@ jobs:
           python-version: '3.12'
       - name: Compile and execute Summer singular tests on fixture PostgreSQL
         run: >-
-          uv run --no-project --with pytest --with 'dbt-core>=1.7,<2'
+          uv run --no-project --with pytest --with pytest-xdist --with 'dbt-core>=1.7,<2'
           --with 'dbt-postgres>=1.7,<2'
           pytest -q orpheus_engine_tests/test_summer_2026_singular_sql.py

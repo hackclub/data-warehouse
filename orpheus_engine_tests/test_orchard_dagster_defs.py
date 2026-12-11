@@ -4,8 +4,6 @@ Everything here is synthetic: no Orchard API, source database or warehouse is re
 """
 
 import os
-import subprocess
-import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -112,6 +110,19 @@ def _metadata(result, key):
     return {k: v.value for k, v in mats[0].metadata.items()}
 
 
+def _keys_of(asset):
+    """Every asset key an entry of ``defs.assets`` defines.
+
+    ``AssetsDefinition.key`` raises on multi-assets (the dbt assets load as one
+    when ``.env`` is present), so read ``.keys`` for definitions and ``.key``
+    for plain specs.
+    """
+    if isinstance(asset, dg.AssetsDefinition):
+        return set(asset.keys)
+    key = getattr(asset, "key", None)
+    return {key} if key is not None else set()
+
+
 # ---------------------------------------------------------------------------
 # Registration and job wiring
 # ---------------------------------------------------------------------------
@@ -121,12 +132,25 @@ def test_assets_jobs_schedule_and_sensor_are_registered():
     from orpheus_engine.definitions import defs
 
     repo = defs.get_repository_def()
-    asset_keys = {a.key for a in defs.assets if hasattr(a, "key")}
+    asset_keys = {key for a in defs.assets for key in _keys_of(a)}
     for key in od.ORCHARD_ASSET_KEYS:
         assert key in asset_keys
     assert {"orchard_metadata_sync_job", "orchard_data_sync_job"} <= set(repo.job_names)
     assert repo.get_schedule_def("orchard_metadata_schedule").job_name == "orchard_metadata_sync_job"
     assert repo.get_sensor_def("orchard_data_sync_sensor").job_name == "orchard_data_sync_job"
+
+
+def test_keys_of_reads_every_key_of_a_multi_asset_and_a_spec():
+    """With .env present the dbt models load as one multi-asset, whose .key raises."""
+
+    @dg.multi_asset(specs=[dg.AssetSpec("model_a"), dg.AssetSpec("model_b")])
+    def models():
+        return None
+
+    with pytest.raises(Exception):
+        models.key  # noqa: B018 - the call the old check made
+    assert _keys_of(models) == {dg.AssetKey("model_a"), dg.AssetKey("model_b")}
+    assert _keys_of(dg.AssetSpec("external")) == {dg.AssetKey("external")}
 
 
 def test_assets_are_in_their_own_group():
@@ -144,45 +168,14 @@ def test_assets_are_excluded_from_the_all_assets_job_and_row_hashes():
 
     for key in od.ORCHARD_ASSET_KEYS:
         assert key in EXCLUDED_FROM_MAIN_JOB
-    row_hashes = next(a for a in defs.assets if getattr(a, "key", None) == dg.AssetKey("warehouse_row_hashes"))
+    row_hashes = next(a for a in defs.assets if dg.AssetKey("warehouse_row_hashes") in _keys_of(a))
     deps = {dep.asset_key for dep in row_hashes.specs_by_key[row_hashes.key].deps}
     assert deps, "warehouse_row_hashes should depend on the other assets"
     assert not deps & set(od.ORCHARD_ASSET_KEYS)
 
 
-_ALL_ASSETS_JOB_SCRIPT = """
-import shutil
-import orpheus_engine.defs.dbt.definitions as dbt_defs
-from orpheus_engine.definitions import defs
-from orpheus_engine.defs.orchard_sync.definitions import ORCHARD_ASSET_KEYS
-try:
-    repo = defs.get_repository_def()
-    selected = repo.get_job("materialize_all_assets_job").asset_layer.selected_asset_keys
-    assert selected, "all-assets job selected nothing"
-    leaked = set(ORCHARD_ASSET_KEYS) & set(selected)
-    assert not leaked, leaked
-    for name in ("orchard_metadata_sync_job", "orchard_data_sync_job"):
-        assert set(repo.get_job(name).asset_layer.selected_asset_keys) <= set(ORCHARD_ASSET_KEYS)
-finally:
-    shutil.rmtree(getattr(dbt_defs, "DBT_PROFILES_DIR_PATH", "") or "/nonexistent", ignore_errors=True)
-"""
-
-
-def test_all_assets_job_resolved_with_dbt_does_not_select_orchard_assets():
-    env = os.environ.copy()
-    env["WAREHOUSE_COOLIFY_URL"] = "postgresql://stub:stub@127.0.0.1:5432/stub"
-    env.setdefault("HACK_CLUBBERS_LOCATION_SALT", "test-salt-for-dagster-load")
-    venv_bin = str(Path(sys.executable).parent)
-    env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH', '')}"
-    result = subprocess.run(
-        [sys.executable, "-c", _ALL_ASSETS_JOB_SCRIPT],
-        cwd=REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    assert result.returncode == 0, result.stderr[-4000:]
+# The all-assets job check with dbt loaded lives in
+# test_dagster_definitions_load.py, which shares one cold Dagster+dbt load.
 
 
 def test_jobs_are_capped_serialized_and_not_auto_retried():

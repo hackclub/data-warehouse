@@ -13,9 +13,6 @@ are skipped when initdb/pg_ctl are not installed.
 from __future__ import annotations
 
 import re
-import shutil
-import socket
-import subprocess
 import threading
 import time
 from contextlib import closing
@@ -26,6 +23,7 @@ import psycopg2
 import pytest
 
 from orpheus_engine.defs.dlt import lock_safe_postgres
+from orpheus_engine_tests import local_postgres
 from orpheus_engine.defs.dlt.assets import warehouse_coolify_destination
 from orpheus_engine.defs.dlt.lock_safe_postgres import (
     LOCK_SAFE_REPLACE_STRATEGY,
@@ -107,36 +105,12 @@ def test_warehouse_dlt_loads_use_the_lock_safe_destination():
 # --- Local Postgres ------------------------------------------------------------
 
 
-def _pg_bin(name: str) -> str | None:
-    found = shutil.which(name)
-    if found:
-        return found
-    for candidate in sorted(Path("/usr/lib/postgresql").glob(f"*/bin/{name}"), reverse=True):
-        return str(candidate)
-    return None
-
-
 @pytest.fixture(scope="module")
 def pg_url(tmp_path_factory):
-    initdb, pg_ctl = _pg_bin("initdb"), _pg_bin("pg_ctl")
-    if not initdb or not pg_ctl:
+    if not local_postgres.available():
         pytest.skip("local PostgreSQL binaries (initdb/pg_ctl) not installed")
-    root = tmp_path_factory.mktemp("pg")
-    pgdata = root / "pgdata"
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    subprocess.run(
-        [initdb, "-D", str(pgdata), "-U", "postgres", "-A", "trust", "--no-instructions"],
-        check=True, capture_output=True,
-    )
-    options = f"-F -p {port} -h 127.0.0.1 -k '' -c ssl=off"
-    subprocess.run(
-        [pg_ctl, "-D", str(pgdata), "-l", str(root / "log"), "-o", options, "-w", "start"],
-        check=True, capture_output=True,
-    )
-    try:
-        admin = psycopg2.connect(host="127.0.0.1", port=port, user="postgres", dbname="postgres")
+    with local_postgres.start(tmp_path_factory.mktemp("pg")) as server:
+        admin = psycopg2.connect(**server.kwargs())
         admin.autocommit = True
         with closing(admin), admin.cursor() as cur:
             cur.execute("CREATE DATABASE warehouse")
@@ -144,9 +118,7 @@ def pg_url(tmp_path_factory):
             cur.execute(f"CREATE ROLE {SYNC_ROLE} LOGIN NOSUPERUSER")
             cur.execute(f"GRANT CREATE ON DATABASE warehouse TO {SYNC_ROLE}")
         # trust auth ignores the password; dlt requires one in the URL.
-        yield f"postgresql://{SYNC_ROLE}:unused@127.0.0.1:{port}/warehouse"
-    finally:
-        subprocess.run([pg_ctl, "-D", str(pgdata), "-m", "immediate", "-w", "stop"], capture_output=True)
+        yield server.dsn("warehouse", SYNC_ROLE, "unused")
 
 
 def _connect(url: str):
@@ -252,6 +224,26 @@ def _open_long_reader(url: str, table: str, expected_rows: int):
     return reader
 
 
+def _wait_for_lock_waiter(url: str, table: str, thread: threading.Thread, timeout: float) -> bool:
+    """Poll pg_locks until a session waits (not granted) for a lock on the table.
+
+    Returns False if the loading thread finished, or the timeout passed, first.
+    """
+    deadline = time.monotonic() + timeout
+    with closing(_connect(url)) as conn, conn.cursor() as cur:
+        while time.monotonic() < deadline and thread.is_alive():
+            cur.execute(
+                "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE NOT l.granted AND n.nspname = %s AND c.relname = %s",
+                (DATASET, table),
+            )
+            if cur.fetchone()[0]:
+                return True
+            time.sleep(0.05)
+    return False
+
+
 def _quick_read(url: str, table: str):
     """A Metabase-style read that gives up after 1 s if it is queued behind a lock."""
     with closing(_connect(url)) as conn, conn.cursor() as cur:
@@ -285,7 +277,8 @@ def test_default_dlt_replace_reproduces_the_wedge(pg_url, tmp_path):
 
         thread = threading.Thread(target=lambda: _run_in_thread(default_load, 120), daemon=True)
         thread.start()
-        thread.join(8)
+        waiting = _wait_for_lock_waiter(pg_url, "wedge_test", thread, timeout=60)
+        assert waiting, "expected the default TRUNCATE to wait for a lock on the table"
         assert thread.is_alive(), "expected the default TRUNCATE to wait behind the reader"
         with pytest.raises(psycopg2.errors.LockNotAvailable):
             _quick_read(pg_url, "wedge_test")  # queued behind the waiting TRUNCATE
