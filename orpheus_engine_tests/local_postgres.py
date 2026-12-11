@@ -71,16 +71,22 @@ def _template() -> Path:
                 raise RuntimeError("initdb is not installed")
             parent = Path(tempfile.mkdtemp(prefix=f"pg-template-{os.getpid()}-"))
             pgdata = parent / "pgdata"
-            subprocess.run(
+            result = subprocess.run(
                 # -N: no fsync during initdb; the template is rebuilt if lost.
-            # 1 MB WAL segments: each copy starts at ~25 MB instead of ~40 MB.
+                # 1 MB WAL segments: each copy starts at ~25 MB instead of ~40 MB.
                 [
                     initdb, "-D", str(pgdata), "-U", "postgres", "-A", "trust", "-N",
                     "--no-instructions", "--wal-segsize=1",
                 ],
-                check=True,
                 capture_output=True,
+                text=True,
             )
+            if result.returncode != 0:
+                shutil.rmtree(parent, ignore_errors=True)
+                raise RuntimeError(
+                    f"initdb failed (exit {result.returncode}):\n"
+                    f"{(result.stdout + result.stderr)[-2000:]}"
+                )
             atexit.register(shutil.rmtree, parent, True)
             _template_dir = pgdata
         return _template_dir

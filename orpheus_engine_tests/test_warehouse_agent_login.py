@@ -16,7 +16,6 @@ import importlib.util
 import json
 import os
 import shlex
-import shutil
 import stat
 import subprocess
 import sys
@@ -49,14 +48,6 @@ SUPERUSER_PASSWORD = "superuser-test-password"
 SALT = "fake-salt"
 PG_CONTAINER = "fake-postgres"
 APP_CONTAINER = "fake-app"
-
-
-def _pg_bin(name: str) -> str | None:
-    found = shutil.which(name)
-    if found:
-        return found
-    candidates = sorted(Path("/usr/lib/postgresql").glob(f"*/bin/{name}"), reverse=True)
-    return str(candidates[0]) if candidates else None
 
 
 class Server:
@@ -653,7 +644,7 @@ class Host:
             "STUB_LOG": str(self.log),
             "STUB_CONTAINERS": f"{PG_CONTAINER},{APP_CONTAINER}-20261106,unrelated",
             "STUB_PG_PORT": str(server.port),
-            "STUB_PSQL": _pg_bin("psql") or "psql",
+            "STUB_PSQL": local_postgres.pg_bin("psql") or "psql",
             "STUB_APP_ROOT": str(self.app_root),
             "STUB_CONTAINER_TMP": str(self.container_tmp),
             "STUB_CONTAINER_URL": server.admin_url(),
