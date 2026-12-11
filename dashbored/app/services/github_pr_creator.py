@@ -387,7 +387,7 @@ class AirtablePrCreator(_GithubPrBase):
         return f"""add `{self.program}` to the warehouse (airtable).
 
 tables: {tables_list}
-sync: the native Airtable sync (`orpheus_engine/defs/airtable_sync`) loads every table of base `{pin.get("source_id", "")}` once its token (`AIRTABLE_SYNC_PAT`) can read the base, polled hourly and reconciled daily. this PR adds no loader code.
+sync: the native Airtable sync (`orpheus_engine/defs/airtable_sync`) loads every table of base `{pin.get("source_id", "")}` once its token (`AIRTABLE_SYNC_PAT`) can read the base, polled every few minutes (every 2-3 minutes while the base is busy) and reconciled daily. this PR adds no loader code.
 
 schema: `warehouse_catalog.json` pins the base to `{pin.get("schema", "")}`. if the sync already loads the base under another name, it renames that schema to the pinned name on its next run.
 
