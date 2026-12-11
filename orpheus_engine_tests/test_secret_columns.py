@@ -19,10 +19,11 @@ from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
+import polars as pl
 import psycopg2
 import pytest
 
-from orpheus_engine.defs.dlt.assets import AIRTABLE_SECRET_DROP_COLUMNS
+from orpheus_engine.defs.dlt.assets import AIRTABLE_SECRET_DROP_COLUMNS, drop_loops_secret_columns
 from orpheus_engine.defs.secret_columns import inventory
 from orpheus_engine.defs.secret_columns.inventory import (
     DLT_AIRTABLE,
@@ -168,10 +169,6 @@ def test_dlt_airtable_drops_inventory_column(column):
     ids=lambda c: c.qualified,
 )
 def test_dlt_loops_drops_inventory_column(column):
-    import polars as pl
-
-    from orpheus_engine.defs.dlt.assets import drop_loops_secret_columns
-
     frame = pl.DataFrame({"email": ["a@example.invalid"], column.column: ["placeholder"]})
     out, dropped = drop_loops_secret_columns(frame)
     assert dropped == [column.column], column.qualified

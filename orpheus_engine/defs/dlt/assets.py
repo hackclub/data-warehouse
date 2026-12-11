@@ -3,8 +3,8 @@ from dlt.destinations import postgres # Import the specific destination class
 from dlt.common.normalizers.naming.snake_case import NamingConvention as SnakeCaseNaming
 
 import hashlib
-import re
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -915,6 +915,7 @@ _DLT_VARIANT_SUFFIX = re.compile(r"_+v_[a-z0-9]+$")
 
 
 def loops_audience_secret_columns() -> list[str]:
+    """Warehouse names of the inventory columns the Loops audience load leaves out."""
     return excluded_columns(LOOPS_AUDIENCE_SCHEMA, LOOPS_AUDIENCE_TABLE)
 
 
@@ -953,8 +954,8 @@ def loops_audience(
     into the data warehouse (Postgres) using dlt.
     """
     pipeline_name = "loops_to_warehouse"
-    dataset_name = "base_loops"  # the Postgres schema (LOOPS_AUDIENCE_SCHEMA)
-    table_name = "audience"  # the table within the schema (LOOPS_AUDIENCE_TABLE)
+    dataset_name = LOOPS_AUDIENCE_SCHEMA  # the Postgres schema
+    table_name = LOOPS_AUDIENCE_TABLE  # the table within the schema
 
     context.log.info(f"Starting DLT pipeline '{pipeline_name}' to load data.")
     context.log.info(f"Destination: Postgres, Dataset (Schema): '{dataset_name}', Table: '{table_name}'")
