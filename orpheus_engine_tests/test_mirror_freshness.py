@@ -391,7 +391,7 @@ def test_views_explain_themselves_to_sql_readers(server):
                     assert column_comments, view
                     missing = [col for col, text in column_comments.items() if not text]
                     assert missing == [], (view, missing)
-                    for value in ("fresh", "stale", "never_synced", "paused", "untracked"):
+                    for value in ("fresh", "stale", "never_synced", "paused", "partially_paused", "untracked"):
                         assert value in column_comments["status"]
                     assert "cron" in column_comments["expected_cadence_minutes"]
         finally:
@@ -807,6 +807,8 @@ def test_native_schemas_get_real_freshness_and_table_status(server):
         "base_orchard_example_excluded",
         "base_orchard_example_failing",
         "base_orchard_example_shared",
+        "base_orchard_example_mixed",
+        "base_orchard_example_pending_only",
     }
     with server.admin() as conn:
         _create_native_state_tables(conn)
@@ -853,6 +855,8 @@ def test_native_schemas_get_real_freshness_and_table_status(server):
                     ("db_excl", "base_orchard_example_excluded", "cold", now - timedelta(minutes=1), 0),
                     ("db_fail", "base_orchard_example_failing", "warm", now - timedelta(hours=3), 4),
                     ("db_shared", "base_orchard_example_shared", "warm", now - timedelta(minutes=2), 0),
+                    ("db_mixed", "base_orchard_example_mixed", "warm", now - timedelta(minutes=3), 0),
+                    ("db_pend", "base_orchard_example_pending_only", "warm", now - timedelta(minutes=3), 0),
                 ],
             )
             cur.executemany(
@@ -869,6 +873,14 @@ def test_native_schemas_get_real_freshness_and_table_status(server):
                     ("db_excl", "base_orchard_example_excluded", "a", "a", "excluded", None),
                     ("db_fail", "base_orchard_example_failing", "a", "a", "syncing", now - timedelta(hours=3)),
                     ("db_shared", "base_orchard_example_shared", "a", "a", "drift_paused", now - timedelta(days=1)),
+                    # Syncing tables are fresh, but two tables stopped updating.
+                    ("db_mixed", "base_orchard_example_mixed", "a", "a", "syncing", now - timedelta(minutes=3)),
+                    ("db_mixed", "base_orchard_example_mixed", "b", "b", "drift_paused", now - timedelta(days=3)),
+                    ("db_mixed", "base_orchard_example_mixed", "c", "c", "error", now - timedelta(days=1)),
+                    ("db_mixed", "base_orchard_example_mixed", "d", "d", "pending_initial_review", None),
+                    # A new table waiting for review leaves existing data current.
+                    ("db_pend", "base_orchard_example_pending_only", "a", "a", "syncing", now - timedelta(minutes=3)),
+                    ("db_pend", "base_orchard_example_pending_only", "b", "b", "pending_initial_review", None),
                 ],
             )
         conn.commit()
@@ -896,13 +908,14 @@ def test_native_schemas_get_real_freshness_and_table_status(server):
                     with reader.cursor() as cur:
                         cur.execute(
                             f"SELECT schema_name, status, is_stale, sync_type, worst_asset_key, "
-                            f"table_status_counts, sync_note, last_synced_at, untracked_reason, asset_count "
+                            f"table_status_counts, sync_note, last_synced_at, untracked_reason, asset_count, "
+                            f"drift_paused_table_count, pending_review_table_count, error_table_count "
                             f"FROM {FRESHNESS_VIEW} WHERE schema_name = ANY(%s)",
                             (sorted(live),),
                         )
                         rows = {r[0]: r[1:] for r in cur.fetchall()}
                         cur.execute(
-                            f"SELECT asset_key, status, tracking_status FROM {ASSET_FRESHNESS_VIEW} "
+                            f"SELECT asset_key, status, tracking_status, drift_paused_table_count FROM {ASSET_FRESHNESS_VIEW} "
                             "WHERE schema_name = 'base_orchard_example_shared' ORDER BY asset_key"
                         )
                         shared_assets = cur.fetchall()
@@ -910,9 +923,13 @@ def test_native_schemas_get_real_freshness_and_table_status(server):
                     reader.close()
 
                 assert set(rows) == live
+                # Syncing tables are fresh but one table is drift_paused: partially paused, stale.
                 fresh = rows["base_airtable_example_fresh"]
-                assert fresh[:4] == ("fresh", False, "airtable_sync", "airtable_sync/base_airtable_example_fresh")
+                assert fresh[:4] == (
+                    "partially_paused", True, "airtable_sync", "airtable_sync/base_airtable_example_fresh",
+                )
                 assert fresh[4] == {"syncing": 2, "drift_paused": 1}
+                assert fresh[9:12] == (1, 0, 0)
                 assert "1 drift_paused" in fresh[5]
                 # Judged by the oldest syncing table, not the paused one.
                 assert abs(fresh[6] - (now - timedelta(minutes=20))) < timedelta(seconds=1)
@@ -924,6 +941,7 @@ def test_native_schemas_get_real_freshness_and_table_status(server):
 
                 ok = rows["base_orchard_example_ok"]
                 assert ok[:3] == ("fresh", False, "orchard_sync")
+                assert ok[9:12] == (0, 1, 0)
                 assert ok[4] == {"syncing": 2, "pending_initial_review": 1, "excluded": 1}
                 assert "1 pending_initial_review (new, waiting for first review)" in ok[5]
                 # The database's last clean cycle, not the oldest table's last copy.
@@ -939,6 +957,16 @@ def test_native_schemas_get_real_freshness_and_table_status(server):
                 assert excluded[4] == {"excluded": 1}
                 assert "no table" in excluded[7]
 
+                mixed = rows["base_orchard_example_mixed"]
+                assert mixed[:3] == ("partially_paused", True, "orchard_sync")
+                assert mixed[9:12] == (1, 1, 1)
+                assert mixed[4] == {"syncing": 1, "drift_paused": 1, "pending_initial_review": 1, "error": 1}
+                assert rows["base_orchard_example_pending_only"][:2] == ("fresh", False)
+                assert rows["base_orchard_example_pending_only"][9:12] == (0, 1, 0)
+                assert rows["base_orchard_example_paused"][9:12] == (1, 1, 0)
+                # Only syncing tables: every held-table count is zero, not NULL.
+                assert rows["base_orchard_example_failing"][9:12] == (0, 0, 0)
+
                 failing = rows["base_orchard_example_failing"]
                 assert failing[:2] == ("stale", True)
                 assert "last 4 sync attempt(s) failed" in failing[5]
@@ -948,9 +976,10 @@ def test_native_schemas_get_real_freshness_and_table_status(server):
                 assert shared[:2] == ("paused", True)
                 assert shared[8] == 2
                 assert shared_assets == [
-                    ("example_shared_asset", "fresh", "tracked"),
-                    ("orchard_sync/base_orchard_example_shared", "paused", "paused"),
+                    ("example_shared_asset", "fresh", "tracked", None),
+                    ("orchard_sync/base_orchard_example_shared", "paused", "paused", 1),
                 ]
+                assert shared[9:12] == (1, 0, 0)
         finally:
             _drop_native_state(conn, live)
 
@@ -1008,3 +1037,48 @@ def test_existing_freshness_table_gains_the_new_columns(server):
         with conn.cursor() as cur:
             cur.execute(f"SELECT status, table_status_counts, sync_note FROM {FRESHNESS_VIEW} WHERE schema_name = 'base_stardance'")
             assert cur.fetchone() == ("fresh", None, None)
+
+
+def test_has_stopped_tables_counts_drift_paused_and_error_but_not_pending_review():
+    from orpheus_engine.defs.freshness.definitions import has_stopped_tables, native_schema_spec
+
+    def spec(counts):
+        return native_schema_spec(_native_state(table_status_counts=counts))[0]
+
+    assert has_stopped_tables(spec({"syncing": 3, "drift_paused": 1}))
+    assert has_stopped_tables(spec({"syncing": 3, "error": 2}))
+    assert not has_stopped_tables(spec({"syncing": 3, "pending_initial_review": 4, "excluded": 1}))
+    assert not has_stopped_tables(spec({"syncing": 3}))
+    assert not has_stopped_tables(
+        AssetFreshnessSpec("base_x", "x_asset", "api", "frequent_15min_schedule", 15, 60)
+    )
+
+
+def test_partially_paused_rollup_with_other_writers(server):
+    """partially_paused outranks fresh, but a stale writer still makes the schema stale."""
+    now = datetime.now(timezone.utc)
+    native = AssetFreshnessSpec(
+        "base_orchard_partial", "orchard_sync/base_orchard_partial", "orchard_sync", "orchard_data_sync_sensor",
+        5, 120, table_status_counts=(("syncing", 2), ("error", 1)),
+        sync_note="Native Orchard database sync, 3 tables: 2 syncing, 1 error (sync error).",
+    )
+
+    def schema_row(other_age):
+        other = AssetFreshnessSpec("base_orchard_partial", "partial_asset", "api", "frequent_15min_schedule", 15, 60)
+        with server.admin() as conn:
+            write_mirror_freshness(
+                conn, [other, native],
+                {"partial_asset": now - other_age, native.asset_key: now - timedelta(minutes=1)},
+                recorded_at=now,
+            )
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT status, is_stale, worst_asset_key, stale_asset_count, error_table_count, "
+                    f"drift_paused_table_count FROM {FRESHNESS_VIEW} WHERE schema_name = 'base_orchard_partial'"
+                )
+                return cur.fetchone()
+
+    assert schema_row(timedelta(minutes=5)) == (
+        "partially_paused", True, "orchard_sync/base_orchard_partial", 1, 1, 0,
+    )
+    assert schema_row(timedelta(hours=3)) == ("stale", True, "partial_asset", 2, 1, 0)
