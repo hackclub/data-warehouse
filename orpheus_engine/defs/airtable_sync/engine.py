@@ -3459,7 +3459,10 @@ def sync_hot_tier_from_env(conn: Any, env_hot_ids: Iterable[str] | None = None) 
     automatic tiering (which demotes it once idle). Returns the number of table
     rows promoted.
     """
-    pins = list(dict.fromkeys(str(b).strip() for b in env_hot_ids if str(b).strip())) if env_hot_ids is not None else list(parse_hot_base_ids())
+    if env_hot_ids is None:
+        pins = list(parse_hot_base_ids())
+    else:
+        pins = list(dict.fromkeys(str(b).strip() for b in env_hot_ids if str(b).strip()))
     if not pins:
         return 0
     with conn.cursor() as cur:
