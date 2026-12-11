@@ -82,7 +82,10 @@ def test_sql_guard_matches_warehouse_mcp_statement_for_statement():
             f"warehouse_ops/sql_guard.py {name} differs from warehouse-mcp/db.py; copy it across"
         )
     # Everything validate_sql depends on in warehouse-mcp is copied.
-    needed = {"DANGEROUS_PATTERNS", "SQLValidationError", "_normalize_unicode", "_lex", "_LexResult",
+    needed = {"READ_ONLY_STATEMENTS", "EXPLAINABLE_STATEMENTS", "EXPLAIN_OPTIONS",
+              "DATA_MODIFYING_STATEMENTS", "CTE_BODY_OPENERS", "_STATEMENT_TOKEN",
+              "_forbidden_statement", "_skip_with_query_options", "_check_statement",
+              "SQLValidationError", "_normalize_unicode", "_lex", "_LexResult",
               "_skip_quoted", "_downcase_identifier", "_is_ident_start", "_is_ident_cont",
               "_is_dolq_cont", "_is_digit", "TRANSACTION_CONTROL_STATEMENTS",
               "PROCEDURAL_BLOCK_STATEMENTS", "FORBIDDEN_FUNCTIONS", "FORBIDDEN_FUNCTION_HINTS",

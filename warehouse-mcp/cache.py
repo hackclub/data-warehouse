@@ -19,6 +19,8 @@ class CachedQuery:
     created_at: float
     row_count: int
     subject: str | None = None
+    # True when the query returned more rows than were kept (the row limit).
+    truncated: bool = False
     
     def is_expired(self, ttl_seconds: int) -> bool:
         """Check if this cache entry has expired."""
@@ -58,6 +60,7 @@ class QueryCache:
         columns: List[str],
         *,
         subject: str | None = None,
+        truncated: bool = False,
     ) -> CachedQuery:
         """
         Store query results in the cache.
@@ -66,7 +69,8 @@ class QueryCache:
             sql: The SQL query that was executed
             rows: Query results as list of dicts
             columns: Column names
-            
+            truncated: The query had more rows than ``rows`` (it hit the row limit)
+
         Returns:
             The CachedQuery entry with its ID
         """
@@ -82,6 +86,7 @@ class QueryCache:
             created_at=time.time(),
             row_count=len(rows),
             subject=subject,
+            truncated=truncated,
         )
         self._cache[query_id] = entry
         return entry

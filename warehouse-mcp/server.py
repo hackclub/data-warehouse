@@ -21,10 +21,12 @@ import logging
 import os
 from pathlib import Path
 import time
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+import anyio
 from dotenv import load_dotenv
 from mcp.server import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -39,12 +41,16 @@ from oauth import OAuth
 
 import psycopg
 from db import (
+    LOCK_TIMEOUT_SECONDS,
+    MAX_RESULT_ROWS,
     SEARCH_FETCH_LIMIT,
+    STATEMENT_TIMEOUT_SECONDS,
     SQLValidationError,
     close_database,
     get_database,
     group_schemas,
     init_database,
+    query_deadline,
 )
 from discovery import (
     SEARCH_DEFAULT_LIMIT,
@@ -56,6 +62,13 @@ from discovery import (
     rank_schemas,
 )
 from cache import get_cache
+from results import (
+    DEFAULT_PREVIEW_CELL_CHARS,
+    FORMATS,
+    MAX_RESPONSE_CHARS,
+    render_rows,
+)
+from schema_renames import MISSING_OBJECT_SQLSTATES, rename_hint
 
 # Load environment variables
 load_dotenv(Path(__file__).with_name(".env"))
@@ -194,6 +207,102 @@ DISCOVERY_HINT = (
     "list_columns(..., search='...') filters a wide table's columns, and "
     "search_catalog(search='...') finds tables and columns by name everywhere."
 )
+
+# The warehouse runs PostgreSQL 17. Agents trip over the same few dialect points,
+# so the server instructions and the query tool's description list them.
+DIALECT_HINT = (
+    "SQL dialect: PostgreSQL 17, one read-only statement per query (SELECT, WITH, "
+    "VALUES, TABLE, EXPLAIN or SHOW). Common traps: "
+    "round() with decimal places needs numeric, so write round(x::numeric, 2) "
+    "(round(double precision, integer) does not exist); "
+    "integer division truncates (1/2 = 0), so cast one side: a::numeric / b; "
+    "unquoted names fold to lower case, so Orchard and Airtable columns in camelCase "
+    "must be double-quoted (\"createdAt\", \"userId\"); "
+    "strings take single quotes, identifiers double quotes; "
+    "ILIKE matches case-insensitively; dates: date_trunc('month', ts), ts::date, "
+    "now() - interval '7 days'; count(*) FILTER (WHERE ...) counts conditionally."
+)
+
+# What the query tool's reply says about time limits, size limits and long cells.
+LIMITS_HINT = (
+    f"Each query may run for about {STATEMENT_TIMEOUT_SECONDS:g} seconds and wait "
+    f"{LOCK_TIMEOUT_SECONDS:g} seconds for a lock. Results keep the first "
+    f"{MAX_RESULT_ROWS} rows; the reply says when there were more. The preview cuts "
+    f"cells at {DEFAULT_PREVIEW_CELL_CHARS} characters: pass max_cell_chars (0 = no "
+    "per-cell limit) to query or get_rows to read longer values, and format='json' "
+    "for exact values with newlines and quotes intact. Replies stay under "
+    f"{MAX_RESPONSE_CHARS} characters; page the rest with get_rows."
+)
+
+# Clients reach this server through a proxy that drops a request after 60 seconds.
+# A tool call (its audit record, the warehouse work, and the final audit record)
+# must end well before that, with a reply that says what happened.
+TOOL_TIMEOUT_SECONDS = 48.0
+# Margin between the database deadline and the tool's own backstop, so PostgreSQL
+# cancels a slow query (a clear error) before the backstop has to.
+QUERY_DEADLINE_MARGIN_SECONDS = 2.0
+# The final audit record is written even if the client has gone away, within this.
+AUDIT_FINALIZE_SECONDS = 6.0
+
+STATEMENT_TIMEOUT_HELP = (
+    "Query timed out: it ran past this tool's limit of about "
+    f"{STATEMENT_TIMEOUT_SECONDS:g} seconds per query (replies must arrive within the "
+    "client's 60-second limit), and PostgreSQL cancelled it. Running it again will "
+    "time out again. Make it cheaper: filter early (WHERE on a date or id range), "
+    "aggregate in SQL instead of returning raw rows, add LIMIT, prefer marts_* models "
+    "over large base_* tables, or split it (for example one month at a time). For "
+    "table sizes, list_tables gives approximate row counts without a scan."
+)
+LOCK_TIMEOUT_HELP = (
+    f"Query gave up after waiting {LOCK_TIMEOUT_SECONDS:g} seconds for a table lock. "
+    "A sync is most likely reloading or swapping in one of the tables it reads; "
+    "the query itself is fine. Retry in a minute or two. If it keeps failing, "
+    "marts_ops.asset_freshness shows when each table last synced."
+)
+POOL_TIMEOUT_HELP = (
+    "All warehouse connections are busy with other queries. Retry in a few seconds."
+)
+TOOL_TIMEOUT_HELP = (
+    "The request ran out of time (this tool answers within about "
+    f"{TOOL_TIMEOUT_SECONDS:g} seconds so replies arrive before the client's "
+    "60-second limit). "
+)
+MISSING_OBJECT_HELP = (
+    "Hint: find schemas with list_schemas(search='...'), tables with "
+    "list_tables(schema_name='...'), or any table or column with search_catalog(search='...')."
+)
+ROUND_DOUBLE_HELP = (
+    "Hint: PostgreSQL has round(numeric, integer) but not round(double precision, "
+    "integer): write round(x::numeric, 2)."
+)
+
+
+def describe_db_error(error: psycopg.Error) -> tuple[str, str]:
+    """(audit outcome, reply text) for a PostgreSQL error, with a hint when one helps."""
+    diag = error.diag
+    message = diag.message_primary if diag and diag.message_primary else str(error)
+    state = error.sqlstate
+    if state == "57014":  # query_canceled
+        if "statement timeout" in message:
+            return "timeout", STATEMENT_TIMEOUT_HELP
+        return "db_error", (
+            f"Database error: {message}. Another session cancelled this query "
+            "(an administrator or a monitoring job); it is safe to run it again."
+        )
+    if state == "55P03":  # lock_not_available
+        return "lock_timeout", f"{LOCK_TIMEOUT_HELP}\n(PostgreSQL said: {message})"
+    lines = [f"Database error: {message}"]
+    detail = diag.message_detail if diag else None
+    if detail:
+        lines.append(f"Detail: {detail}")
+    pg_hint = diag.message_hint if diag else None
+    if pg_hint:
+        lines.append(f"PostgreSQL hint: {pg_hint}")
+    if state in MISSING_OBJECT_SQLSTATES:
+        lines.append(rename_hint(state, message) or MISSING_OBJECT_HELP)
+    elif state == "42883" and "round(double precision" in message:
+        lines.append(ROUND_DOUBLE_HELP)
+    return "db_error", "\n".join(lines)
 
 # list_schemas: a filtered call returns at most LIST_SCHEMAS_DEFAULT_LIMIT schemas
 # unless the caller sets limit, and never more than LIST_SCHEMAS_MAX_LIMIT.
@@ -404,62 +513,74 @@ def _optional_str(arguments: dict[str, Any], key: str) -> str | None:
 
 
 # Create MCP server
-mcp = Server("warehouse-mcp", instructions=DISCOVERY_HINT + "\n\n" + FRESHNESS_HINT)
+mcp = Server(
+    "warehouse-mcp",
+    instructions="\n\n".join((DIALECT_HINT, DISCOVERY_HINT, FRESHNESS_HINT, LIMITS_HINT)),
+)
 
 # HTTP transport - messages path (root for Streamable HTTP compatibility)
 session_manager = StreamableHTTPSessionManager(app=mcp, stateless=True)
 
 
-def format_rows_for_display(rows: list[dict[str, Any]], columns: list[str], truncate_values: bool = False) -> str:
-    """Format rows as a readable table string.
+def format_rows_for_display(
+    rows: list[dict[str, Any]],
+    columns: list[str],
+    truncate_values: bool = False,
+) -> str:
+    """Rows as a text table; ``truncate_values`` cuts cells at the preview width."""
+    return render_rows(
+        rows, columns,
+        max_cell_chars=DEFAULT_PREVIEW_CELL_CHARS if truncate_values else 0,
+    ).text
 
-    Args:
-        rows: List of row dictionaries
-        columns: Column names in display order
-        truncate_values: If True, truncate cell values to 100 characters (for previews)
-    """
-    if not rows:
-        return "(no rows)"
 
-    max_value_len = 100 if truncate_values else None
+def _cell_args(arguments: dict[str, Any], default_cell_chars: int) -> tuple[int, str]:
+    """(max_cell_chars, format) from a tool call's arguments."""
+    max_cell_chars = _optional_int(arguments, "max_cell_chars", default_cell_chars)
+    fmt = arguments.get("format")
+    if fmt is None:
+        fmt = "table"
+    if fmt not in FORMATS:
+        raise ValueError(f"format must be one of: {', '.join(FORMATS)}")
+    return max_cell_chars, fmt
 
-    # Convert all values to strings, handling None and optional truncation
-    str_rows = []
-    for row in rows:
-        str_row = {}
-        for k, v in row.items():
-            if v is None:
-                str_row[k] = "NULL"
-            else:
-                s = str(v)
-                if max_value_len and len(s) > max_value_len:
-                    s = s[:max_value_len] + "..."
-                str_row[k] = s
-        str_rows.append(str_row)
 
-    # Calculate column widths based on actual content
-    widths = {col: len(col) for col in columns}
-    for row in str_rows:
-        for col in columns:
-            widths[col] = max(widths[col], len(row.get(col, "")))
-
-    # Build table
-    lines = []
-
-    # Header
-    header = " | ".join(col.ljust(widths[col]) for col in columns)
-    lines.append(header)
-    lines.append("-" * len(header))
-
-    # Rows
-    for row in str_rows:
-        line = " | ".join(
-            str(row.get(col, "")).ljust(widths[col])
-            for col in columns
+def _select_columns(arguments: dict[str, Any], columns: list[str]) -> list[str]:
+    """The ``columns`` argument checked against a result's columns, or all of them."""
+    wanted = arguments.get("columns")
+    if wanted is None:
+        return columns
+    if isinstance(wanted, str):
+        wanted = [wanted]
+    if not isinstance(wanted, list) or not wanted or not all(isinstance(c, str) for c in wanted):
+        raise ValueError("columns must be a non-empty list of column names")
+    unknown = [c for c in wanted if c not in columns]
+    if unknown:
+        raise ValueError(
+            f"unknown column(s) {', '.join(unknown)}; this result has: {', '.join(columns)}"
         )
-        lines.append(line)
+    return wanted
 
-    return "\n".join(lines)
+
+def _cells_cut_notice(cells_cut: int, max_cell_chars: int, how: str) -> str:
+    """Explain cut cells and how to read them in full."""
+    limit = max_cell_chars if max_cell_chars else MAX_RESPONSE_CHARS
+    return (
+        f"{cells_cut} cell{'s were' if cells_cut != 1 else ' was'} cut to {limit} characters "
+        f"(marked '... [+N chars]'). To read full values, {how}; max_cell_chars=0 removes "
+        f"the per-cell limit (a reply still stops at {MAX_RESPONSE_CHARS} characters), "
+        "and format='json' keeps newlines and quotes exact. No need for left()/substr()."
+    )
+
+
+def _truncation_warning(row_limit: int) -> str:
+    return (
+        f"WARNING: results truncated. The query returned more than {row_limit} rows; only "
+        f"the first {row_limit} were kept, so totals or lists built from them are incomplete. "
+        "Aggregate or filter in SQL (GROUP BY, count(*), WHERE), or page through the full "
+        "result with ORDER BY and LIMIT/OFFSET, or keyset pagination "
+        "(WHERE id > <last id> ORDER BY id LIMIT 5000)."
+    )
 
 
 @mcp.list_tools()
@@ -469,9 +590,12 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="query",
             description=(
-                "Execute a read-only SQL query against the data warehouse. "
+                "Execute a read-only SQL query against the data warehouse (PostgreSQL 17). "
                 "Returns a query_id for fetching more rows, plus a preview of results. "
-                "Use LIMIT in your SQL for large tables. Max 10,000 rows cached per query.\n\n"
+                f"Use LIMIT in your SQL for large tables. At most {MAX_RESULT_ROWS} rows are "
+                "kept per query; the reply warns when the query returned more.\n\n"
+                + DIALECT_HINT + "\n\n"
+                + LIMITS_HINT + "\n\n"
                 + DISCOVERY_HINT + "\n\n"
                 + FRESHNESS_HINT
             ),
@@ -480,12 +604,30 @@ async def list_tools() -> list[Tool]:
                 "properties": {
                     "sql": {
                         "type": "string",
-                        "description": "SQL SELECT query to execute"
+                        "description": "One read-only PostgreSQL 17 query (SELECT, WITH, VALUES, TABLE, EXPLAIN or SHOW)"
                     },
                     "preview_rows": {
                         "type": "integer",
                         "description": "Number of preview rows to return (default: 50)",
                         "default": 50
+                    },
+                    "max_cell_chars": {
+                        "type": "integer",
+                        "description": (
+                            f"Cut preview cells to this many characters (default "
+                            f"{DEFAULT_PREVIEW_CELL_CHARS}; 0 = no per-cell limit). The whole "
+                            f"reply stays under {MAX_RESPONSE_CHARS} characters."
+                        ),
+                        "default": DEFAULT_PREVIEW_CELL_CHARS
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": list(FORMATS),
+                        "description": (
+                            "'table' (default) or 'json': one JSON object per row, with "
+                            "newlines and quotes in values kept exact"
+                        ),
+                        "default": "table"
                     }
                 },
                 "required": ["sql"]
@@ -495,7 +637,9 @@ async def list_tools() -> list[Tool]:
             name="get_rows",
             description=(
                 "Get rows from a cached query result using pagination. "
-                "Use the query_id returned from the query tool."
+                "Use the query_id returned from the query tool. Cells are shown in full "
+                "unless max_cell_chars is set; to read one long value, pass its row's "
+                "offset, limit=1 and columns=['<column>']."
             ),
             inputSchema={
                 "type": "object",
@@ -513,6 +657,25 @@ async def list_tools() -> list[Tool]:
                         "type": "integer",
                         "description": "Maximum rows to return (default: 50)",
                         "default": 50
+                    },
+                    "columns": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional: only these columns, in this order"
+                    },
+                    "max_cell_chars": {
+                        "type": "integer",
+                        "description": (
+                            "Cut cells to this many characters (default 0 = no per-cell "
+                            f"limit). The whole reply stays under {MAX_RESPONSE_CHARS} characters."
+                        ),
+                        "default": 0
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": list(FORMATS),
+                        "description": "'table' (default) or 'json' (one JSON object per row)",
+                        "default": "table"
                     }
                 },
                 "required": ["query_id"]
@@ -539,6 +702,17 @@ async def list_tools() -> list[Tool]:
                         "type": "integer",
                         "description": "Maximum matching rows to return (default: 100)",
                         "default": 100
+                    },
+                    "max_cell_chars": {
+                        "type": "integer",
+                        "description": "Cut cells to this many characters (default 0 = no per-cell limit)",
+                        "default": 0
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": list(FORMATS),
+                        "description": "'table' (default) or 'json' (one JSON object per row)",
+                        "default": "table"
                     }
                 },
                 "required": ["query_id", "pattern"]
@@ -751,20 +925,23 @@ async def list_tools() -> list[Tool]:
     ]
 
 
+@dataclass
+class _CallState:
+    """What a tool call reports to the audit log."""
+
+    outcome: str = "ok"
+    row_count: int | None = None
+    query_id: str | None = None
+    error: str | None = None
+
+
 @mcp.call_tool()
 async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
-    """Handle tool calls."""
-    db = get_database()
-    cache = get_cache()
+    """Handle tool calls: audit, run within the time budget, explain failures."""
     user_info = _current_user.get()
     token_fp = _current_token_fp.get()
-    identity = _current_identity.get()
-    subject = identity["subject"] if identity else None
     started = time.monotonic()
-    outcome = "ok"
-    row_count: int | None = None
-    query_id_out: str | None = None
-    error_out: str | None = None
+    state = _CallState()
     request_id = uuid4().hex
     auth = _current_auth.get()
     session_hash = _current_session_hash.get()
@@ -776,329 +953,440 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
         )
 
     try:
-        if name == "query":
-            sql = arguments["sql"]
-            preview_rows = arguments.get("preview_rows", 50)
-
-            # Execute query with user attribution
-            rows, columns = await db.execute_query(sql, user_info=user_info)
-            
-            # Cache results
-            entry = cache.store(sql, rows, columns, subject=subject)
-            row_count = entry.row_count
-            query_id_out = entry.query_id
-            
-            # Format response
-            preview = rows[:preview_rows]
-            table = format_rows_for_display(preview, columns, truncate_values=True)
-            
-            result = (
-                f"Query ID: {entry.query_id}\n"
-                f"Total rows: {entry.row_count}\n"
-                f"Columns: {', '.join(columns)}\n\n"
-                f"Preview ({len(preview)} of {entry.row_count} rows):\n{table}"
-            )
-            
-            if entry.row_count > preview_rows:
-                result += f"\n\nUse get_rows(query_id='{entry.query_id}', offset={preview_rows}) for more rows."
-            
-            return [TextContent(type="text", text=result)]
-        
-        elif name == "get_rows":
-            query_id = arguments["query_id"]
-            offset = arguments.get("offset", 0)
-            limit = arguments.get("limit", 50)
-            
-            result = cache.get_rows(query_id, offset, limit, subject=subject)
-            if result is None:
-                outcome = "not_found"
-                return [TextContent(
-                    type="text",
-                    text=f"Query ID '{query_id}' not found or expired. Run a new query."
-                )]
-            
-            rows, total = result
-            row_count = len(rows)
-            entry = cache.get(query_id, subject=subject)
-            columns = entry.columns if entry else []
-            
-            table = format_rows_for_display(rows, columns)
-            
-            response = (
-                f"Rows {offset + 1}-{offset + len(rows)} of {total}:\n{table}"
-            )
-            
-            if offset + len(rows) < total:
-                response += f"\n\nMore rows available. Use offset={offset + limit} to continue."
-            
-            return [TextContent(type="text", text=response)]
-        
-        elif name == "grep_rows":
-            query_id = arguments["query_id"]
-            pattern = arguments["pattern"]
-            limit = arguments.get("limit", 100)
-            
-            result = cache.grep_rows(query_id, pattern, limit, subject=subject)
-            if result is None:
-                outcome = "not_found"
-                return [TextContent(
-                    type="text",
-                    text=f"Query ID '{query_id}' not found or expired. Run a new query."
-                )]
-            
-            rows, total_matches = result
-            row_count = len(rows)
-            entry = cache.get(query_id, subject=subject)
-            columns = entry.columns if entry else []
-            
-            table = format_rows_for_display(rows, columns)
-            
-            response = (
-                f"Found {total_matches} rows matching '{pattern}'.\n"
-                f"Showing {len(rows)} matches:\n{table}"
-            )
-            
-            return [TextContent(type="text", text=response)]
-        
-        elif name == "list_schemas":
-            prefix = _optional_str(arguments, "prefix")
-            search = _optional_str(arguments, "search")
-            limit = arguments.get("limit")
-            if limit is not None and (
-                isinstance(limit, bool) or not isinstance(limit, int) or limit < 0
-            ):
-                raise ValueError("limit must be a non-negative integer")
-            include_excluded = _optional_bool(arguments, "include_excluded")
-
-            entries = await db.list_schema_entries()
-            if prefix is None and search is None and limit is None:
-                visible = [entry.name for entry in entries if not entry.all_excluded]
-                row_count = len(visible)
-                hidden = len(entries) - len(visible)
-                return [TextContent(type="text", text=format_schema_overview(visible, hidden))]
-
-            # Rank every match so the reply can say how many were cut.
-            matches, hidden = rank_schemas(
-                entries, prefix=prefix, search=search, include_excluded=include_excluded
-            )
-            if limit is None:
-                effective_limit, limit_capped = LIST_SCHEMAS_DEFAULT_LIMIT, False
-            else:
-                effective_limit = min(limit, LIST_SCHEMAS_MAX_LIMIT)
-                limit_capped = limit > LIST_SCHEMAS_MAX_LIMIT
-            row_count = min(len(matches), effective_limit)
-            response = format_schema_matches(
-                matches, prefix, search, effective_limit, limit_capped, len(hidden)
-            )
-            return [TextContent(type="text", text=response)]
-
-        elif name == "list_tables":
-            schema_name = arguments["schema_name"]
-            search = _optional_str(arguments, "search")
-            include_dlt = _optional_bool(arguments, "include_dlt")
-            offset = _optional_int(arguments, "offset", 0)
-            limit = _optional_int(arguments, "limit", LIST_TABLES_DEFAULT_LIMIT, LIST_TABLES_MAX_LIMIT)
-
-            rows = await db.list_tables(schema_name)
-            if not rows:
-                row_count = 0
-                statuses = []
-                if schema_name.lower().startswith("base_orchard_"):
-                    statuses = await db._fetch_orchard_table_statuses(schema_name)
-                if statuses:
-                    lines = [f"No tables in {schema_name} in the warehouse yet. Orchard source tables:"]
-                    lines.extend(
-                        f"  - {row['source_schema']}.{row['table_name']} (status: {row['sync_status']})"
-                        + (f": {row['status_reason']}" if row.get("status_reason") else "")
-                        for row in statuses[:50]
-                    )
-                    if len(statuses) > 50:
-                        lines.append(f"  ... and {len(statuses) - 50} more")
-                    return [TextContent(type="text", text="\n".join(lines))]
-                if rows is None:
-                    outcome = "not_found"
-                    return [TextContent(
-                        type="text",
-                        text=(
-                            f"Schema '{schema_name}' not found. "
-                            "Find schemas with list_schemas(search='...')."
-                        ),
-                    )]
-                return [TextContent(type="text", text=f"No tables in {schema_name}.")]
-
-            text, row_count = format_tables_reply(
-                schema_name, rows, search=search, include_dlt=include_dlt,
-                offset=offset, limit=limit,
-                fetch_capped=len(rows) >= SEARCH_FETCH_LIMIT,
-            )
-            return [TextContent(type="text", text=text)]
-
-        elif name == "search_catalog":
-            search = _optional_str(arguments, "search")
-            if search is None:
-                raise ValueError("search must be a non-empty string")
-            schema_name = _optional_str(arguments, "schema_name")
-            prefix = _optional_str(arguments, "prefix")
-            include_dlt = _optional_bool(arguments, "include_dlt")
-            limit = _optional_int(arguments, "limit", SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT)
-
-            result = await db.search_catalog(
-                search, schema_name=schema_name, prefix=prefix, include_dlt=include_dlt
-            )
-            if schema_name:
-                scope = schema_name
-            elif prefix:
-                scope = f"schemas starting {prefix!r}"
-            else:
-                scope = ""
-            text, row_count = format_search_reply(
-                search, result, limit=limit, scope=scope, include_dlt=include_dlt
-            )
-            return [TextContent(type="text", text=text)]
-
-        elif name == "describe_schema":
-            schema_name = arguments["schema_name"]
-            description = await db.describe_schema(schema_name)
-            return [TextContent(type="text", text=description)]
-
-        elif name == "list_columns":
-            schema_name = arguments["schema_name"]
-            table_name = arguments["table_name"]
-            search = _optional_str(arguments, "search")
-            offset = arguments.get("offset", 0)
-            limit = arguments.get("limit", 100)
-
-            result = await db.list_columns(schema_name, table_name, offset, limit, search=search)
-            columns, total = result
-            orchard_status = getattr(result, "orchard_status", None)
-            airtable_status = getattr(result, "airtable_status", None)
-            unfiltered_total = getattr(result, "unfiltered_total", total)
-            if not isinstance(unfiltered_total, int):
-                unfiltered_total = total
-            row_count = len(columns)
-
-            if not columns:
-                status_blocks = []
-                if orchard_status:
-                    status_blocks.append(db._format_orchard_status_lines(orchard_status).rstrip())
-                if airtable_status:
-                    status_blocks.append(db._format_airtable_status_lines(airtable_status).rstrip())
-                if search is not None and unfiltered_total:
-                    return [TextContent(
-                        type="text",
-                        text=(
-                            f"No columns of {schema_name}.{table_name} match search={search!r} "
-                            f"({unfiltered_total} columns in all)."
-                        )
-                    )]
-                if status_blocks:
-                    return [TextContent(
-                        type="text",
-                        text=f"No materialized columns for {schema_name}.{table_name}.\n" + "\n".join(status_blocks)
-                    )]
-                return [TextContent(
-                    type="text",
-                    text=f"No columns found for {schema_name}.{table_name}"
-                )]
-
-            # Format as a table
-            if search is None:
-                header = f"Columns for {schema_name}.{table_name} ({offset + 1}-{offset + len(columns)} of {total}):"
-            else:
-                header = (
-                    f"Columns for {schema_name}.{table_name} matching search={search!r} "
-                    f"({offset + 1}-{offset + len(columns)} of {total} matching; "
-                    f"{unfiltered_total} columns in all):"
-                )
-            lines = [header]
-            if orchard_status:
-                lines.append(db._format_orchard_status_lines(orchard_status).rstrip())
-            if airtable_status:
-                lines.append(db._format_airtable_status_lines(airtable_status).rstrip())
-            with_comments = any(col.get('column_comment') for col in columns)
-            lines.append("")
-            if with_comments:
-                lines.append("| Column | Type | Nullable | Default | Comment |")
-                lines.append("|--------|------|----------|---------|---------|")
-            else:
-                lines.append("| Column | Type | Nullable | Default |")
-                lines.append("|--------|------|----------|---------|")
-
-            for col in columns:
-                col_name = col['column_name']
-                dtype = col['data_type']
-                if col.get('character_maximum_length'):
-                    dtype += f"({col['character_maximum_length']})"
-                nullable = "YES" if col['is_nullable'] == 'YES' else "NO"
-                default = str(col['column_default'])[:30] if col.get('column_default') else ""
-                line = f"| {col_name} | {dtype} | {nullable} | {default} |"
-                if with_comments:
-                    comment = " ".join(str(col.get('column_comment') or "").split())[:120]
-                    comment = comment.replace("|", "\\|")
-                    line += f" {comment} |"
-                lines.append(line)
-
-            if offset + len(columns) < total:
-                lines.append("")
-                lines.append(f"More columns available. Use offset={offset + limit} to continue.")
-
-            return [TextContent(type="text", text="\n".join(lines))]
-
-        else:
-            outcome = "unknown_tool"
-            return [TextContent(type="text", text=f"Unknown tool: {name}")]
-    
+        # The budget counts from the start of the call, the audit write included.
+        budget = TOOL_TIMEOUT_SECONDS - (time.monotonic() - started)
+        async with asyncio.timeout(budget):
+            with query_deadline(budget - QUERY_DEADLINE_MARGIN_SECONDS):
+                return await _dispatch(name, arguments, state)
     except asyncio.CancelledError:
-        outcome = "cancelled"
+        state.outcome = "cancelled"
         raise
+    except TimeoutError as e:
+        # db.QueryTimeout (no time left to start, or no answer from the
+        # warehouse), or this call's own backstop.
+        state.outcome = "timeout"
+        state.error = str(e) or "tool time budget exceeded"
+        return [TextContent(type="text", text=TOOL_TIMEOUT_HELP + (
+            f"The warehouse query did not finish: {e}. " if str(e) else ""
+        ) + "Make the query cheaper (filter, aggregate, LIMIT) or retry shortly.")]
     except SQLValidationError as e:
-        outcome = "validation_error"
-        error_out = with_list_tables_hint(str(e))
+        state.outcome = "validation_error"
+        state.error = with_list_tables_hint(str(e))
         # Safe to expose - these are intentional validation messages
-        return [TextContent(type="text", text=f"SQL validation error: {error_out}")]
+        return [TextContent(type="text", text=f"SQL validation error: {state.error}")]
     except ValueError as e:
-        outcome = "value_error"
-        error_out = str(e)
+        state.outcome = "value_error"
+        state.error = str(e)
         # Safe to expose - argument validation errors
         return [TextContent(type="text", text=f"Invalid argument: {e}")]
+    except PoolTimeout as e:
+        state.outcome = "pool_timeout"
+        state.error = str(e)
+        return [TextContent(type="text", text=POOL_TIMEOUT_HELP)]
     except psycopg.Error as e:
-        outcome = "db_error"
         # Safe to expose - PostgreSQL errors help users fix their queries
-        error_msg = e.diag.message_primary if e.diag and e.diag.message_primary else str(e)
-        error_out = error_msg
-        return [TextContent(type="text", text=f"Database error: {error_msg}")]
+        state.outcome, text = describe_db_error(e)
+        diag = e.diag
+        state.error = diag.message_primary if diag and diag.message_primary else str(e)
+        return [TextContent(type="text", text=text)]
     except Exception as e:
-        outcome = "internal_error"
-        error_out = type(e).__name__
+        state.outcome = "internal_error"
+        state.error = type(e).__name__
         # Log full exception for debugging, but don't expose details to client
         logger.exception("Tool execution error")
         # Return generic message to avoid leaking internal information
         return [TextContent(type="text", text="An internal error occurred. Please try again or contact support if the issue persists.")]
     finally:
+        await _finish_call(
+            name, arguments, state,
+            user_info=user_info, token_fp=token_fp, auth=auth, session_hash=session_hash,
+            started=started, request_id=request_id,
+        )
+
+
+async def _finish_call(
+    name: str,
+    arguments: dict[str, Any],
+    state: _CallState,
+    *,
+    user_info: tuple[str, str] | None,
+    token_fp: str | None,
+    auth: OAuth | None,
+    session_hash: str | None,
+    started: float,
+    request_id: str,
+) -> None:
+    """Write the call's final audit record, even when the call was cancelled.
+
+    A client that gives up (or a proxy that drops the request) cancels the call;
+    unprotected, the cancellation would also stop this write and leave the
+    mcp_tool_started record without an outcome. The write runs as its own task,
+    which this call waits for through any number of cancellations (asyncio's,
+    and anyio's, which the shielded scope holds off), for at most
+    AUDIT_FINALIZE_SECONDS so a slow audit database cannot hold the reply.
+    A cancellation received meanwhile is raised again once the record is written.
+    """
+
+    async def write() -> str | None:
         session_error = None
-        if auth and session_hash and outcome != "cancelled":
+        if auth and session_hash and state.outcome != "cancelled":
             try:
                 if not await auth.store.session_user_by_hash(session_hash, "mcp", auth.origin):
-                    outcome = "access_expired_or_revoked"
+                    state.outcome = "access_expired_or_revoked"
                     session_error = "Warehouse authorization expired or was revoked"
             except (psycopg.Error, PoolTimeout):
-                outcome = "authorization_unavailable"
+                state.outcome = "authorization_unavailable"
                 session_error = "Warehouse authorization is temporarily unavailable"
         await _emit_audit_log(
             tool=name,
             arguments=arguments,
             user_info=user_info,
             token_fp=token_fp,
-            outcome=outcome,
+            outcome=state.outcome,
             duration_ms=int((time.monotonic() - started) * 1000),
-            row_count=row_count,
-            query_id=query_id_out,
-            error=error_out,
+            row_count=state.row_count,
+            query_id=state.query_id,
+            error=state.error,
             request_id=request_id,
         )
-        if session_error:
-            raise RuntimeError(session_error)
+        return session_error
 
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + AUDIT_FINALIZE_SECONDS
+    task = asyncio.create_task(write())
+    cancelled = False
+    with anyio.CancelScope(shield=True):
+        while not task.done():
+            left = deadline - loop.time()
+            if left <= 0:
+                break
+            try:
+                await asyncio.wait({task}, timeout=left)
+            except asyncio.CancelledError:
+                cancelled = True
+    if not task.done():
+        task.cancel()
+        logger.error("Timed out writing the MCP audit record for request %s", request_id)
+        raise RuntimeError("Request audit is temporarily unavailable")
+    session_error = task.result()  # re-raises a failed audit write
+    if cancelled:
+        raise asyncio.CancelledError()
+    if session_error:
+        raise RuntimeError(session_error)
+
+
+async def _dispatch(name: str, arguments: dict[str, Any], state: _CallState) -> list[TextContent]:
+    """Run one tool."""
+    db = get_database()
+    cache = get_cache()
+    user_info = _current_user.get()
+    identity = _current_identity.get()
+    subject = identity["subject"] if identity else None
+
+    if name == "query":
+        sql = arguments.get("sql")
+        if not isinstance(sql, str) or not sql.strip():
+            raise ValueError("sql must be a non-empty string")
+        preview_rows = _optional_int(arguments, "preview_rows", 50, MAX_RESULT_ROWS)
+        max_cell_chars, fmt = _cell_args(arguments, DEFAULT_PREVIEW_CELL_CHARS)
+
+        # Execute query with user attribution
+        result = await db.execute_query(sql, user_info=user_info)
+        rows, columns = result
+        truncated = bool(getattr(result, "truncated", False))
+
+        entry = cache.store(sql, rows, columns, subject=subject, truncated=truncated)
+        state.row_count = entry.row_count
+        state.query_id = entry.query_id
+
+        rendered = render_rows(
+            rows[:preview_rows], columns, max_cell_chars=max_cell_chars, fmt=fmt
+        )
+        if truncated:
+            total = (
+                f"Total rows: more than {entry.row_count} (TRUNCATED: only the first "
+                f"{entry.row_count} were kept)"
+            )
+        else:
+            total = f"Total rows: {entry.row_count}"
+        parts = [
+            f"Query ID: {entry.query_id}\n{total}\nColumns: {', '.join(columns)}",
+            f"Preview ({rendered.rows_shown} of {entry.row_count} rows):\n{rendered.text}",
+        ]
+        if rendered.size_limited:
+            parts.append(
+                f"Reply size limit ({MAX_RESPONSE_CHARS} characters) reached after "
+                f"{rendered.rows_shown} rows."
+            )
+        if entry.row_count > rendered.rows_shown:
+            parts.append(
+                f"Use get_rows(query_id='{entry.query_id}', offset={rendered.rows_shown}) "
+                "for more rows."
+            )
+        if rendered.cells_cut:
+            parts.append(_cells_cut_notice(
+                rendered.cells_cut, max_cell_chars,
+                f"call get_rows(query_id='{entry.query_id}', offset=<row>, limit=1, "
+                "columns=['<column>']) (it shows cells in full), or run the query again "
+                "with a larger max_cell_chars",
+            ))
+        if truncated:
+            parts.append(_truncation_warning(entry.row_count))
+        return [TextContent(type="text", text="\n\n".join(parts))]
+
+    if name in ("get_rows", "grep_rows"):
+        query_id = arguments.get("query_id")
+        if not isinstance(query_id, str):
+            raise ValueError("query_id must be a string")
+        entry = cache.get(query_id, subject=subject)
+        if entry is None:
+            state.outcome = "not_found"
+            return [TextContent(
+                type="text",
+                text=f"Query ID '{query_id}' not found or expired. Run a new query."
+            )]
+        max_cell_chars, fmt = _cell_args(arguments, 0)
+
+        if name == "get_rows":
+            offset = _optional_int(arguments, "offset", 0)
+            limit = _optional_int(arguments, "limit", 50, MAX_RESULT_ROWS)
+            columns = _select_columns(arguments, entry.columns)
+            rows, total = cache.get_rows(query_id, offset, limit, subject=subject)
+            rendered = render_rows(rows, columns, max_cell_chars=max_cell_chars, fmt=fmt)
+            state.row_count = rendered.rows_shown
+            parts = [
+                f"Rows {offset + 1}-{offset + rendered.rows_shown} of {total}"
+                + (" (truncated result)" if entry.truncated else "")
+                + f":\n{rendered.text}"
+            ]
+            next_offset = offset + rendered.rows_shown
+            if rendered.size_limited:
+                parts.append(
+                    f"Reply size limit ({MAX_RESPONSE_CHARS} characters) reached. "
+                    f"Use offset={next_offset} to continue, or fewer columns."
+                )
+            elif next_offset < total:
+                parts.append(f"More rows available. Use offset={next_offset} to continue.")
+            if rendered.cells_cut:
+                parts.append(_cells_cut_notice(
+                    rendered.cells_cut, max_cell_chars,
+                    "call get_rows again with offset=<row>, limit=1, columns=['<column>'] "
+                    "and a larger max_cell_chars",
+                ))
+            if entry.truncated and next_offset >= total:
+                parts.append(_truncation_warning(total))
+            return [TextContent(type="text", text="\n\n".join(parts))]
+
+        pattern = arguments.get("pattern")
+        if not isinstance(pattern, str):
+            raise ValueError("pattern must be a string")
+        limit = _optional_int(arguments, "limit", 100, MAX_RESULT_ROWS)
+        rows, total_matches = cache.grep_rows(query_id, pattern, limit, subject=subject)
+        rendered = render_rows(rows, entry.columns, max_cell_chars=max_cell_chars, fmt=fmt)
+        state.row_count = rendered.rows_shown
+        parts = [
+            f"Found {total_matches} rows matching '{pattern}'"
+            + (f" in the first {entry.row_count} rows (truncated result)" if entry.truncated else "")
+            + f".\nShowing {rendered.rows_shown} matches:\n{rendered.text}"
+        ]
+        if rendered.size_limited:
+            parts.append(
+                f"Reply size limit ({MAX_RESPONSE_CHARS} characters) reached; narrow the "
+                "pattern or read rows with get_rows."
+            )
+        if rendered.cells_cut:
+            parts.append(_cells_cut_notice(
+                rendered.cells_cut, max_cell_chars, "call grep_rows with a larger max_cell_chars",
+            ))
+        return [TextContent(type="text", text="\n\n".join(parts))]
+
+    if name == "list_schemas":
+        prefix = _optional_str(arguments, "prefix")
+        search = _optional_str(arguments, "search")
+        limit = arguments.get("limit")
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int) or limit < 0
+        ):
+            raise ValueError("limit must be a non-negative integer")
+        include_excluded = _optional_bool(arguments, "include_excluded")
+
+        entries = await db.list_schema_entries()
+        if prefix is None and search is None and limit is None:
+            visible = [entry.name for entry in entries if not entry.all_excluded]
+            state.row_count = len(visible)
+            hidden = len(entries) - len(visible)
+            return [TextContent(type="text", text=format_schema_overview(visible, hidden))]
+
+        # Rank every match so the reply can say how many were cut.
+        matches, hidden = rank_schemas(
+            entries, prefix=prefix, search=search, include_excluded=include_excluded
+        )
+        if limit is None:
+            effective_limit, limit_capped = LIST_SCHEMAS_DEFAULT_LIMIT, False
+        else:
+            effective_limit = min(limit, LIST_SCHEMAS_MAX_LIMIT)
+            limit_capped = limit > LIST_SCHEMAS_MAX_LIMIT
+        state.row_count = min(len(matches), effective_limit)
+        response = format_schema_matches(
+            matches, prefix, search, effective_limit, limit_capped, len(hidden)
+        )
+        return [TextContent(type="text", text=response)]
+
+    elif name == "list_tables":
+        schema_name = arguments["schema_name"]
+        search = _optional_str(arguments, "search")
+        include_dlt = _optional_bool(arguments, "include_dlt")
+        offset = _optional_int(arguments, "offset", 0)
+        limit = _optional_int(arguments, "limit", LIST_TABLES_DEFAULT_LIMIT, LIST_TABLES_MAX_LIMIT)
+
+        rows = await db.list_tables(schema_name)
+        if not rows:
+            state.row_count = 0
+            statuses = []
+            if schema_name.lower().startswith("base_orchard_"):
+                statuses = await db._fetch_orchard_table_statuses(schema_name)
+            if statuses:
+                lines = [f"No tables in {schema_name} in the warehouse yet. Orchard source tables:"]
+                lines.extend(
+                    f"  - {row['source_schema']}.{row['table_name']} (status: {row['sync_status']})"
+                    + (f": {row['status_reason']}" if row.get("status_reason") else "")
+                    for row in statuses[:50]
+                )
+                if len(statuses) > 50:
+                    lines.append(f"  ... and {len(statuses) - 50} more")
+                return [TextContent(type="text", text="\n".join(lines))]
+            if rows is None:
+                state.outcome = "not_found"
+                return [TextContent(
+                    type="text",
+                    text=(
+                        f"Schema '{schema_name}' not found. "
+                        "Find schemas with list_schemas(search='...')."
+                    ),
+                )]
+            return [TextContent(type="text", text=f"No tables in {schema_name}.")]
+
+        text, state.row_count = format_tables_reply(
+            schema_name, rows, search=search, include_dlt=include_dlt,
+            offset=offset, limit=limit,
+            fetch_capped=len(rows) >= SEARCH_FETCH_LIMIT,
+        )
+        return [TextContent(type="text", text=text)]
+
+    elif name == "search_catalog":
+        search = _optional_str(arguments, "search")
+        if search is None:
+            raise ValueError("search must be a non-empty string")
+        schema_name = _optional_str(arguments, "schema_name")
+        prefix = _optional_str(arguments, "prefix")
+        include_dlt = _optional_bool(arguments, "include_dlt")
+        limit = _optional_int(arguments, "limit", SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT)
+
+        result = await db.search_catalog(
+            search, schema_name=schema_name, prefix=prefix, include_dlt=include_dlt
+        )
+        if schema_name:
+            scope = schema_name
+        elif prefix:
+            scope = f"schemas starting {prefix!r}"
+        else:
+            scope = ""
+        text, state.row_count = format_search_reply(
+            search, result, limit=limit, scope=scope, include_dlt=include_dlt
+        )
+        return [TextContent(type="text", text=text)]
+
+    elif name == "describe_schema":
+        schema_name = arguments["schema_name"]
+        description = await db.describe_schema(schema_name)
+        return [TextContent(type="text", text=description)]
+
+    elif name == "list_columns":
+        schema_name = arguments["schema_name"]
+        table_name = arguments["table_name"]
+        search = _optional_str(arguments, "search")
+        offset = arguments.get("offset", 0)
+        limit = arguments.get("limit", 100)
+
+        result = await db.list_columns(schema_name, table_name, offset, limit, search=search)
+        columns, total = result
+        orchard_status = getattr(result, "orchard_status", None)
+        airtable_status = getattr(result, "airtable_status", None)
+        unfiltered_total = getattr(result, "unfiltered_total", total)
+        if not isinstance(unfiltered_total, int):
+            unfiltered_total = total
+        state.row_count = len(columns)
+
+        if not columns:
+            status_blocks = []
+            if orchard_status:
+                status_blocks.append(db._format_orchard_status_lines(orchard_status).rstrip())
+            if airtable_status:
+                status_blocks.append(db._format_airtable_status_lines(airtable_status).rstrip())
+            if search is not None and unfiltered_total:
+                return [TextContent(
+                    type="text",
+                    text=(
+                        f"No columns of {schema_name}.{table_name} match search={search!r} "
+                        f"({unfiltered_total} columns in all)."
+                    )
+                )]
+            if status_blocks:
+                return [TextContent(
+                    type="text",
+                    text=f"No materialized columns for {schema_name}.{table_name}.\n" + "\n".join(status_blocks)
+                )]
+            return [TextContent(
+                type="text",
+                text=f"No columns found for {schema_name}.{table_name}"
+            )]
+
+        # Format as a table
+        if search is None:
+            header = f"Columns for {schema_name}.{table_name} ({offset + 1}-{offset + len(columns)} of {total}):"
+        else:
+            header = (
+                f"Columns for {schema_name}.{table_name} matching search={search!r} "
+                f"({offset + 1}-{offset + len(columns)} of {total} matching; "
+                f"{unfiltered_total} columns in all):"
+            )
+        lines = [header]
+        if orchard_status:
+            lines.append(db._format_orchard_status_lines(orchard_status).rstrip())
+        if airtable_status:
+            lines.append(db._format_airtable_status_lines(airtable_status).rstrip())
+        with_comments = any(col.get('column_comment') for col in columns)
+        lines.append("")
+        if with_comments:
+            lines.append("| Column | Type | Nullable | Default | Comment |")
+            lines.append("|--------|------|----------|---------|---------|")
+        else:
+            lines.append("| Column | Type | Nullable | Default |")
+            lines.append("|--------|------|----------|---------|")
+
+        for col in columns:
+            col_name = col['column_name']
+            dtype = col['data_type']
+            if col.get('character_maximum_length'):
+                dtype += f"({col['character_maximum_length']})"
+            nullable = "YES" if col['is_nullable'] == 'YES' else "NO"
+            default = str(col['column_default'])[:30] if col.get('column_default') else ""
+            line = f"| {col_name} | {dtype} | {nullable} | {default} |"
+            if with_comments:
+                comment = " ".join(str(col.get('column_comment') or "").split())[:120]
+                comment = comment.replace("|", "\\|")
+                line += f" {comment} |"
+            lines.append(line)
+
+        if offset + len(columns) < total:
+            lines.append("")
+            lines.append(f"More columns available. Use offset={offset + limit} to continue.")
+
+        return [TextContent(type="text", text="\n".join(lines))]
+
+    else:
+        state.outcome = "unknown_tool"
+        return [TextContent(type="text", text=f"Unknown tool: {name}")]
 
 
 async def app(scope, receive, send):

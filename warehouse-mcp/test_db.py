@@ -96,14 +96,18 @@ def test_catalog_tools_answer_the_same_as_under_a_superuser(server, monkeypatch)
 def test_the_tool_logs_in_as_its_own_limited_login(server, monkeypatch):
     async def use(database):
         rows, _ = await database.execute_query(
-            "SELECT current_user AS who, rolsuper, current_setting('lock_timeout') AS lock_timeout "
+            "SELECT current_user AS who, rolsuper, current_setting('lock_timeout') AS lock_timeout, "
+            "(SELECT setting::int FROM pg_settings WHERE name = 'statement_timeout') AS statement_ms "
             "FROM pg_roles WHERE rolname = current_user"
         )
         return rows[0]
 
-    assert _on_database(server.mcp_url(), monkeypatch, use) == {
-        "who": provision.MCP_ROLE, "rolsuper": False, "lock_timeout": "30s",
-    }
+    # The login's own limits (30s, 30min) are for other clients; each query's
+    # transaction sets shorter ones so replies beat the client's 60-second limit.
+    answer = _on_database(server.mcp_url(), monkeypatch, use)
+    assert answer["who"] == provision.MCP_ROLE and answer["rolsuper"] is False
+    assert answer["lock_timeout"] == "10s"
+    assert 35_000 <= answer["statement_ms"] <= 40_000
 
 
 @pytest.mark.parametrize(
@@ -142,6 +146,7 @@ def _retries(caplog) -> int:
 
 
 def test_lock_timeout_is_not_retried(server, monkeypatch, caplog, tight_limits):
+    monkeypatch.setattr(warehouse_db, "LOCK_TIMEOUT_SECONDS", 0.2)
     blocker = server.admin_connection(autocommit=False)
     try:
         with blocker.cursor() as cur:
@@ -373,7 +378,7 @@ def test_describe_schema_shows_the_freshness_views_and_their_comments(server, mo
         "SELECT 1 AS \u00e9$a$; SET statement_timeout = 0; SELECT 1 AS \u00e9$a$",
         "SELECT 1 AS x_$a$ FROM t WHERE $a$ = $a$ OR pg_sleep(1) IS NULL",
         # A -- comment ends at a carriage return too.
-        "SELECT 1 -- note\rSET statement_timeout = 0",
+        "SELECT 1 -- note\r; SET statement_timeout = 0",
         # E only starts an escape string at the start of a token.
         "SELECT xe'\\' AS a; SET statement_timeout = 0; SELECT '\\'",
         "SELECT 1; SELECT 2",
@@ -1226,3 +1231,134 @@ def test_discovery_tools_answer_through_the_server(server, monkeypatch):
         "  - base_airtable_disco_sync.signups.signup_email text [per-base sync]",
         "  - base_airtable_disco_may_7_2025.signups.signup_email text [secondary: dated copy]",
     ]
+
+
+# Query execution: keyword columns, truncation, time limits, rename hints.
+
+
+def test_columns_named_like_keywords_run_end_to_end(server, monkeypatch):
+    """owner, comment, lock, load, set and delete are ordinary column names."""
+    with server.admin() as conn, conn.cursor() as cur:
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS synced.repositories "
+            "(id int, owner text, comment text, lock bool, load int, set text, delete bool)"
+        )
+        cur.execute("TRUNCATE synced.repositories")
+        cur.execute("INSERT INTO synced.repositories VALUES (1, 'org', 'note', false, 3, 'a', false)")
+
+    async def use(database):
+        return await database.execute_query(
+            "WITH r AS (SELECT owner, comment, lock, load, set, delete FROM synced.repositories) "
+            "SELECT owner AS owner, comment, lock, load AS update, set, delete FROM r "
+            "ORDER BY owner, update",
+            user_info=("Test", "Agent"),
+        )
+
+    rows, columns = _on_database(server.mcp_url(), monkeypatch, use)
+    assert columns == ["owner", "comment", "lock", "update", "set", "delete"]
+    assert rows == [{"owner": "org", "comment": "note", "lock": False, "update": 3,
+                     "set": "a", "delete": False}]
+
+
+@pytest.mark.parametrize("returned, truncated", [(9, False), (10, False), (11, True), (500, True)])
+def test_truncation_tells_exactly_the_limit_from_more(server, monkeypatch, returned, truncated):
+    async def use(database):
+        return await database.execute_query(
+            f"SELECT g FROM generate_series(1, {returned}) g", max_rows=10
+        )
+
+    result = _on_database(server.mcp_url(), monkeypatch, use)
+    rows, _ = result
+    assert len(rows) == min(returned, 10)
+    assert result.truncated is truncated
+
+
+def test_statement_timeout_cancels_a_slow_query_server_side(server, monkeypatch, caplog):
+    monkeypatch.setattr(warehouse_db, "STATEMENT_TIMEOUT_SECONDS", 0.5)
+
+    async def use(database):
+        started = time.monotonic()
+        with pytest.raises(errors.QueryCanceled) as raised:
+            await database._run("SELECT pg_sleep(5)", None, 10)
+        return time.monotonic() - started, raised.value
+
+    elapsed, error = _on_database(server.mcp_url(), monkeypatch, use)
+    assert elapsed < 3
+    assert "statement timeout" in error.diag.message_primary
+    assert _retries(caplog) == 0
+
+
+def test_request_deadline_shortens_the_statement_timeout(server, monkeypatch):
+    """Under query_deadline(), PostgreSQL cancels the query before the deadline passes."""
+
+    async def use(database):
+        started = time.monotonic()
+        with warehouse_db.query_deadline(2.5):
+            with pytest.raises(errors.QueryCanceled):
+                await database._run("SELECT pg_sleep(10)", None, 10)
+            elapsed = time.monotonic() - started
+            # A nested deadline never extends the outer one.
+            with warehouse_db.query_deadline(10):
+                with pytest.raises(warehouse_db.QueryTimeout):
+                    await database._run("SELECT 1 AS ok", None, 10)
+        # The pooled connection is still usable afterwards.
+        rows, _ = await database._run("SELECT 1 AS ok", None, 10)
+        return elapsed, rows
+
+    elapsed, rows = _on_database(server.mcp_url(), monkeypatch, use)
+    assert elapsed < 4
+    assert rows == [{"ok": 1}]
+
+
+def test_no_time_left_fails_fast_without_querying(server, monkeypatch):
+    async def use(database):
+        with warehouse_db.query_deadline(0.5):
+            with pytest.raises(warehouse_db.QueryTimeout):
+                await database._run("SELECT 1", None, 10)
+
+    _on_database(server.mcp_url(), monkeypatch, use)
+
+
+def test_missing_pre_phase_2_names_get_a_rename_hint(server, monkeypatch):
+    """The real PostgreSQL messages for old names are the ones rename_hint reads."""
+    import schema_renames
+
+    async def use(database):
+        errors_seen = []
+        for sql in (
+            "SELECT * FROM loops.audience",
+            "SELECT * FROM warehouse_metadata.mirror_freshness",
+            "SELECT hcb.missing_function()",
+        ):
+            with pytest.raises(psycopg.Error) as raised:
+                await database.execute_query(sql)
+            errors_seen.append((raised.value.sqlstate, raised.value.diag.message_primary))
+        return errors_seen
+
+    seen = _on_database(server.mcp_url(), monkeypatch, use)
+    hints = [schema_renames.rename_hint(state, message) for state, message in seen]
+    assert "base_loops.audience" in hints[0]
+    assert "marts_ops.mirror_freshness" in hints[1]
+    assert seen[2][0] == "3F000" and '"base_hcb"' in hints[2]
+
+
+def test_query_tool_replies_explain_timeouts_and_renames(server, monkeypatch):
+    """End to end through the server: a timeout and an old schema name."""
+    try:
+        import server as mcp_server
+    except ImportError:
+        pytest.skip("needs the tool's environment (mcp)")
+    monkeypatch.setattr(warehouse_db, "STATEMENT_TIMEOUT_SECONDS", 0.5)
+
+    async def use(database):
+        monkeypatch.setattr(mcp_server, "get_database", lambda: database)
+        # pg_sleep is refused by validate_sql; a heavy cross join is not.
+        slow = await mcp_server.call_tool("query", {
+            "sql": "SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b"
+        })
+        renamed = await mcp_server.call_tool("query", {"sql": "SELECT * FROM loops.audience"})
+        return slow[0].text, renamed[0].text
+
+    slow, renamed = _on_database(server.mcp_url(), monkeypatch, use)
+    assert slow.startswith("Query timed out")
+    assert "base_loops.audience" in renamed and "does not exist" in renamed

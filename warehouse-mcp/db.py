@@ -3,6 +3,8 @@ PostgreSQL connection handling with read-only enforcement and SQL validation.
 """
 
 import asyncio
+import contextlib
+import contextvars
 import logging
 import os
 import re
@@ -41,6 +43,62 @@ RETRY_BACKOFF_SECONDS = 0.25
 # short so that if the warehouse is ever connection-saturated the MCP fails
 # fast with a clear error instead of hanging an interactive request.
 POOL_ACQUIRE_TIMEOUT_SECONDS = 10.0
+
+# Time limits. MCP clients reach this server through a proxy that drops a
+# request after 60 seconds, so a query must finish, or fail with a clear error,
+# well before that. The login's own limits (statement_timeout 30min,
+# lock_timeout 30s) are far longer, so each query's transaction sets its own:
+# - QUERY_DEADLINE_SECONDS bounds one _run call: waiting for a connection, the
+#   query, and any retry on a fresh connection. The server can shorten it per
+#   request with query_deadline() so the whole tool call fits.
+# - STATEMENT_TIMEOUT_SECONDS caps the statement; it is cut further to what is
+#   left of the deadline, so PostgreSQL cancels the query itself.
+# - LOCK_TIMEOUT_SECONDS caps waiting for a lock, typically behind a sync that
+#   is swapping in a reloaded table.
+# - CLIENT_TIMEOUT_GRACE_SECONDS: if the server never answers (a cut network),
+#   the client gives up this long after the statement timeout.
+QUERY_DEADLINE_SECONDS = 45.0
+STATEMENT_TIMEOUT_SECONDS = 40.0
+LOCK_TIMEOUT_SECONDS = 10.0
+CLIENT_TIMEOUT_GRACE_SECONDS = 3.0
+# A retry needs at least this much of the deadline left to be worth starting.
+MIN_ATTEMPT_SECONDS = 2.0
+
+# Most rows one query returns. One more is fetched to tell "exactly this many"
+# from "more than this many".
+MAX_RESULT_ROWS = 10000
+
+# The event-loop time by which the current request's queries must finish.
+_query_deadline: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "query_deadline", default=None
+)
+
+
+@contextlib.contextmanager
+def query_deadline(seconds: float):
+    """Queries run inside this block finish within ``seconds`` from now (or fail)."""
+    deadline = asyncio.get_running_loop().time() + seconds
+    current = _query_deadline.get()
+    token = _query_deadline.set(deadline if current is None else min(current, deadline))
+    try:
+        yield
+    finally:
+        _query_deadline.reset(token)
+
+
+class QueryTimeout(TimeoutError):
+    """A query ran out of its time budget (the server-side timeout or the client backstop)."""
+
+
+class QueryRows(tuple):
+    """``(rows, columns)`` with ``truncated``: True when the query had more than the rows returned."""
+
+    truncated: bool
+
+    def __new__(cls, rows: List[Dict[str, Any]], columns: List[str], truncated: bool = False):
+        obj = super().__new__(cls, (rows, columns))
+        obj.truncated = truncated
+        return obj
 
 # Hidden schemas (warehouse_catalog.json, "discoverable": false): dlt staging
 # copies and sync bookkeeping (ops), Metabase users' uploaded files
@@ -121,48 +179,23 @@ CONNECTION_LOST_SQLSTATES = {"57P01", "57P02", "57P03"}
 PROTOCOL_VIOLATION_SQLSTATE = "08P01"
 
 
-# SQL statements that are never allowed, even with read-only connection
-DANGEROUS_PATTERNS = [
-    r'\bINSERT\b',
-    r'\bUPDATE\b',
-    r'\bDELETE\b',
-    r'\bDROP\b',
-    r'\bTRUNCATE\b',
-    r'\bALTER\b',
-    r'\bCREATE\b',
-    r'\bGRANT\b',
-    r'\bREVOKE\b',
-    r'\bVACUUM\b',
-    r'\bREINDEX\b',
-    r'\bCLUSTER\b',
-    r'\bCOMMENT\b',
-    r'\bLOCK\b',
-    r'\bUNLOCK\b',
-    r'\bSET\b',
-    r'\bRESET\b',
-    r'\bDISCARD\b',
-    r'\bLISTEN\b',
-    r'\bNOTIFY\b',
-    r'\bLOAD\b',
-    r'\bCOPY\b',
-    # DO blocks are refused where a statement starts; see validate_sql.
-    # Additional dangerous patterns
-    r'\bEXECUTE\b',
-    r'\bPREPARE\b',
-    r'\bCALL\b',
-    r'\bIMPORT\b',
-    r'\bMERGE\b',
-    r'\bREFRESH\b',
-    r'\bSECURITY\b',
-    r'\bOWNER\b',
-    # SELECT INTO creates tables
-    r'\bSELECT\b[^;]*\bINTO\b\s+(?!STRICT\b|TEMP\b|TEMPORARY\b)',
-    r'\bINTO\s+(?:TEMP|TEMPORARY\s+)?TABLE\b',
-    # RAISE for DoS attacks
-    r'\bRAISE\b',
-    # Functions are checked by name against FORBIDDEN_FUNCTIONS in validate_sql,
-    # which also catches quoted and schema-qualified spellings.
-]
+# The statements a query may be. Everything else (SET, LOCK, LOAD, COMMENT ON,
+# ALTER ... OWNER TO, CREATE, GRANT, COPY, CALL, ...) is refused where it starts.
+# Keywords are checked by position, not anywhere in the text, so columns and
+# aliases that happen to be keywords (owner, comment, lock, load, set, delete,
+# update) are fine: PostgreSQL only runs those commands as whole statements.
+READ_ONLY_STATEMENTS = frozenset({'SELECT', 'WITH', 'VALUES', 'TABLE', 'EXPLAIN', 'SHOW'})
+# What EXPLAIN may wrap: EXPLAIN ANALYZE runs its statement.
+EXPLAINABLE_STATEMENTS = frozenset({'SELECT', 'WITH', 'VALUES', 'TABLE'})
+EXPLAIN_OPTIONS = frozenset({'ANALYZE', 'ANALYSE', 'VERBOSE'})
+# Data-modifying statements. Besides starting a statement, PostgreSQL accepts
+# them in exactly two places inside one: as a WITH query's body
+# (WITH x AS (DELETE ...)) and as the main statement after a WITH list
+# (WITH x AS (...) UPDATE ...). validate_sql refuses them in both.
+DATA_MODIFYING_STATEMENTS = frozenset({'INSERT', 'UPDATE', 'DELETE', 'MERGE'})
+# Words before the "(" that opens a WITH query's body: AS, or [NOT] MATERIALIZED.
+CTE_BODY_OPENERS = frozenset({'AS', 'MATERIALIZED'})
+_STATEMENT_TOKEN = re.compile(r"[A-Z_][A-Z0-9_$]*|[0-9][A-Z0-9_.$]*|''|\S")
 
 
 class SQLValidationError(Exception):
@@ -549,21 +582,114 @@ def validate_sql(sql: str) -> None:
     if len(statements) > 1:
         raise SQLValidationError("Only one SQL statement is allowed per query")
     for statement in statements:
-        first = re.match(r'\s*\(*\s*([A-Z_]+)', statement)
-        if first and first.group(1) in PROCEDURAL_BLOCK_STATEMENTS:
-            raise SQLValidationError(
-                "DO blocks are not allowed (they run procedural code this tool cannot"
-                " check); write the query as a single SELECT"
-            )
-        if first and first.group(1) in TRANSACTION_CONTROL_STATEMENTS:
-            raise SQLValidationError(
-                f"SQL contains forbidden statement pattern: {first.group(1)}"
-            )
+        _check_statement(_STATEMENT_TOKEN.findall(statement))
 
-    for pattern in DANGEROUS_PATTERNS:
-        if re.search(pattern, cleaned, re.IGNORECASE):
+
+def _forbidden_statement(word: str) -> SQLValidationError:
+    if word in PROCEDURAL_BLOCK_STATEMENTS:
+        return SQLValidationError(
+            "DO blocks are not allowed (they run procedural code this tool cannot"
+            " check); write the query as a single SELECT"
+        )
+    if word in DATA_MODIFYING_STATEMENTS:
+        return SQLValidationError(
+            f"SQL contains a forbidden statement: {word} (the warehouse is read-only;"
+            " queries may only read data)"
+        )
+    if word != '_IDENT_' and (word[:1].isalpha() or word[:1] == '_'):
+        return SQLValidationError(
+            f"SQL contains a forbidden statement: {word} (only read-only queries are"
+            " allowed: SELECT, WITH, VALUES, TABLE, EXPLAIN or SHOW)"
+        )
+    return SQLValidationError(
+        "A query must start with SELECT, WITH, VALUES, TABLE, EXPLAIN or SHOW"
+    )
+
+
+def _skip_with_query_options(tokens: list, i: int) -> int:
+    """Skip SEARCH ... SET col and CYCLE ... USING col after a WITH query's body."""
+    while i < len(tokens) and tokens[i] in ('SEARCH', 'CYCLE'):
+        end = 'SET' if tokens[i] == 'SEARCH' else 'USING'
+        while i < len(tokens) and tokens[i] != end:
+            i += 1
+        i += 2  # the end word and the column it names
+    return i
+
+
+def _check_statement(tokens: list) -> None:
+    """Refuse anything in one statement's tokens that is not a plain read.
+
+    ``tokens`` are uppercase words, numbers and single punctuation marks of the
+    code the lexer kept (strings are ``''``, quoted identifiers ``_IDENT_``).
+    """
+    i = 0
+    while i < len(tokens) and tokens[i] == '(':
+        i += 1
+    if i == len(tokens):
+        return
+    first = tokens[i]
+    if first in TRANSACTION_CONTROL_STATEMENTS:
+        raise SQLValidationError(f"SQL contains a forbidden statement: {first}")
+    if first not in READ_ONLY_STATEMENTS:
+        raise _forbidden_statement(first)
+    # Where a statement starts inside this one: after leading "(", and after
+    # EXPLAIN and its options. A WITH list may start at either.
+    starts = {i}
+    if first == 'EXPLAIN':
+        i += 1
+        if i < len(tokens) and tokens[i] == '(':
+            depth = 0
+            while i < len(tokens):
+                depth += {'(': 1, ')': -1}.get(tokens[i], 0)
+                i += 1
+                if depth == 0:
+                    break
+        else:
+            while i < len(tokens) and tokens[i] in EXPLAIN_OPTIONS:
+                i += 1
+        while i < len(tokens) and tokens[i] == '(':
+            i += 1
+        target = tokens[i] if i < len(tokens) else ''
+        if target not in EXPLAINABLE_STATEMENTS:
+            raise _forbidden_statement(target or 'EXPLAIN')
+        starts.add(i)
+
+    with_lists = set()  # paren depths with a WITH list still open
+    opened = []         # per open "(": True when it opens a WITH query's body
+    for k, tok in enumerate(tokens):
+        prev = tokens[k - 1] if k else None
+        nxt = tokens[k + 1] if k + 1 < len(tokens) else None
+        if tok == '(':
+            body = prev in CTE_BODY_OPENERS and len(opened) in with_lists
+            opened.append(body)
+            if body and nxt in DATA_MODIFYING_STATEMENTS:
+                raise _forbidden_statement(nxt)
+        elif tok == ')':
+            if opened and opened.pop():
+                after = _skip_with_query_options(tokens, k + 1)
+                following = tokens[after] if after < len(tokens) else None
+                if following != ',':
+                    # The WITH list is over: what follows is its main statement.
+                    with_lists.discard(len(opened))
+                    if following in DATA_MODIFYING_STATEMENTS:
+                        raise _forbidden_statement(following)
+        elif tok == 'WITH' and (k in starts or prev == '('):
+            with_lists.add(len(opened))
+        elif tok == 'INTO':
+            # INTO is a reserved word: unquoted, it only appears in SELECT INTO
+            # (which creates a table) and in INSERT/MERGE INTO.
             raise SQLValidationError(
-                f"SQL contains forbidden statement pattern: {pattern.replace(chr(92), '')}"
+                "SQL contains a forbidden clause: INTO (SELECT ... INTO creates a table;"
+                " the warehouse is read-only)"
+            )
+        elif tok == 'FOR' and (
+            nxt in ('UPDATE', 'SHARE')
+            or tokens[k + 1:k + 4] == ['NO', 'KEY', 'UPDATE']
+            or tokens[k + 1:k + 3] == ['KEY', 'SHARE']
+        ):
+            raise SQLValidationError(
+                "Row-locking clauses (FOR UPDATE, FOR SHARE) are not allowed: queries"
+                " are read-only and must not lock rows other users are loading"
             )
 
 
@@ -771,19 +897,20 @@ class Database:
     async def execute_query(
         self,
         sql: str,
-        max_rows: int = 10000,
+        max_rows: int = MAX_RESULT_ROWS,
         user_info: tuple[str, str] | None = None
-    ) -> tuple[List[Dict[str, Any]], List[str]]:
+    ) -> QueryRows:
         """
         Execute a read-only SQL query and return results.
 
         Args:
             sql: The SQL query to execute
-            max_rows: Maximum number of rows to return (default 10000)
+            max_rows: Maximum number of rows to return (default MAX_RESULT_ROWS)
             user_info: Optional (firstname, lastname) tuple for SQL attribution
 
         Returns:
-            Tuple of (rows as list of dicts, column names)
+            QueryRows: (rows as list of dicts, column names), with ``truncated``
+            set when the query had more than ``max_rows`` rows.
 
         Raises:
             SQLValidationError: If SQL contains forbidden statements
@@ -805,18 +932,18 @@ class Database:
         self,
         sql: str,
         params: tuple,
-        max_rows: int = 10000
-    ) -> tuple[List[Dict[str, Any]], List[str]]:
+        max_rows: int = MAX_RESULT_ROWS
+    ) -> QueryRows:
         """
         Execute a parameterized read-only SQL query and return results.
 
         Args:
             sql: The SQL query with %s placeholders
             params: Tuple of parameters to substitute
-            max_rows: Maximum number of rows to return (default 10000)
+            max_rows: Maximum number of rows to return (default MAX_RESULT_ROWS)
 
         Returns:
-            Tuple of (rows as list of dicts, column names)
+            QueryRows: (rows as list of dicts, column names), with ``truncated``
         """
         return await self._run(sql, params, max_rows)
 
@@ -825,7 +952,7 @@ class Database:
         sql: str,
         params: Optional[tuple],
         max_rows: int,
-    ) -> tuple[List[Dict[str, Any]], List[str]]:
+    ) -> QueryRows:
         """
         Acquire a pooled connection and run a read-only query, retrying on a
         fresh connection if the one we got turns out to be dead.
@@ -836,29 +963,36 @@ class Database:
         idempotent, retrying on a new connection is safe and keeps a dropped
         connection from surfacing as a confusing error -- or, worse, being
         misread by an agent as an empty result.
+
+        Everything, retries included, ends by the deadline (QUERY_DEADLINE_SECONDS,
+        or sooner under query_deadline()). The statement and lock timeouts are set
+        for this transaction only, so PostgreSQL cancels a slow query itself
+        (QueryCanceled, LockNotAvailable); QueryTimeout is raised if there is no
+        time left to start, or the server never answers.
         """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + QUERY_DEADLINE_SECONDS
+        outer = _query_deadline.get()
+        if outer is not None:
+            deadline = min(deadline, outer)
         for attempt in range(1, MAX_QUERY_ATTEMPTS + 1):
+            remaining = deadline - loop.time()
+            if remaining < MIN_ATTEMPT_SECONDS:
+                raise QueryTimeout(
+                    f"the query's {QUERY_DEADLINE_SECONDS:g}-second time budget ran out"
+                    " before it could run"
+                )
             try:
-                async with self._pool.connection(timeout=POOL_ACQUIRE_TIMEOUT_SECONDS) as conn:
-                    # READ ONLY, and always rolled back: anything the query
-                    # changes in the session (SET, set_config) is undone.
-                    async with conn.transaction(force_rollback=True):
-                        await conn.execute("SET TRANSACTION READ ONLY")
-                        async with conn.cursor() as cur:
-                            # Pipeline mode sends the query with the extended
-                            # protocol, where PostgreSQL itself refuses more
-                            # than one statement, so nothing can follow a
-                            # COMMIT that slips past validate_sql.
-                            async with conn.pipeline() as pipeline:
-                                await cur.execute(sql, params)
-                                await pipeline.sync()
-
-                            if cur.description is None:
-                                return [], []
-
-                            columns = [desc[0] for desc in cur.description]
-                            rows = await cur.fetchmany(max_rows)
-                            return [dict(row) for row in rows], columns
+                async with asyncio.timeout(remaining + CLIENT_TIMEOUT_GRACE_SECONDS):
+                    return await self._run_once(
+                        sql, params, max_rows, deadline=deadline, loop=loop
+                    )
+            except TimeoutError as e:
+                if isinstance(e, QueryTimeout):
+                    raise
+                raise QueryTimeout(
+                    "the warehouse did not answer within the query's time budget"
+                ) from None
             except PoolTimeout:
                 # The pool itself couldn't hand us a connection (warehouse is
                 # connection-saturated). Retrying just stacks more timeouts, so
@@ -875,6 +1009,56 @@ class Database:
 
         # Unreachable: the loop either returns or raises.
         raise RuntimeError("query retry loop exited without a result")
+
+    async def _run_once(
+        self,
+        sql: str,
+        params: Optional[tuple],
+        max_rows: int,
+        *,
+        deadline: float,
+        loop: asyncio.AbstractEventLoop,
+    ) -> QueryRows:
+        """One attempt of _run on one pooled connection."""
+        acquire = min(POOL_ACQUIRE_TIMEOUT_SECONDS, max(deadline - loop.time(), 0.1))
+        async with self._pool.connection(timeout=acquire) as conn:
+            # READ ONLY, and always rolled back: anything the query
+            # changes in the session (SET, set_config) is undone.
+            async with conn.transaction(force_rollback=True):
+                await conn.execute("SET TRANSACTION READ ONLY")
+                # This transaction's limits: what is left of the deadline,
+                # capped, so PostgreSQL cancels the query before the deadline.
+                remaining = deadline - loop.time()
+                if remaining < MIN_ATTEMPT_SECONDS / 2:
+                    raise QueryTimeout(
+                        "the query's time budget ran out while waiting for a connection"
+                    )
+                statement_ms = max(int(min(STATEMENT_TIMEOUT_SECONDS, remaining) * 1000), 1)
+                lock_ms = min(int(LOCK_TIMEOUT_SECONDS * 1000), statement_ms)
+                await conn.execute(
+                    "SELECT pg_catalog.set_config('statement_timeout', %s, true),"
+                    " pg_catalog.set_config('lock_timeout', %s, true)",
+                    (f"{statement_ms}ms", f"{lock_ms}ms"),
+                )
+                async with conn.cursor() as cur:
+                    # Pipeline mode sends the query with the extended
+                    # protocol, where PostgreSQL itself refuses more
+                    # than one statement, so nothing can follow a
+                    # COMMIT that slips past validate_sql.
+                    async with conn.pipeline() as pipeline:
+                        await cur.execute(sql, params)
+                        await pipeline.sync()
+
+                    if cur.description is None:
+                        return QueryRows([], [])
+
+                    columns = [desc[0] for desc in cur.description]
+                    # One extra row tells "exactly max_rows" from "more".
+                    rows = await cur.fetchmany(max_rows + 1)
+                    truncated = len(rows) > max_rows
+                    return QueryRows(
+                        [dict(row) for row in rows[:max_rows]], columns, truncated
+                    )
 
     async def _fetch_unmaterialized_orchard_schemas(
         self,

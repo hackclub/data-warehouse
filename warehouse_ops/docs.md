@@ -270,7 +270,9 @@ The rules, the same as the warehouse-mcp query tool's:
 - One statement: a `SELECT`, `VALUES`, `TABLE` or `WITH … SELECT`. No writes,
   DDL, `SET`, transaction control, `DO`, `COPY`, `EXPLAIN` or `$1`
   parameters, and no function that sleeps, signals other sessions, reads
-  files or runs text as SQL (`400` says which).
+  files or runs text as SQL (`400` says which). Statements are checked by
+  position, so columns and aliases named like keywords (`owner`, `comment`,
+  `lock`, `set`, `delete`) are fine; `SELECT … INTO` and `FOR UPDATE` are not.
 - It runs as its own read-only login (not the ops login), in a read-only
   transaction that is always rolled back. A query past `timeout_seconds` is
   cancelled (`400`). A few queries run at once per server (`429` beyond that).

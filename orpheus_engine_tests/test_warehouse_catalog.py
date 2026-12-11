@@ -524,6 +524,9 @@ def test_no_code_uses_a_previous_name():
     allowed = {
         # The cutover and Phase 1 scripts name the old schemas on purpose.
         "scripts/schema_reorg_cutover.py", "scripts/phase1_schema_prep.py",
+        # warehouse-mcp's hints for queries that still use an old name, and their tests.
+        "warehouse-mcp/schema_renames.py", "warehouse-mcp/test_schema_renames.py",
+        "warehouse-mcp/test_db.py",
     }
     offenders = []
     roots = [REPO_ROOT / "orpheus_engine", REPO_ROOT / "orpheus_engine_dbt" / "models",

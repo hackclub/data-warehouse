@@ -23,48 +23,28 @@ import re
 import unicodedata
 
 
-# SQL statements that are never allowed, even with read-only connection
-DANGEROUS_PATTERNS = [
-    r'\bINSERT\b',
-    r'\bUPDATE\b',
-    r'\bDELETE\b',
-    r'\bDROP\b',
-    r'\bTRUNCATE\b',
-    r'\bALTER\b',
-    r'\bCREATE\b',
-    r'\bGRANT\b',
-    r'\bREVOKE\b',
-    r'\bVACUUM\b',
-    r'\bREINDEX\b',
-    r'\bCLUSTER\b',
-    r'\bCOMMENT\b',
-    r'\bLOCK\b',
-    r'\bUNLOCK\b',
-    r'\bSET\b',
-    r'\bRESET\b',
-    r'\bDISCARD\b',
-    r'\bLISTEN\b',
-    r'\bNOTIFY\b',
-    r'\bLOAD\b',
-    r'\bCOPY\b',
-    # DO blocks are refused where a statement starts; see validate_sql.
-    # Additional dangerous patterns
-    r'\bEXECUTE\b',
-    r'\bPREPARE\b',
-    r'\bCALL\b',
-    r'\bIMPORT\b',
-    r'\bMERGE\b',
-    r'\bREFRESH\b',
-    r'\bSECURITY\b',
-    r'\bOWNER\b',
-    # SELECT INTO creates tables
-    r'\bSELECT\b[^;]*\bINTO\b\s+(?!STRICT\b|TEMP\b|TEMPORARY\b)',
-    r'\bINTO\s+(?:TEMP|TEMPORARY\s+)?TABLE\b',
-    # RAISE for DoS attacks
-    r'\bRAISE\b',
-    # Functions are checked by name against FORBIDDEN_FUNCTIONS in validate_sql,
-    # which also catches quoted and schema-qualified spellings.
-]
+# The statements a query may be. Everything else (SET, LOCK, LOAD, COMMENT ON,
+# ALTER ... OWNER TO, CREATE, GRANT, COPY, CALL, ...) is refused where it starts.
+# Keywords are checked by position, not anywhere in the text, so columns and
+# aliases that happen to be keywords (owner, comment, lock, load, set, delete,
+# update) are fine: PostgreSQL only runs those commands as whole statements.
+READ_ONLY_STATEMENTS = frozenset({'SELECT', 'WITH', 'VALUES', 'TABLE', 'EXPLAIN', 'SHOW'})
+
+# What EXPLAIN may wrap: EXPLAIN ANALYZE runs its statement.
+EXPLAINABLE_STATEMENTS = frozenset({'SELECT', 'WITH', 'VALUES', 'TABLE'})
+
+EXPLAIN_OPTIONS = frozenset({'ANALYZE', 'ANALYSE', 'VERBOSE'})
+
+# Data-modifying statements. Besides starting a statement, PostgreSQL accepts
+# them in exactly two places inside one: as a WITH query's body
+# (WITH x AS (DELETE ...)) and as the main statement after a WITH list
+# (WITH x AS (...) UPDATE ...). validate_sql refuses them in both.
+DATA_MODIFYING_STATEMENTS = frozenset({'INSERT', 'UPDATE', 'DELETE', 'MERGE'})
+
+# Words before the "(" that opens a WITH query's body: AS, or [NOT] MATERIALIZED.
+CTE_BODY_OPENERS = frozenset({'AS', 'MATERIALIZED'})
+
+_STATEMENT_TOKEN = re.compile(r"[A-Z_][A-Z0-9_$]*|[0-9][A-Z0-9_.$]*|''|\S")
 
 
 class SQLValidationError(Exception):
@@ -457,19 +437,112 @@ def validate_sql(sql: str) -> None:
     if len(statements) > 1:
         raise SQLValidationError("Only one SQL statement is allowed per query")
     for statement in statements:
-        first = re.match(r'\s*\(*\s*([A-Z_]+)', statement)
-        if first and first.group(1) in PROCEDURAL_BLOCK_STATEMENTS:
-            raise SQLValidationError(
-                "DO blocks are not allowed (they run procedural code this tool cannot"
-                " check); write the query as a single SELECT"
-            )
-        if first and first.group(1) in TRANSACTION_CONTROL_STATEMENTS:
-            raise SQLValidationError(
-                f"SQL contains forbidden statement pattern: {first.group(1)}"
-            )
+        _check_statement(_STATEMENT_TOKEN.findall(statement))
 
-    for pattern in DANGEROUS_PATTERNS:
-        if re.search(pattern, cleaned, re.IGNORECASE):
+
+def _forbidden_statement(word: str) -> SQLValidationError:
+    if word in PROCEDURAL_BLOCK_STATEMENTS:
+        return SQLValidationError(
+            "DO blocks are not allowed (they run procedural code this tool cannot"
+            " check); write the query as a single SELECT"
+        )
+    if word in DATA_MODIFYING_STATEMENTS:
+        return SQLValidationError(
+            f"SQL contains a forbidden statement: {word} (the warehouse is read-only;"
+            " queries may only read data)"
+        )
+    if word != '_IDENT_' and (word[:1].isalpha() or word[:1] == '_'):
+        return SQLValidationError(
+            f"SQL contains a forbidden statement: {word} (only read-only queries are"
+            " allowed: SELECT, WITH, VALUES, TABLE, EXPLAIN or SHOW)"
+        )
+    return SQLValidationError(
+        "A query must start with SELECT, WITH, VALUES, TABLE, EXPLAIN or SHOW"
+    )
+
+
+def _skip_with_query_options(tokens: list, i: int) -> int:
+    """Skip SEARCH ... SET col and CYCLE ... USING col after a WITH query's body."""
+    while i < len(tokens) and tokens[i] in ('SEARCH', 'CYCLE'):
+        end = 'SET' if tokens[i] == 'SEARCH' else 'USING'
+        while i < len(tokens) and tokens[i] != end:
+            i += 1
+        i += 2  # the end word and the column it names
+    return i
+
+
+def _check_statement(tokens: list) -> None:
+    """Refuse anything in one statement's tokens that is not a plain read.
+
+    ``tokens`` are uppercase words, numbers and single punctuation marks of the
+    code the lexer kept (strings are ``''``, quoted identifiers ``_IDENT_``).
+    """
+    i = 0
+    while i < len(tokens) and tokens[i] == '(':
+        i += 1
+    if i == len(tokens):
+        return
+    first = tokens[i]
+    if first in TRANSACTION_CONTROL_STATEMENTS:
+        raise SQLValidationError(f"SQL contains a forbidden statement: {first}")
+    if first not in READ_ONLY_STATEMENTS:
+        raise _forbidden_statement(first)
+    # Where a statement starts inside this one: after leading "(", and after
+    # EXPLAIN and its options. A WITH list may start at either.
+    starts = {i}
+    if first == 'EXPLAIN':
+        i += 1
+        if i < len(tokens) and tokens[i] == '(':
+            depth = 0
+            while i < len(tokens):
+                depth += {'(': 1, ')': -1}.get(tokens[i], 0)
+                i += 1
+                if depth == 0:
+                    break
+        else:
+            while i < len(tokens) and tokens[i] in EXPLAIN_OPTIONS:
+                i += 1
+        while i < len(tokens) and tokens[i] == '(':
+            i += 1
+        target = tokens[i] if i < len(tokens) else ''
+        if target not in EXPLAINABLE_STATEMENTS:
+            raise _forbidden_statement(target or 'EXPLAIN')
+        starts.add(i)
+
+    with_lists = set()  # paren depths with a WITH list still open
+    opened = []         # per open "(": True when it opens a WITH query's body
+    for k, tok in enumerate(tokens):
+        prev = tokens[k - 1] if k else None
+        nxt = tokens[k + 1] if k + 1 < len(tokens) else None
+        if tok == '(':
+            body = prev in CTE_BODY_OPENERS and len(opened) in with_lists
+            opened.append(body)
+            if body and nxt in DATA_MODIFYING_STATEMENTS:
+                raise _forbidden_statement(nxt)
+        elif tok == ')':
+            if opened and opened.pop():
+                after = _skip_with_query_options(tokens, k + 1)
+                following = tokens[after] if after < len(tokens) else None
+                if following != ',':
+                    # The WITH list is over: what follows is its main statement.
+                    with_lists.discard(len(opened))
+                    if following in DATA_MODIFYING_STATEMENTS:
+                        raise _forbidden_statement(following)
+        elif tok == 'WITH' and (k in starts or prev == '('):
+            with_lists.add(len(opened))
+        elif tok == 'INTO':
+            # INTO is a reserved word: unquoted, it only appears in SELECT INTO
+            # (which creates a table) and in INSERT/MERGE INTO.
             raise SQLValidationError(
-                f"SQL contains forbidden statement pattern: {pattern.replace(chr(92), '')}"
+                "SQL contains a forbidden clause: INTO (SELECT ... INTO creates a table;"
+                " the warehouse is read-only)"
+            )
+        elif tok == 'FOR' and (
+            nxt in ('UPDATE', 'SHARE')
+            or tokens[k + 1:k + 4] == ['NO', 'KEY', 'UPDATE']
+            or tokens[k + 1:k + 3] == ['KEY', 'SHARE']
+        ):
+            raise SQLValidationError(
+                "Row-locking clauses (FOR UPDATE, FOR SHARE) are not allowed: queries"
+                " are read-only and must not lock rows other users are loading"
             )
