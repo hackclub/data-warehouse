@@ -66,9 +66,10 @@ class AirtableSyncSettings:
     # Daily reconcile. Every request waits on its base's 1 req/s bucket, so the sweep
     # moves at about one request per second per worker. A full sweep is well over 100k
     # requests, so 8 workers needed more than 4 h and hit
-    # the job's 4 h max_runtime. 16 workers stay under the 20 req/s global bucket, and
-    # with the hourly warm/cold cycle (8 workers x 2 req/s) under Airtable's 50 req/s
-    # per-token cap.
+    # the job's 4 h max_runtime. 16 workers stay under the 20 req/s global bucket.
+    # Each cycle has its own limiter, so with the hourly warm/cold cycle and the hot
+    # sync running at once (each 8 workers x 2 req/s = 16 req/s) the token peaks at
+    # about 48 req/s, under Airtable's 50 req/s per-token cap.
     reconcile_max_workers: int = 16
     # After the soft deadline no new base or table starts; bases left over go first
     # next run. At the hard deadline in-flight tables stop at the next page and roll
