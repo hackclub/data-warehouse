@@ -1,14 +1,20 @@
 """Dagster definitions for the polling-based near-realtime Airtable sync.
 
-Five assets, four jobs, three schedules and one sensor. Everything runs natively
+Five assets, five jobs, four schedules and one sensor. Everything runs natively
 inside the Dagster app — no standalone daemon container.
 
 Metadata (every 15 minutes, ``airtable_metadata_sync_job``):
 
 - ``airtable_catalog_sync``: metadata-only catalog snapshot and SCD2 field history
   into ``ops.airtable_catalog_*`` + ``ops.airtable_sync_table_status``.
+
+Permissions (hourly at :35, ``airtable_permissions_sync_job``):
+
 - ``airtable_permissions_sync``: Airtable Enterprise workspace/base/group/interface
-  access into ``ops.permission_*``.
+  access into ``ops.permission_*``. It walks every workspace and base through the
+  Enterprise API, so it takes far longer than the catalog snapshot. It used to share
+  the 15-minute metadata job, which made that job overrun its cadence and skip
+  ticks; it now has its own job, a longer runtime limit and an hourly schedule.
 
 Data (Option C single-fetch dual-writer into ``base_airtable_<slug>.*`` and
 ``base_airtable_raw_all_bases.{bases, records}``):
@@ -23,7 +29,10 @@ Missing configuration: when ``AIRTABLE_SYNC_PAT`` (or legacy PAT) / warehouse UR
 is unset, assets log a warning and return a materialization with ``skipped=True``
 instead of failing.
 
-All schedules and the hot sensor deploy STOPPED. All five assets are listed in
+The hot sensor and all schedules except ``airtable_permissions_schedule`` deploy
+STOPPED. The permissions schedule deploys RUNNING because it takes over work the
+metadata schedule used to do; deploying it STOPPED would silently stop permission
+syncs wherever the metadata schedule was on. All five assets are listed in
 ``EXCLUDED_FROM_MAIN_JOB`` so the 6-hourly all-assets job never overlaps them.
 """
 
@@ -80,12 +89,12 @@ AIRTABLE_HOT_SYNC_KEY = dg.AssetKey("airtable_hot_sync")
 AIRTABLE_WARM_COLD_SYNC_KEY = dg.AssetKey("airtable_warm_cold_sync")
 AIRTABLE_DAILY_RECONCILE_KEY = dg.AssetKey("airtable_daily_reconcile")
 
-AIRTABLE_METADATA_ASSET_KEYS: tuple[dg.AssetKey, ...] = (
-    AIRTABLE_CATALOG_SYNC_KEY,
-    AIRTABLE_PERMISSIONS_SYNC_KEY,
-)
+# The permissions sync is deliberately NOT a metadata asset: it is much slower than
+# the catalog snapshot and runs on its own hourly job (airtable_permissions_sync_job).
+AIRTABLE_METADATA_ASSET_KEYS: tuple[dg.AssetKey, ...] = (AIRTABLE_CATALOG_SYNC_KEY,)
 AIRTABLE_ASSET_KEYS: tuple[dg.AssetKey, ...] = (
     *AIRTABLE_METADATA_ASSET_KEYS,
+    AIRTABLE_PERMISSIONS_SYNC_KEY,
     AIRTABLE_HOT_SYNC_KEY,
     AIRTABLE_WARM_COLD_SYNC_KEY,
     AIRTABLE_DAILY_RECONCILE_KEY,
@@ -496,15 +505,38 @@ def airtable_daily_reconcile(context: dg.AssetExecutionContext) -> dg.Materializ
 
 
 # ---------------------------------------------------------------------------
-# Jobs & schedules (all default STOPPED)
+# Jobs & schedules (default STOPPED, except airtable_permissions_schedule)
 # ---------------------------------------------------------------------------
+
+# Catalog only. A healthy run takes seconds; the limit stays under the 15-minute
+# cadence so a stuck run is killed before the next tick instead of skipping it.
+AIRTABLE_METADATA_MAX_RUNTIME_S = 14 * 60
+AIRTABLE_METADATA_CRON = "*/15 * * * *"
 
 airtable_metadata_sync_job = dg.define_asset_job(
     name="airtable_metadata_sync_job",
     selection=dg.AssetSelection.assets(*AIRTABLE_METADATA_ASSET_KEYS),
     tags={
-        "dagster/max_runtime": "1800",  # 30 min
+        "dagster/max_runtime": str(AIRTABLE_METADATA_MAX_RUNTIME_S),  # 14 min
         "orpheus/serial-job": "airtable_metadata_sync_job",
+        **NO_AUTO_RETRY_TAGS,
+    },
+)
+
+# The Enterprise permissions walk is slow (tens of minutes). Hourly at :35 keeps it
+# off the :00/:15/:30/:45 metadata ticks and the warm/cold :15 tick. The limit stays
+# under the hourly cadence so a stuck run ends before the next tick; the
+# skip-if-running schedule and the permission_sync:airtable advisory lock still
+# prevent overlap if a run is slow to cancel.
+AIRTABLE_PERMISSIONS_MAX_RUNTIME_S = 50 * 60
+AIRTABLE_PERMISSIONS_CRON = "35 * * * *"
+
+airtable_permissions_sync_job = dg.define_asset_job(
+    name="airtable_permissions_sync_job",
+    selection=dg.AssetSelection.assets(AIRTABLE_PERMISSIONS_SYNC_KEY),
+    tags={
+        "dagster/max_runtime": str(AIRTABLE_PERMISSIONS_MAX_RUNTIME_S),  # 50 min
+        "orpheus/serial-job": "airtable_permissions_sync_job",
         **NO_AUTO_RETRY_TAGS,
     },
 )
@@ -542,8 +574,18 @@ airtable_daily_reconcile_job = dg.define_asset_job(
 airtable_metadata_schedule = _make_skip_if_running_schedule(
     name="airtable_metadata_schedule",
     job=airtable_metadata_sync_job,
-    cron_schedule="*/15 * * * *",
+    cron_schedule=AIRTABLE_METADATA_CRON,
     default_status=dg.DefaultScheduleStatus.STOPPED,
+)
+
+airtable_permissions_schedule = _make_skip_if_running_schedule(
+    name="airtable_permissions_schedule",
+    job=airtable_permissions_sync_job,
+    cron_schedule=AIRTABLE_PERMISSIONS_CRON,
+    # Takes over the permissions sync that airtable_metadata_schedule used to run, so
+    # it starts on deploy; a new schedule has no stored state, so this default applies.
+    # Turning it off in the Dagster UI stores STOPPED, which this default never overrides.
+    default_status=dg.DefaultScheduleStatus.RUNNING,
 )
 
 airtable_warm_cold_schedule = _make_skip_if_running_schedule(
@@ -800,12 +842,14 @@ defs = dg.Definitions(
     ],
     jobs=[
         airtable_metadata_sync_job,
+        airtable_permissions_sync_job,
         airtable_hot_sync_job,
         airtable_warm_cold_sync_job,
         airtable_daily_reconcile_job,
     ],
     schedules=[
         airtable_metadata_schedule,
+        airtable_permissions_schedule,
         airtable_warm_cold_schedule,
         airtable_daily_reconcile_schedule,
     ],

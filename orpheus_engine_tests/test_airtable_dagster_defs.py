@@ -25,13 +25,15 @@ def test_airtable_sync_assets_excluded_from_main_job_and_default_stopped():
     }
     assert expected_keys <= EXCLUDED_FROM_MAIN_JOB
 
-    # All schedules and sensors must deploy STOPPED
+    # All schedules and sensors deploy STOPPED, except the permissions schedule,
+    # which takes over work the metadata schedule used to do (see its comment).
     for sched in (
         at_defs.airtable_metadata_schedule,
         at_defs.airtable_warm_cold_schedule,
         at_defs.airtable_daily_reconcile_schedule,
     ):
         assert sched.default_status == dg.DefaultScheduleStatus.STOPPED
+    assert at_defs.airtable_permissions_schedule.default_status == dg.DefaultScheduleStatus.RUNNING
 
     assert at_defs.airtable_hot_sync_sensor.default_status == dg.DefaultSensorStatus.STOPPED
     assert at_defs.airtable_hot_sync_sensor.minimum_interval_seconds == 120
@@ -39,6 +41,7 @@ def test_airtable_sync_assets_excluded_from_main_job_and_default_stopped():
     # Serial job + no-auto-retry tags present on all jobs
     for job in (
         at_defs.airtable_metadata_sync_job,
+        at_defs.airtable_permissions_sync_job,
         at_defs.airtable_hot_sync_job,
         at_defs.airtable_warm_cold_sync_job,
         at_defs.airtable_daily_reconcile_job,
@@ -51,6 +54,69 @@ def test_airtable_sync_assets_excluded_from_main_job_and_default_stopped():
     asset_keys = {a.key for a in at_defs.defs.assets}
     assert asset_keys == expected_keys
     assert materialize_all_assets_job is not None
+
+
+def _cron_interval_s(cron: str) -> int:
+    """Seconds between consecutive ticks for the simple cron shapes used here."""
+    from dagster._utils.schedules import cron_string_iterator
+
+    start = datetime(2026, 1, 5, tzinfo=timezone.utc).timestamp()
+    it = cron_string_iterator(start, cron, "UTC")
+    first, second = next(it), next(it)
+    return int((second - first).total_seconds())
+
+
+def test_permissions_sync_runs_on_its_own_job_and_schedule():
+    """The slow Enterprise permissions walk must not share the 15-minute catalog job.
+
+    Sharing it made the metadata job overrun its cadence, so the skip-if-running
+    schedule dropped catalog ticks.
+    """
+    metadata_job = at_defs.defs.resolve_job_def(at_defs.airtable_metadata_sync_job.name)
+    permissions_job = at_defs.defs.resolve_job_def(at_defs.airtable_permissions_sync_job.name)
+
+    metadata_keys = set(metadata_job.asset_layer.executable_asset_keys)
+    permissions_keys = set(permissions_job.asset_layer.executable_asset_keys)
+    assert metadata_keys == {at_defs.AIRTABLE_CATALOG_SYNC_KEY}
+    assert permissions_keys == {at_defs.AIRTABLE_PERMISSIONS_SYNC_KEY}
+
+    # Each asset belongs to exactly one Airtable job.
+    all_job_keys: list[dg.AssetKey] = []
+    for job in at_defs.defs.jobs:
+        all_job_keys.extend(at_defs.defs.resolve_job_def(job.name).asset_layer.executable_asset_keys)
+    assert len(all_job_keys) == len(set(all_job_keys)) == len(at_defs.AIRTABLE_ASSET_KEYS)
+
+    sched_by_name = {s.name: s for s in at_defs.defs.schedules}
+    metadata_sched = sched_by_name["airtable_metadata_schedule"]
+    permissions_sched = sched_by_name["airtable_permissions_schedule"]
+    assert metadata_sched.job_name == metadata_job.name
+    assert permissions_sched.job_name == permissions_job.name
+
+    # Every run is killed before the next tick of its own schedule, so a stuck run
+    # never makes the skip-if-running schedule drop a tick.
+    for sched, job in ((metadata_sched, metadata_job), (permissions_sched, permissions_job)):
+        interval = _cron_interval_s(sched.cron_schedule)
+        assert 0 < int(job.tags["dagster/max_runtime"]) < interval, sched.name
+
+    # Catalog stays at 15 minutes; permissions run every 1 to 2 hours.
+    assert _cron_interval_s(metadata_sched.cron_schedule) == 15 * 60
+    assert 60 * 60 <= _cron_interval_s(permissions_sched.cron_schedule) <= 2 * 60 * 60
+
+
+def test_permissions_schedule_skips_while_previous_run_in_flight():
+    from unittest.mock import MagicMock
+
+    in_flight_run = MagicMock(run_id="run-1", status=dg.DagsterRunStatus.STARTED)
+    inst = MagicMock()
+    inst.get_runs.return_value = [in_flight_run]
+    ctx = MagicMock(instance=inst)
+    result = at_defs.airtable_permissions_schedule._execution_fn(ctx)
+    assert isinstance(result, dg.SkipReason)
+    filters = inst.get_runs.call_args.kwargs["filters"]
+    assert filters.job_name == "airtable_permissions_sync_job"
+
+    inst.get_runs.return_value = []
+    assert isinstance(at_defs.airtable_permissions_schedule._execution_fn(ctx), dg.RunRequest)
 
 
 @pytest.mark.parametrize(
