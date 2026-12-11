@@ -351,11 +351,20 @@ def test_check_catalog_accepts_registered_native_sync_schemas(full_warehouse):
     assert "example" not in failure
     _exec(full_warehouse, "DROP SCHEMA base_airtable_stray; DROP SCHEMA not_a_native_prefix;")
 
+    # A pinned schema (base_airtable_arcade) is both listed and registered: fine.
+    _exec(full_warehouse, "INSERT INTO ops.airtable_sync_state VALUES ('app4kCWulfB02bV8Q', 'tbl1', 'base_airtable_arcade')")
+    with full_warehouse.agent() as conn, conn.cursor() as cur:
+        assert cutover.check_catalog(cur, "after") == []
+
     # A native sync writing a schema the catalog lists as another source's fails.
-    _exec(full_warehouse, "INSERT INTO ops.airtable_sync_state VALUES ('appExample5', 'tbl1', 'base_airtable_arcade')")
+    _exec(
+        full_warehouse,
+        "INSERT INTO ops.airtable_sync_state VALUES ('appExample5', 'tbl1', 'base_airtable_program_engagements')",
+    )
     with full_warehouse.agent() as conn, conn.cursor() as cur:
         (failure,) = cutover.check_catalog(cur, "after")
-    assert "registered by a native sync" in failure and "base_airtable_arcade" in failure
+    assert "registered by a native sync" in failure and "base_airtable_program_engagements" in failure
+    assert "base_airtable_arcade" not in failure
 
 
 def test_check_catalog_cli_reports_native_schema_counts(monkeypatch, capsys):

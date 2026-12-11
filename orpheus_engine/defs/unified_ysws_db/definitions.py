@@ -34,7 +34,6 @@ from ..shared.daily_backups import (
     dataframe_to_parquet_bytes,
     write_daily_parquet_backup,
 )
-from ..dlt.assets import create_airtable_sync_assets
 from ..airtable.definitions import create_airtable_assets
 
 
@@ -2186,15 +2185,10 @@ ysws_refresh_airtable_assets = create_airtable_assets(
     suffix="_refresh"
 )
 
-# Create DLT warehouse assets that use the refreshed Airtable sources
-ysws_warehouse_refresh_assets = create_airtable_sync_assets(
-    base_name="unified_ysws",
-    tables=UNIFIED_YSWS_TABLES,
-    description="Loads refreshed YSWS data into warehouse after all processing is complete",
-    source_suffix="_refresh",  # Use the refreshed Airtable sources
-    warehouse_dataset_name="base_airtable_unified_ysws_projects_db",  # Custom warehouse schema name
-    source_base_name=UNIFIED_YSWS_BASE_NAME  # Source assets are in unified_ysws_projects_db base
-)
+# The warehouse copy of this base (base_airtable_unified_ysws_projects_db) is
+# written by the native Airtable sync's hot tier (orpheus_engine/defs/airtable_sync,
+# ALWAYS_HOT_BASE_IDS), which picks up this processing's writes within minutes.
+# The refreshed fetch above feeds only the daily Parquet backup below.
 
 
 @asset(
@@ -2264,5 +2258,5 @@ defs = Definitions(
         ysws_programs_update_status,
         unified_ysws_db_processing_done,
         airtable_unified_ysws_db_daily_parquet_backup,
-    ] + ysws_refresh_airtable_assets + ysws_warehouse_refresh_assets,
+    ] + ysws_refresh_airtable_assets,
 )

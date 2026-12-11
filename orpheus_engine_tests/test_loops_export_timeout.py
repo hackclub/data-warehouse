@@ -7,8 +7,6 @@ import dagster as dg
 import pytest
 
 import orpheus_engine.defs.loops.definitions as loops_defs
-from orpheus_engine.defs.airtable.definitions import airtable_config
-from orpheus_engine.defs.airtable.generated_ids import AirtableIDs
 from orpheus_engine.defs.sling.assets import hcb_replication_config
 
 
@@ -119,12 +117,3 @@ def test_hcb_reimbursement_expenses_uses_transaction_category_slug_and_full_refr
     assert stream["mode"] == "full-refresh"
     assert "transaction_category_slug" in stream["select"]
     assert "category" not in stream["select"]
-
-
-def test_shredder_replaces_deleted_reviews_with_ships():
-    shredder_tables = airtable_config.bases["shredder"].tables
-    assert "reviews" not in shredder_tables
-    assert "ships" in shredder_tables
-    assert shredder_tables["ships"].table_id == "tblSxcqn3OOmfkpxr"
-    assert not hasattr(AirtableIDs.shredder, "reviews")
-    assert AirtableIDs.shredder.ships.TABLE_ID == "tblSxcqn3OOmfkpxr"

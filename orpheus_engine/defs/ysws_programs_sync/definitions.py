@@ -43,14 +43,14 @@ ACTIVITY_START_DATE = "2026-03-01"
 _SQL = f"""
 WITH programs_with_activity AS (
   SELECT DISTINCT y.value AS program_id
-  FROM base_airtable_unified_ysws_projects_db.approved_projects__ysws y
-  JOIN base_airtable_unified_ysws_projects_db.approved_projects p
-    ON p._dlt_id = y._dlt_parent_id
+  FROM base_airtable_unified_ysws_projects_db.approved_projects p
+  -- ysws: the linked YSWS program record ids (a JSONB list)
+  CROSS JOIN LATERAL jsonb_array_elements_text(COALESCE(p.ysws, '[]'::jsonb)) AS y(value)
   WHERE p.approved_at >= '{ACTIVITY_START_DATE}'
 ),
 program_base AS (
   SELECT
-    yp.id AS program_id,
+    yp.record_id AS program_id,
     NULLIF(BTRIM(LOWER(yp.sign_up_stats_override_prefix)), '') AS override_prefix,
     REGEXP_REPLACE(LOWER(yp.name), '[^a-z0-9]+', '', 'g') AS normalized_name,
     CASE
@@ -72,7 +72,7 @@ program_base AS (
       )
     END AS acronym_prefix
   FROM base_airtable_unified_ysws_projects_db.ysws_programs yp
-  JOIN programs_with_activity pwa ON pwa.program_id = yp.id
+  JOIN programs_with_activity pwa ON pwa.program_id = yp.record_id
 ),
 program_prefixes AS (
   SELECT DISTINCT program_id, prefix
@@ -146,8 +146,7 @@ recent_project_rows AS (
     END AS normalized_email,
     COALESCE(ap.hours_spent, 0) AS hours_spent
   FROM base_airtable_unified_ysws_projects_db.approved_projects ap
-  JOIN base_airtable_unified_ysws_projects_db.approved_projects__ysws y
-    ON y._dlt_parent_id = ap._dlt_id
+  CROSS JOIN LATERAL jsonb_array_elements_text(COALESCE(ap.ysws, '[]'::jsonb)) AS y(value)
   WHERE ap.approved_at >= '{ACTIVITY_START_DATE}'
 ),
 project_hours_by_user AS (
@@ -169,7 +168,7 @@ program_totals AS (
   GROUP BY program_id
 ),
 all_programs AS (
-  SELECT id AS program_id
+  SELECT record_id AS program_id
   FROM base_airtable_unified_ysws_projects_db.ysws_programs
 )
 SELECT
@@ -198,7 +197,8 @@ def _is_valid_number(value: Any) -> bool:
     name="unified_ysws_ysws_programs_weighted_referral_count",
     compute_kind="airtable_sync",
     group_name="unified_ysws_db_processing",
-    deps=["unified_ysws_approved_projects_warehouse", "unified_ysws_ysws_programs_warehouse"],
+    # The Unified YSWS base is in the Airtable sync's hot tier (ALWAYS_HOT_BASE_IDS).
+    deps=["airtable_hot_sync"],
     description=(
         f"Computes weighted_referral_count (capped project hours / 10) per YSWS program "
         f"from approved project activity since {ACTIVITY_START_DATE} "

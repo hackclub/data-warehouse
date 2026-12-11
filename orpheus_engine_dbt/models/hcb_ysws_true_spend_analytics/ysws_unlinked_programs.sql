@@ -20,7 +20,7 @@
 
 WITH programs AS (
     SELECT
-        p.id AS program_id,
+        p.record_id AS program_id,
         p.name AS program_name,
         p.hcb AS hcb_field,
         NULLIF(regexp_replace(COALESCE(p.hcb, ''), '^https://hcb\.hackclub\.com/([^/?#]+).*$', '\1'), '')

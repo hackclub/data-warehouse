@@ -5,10 +5,12 @@
         Prints what a run would select. Touches nothing.
 
     bin/warehouse-smoke --reason "why" run
-        The 3-engine smoke: launches one subset run of materialize_frequent_job with
-        one fast dlt asset (and its Airtable source), one fast Sling mirror and one
-        fast dbt model, waits for it, and checks each asset materialized. Takes a
-        minute or two. Use it after a schema, infrastructure or engine change.
+        The engine smoke: launches one subset run of materialize_frequent_job with
+        one fast Sling mirror and one fast dbt model, waits for it, and checks each
+        asset materialized. Takes a minute or two. Use it after a schema,
+        infrastructure or engine change. The native Airtable sync has its own
+        jobs: add a targeted run with --job airtable_hot_sync_job
+        --asset airtable_hot_sync.
 
     bin/warehouse-smoke --reason "why" run --job <job> --asset a/b --asset c
         A targeted subset run, for a fix to one asset: name the asset(s) and the
@@ -95,7 +97,7 @@ def main() -> int:
     )
     parser.add_argument("--reason", help="why this run is needed (required for run)")
     parser.add_argument("command", choices=["plan", "run"])
-    parser.add_argument("--job", help="scheduled job that selects --asset (default: the 3-engine smoke)")
+    parser.add_argument("--job", help="scheduled job that selects --asset (default: the engine smoke)")
     parser.add_argument("--asset", action="append", default=[], help="asset key a/b/c; repeat for more")
     parser.add_argument("--timeout-minutes", type=float, default=20.0)
     parser.add_argument("--poll-seconds", type=float, default=10.0)

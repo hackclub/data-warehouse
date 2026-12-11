@@ -68,7 +68,6 @@ _SCHEDULED_JOB_CADENCES: tuple[tuple[str, int, int], ...] = (
     ("hackatime_dau_hourly_schedule", 120, 360),
     ("project_search_2h_schedule", 120, 360),
     ("materialize_all_assets_schedule", 360, 720),
-    ("airtable_raw_all_bases_6h_schedule", 360, 720),
     ("dbt_6h_schedule", 360, 720),
     ("zoom_daily_schedule", 1440, 2160),
 )
@@ -91,9 +90,7 @@ _CORE_SLING_MIRRORS: tuple[tuple[str, str], ...] = (
 
 # Map Dagster asset group names to target warehouse schemas for multi-asset groups.
 _GROUP_TO_SCHEMA: dict[str, tuple[str, str]] = {
-    "dlt_airtable_unified_ysws": ("base_airtable_unified_ysws_projects_db", "dlt"),
     "agh_fulfillment_zenventory": ("base_zenventory", "api"),
-    "airtable_raw_all_bases": ("base_airtable_raw_all_bases", "api"),
     "fillout": ("base_fillout", "api"),
     "quickbooks": ("base_quickbooks", "api"),
     "zoom": ("base_zoom", "api"),
@@ -303,8 +300,8 @@ def build_asset_specs(defs: dg.Definitions | None = None) -> list[AssetFreshness
         schema_name = _extract_target_schema(repl_cfg, fallback=mod_name)
         entries[(schema_name, f"{mod_name}_warehouse_mirror")] = "sling"
 
-    # 2. All other warehouse-writing Dagster assets (dlt Airtable, Zenventory, Loops,
-    #    Fillout, Zoom, QuickBooks, Slack, Airtable raw/audit/users).
+    # 2. All other warehouse-writing Dagster assets (Zenventory, Loops, Fillout,
+    #    Zoom, QuickBooks, Slack, Airtable audit/users).
     asset_graph = defs.resolve_asset_graph()
     for asset in defs.assets:
         for key in asset.keys if hasattr(asset, "keys") else [asset.key]:
@@ -319,10 +316,11 @@ def build_asset_specs(defs: dg.Definitions | None = None) -> list[AssetFreshness
             elif group in _GROUP_TO_SCHEMA:
                 schema_name, sync_type = _GROUP_TO_SCHEMA[group]
                 entries[(schema_name, key_str)] = sync_type
-            elif group.startswith("dlt_airtable_"):
-                # e.g. dlt_airtable_campfire -> base_airtable_campfire
-                schema_name = "base_" + group[len("dlt_"):]
-                entries[(schema_name, key_str)] = "dlt"
+
+    # 2b. base_airtable_raw_all_bases: written by the native Airtable sync, whose
+    #     assets step 2 skips (they are in EXCLUDED_FROM_MAIN_JOB). The per-base
+    #     base_airtable_<base> schemas come from discover_warehouse_extra_specs.
+    entries[(RAW_ALL_BASES_SCHEMA, RAW_ALL_BASES_ASSET)] = AIRTABLE_NATIVE_SYNC_TYPE
 
     # 3. dbt models: derived_<domain> tables and their marts_<domain> views.
     for schema_name, key_str in _discover_dbt_model_assets():
@@ -330,9 +328,16 @@ def build_asset_specs(defs: dg.Definitions | None = None) -> list[AssetFreshness
 
     specs: list[AssetFreshnessSpec] = []
     for (schema_name, asset_key), sync_type in sorted(entries.items()):
-        sched_name, cadence, stale_after = schedule_map.get(
-            asset_key, ("materialize_all_assets", 360, 720)
-        )
+        if (schema_name, asset_key) == (RAW_ALL_BASES_SCHEMA, RAW_ALL_BASES_ASSET):
+            sched_name, cadence, stale_after = (
+                AIRTABLE_WARM_COLD_SCHEDULE,
+                _AIRTABLE_WARM_COLD_CADENCE_MINUTES,
+                _AIRTABLE_WARM_COLD_STALE_MINUTES,
+            )
+        else:
+            sched_name, cadence, stale_after = schedule_map.get(
+                asset_key, ("materialize_all_assets", 360, 720)
+            )
         specs.append(
             AssetFreshnessSpec(
                 schema_name=schema_name,
@@ -572,15 +577,13 @@ def fetch_latest_materializations(
     return result
 
 
-# base_airtable_raw_all_bases has two writers that never run together
-# (orpheus_engine.schedules.airtable_dual_writer_active_reason): the legacy
-# 6-hourly airtable_raw_all_bases_sync and the Dagster-native airtable_sync
-# assets. Once a native schedule or sensor is on, the legacy schedule skips every
-# tick, so the legacy asset never materializes again (2026-12-10: last run
-# 15:35 UTC, native writer on from 23:42 UTC). While the native writer owns the
-# schema, the legacy asset's row takes the time the native writer last covered
-# every base (see native_raw_all_bases_coverage).
-LEGACY_RAW_ALL_BASES_ASSET = "airtable_raw_all_bases_sync"
+# base_airtable_raw_all_bases is written by the Dagster-native Airtable sync's
+# hot, warm/cold and reconcile assets in the same pass as the typed schemas (the
+# 6-hourly airtable_raw_all_bases_sync that also wrote it was retired 2026-12).
+# Its row is keyed by the warm/cold asset and takes the time the native writer
+# last covered every base (see native_raw_all_bases_coverage).
+RAW_ALL_BASES_SCHEMA = "base_airtable_raw_all_bases"
+RAW_ALL_BASES_ASSET = "airtable_warm_cold_sync"
 NATIVE_HOT_SYNC = "airtable_hot_sync"
 NATIVE_WARM_COLD_SYNC = "airtable_warm_cold_sync"
 NATIVE_DAILY_RECONCILE = "airtable_daily_reconcile"
@@ -665,32 +668,25 @@ def native_raw_all_bases_coverage(
     return newest(incremental, daily_reconcile.last_synced)
 
 
-def apply_raw_all_bases_owner(
+def apply_raw_all_bases_coverage(
     instance: dg.DagsterInstance,
     specs: Sequence[AssetFreshnessSpec],
     times: dict[str, datetime | None],
-) -> str | None:
-    """Judge the legacy raw_all_bases asset by the native writer when that owns the schema.
+) -> datetime | None:
+    """Set the raw_all_bases row's time to the native writer's last full coverage.
 
-    Updates times in place: the newer of the legacy sync's last full run and the
-    native writer's last full coverage. Returns why the native writer owns the
-    schema, or None when the legacy sync still does (then nothing changes).
+    Updates times in place and returns that time (None when the native writer
+    has not covered every base yet, or when no spec tracks the schema).
     """
-    from orpheus_engine.schedules import airtable_dual_writer_active_reason
-
-    if not any(s.asset_key == LEGACY_RAW_ALL_BASES_ASSET for s in specs):
-        return None
-    reason = airtable_dual_writer_active_reason(instance)
-    if not reason:
+    if not any(s.schema_name == RAW_ALL_BASES_SCHEMA and s.asset_key == RAW_ALL_BASES_ASSET for s in specs):
         return None
     coverage = native_raw_all_bases_coverage(
         native_sync_history(instance, dg.AssetKey(NATIVE_HOT_SYNC)),
         native_sync_history(instance, dg.AssetKey(NATIVE_WARM_COLD_SYNC)),
         native_sync_history(instance, dg.AssetKey(NATIVE_DAILY_RECONCILE)),
     )
-    legacy = times.get(LEGACY_RAW_ALL_BASES_ASSET)
-    times[LEGACY_RAW_ALL_BASES_ASSET] = max((t for t in (legacy, coverage) if t is not None), default=None)
-    return reason
+    times[RAW_ALL_BASES_ASSET] = coverage
+    return coverage
 
 
 # --- Dagster-native per-base Airtable and per-database Orchard schemas ------------
@@ -1338,12 +1334,10 @@ def warehouse_mirror_freshness(context: AssetExecutionContext) -> Nothing:
 
     specs = build_asset_specs()
     materializations = fetch_latest_materializations(context.instance, specs)
-    raw_owner = apply_raw_all_bases_owner(context.instance, specs, materializations)
-    if raw_owner:
-        context.log.info(
-            f"{LEGACY_RAW_ALL_BASES_ASSET} freshness follows the Dagster-native "
-            f"Airtable sync ({raw_owner})."
-        )
+    raw_coverage = apply_raw_all_bases_coverage(context.instance, specs, materializations)
+    context.log.info(
+        f"{RAW_ALL_BASES_SCHEMA} last fully covered by the Airtable sync at {raw_coverage}."
+    )
     recorded_at = datetime.now(timezone.utc)
 
     conn = psycopg2.connect(warehouse_url, options=_WAREHOUSE_CONNECT_OPTIONS)

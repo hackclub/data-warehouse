@@ -6,4 +6,3 @@ sources:
     tables:
       - name: project
         description: "Mipmap project table."
-        meta: {dagster: {deps: [mipmap_project_warehouse]}}

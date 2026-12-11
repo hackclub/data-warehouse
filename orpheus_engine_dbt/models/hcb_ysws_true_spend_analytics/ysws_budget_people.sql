@@ -29,7 +29,7 @@
 
 WITH authors AS (
     SELECT
-        id AS person_record_id,
+        record_id AS person_record_id,
         NULLIF(TRIM(name), '') AS person_name,
         NULLIF(TRIM(hcb_budget_fund), '') AS hcb_budget_field,
         usd_for_weighted_grants,

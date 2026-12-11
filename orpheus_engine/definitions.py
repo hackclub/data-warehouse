@@ -11,7 +11,6 @@ import orpheus_engine.defs.sling.definitions as sling_defs
 import orpheus_engine.defs.unified_ysws_db.definitions as ysws_defs
 import orpheus_engine.defs.agh_fulfillment_zenventory.definitions as zenventory_defs
 import orpheus_engine.defs.slack_users_sync.definitions as slack_users_sync_defs
-import orpheus_engine.defs.airtable_raw_all_bases.definitions as airtable_raw_all_bases_defs
 import orpheus_engine.defs.airtable_sync.definitions as airtable_sync_defs
 import orpheus_engine.defs.zenventory_inventory_airtable_sync.definitions as zenventory_airtable_sync_defs
 import orpheus_engine.defs.ysws_programs_sync.definitions as ysws_programs_sync_defs
@@ -55,7 +54,6 @@ def _build_definitions() -> dg.Definitions:
         sling_defs.defs,
         ysws_defs.defs,
         zenventory_defs.defs,
-        airtable_raw_all_bases_defs.defs,
         zenventory_airtable_sync_defs.defs,
         ysws_programs_sync_defs.defs,
         airtable_audit_logs_defs.defs,

@@ -1,0 +1,256 @@
+"""scripts/airtable_native_cutover.py: hand pinned Airtable schemas to the native sync.
+
+Runs the rendered SQL on a real Postgres with a fake per-base dlt schema, then
+checks that the native Airtable sync keeps writing the pinned name without
+reloading the base. Base and record values are made up.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+import psycopg2
+import pytest
+
+from orpheus_engine.defs.airtable_sync.engine import airtable_table_lock_key
+from orpheus_engine_tests.test_airtable_sync import FakeDualWriteClient, _q, _wh
+from orpheus_engine_tests.test_orchard_sync import ephemeral_pg  # noqa: F401  (pytest fixture)
+from scripts import airtable_native_cutover as cutover
+
+CAMPFIRE = "appNV5AaqOvyDryyQ"  # pinned to base_airtable_campfire in warehouse_catalog.json
+TABLE = "tblSynthEvents01"
+
+
+def _client(records: list[dict]) -> FakeDualWriteClient:
+    t = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+    return FakeDualWriteClient(
+        bases=[{"id": CAMPFIRE, "name": "Campfire"}],
+        tables_by_base={
+            CAMPFIRE: [{
+                "id": TABLE,
+                "name": "event",
+                "fields": [
+                    {"id": "fldTitle", "name": "Title", "type": "singleLineText"},
+                    {"id": "fldCity", "name": "City", "type": "singleLineText"},
+                ],
+            }]
+        },
+        pages_by_table={(CAMPFIRE, TABLE): [({"records": records}, t)]},
+    )
+
+
+def _exec(conn, sql: str) -> None:
+    with conn.cursor() as cur:
+        cur.execute(sql)
+    conn.commit()
+
+
+def test_pins_cover_the_catalog_and_only_filters():
+    assert len(cutover.pins()) == 24
+    assert [p.schema for p in cutover.pins(["base_airtable_campfire"])] == ["base_airtable_campfire"]
+    with pytest.raises(SystemExit, match="not pinned"):
+        cutover.pins(["base_airtable_raw_all_bases"])
+
+
+def test_sql_lock_keys_match_the_sync(ephemeral_pg):  # noqa: F811
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_cutover_keys"))
+    for base_id, table_id in ((CAMPFIRE, TABLE), ("appAAAAAAAAAAAAAA", "tblZZZZZZZZZZZZZZ")):
+        (key,) = _q(
+            conn,
+            "SELECT ('x' || left(encode(sha256(convert_to('airtable_sync_table:' || %s || ':' || %s, 'UTF8')), 'hex'), 16))::bit(64)::bigint",
+            (base_id, table_id),
+        )[0]
+        assert key == airtable_table_lock_key(base_id, table_id)
+
+
+def test_rendered_sql_is_one_transaction_and_sends_only_with_execute(capsys):
+    sql = cutover.render_cutover_sql(cutover.pins(["base_airtable_campfire", "base_airtable_arcade"]))
+    assert sql.startswith("BEGIN;") and sql.rstrip().endswith("COMMIT;")
+    assert "'appNV5AaqOvyDryyQ', 'base_airtable_campfire', 'dlt_stg__base_airtable_campfire__'" in sql
+    # Fivetran snapshots had no dlt staging tables.
+    assert "'app4kCWulfB02bV8Q', 'base_airtable_arcade', ''" in sql
+    assert cutover.main(["run", "--reason", "test", "--only", "base_airtable_campfire"]) == 0
+    assert "dry run" in capsys.readouterr().out
+
+
+def test_cutover_swaps_the_native_schema_in_and_the_sync_keeps_its_cursor(ephemeral_pg):  # noqa: F811
+    from orpheus_engine.defs.airtable_sync import run_sync_cycle
+
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_cutover_swap"))
+    _exec(conn, """
+        CREATE ROLE cut_reader NOLOGIN;
+        CREATE ROLE cut_dashboard NOLOGIN;
+        CREATE SCHEMA ops;
+        CREATE SCHEMA base_airtable_campfire;
+        CREATE TABLE base_airtable_campfire._dlt_loads (load_id text);
+        CREATE TABLE base_airtable_campfire.event (id text, title text, city text, _dlt_id text);
+        CREATE TABLE base_airtable_campfire.event__tags (value text, _dlt_parent_id text);
+        INSERT INTO base_airtable_campfire.event VALUES ('recOld', 'Old', 'X', 'd1');
+        GRANT USAGE ON SCHEMA base_airtable_campfire TO cut_reader, cut_dashboard;
+        GRANT SELECT ON ALL TABLES IN SCHEMA base_airtable_campfire TO cut_reader;
+        GRANT SELECT (title, _dlt_id) ON base_airtable_campfire.event TO cut_dashboard;
+        CREATE TABLE ops.dlt_stg__base_airtable_campfire__event (id text);
+        CREATE TABLE ops.dlt_stg__base_airtable_campfire_flagship__rsvps (id text);
+    """)
+
+    # 1) The new engine stages the base next to the dlt schema.
+    rec = {"id": "rec1", "createdTime": "2026-12-01T00:00:00.000Z", "fields": {"fldTitle": "Jam", "fldCity": "Y"}}
+    report = run_sync_cycle(_client([rec]), conn, mode="incremental")
+    assert report.status == "ok" and report.rows_written_typed == 1
+    (staging,) = _q(conn, "SELECT DISTINCT target_schema FROM ops.airtable_sync_state WHERE base_id = %s", (CAMPFIRE,))[0]
+    assert staging == "base_airtable_campfire_ydryyq"
+    cursor_before = _q(conn, "SELECT last_cursor_ts FROM ops.airtable_sync_state WHERE base_id = %s", (CAMPFIRE,))[0][0]
+    assert cursor_before is not None
+
+    # Plan sees it ready.
+    with conn.cursor() as cur:
+        (row,) = cutover.plan(cur, cutover.pins(["base_airtable_campfire"]))
+    conn.commit()
+    assert row["ready"] and row["action"].startswith("drop base_airtable_campfire")
+
+    # 2) The cutover.
+    sql = cutover.render_cutover_sql(cutover.pins(["base_airtable_campfire"]))
+    _exec(conn, sql)
+    assert _q(conn, "SELECT count(*) FROM base_airtable_campfire.event")[0][0] == 1
+    assert _q(conn, "SELECT title FROM base_airtable_campfire.event")[0][0] == "Jam"
+    assert _q(conn, "SELECT to_regnamespace('base_airtable_campfire_ydryyq') IS NULL")[0][0]
+    assert _q(conn, "SELECT to_regclass('base_airtable_campfire._dlt_loads') IS NULL")[0][0]
+    assert _q(conn, "SELECT DISTINCT target_schema FROM ops.airtable_sync_state WHERE base_id = %s", (CAMPFIRE,)) == [
+        ("base_airtable_campfire",)
+    ]
+    # Grants: schema USAGE, full readers get every table and future tables,
+    # column grants follow same-named columns only.
+    assert _q(conn, "SELECT has_schema_privilege('cut_reader', 'base_airtable_campfire', 'USAGE')")[0][0]
+    assert _q(conn, "SELECT has_schema_privilege('cut_dashboard', 'base_airtable_campfire', 'USAGE')")[0][0]
+    assert _q(conn, "SELECT has_table_privilege('cut_reader', 'base_airtable_campfire.event', 'SELECT')")[0][0]
+    assert not _q(conn, "SELECT has_table_privilege('cut_dashboard', 'base_airtable_campfire.event', 'SELECT')")[0][0]
+    assert _q(conn, "SELECT has_column_privilege('cut_dashboard', 'base_airtable_campfire.event', 'title', 'SELECT')")[0][0]
+    assert not _q(conn, "SELECT has_column_privilege('cut_dashboard', 'base_airtable_campfire.event', 'city', 'SELECT')")[0][0]
+    assert _q(conn, """
+        SELECT count(*) FROM pg_default_acl d JOIN pg_namespace n ON n.oid = d.defaclnamespace
+        WHERE n.nspname = 'base_airtable_campfire' AND d.defaclacl::text LIKE '%%cut_reader=r/%%'
+    """)[0][0] == 1
+    # Only this base's dlt staging tables are dropped.
+    assert _q(conn, "SELECT to_regclass('ops.dlt_stg__base_airtable_campfire__event') IS NULL")[0][0]
+    assert _q(conn, "SELECT to_regclass('ops.dlt_stg__base_airtable_campfire_flagship__rsvps') IS NOT NULL")[0][0]
+
+    # 3) Running it again changes nothing.
+    _exec(conn, sql)
+    assert _q(conn, "SELECT count(*) FROM base_airtable_campfire.event")[0][0] == 1
+
+    # 4) The next sync writes the pinned schema incrementally: same cursor, no reload.
+    rec2 = {"id": "rec2", "createdTime": "2026-12-02T00:00:00.000Z", "fields": {"fldTitle": "Hack", "fldCity": "Z"}}
+    client = _client([rec2])
+    report = run_sync_cycle(client, conn, mode="incremental")
+    assert report.status == "ok" and report.rows_written_typed == 1
+    assert client.list_calls[0]["filter_by_formula"]  # incremental, not a full reload
+    assert _q(conn, "SELECT count(*) FROM base_airtable_campfire.event")[0][0] == 2
+    assert _q(conn, "SELECT DISTINCT target_schema FROM ops.airtable_sync_state WHERE base_id = %s", (CAMPFIRE,)) == [
+        ("base_airtable_campfire",)
+    ]
+    assert _q(conn, "SELECT to_regnamespace('base_airtable_campfire_ydryyq') IS NULL")[0][0]
+
+
+def test_cutover_refuses_unsafe_states(ephemeral_pg):  # noqa: F811
+    from orpheus_engine.defs.airtable_sync import run_sync_cycle
+
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_cutover_refuse"))
+    sql = cutover.render_cutover_sql(cutover.pins(["base_airtable_campfire"]))
+
+    def refused(match: str) -> None:
+        with pytest.raises(psycopg2.Error, match=match):
+            _exec(conn, sql)
+        conn.rollback()
+
+    # No native schema yet.
+    _exec(conn, "CREATE SCHEMA ops")
+    from orpheus_engine.defs.airtable_sync import ensure_sync_state_schema
+
+    ensure_sync_state_schema(conn)
+    refused("exactly one native schema")
+
+    # A view outside the old schema depends on it.
+    _exec(conn, """
+        CREATE SCHEMA base_airtable_campfire;
+        CREATE TABLE base_airtable_campfire._dlt_loads (load_id text);
+        CREATE TABLE base_airtable_campfire.event (id text);
+        CREATE VIEW public.reads_campfire AS SELECT id FROM base_airtable_campfire.event;
+    """)
+    rec = {"id": "rec1", "fields": {"fldTitle": "Jam"}}
+    assert run_sync_cycle(_client([rec]), conn, mode="incremental").status == "ok"
+    refused("depends on it")
+    _exec(conn, "DROP VIEW public.reads_campfire")
+
+    # The pinned name holds no dlt or Fivetran tables: never dropped.
+    _exec(conn, "DROP TABLE base_airtable_campfire._dlt_loads")
+    refused("holds no dlt or Fivetran tables")
+    _exec(conn, "CREATE TABLE base_airtable_campfire._dlt_loads (load_id text)")
+
+    # The native schema lacks a table the sync lists.
+    _exec(conn, "DROP TABLE base_airtable_campfire_ydryyq.event")
+    refused("lacks tables")
+
+
+def test_resolve_base_schema_names_with_pins_and_unavailable_names():
+    from orpheus_engine.defs.airtable_sync import resolve_base_schema_names
+
+    bases = [
+        ("appPinnedFree0001", "Some New Title"),
+        ("appPinnedHeld0002", "Unified YSWS Projects DB"),
+        ("appPinnedDupe0003", "Sleepover - Athena"),
+        ("appOtherBase00004", "Unified YSWS Projects DB"),
+        ("appOtherBase00005", "Campfire"),
+    ]
+    pinned = {
+        "appPinnedFree0001": "base_airtable_campfire",
+        "appPinnedHeld0002": "base_airtable_unified_ysws_projects_db",
+        "appPinnedDupe0003": "base_airtable_sleepover",
+    }
+    resolved = resolve_base_schema_names(
+        bases,
+        persisted={"appPinnedDupe0003": "base_airtable_sleepover_athena", "appOtherBase00005": "base_airtable_campfire"},
+        pinned=pinned,
+        unavailable={"base_airtable_unified_ysws_projects_db", "base_airtable_sleepover"},
+    )
+    # A free pinned name is used whatever the base is called now.
+    assert resolved["appPinnedFree0001"] == "base_airtable_campfire"
+    # A pinned name still held by an old loader: a schema of its own, suffixed.
+    assert resolved["appPinnedHeld0002"] == "base_airtable_unified_ysws_projects_db_" + "pheld0002"[-6:]
+    # ... or the schema it already had.
+    assert resolved["appPinnedDupe0003"] == "base_airtable_sleepover_athena"
+    # No other base gets a pinned or held name, even one it had persisted.
+    assert resolved["appOtherBase00004"].startswith("base_airtable_unified_ysws_projects_db_")
+    assert resolved["appOtherBase00005"].startswith("base_airtable_campfire_")
+    assert len(set(resolved.values())) == len(resolved)
+
+
+@pytest.mark.real_always_hot
+def test_always_hot_bases_are_hot_without_any_configuration(ephemeral_pg, monkeypatch):  # noqa: F811
+    from orpheus_engine.defs.airtable_sync import (
+        ALWAYS_HOT_BASE_IDS,
+        ensure_sync_state_schema,
+        resolve_hot_base_ids,
+        sync_hot_tier_from_env,
+    )
+
+    monkeypatch.delenv("AIRTABLE_SYNC_HOT_BASE_IDS", raising=False)
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_always_hot"))
+    ensure_sync_state_schema(conn)
+    _exec(conn, f"""
+        INSERT INTO ops.airtable_sync_state (base_id, table_id, tier) VALUES
+          ('{ALWAYS_HOT_BASE_IDS[0]}', 'tbl1', 'warm'),
+          ('appOperatorHot001', 'tbl1', 'hot'),
+          ('appPlainWarm00001', 'tbl1', 'warm');
+    """)
+    assert sync_hot_tier_from_env(conn) == 0  # nothing demoted without an env list
+    tiers = dict(_q(conn, "SELECT base_id, tier FROM ops.airtable_sync_state"))
+    assert tiers == {ALWAYS_HOT_BASE_IDS[0]: "hot", "appOperatorHot001": "hot", "appPlainWarm00001": "warm"}
+    hot = resolve_hot_base_ids(conn)
+    assert set(ALWAYS_HOT_BASE_IDS) <= set(hot) and "appOperatorHot001" in hot
+
+    # An explicit env list adds to the always-hot bases and demotes the rest.
+    monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", "appPlainWarm00001")
+    sync_hot_tier_from_env(conn)
+    tiers = dict(_q(conn, "SELECT base_id, tier FROM ops.airtable_sync_state"))
+    assert tiers == {ALWAYS_HOT_BASE_IDS[0]: "hot", "appOperatorHot001": "warm", "appPlainWarm00001": "hot"}
+    assert set(resolve_hot_base_ids(conn)) == set(ALWAYS_HOT_BASE_IDS) | {"appPlainWarm00001"}

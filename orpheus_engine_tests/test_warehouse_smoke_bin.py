@@ -86,7 +86,7 @@ class FakeDagster:
                             "__typename": "Run",
                             "status": status,
                             "stepStats": [
-                                {"stepKey": "slack_nps_nps_warehouse", "status": "SUCCESS", "startTime": 1.0, "endTime": 3.0}
+                                {"stepKey": "stardance_ahoy_warehouse_mirror", "status": "SUCCESS", "startTime": 1.0, "endTime": 3.0}
                             ],
                             "assetMaterializations": [{"assetKey": {"path": p}} for p in paths],
                         }
@@ -161,12 +161,11 @@ def test_tool_is_executable():
     assert os.access(TOOL, os.X_OK)
 
 
-def test_plan_prints_the_three_engines_and_touches_nothing(host):
+def test_plan_prints_the_engines_and_touches_nothing(host):
     result = host.run("plan")
     assert result.returncode == 0, result.stderr
     assert "job: materialize_frequent_job" in result.stdout
-    for line in ("slack_nps_nps_warehouse  (dlt)", "stardance_ahoy_warehouse_mirror  (sling)",
-                 "finance_2026_analytics/metadata  (dbt)", "airtable/slack_nps/nps"):
+    for line in ("stardance_ahoy_warehouse_mirror  (sling)", "finance_2026_analytics/metadata  (dbt)"):
         assert line in result.stdout
     assert host.logged() == ""
 
@@ -191,7 +190,7 @@ def test_refuses_before_touching_the_host(host, args, message):
 def test_smoke_launches_one_subset_run_and_passes_in_one_ssh_session(host, dagster):
     result = host.run("--reason", "deploy check", "run", *FAST)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "PASSED: run run-1 materialized all 4 assets" in result.stdout
+    assert "PASSED: run run-1 materialized all 2 assets" in result.stdout
     launch = dagster.requests[0]["variables"]["params"]
     assert launch["selector"] == {
         "repositoryLocationName": "orpheus_engine",
@@ -217,10 +216,10 @@ def test_targeted_subset_uses_the_named_job_and_assets(host, dagster):
 
 
 def test_fails_when_an_asset_did_not_materialize(host, dagster):
-    dagster.materialized = [["slack_nps_nps_warehouse"]]
+    dagster.materialized = [["stardance_ahoy_warehouse_mirror"]]
     result = host.run("--reason", "x", "run", *FAST)
     assert result.returncode == 1
-    assert "not materialized: airtable/slack_nps/nps" in result.stdout
+    assert "not materialized: finance_2026_analytics/metadata" in result.stdout
 
 
 def test_fails_when_the_run_fails(host, dagster):
@@ -313,7 +312,6 @@ def test_smoke_assets_exist_in_the_frequent_job_one_per_engine():
         assert engine in found[key]["kinds"], (key, found[key])
     # Each smoke asset's in-job parents are in the subset, so the run needs nothing else.
     selected = set(found)
-    assert set(found["slack_nps_nps_warehouse"]["parents"]) <= selected
     assert found["stardance_ahoy_warehouse_mirror"]["parents"] == []
     assert found["finance_2026_analytics/metadata"]["parents"] == [] or all(
         parent.startswith("finance_2026/") for parent in found["finance_2026_analytics/metadata"]["parents"]

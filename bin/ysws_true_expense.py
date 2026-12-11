@@ -261,8 +261,12 @@ def weighted_hours(program_name, hours_name, weighted_total_hint):
         SELECT COALESCE(SUM(ap.ysws_weighted_project_contribution::numeric),0)*10 AS wh,
                COUNT(*) AS n
         FROM base_airtable_unified_ysws_projects_db.approved_projects ap
-        JOIN base_airtable_unified_ysws_projects_db.approved_projects__ysws_name yn
-          ON yn._dlt_parent_id = ap._dlt_id
+        -- ysws_name is a rollup the Airtable sync stores as text; a list of
+        -- names arrives as a JSON array.
+        CROSS JOIN LATERAL jsonb_array_elements_text(
+            CASE WHEN left(ltrim(ap.ysws_name), 1) = '[' AND pg_input_is_valid(ap.ysws_name, 'jsonb')
+                 THEN ap.ysws_name::jsonb ELSE jsonb_build_array(ap.ysws_name) END
+        ) AS yn(value)
         WHERE yn.value = {sql_str(name)}
     """)
     wh, n = f(rows[0]["wh"]), int(rows[0]["n"]) if rows else 0

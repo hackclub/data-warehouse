@@ -80,7 +80,9 @@ def test_entry_values_are_valid(schema):
         assert _IDENT_RE.match(schema.previous_name), schema.previous_name
         assert schema.previous_name != schema.name, schema.name
     if schema.phase2_owner is not None:
-        assert schema.source == "fivetran" and schema.status == "frozen", schema.name
+        # Paused Fivetran snapshots; a pinned one is now synced by the native Airtable sync.
+        assert wc.loaded_by_in_phase2(schema) == "fivetran", schema.name
+        assert schema.status == "frozen" or schema.name in PINNED, schema.name
 
 
 def test_names_are_unique_valid_identifiers():
@@ -134,7 +136,7 @@ def test_phase2_naming_rules(schema):
         assert wc.loaded_by_in_phase2(schema) == "sling" and schema.source_host == "orchard"
         # Every Orchard mirror is now synced by the native Orchard sync under a pinned name.
         assert schema.source == "dagster" and target in PINNED, schema.name
-    if schema.source == "dlt" and schema.layer == "base":
+    if wc.loaded_by_in_phase2(schema) == "dlt" and schema.layer == "base":
         if schema.domain.startswith("airtable_"):
             assert target == f"base_{schema.domain}", schema.name
         if schema.previous_name is not None and schema.previous_name.startswith("airtable_"):
@@ -356,19 +358,50 @@ def _dlt_datasets() -> set[str]:
 
 def test_every_dlt_dataset_is_declared_and_its_old_staging_schema_is_dropped():
     datasets = _dlt_datasets()
-    assert len(datasets) >= 20, sorted(datasets)
+    # Only Loops is still loaded by dlt; the per-base Airtable dlt loads were
+    # retired in 2026-12 (their schemas are pinned to the native Airtable sync).
+    assert datasets == {"base_loops"}, sorted(datasets)
     live_dlt = {s.name for s in SCHEMAS if s.source == "dlt" and s.status == "live"}
     assert live_dlt == datasets, live_dlt ^ datasets
-    for dataset in datasets:
+    phase2_dlt = {s.name for s in SCHEMAS if wc.loaded_by_in_phase2(s) == "dlt" and s.status == "live"}
+    assert phase2_dlt - datasets == {p for p in PINNED if wc.loaded_by_in_phase2(BY_NAME[p]) == "dlt"}
+    for dataset in phase2_dlt:
         entry = BY_NAME[dataset]
-        assert entry.source == "dlt" and entry.status == "live", dataset
         if entry.previous_name is not None:
             staging = BY_NAME[f"{entry.previous_name}_staging"]
             assert staging.status == "drop_phase1" and staging.layer == "ops", dataset
     dropped_staging = {s.name for s in SCHEMAS if s.name.endswith("_staging")}
     assert dropped_staging == {
-        f"{BY_NAME[d].previous_name}_staging" for d in datasets if BY_NAME[d].previous_name is not None
+        f"{BY_NAME[d].previous_name}_staging" for d in phase2_dlt if BY_NAME[d].previous_name is not None
     }
+
+
+def test_pinned_airtable_schemas():
+    """Bases whose schema keeps the name a dlt load or Fivetran gave it before the
+    native Airtable sync took it over (dynamic_schemas pinned_schemas)."""
+    from orpheus_engine.defs.airtable_sync import engine
+    from orpheus_engine.defs.airtable_sync.config import ALWAYS_HOT_BASE_IDS
+
+    family = next(f for f in wc.dynamic_schema_families() if f.prefix == engine.AIRTABLE_TARGET_PREFIX)
+    pins = family.pinned_schemas
+    assert len(pins) == 24
+    ids = [p.source_id for p in pins]
+    names = [p.schema for p in pins]
+    assert len(set(ids)) == len(ids) and len(set(names)) == len(names)
+    for pin in pins:
+        assert re.fullmatch(r"app[A-Za-z0-9]{14}", pin.source_id), pin
+        assert family.owns(pin.schema) and len(pin.schema.encode()) <= wc.MAX_IDENTIFIER_BYTES, pin
+        assert pin.schema not in engine.RESERVED_AIRTABLE_SCHEMAS, pin
+        assert pin.replaced in ("dlt", "fivetran") and pin.comment, pin
+        # Listed under schemas for its history, now owned by the native sync.
+        entry = BY_NAME[pin.schema]
+        assert entry.source == "dagster" and entry.status == "live" and entry.layer == "base", pin
+    assert engine.load_pinned_airtable_schemas() == {p.source_id: p.schema for p in pins}
+    # No pinned schema counts as dlt- or Fivetran-managed any more.
+    assert not (engine.load_dlt_managed_airtable_schemas() & set(names))
+    assert engine.load_dlt_managed_airtable_schemas() == {"base_airtable_program_engagements"}
+    # The always-hot bases are pinned bases (they used to load every 15 minutes).
+    assert set(ALWAYS_HOT_BASE_IDS) <= set(ids)
 
 
 def _dbt_schemas() -> set[str]:

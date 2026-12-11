@@ -22,10 +22,11 @@ import pytest
 
 from orpheus_engine_tests import local_postgres
 
-from orpheus_engine.defs.dlt.assets import AIRTABLE_SECRET_DROP_COLUMNS, drop_loops_secret_columns
+from orpheus_engine.defs.airtable_sync.fields import is_credential_field_name
+from orpheus_engine.defs.dlt.assets import drop_loops_secret_columns
 from orpheus_engine.defs.secret_columns import inventory
 from orpheus_engine.defs.secret_columns.inventory import (
-    DLT_AIRTABLE,
+    AIRTABLE_SYNC,
     DLT_LOOPS,
     DROP_FROZEN_COPY,
     EXCLUDE_AT_SOURCE,
@@ -47,8 +48,6 @@ _CORE_CONFIGS = {
     "base_hcb": "hcb_replication_config",
 }
 
-# dlt loads an Airtable list field into a child table <table>__<field>(value).
-_DLT_CHILD_TABLES = {("base_airtable_milkyway", "users__otp", "value"): ("users", "otp")}
 
 
 def _program_module_for(schema: str):
@@ -151,15 +150,14 @@ def test_sling_config_excludes_inventory_column(column):
 
 @pytest.mark.parametrize(
     "column",
-    [c for c in SECRET_COLUMNS if c.sync == DLT_AIRTABLE],
+    [c for c in SECRET_COLUMNS if c.sync == AIRTABLE_SYNC],
     ids=lambda c: c.qualified,
 )
-def test_dlt_airtable_drops_inventory_column(column):
-    base = column.schema.removeprefix("base_airtable_")
-    table, field = _DLT_CHILD_TABLES.get(
-        (column.schema, column.table, column.column), (column.table, column.column)
-    )
-    assert field in AIRTABLE_SECRET_DROP_COLUMNS[base][table], column.qualified
+def test_airtable_sync_filters_inventory_field(column):
+    """The native Airtable sync's credential filter leaves the field out of every schema."""
+    assert column.schema.startswith("base_airtable_"), column.qualified
+    field_name, field_type = column.airtable_field
+    assert is_credential_field_name(field_name, field_type), column.qualified
 
 
 @pytest.mark.parametrize(

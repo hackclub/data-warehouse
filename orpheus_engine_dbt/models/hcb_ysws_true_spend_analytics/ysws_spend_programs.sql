@@ -41,7 +41,7 @@ WITH airtable_roots AS (
         p.name AS program_name,
         -- Airtable record id: the stable join key for approved projects and
         -- weighted hours. Names get renamed; record ids do not.
-        p.id AS program_id,
+        p.record_id AS program_id,
         regexp_replace(p.hcb, '^https://hcb\.hackclub\.com/([^/?#]+).*$', '\1') AS root_slug,
         'program' AS bucket,
         TRUE AS is_ysws_program,

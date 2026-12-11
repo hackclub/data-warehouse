@@ -19,16 +19,15 @@ GRAPHQL_URL = "http://localhost:3000/graphql"
 LOCATION = "orpheus_engine"
 REPOSITORY = "__repository__"
 
-# The 3-engine smoke: one fast asset per engine, all in materialize_frequent_job.
+# The engine smoke: one fast asset per engine in materialize_frequent_job (Sling
+# and dbt). dlt now loads only Loops, in the 6-hourly job, and the native Airtable
+# sync has its own jobs: smoke it with --job airtable_hot_sync_job --asset
+# airtable_hot_sync.
 # Launching them as a subset of that job gives the run the job's
 # orpheus/serial-job tag, so Dagster queues it behind (or ahead of) the 15-minute
 # run instead of syncing the same assets twice at once.
 SMOKE_JOB = "materialize_frequent_job"
 SMOKE_ASSETS = (
-    # dlt: Slack NPS survey rows into base_airtable_slack_nps. The dlt asset reads
-    # its Airtable source asset's output, so the source runs in the same subset.
-    ("airtable", "slack_nps", "nps"),
-    ("slack_nps_nps_warehouse",),
     # Sling: incremental Stardance Ahoy mirror. It also resolves the shared Sling
     # resource, so an unset program database setting fails it.
     ("stardance_ahoy_warehouse_mirror",),
@@ -36,7 +35,6 @@ SMOKE_ASSETS = (
     ("finance_2026_analytics", "metadata"),
 )
 SMOKE_ENGINES = {
-    "slack_nps_nps_warehouse": "dlt",
     "stardance_ahoy_warehouse_mirror": "sling",
     "finance_2026_analytics/metadata": "dbt",
 }

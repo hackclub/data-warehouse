@@ -39,7 +39,7 @@ from psycopg2 import errors as pg_errors
 from psycopg2 import sql
 from psycopg2.extras import execute_values
 
-from orpheus_engine.warehouse_catalog import CATALOG_PATH, MAX_IDENTIFIER_BYTES, load_schemas
+from orpheus_engine.warehouse_catalog import CATALOG_PATH, MAX_IDENTIFIER_BYTES, load_schemas, pinned_schemas
 
 from .approvals import (
     APPROVALS_TABLE,
@@ -507,29 +507,50 @@ def resolve_base_schema_names(
     bases: Iterable[tuple[str, str]],
     *,
     persisted: Mapping[str, str] | None = None,
+    pinned: Mapping[str, str] | None = None,
+    unavailable: Iterable[str] = (),
 ) -> dict[str, str]:
     """Deterministically map ``base_id -> base_airtable_<slug>`` (<= 63 UTF-8 bytes).
 
+    ``pinned`` (``warehouse_catalog.json``: ``dynamic_schemas`` pinned_schemas) fixes
+    a base's schema name; no other base ever gets a pinned name. ``unavailable``
+    names schemas the sync must not write, such as one that still holds the tables
+    of a per-base dlt load or a Fivetran snapshot. A pinned base whose pinned name
+    is unavailable keeps its previously persisted schema, or gets a schema of its
+    own (``<pinned>_<short_base_id>``), until the old schema is gone.
+
     Previously persisted ``target_schema`` assignments (from ``ops.airtable_sync_state``)
-    are preserved verbatim so adding a duplicate-named base or renaming a base never
+    are otherwise preserved verbatim so adding a duplicate-named base or renaming a base never
     splits data or churns existing schemas. Unassigned bases whose names produce the
-    same slug, collide with a persisted schema, or collide with ``RESERVED_AIRTABLE_SCHEMAS``
-    are disambiguated with ``_<short_base_id>``.
+    same slug, collide with a persisted, pinned or unavailable schema, or collide with
+    ``RESERVED_AIRTABLE_SCHEMAS`` are disambiguated with ``_<short_base_id>``.
     """
     entries = sorted(((str(bid), str(bname or "")) for bid, bname in bases), key=lambda x: x[0])
-    persisted_map = {str(k): str(v) for k, v in (persisted or {}).items() if k and v}
+    pinned_map = {str(k): str(v) for k, v in (pinned or {}).items() if k and v}
+    blocked = set(unavailable)
+    persisted_map = {
+        str(k): str(v)
+        for k, v in (persisted or {}).items()
+        if k and v and str(v) not in blocked
+        # A persisted pinned name belongs to its own base only.
+        and (str(v) not in pinned_map.values() or pinned_map.get(str(k)) == str(v))
+    }
     resolved: dict[str, str] = {}
-    used: set[str] = set(persisted_map.values())
+    used: set[str] = set(persisted_map.values()) | set(pinned_map.values()) | blocked
 
     unassigned: list[tuple[str, str]] = []
     raw_names: dict[str, str] = {}
     counts: dict[str, int] = {}
     for base_id, base_name in entries:
-        if base_id in persisted_map:
+        pin = pinned_map.get(base_id)
+        if pin is not None and pin not in blocked:
+            resolved[base_id] = pin
+            continue
+        if base_id in persisted_map and persisted_map[base_id] != pin:
             resolved[base_id] = persisted_map[base_id]
             continue
         unassigned.append((base_id, base_name))
-        candidate = canonical_base_schema_name(base_id, base_name)
+        candidate = pin or canonical_base_schema_name(base_id, base_name)
         raw_names[base_id] = candidate
         counts[candidate] = counts.get(candidate, 0) + 1
 
@@ -635,7 +656,11 @@ def resolve_column_names(
 
 
 def load_dlt_managed_airtable_schemas(catalog_path: Path | None = None) -> frozenset[str]:
-    """Existing ``base_airtable_*`` schemas managed by dlt (or frozen fivetran) in ``warehouse_catalog.json``."""
+    """``base_airtable_*`` schemas ``warehouse_catalog.json`` declares as dlt- or Fivetran-loaded.
+
+    After the 2026-12 migration only frozen Fivetran snapshots of bases the sync
+    cannot see remain; the native sync never writes into them.
+    """
     path = Path(catalog_path) if catalog_path is not None else CATALOG_PATH
     schemas = load_schemas(path)
     return frozenset(
@@ -645,6 +670,48 @@ def load_dlt_managed_airtable_schemas(catalog_path: Path | None = None) -> froze
         and s.name not in RESERVED_AIRTABLE_SCHEMAS
         and s.source in ("dlt", "fivetran")
     )
+
+
+def load_pinned_airtable_schemas(catalog_path: Path | None = None) -> dict[str, str]:
+    """``base_id -> schema`` for the bases whose schema name ``warehouse_catalog.json`` pins."""
+    path = Path(catalog_path) if catalog_path is not None else CATALOG_PATH
+    return pinned_schemas(AIRTABLE_TARGET_PREFIX, path)
+
+
+# Tables and columns only an old loader writes: a schema with any of them still
+# holds a per-base dlt load (its bookkeeping tables) or a Fivetran snapshot.
+LEGACY_LOADER_TABLES = ("_dlt_loads", "_dlt_version", "_dlt_pipeline_state", "fivetran_audit")
+LEGACY_LOADER_COLUMNS = ("_fivetran_synced",)
+
+
+def load_legacy_held_schemas(conn: Any) -> frozenset[str]:
+    """``base_airtable_*`` schemas in the warehouse that hold dlt or Fivetran tables.
+
+    The sync never writes typed tables into such a schema, whatever the catalog
+    says, so a pinned name is only taken over after the old schema is moved away
+    (``scripts/airtable_native_cutover.py``).
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT DISTINCT n.nspname
+            FROM pg_catalog.pg_namespace n
+            JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relkind IN ('r', 'p', 'v')
+            WHERE starts_with(n.nspname, %s)
+              AND (
+                c.relname = ANY(%s)
+                OR EXISTS (
+                  SELECT 1 FROM pg_catalog.pg_attribute a
+                  WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                    AND a.attname = ANY(%s)
+                )
+              )
+            """,
+            (AIRTABLE_TARGET_PREFIX, list(LEGACY_LOADER_TABLES), list(LEGACY_LOADER_COLUMNS)),
+        )
+        found = frozenset(str(r[0]) for r in cur.fetchall())
+    conn.commit()
+    return found
 
 
 def airtable_type_to_pg(field_obj: Mapping[str, Any]) -> str:
@@ -1549,7 +1616,7 @@ def _upsert_typed_batch(
 def _build_raw_base_schema_json(tables_schema: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Build the exact backwards-compatible ``base_airtable_raw_all_bases.bases.schema`` JSON list.
 
-    Matches ``orpheus_engine/defs/airtable_raw_all_bases/definitions.py:_build_schema_json``.
+    The shape the retired 6-hourly raw all-bases sync wrote, kept for readers.
     """
     tables: list[dict[str, Any]] = []
     for table in tables_schema:
@@ -3199,7 +3266,6 @@ def sync_base(
     base_name: str,
     target_schema: str,
     dlt_managed_schemas: frozenset[str],
-    canonical_schema: str | None = None,
     include_dlt_managed: bool = False,
     dual_write_raw_all_bases: bool = True,
     mode: str = "incremental",
@@ -3217,8 +3283,9 @@ def sync_base(
     reported ``"deferred"`` and the base's status is ``"deferred"`` (unless a table
     errored).
     """
-    canon_schema = canonical_schema or canonical_base_schema_name(base_id, base_name)
-    is_dlt_managed = (canon_schema in dlt_managed_schemas) or (target_schema in dlt_managed_schemas)
+    # resolve_base_schema_names never hands out a schema that still holds dlt or
+    # Fivetran tables, so this only trips when a caller passes such a target.
+    is_dlt_managed = target_schema in dlt_managed_schemas
     write_typed = include_dlt_managed or not is_dlt_managed
 
     try:
@@ -3666,12 +3733,16 @@ def run_sync_cycle(
     if dual_write_raw_all_bases:
         ensure_raw_all_bases_schema(conn)
 
-    dlt_managed = load_dlt_managed_airtable_schemas(catalog_path)
+    # Schemas the sync must not write typed tables into: frozen snapshots the
+    # catalog declares, and any schema that still holds dlt or Fivetran tables.
+    dlt_managed = load_dlt_managed_airtable_schemas(catalog_path) | load_legacy_held_schemas(conn)
     all_bases = client.list_bases()
     persisted_schemas = _load_persisted_base_schemas(conn)
     all_schema_names = resolve_base_schema_names(
         ((str(b["id"]), str(b.get("name") or b["id"])) for b in all_bases if b.get("id")),
         persisted=persisted_schemas,
+        pinned=load_pinned_airtable_schemas(catalog_path),
+        unavailable=dlt_managed,
     )
 
     include_set = {str(b).strip() for b in base_ids if str(b).strip()} if base_ids is not None else None
@@ -3735,7 +3806,6 @@ def run_sync_cycle(
     def _run_one_base(base: Mapping[str, Any], active_conn: Any) -> BaseSyncResult:
         bid = str(base["id"])
         bname = str(base.get("name") or bid)
-        canon_schema = canonical_base_schema_name(bid, bname)
         if not budget.may_start():
             return _deferred_base(base)
         try:
@@ -3745,7 +3815,6 @@ def run_sync_cycle(
                 base_id=bid,
                 base_name=bname,
                 target_schema=all_schema_names[bid],
-                canonical_schema=canon_schema,
                 dlt_managed_schemas=dlt_managed,
                 include_dlt_managed=include_dlt_managed,
                 dual_write_raw_all_bases=dual_write_raw_all_bases,

@@ -236,7 +236,7 @@ sleepover_code_urls AS (
            LOWER(BTRIM(y.project)) AS project_name_key,
            (ARRAY_AGG(NULLIF(BTRIM(y.code_url), '')
                       ORDER BY y.automation_first_submitted_at DESC NULLS LAST,
-                               y.id DESC))[1] AS code_url
+                               y.record_id DESC))[1] AS code_url
     FROM {{ source('airtable_sleepover', 'ysws_project_submission') }} y
     WHERE y.userid IS NOT NULL AND y.userid != ''
       AND y.project IS NOT NULL AND y.project != ''
@@ -256,10 +256,9 @@ sleepover_ht_claims AS (
         scu.code_url,
         proj.created_at AS claim_start_ts
     FROM {{ source('airtable_sleepover', 'projects') }} proj
-    JOIN {{ source('airtable_sleepover', 'projects__registered_users') }} pr
-        ON pr._dlt_parent_id = proj._dlt_id
+    CROSS JOIN LATERAL {{ airtable_values('proj.registered_users') }} AS pr(value)
     JOIN {{ source('airtable_sleepover', 'registered_users') }} ru
-        ON ru.id = pr.value
+        ON ru.record_id = pr.value
     LEFT JOIN sleepover_code_urls scu
         ON scu.userid = proj.userid
         AND scu.project_name_key = LOWER(BTRIM(proj.name))

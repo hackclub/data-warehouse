@@ -132,10 +132,12 @@ hours AS (
         SUM(ap.ysws_weighted_project_contribution::numeric) * 10 AS weighted_hours,
         COUNT(*) AS approved_project_count
     FROM {{ ref('ysws_spend_programs') }} p
-    JOIN {{ source('unified_ysws', 'approved_projects__ysws') }} yl
-        ON yl.value = ANY(p.member_ids)
     JOIN {{ source('unified_ysws', 'approved_projects') }} ap
-        ON yl._dlt_parent_id = ap._dlt_id
+        ON ap.ysws ?| p.member_ids::text[]
+    -- One row per (program, linked YSWS record), as before: a project linked to
+    -- two records of the same program counts twice.
+    CROSS JOIN LATERAL jsonb_array_elements_text(ap.ysws) AS yl(value)
+    WHERE yl.value = ANY(p.member_ids)
     GROUP BY 1
 )
 

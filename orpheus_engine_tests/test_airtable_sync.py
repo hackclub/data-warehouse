@@ -1704,7 +1704,10 @@ def test_option_c_dual_write_dlt_guard_comments_widening_rename_and_hash_real_po
     server_t1 = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
 
     base_custom = "appSynthCustom01"
-    base_dlt = "appSynthCampfir1"  # name "Campfire" -> base_airtable_campfire (dlt-managed!)
+    # The real Campfire base: warehouse_catalog.json pins it to base_airtable_campfire.
+    # That schema still holds a per-base dlt load here, so the sync must stage the
+    # base's typed tables in a schema of its own and leave the dlt tables alone.
+    base_dlt = "appNV5AaqOvyDryyQ"
     tbl_main = "tblSynthMain0001"
     tbl_dlt = "tblSynthCamp0001"
 
@@ -1757,12 +1760,18 @@ def test_option_c_dual_write_dlt_guard_comments_widening_rename_and_hash_real_po
         },
     )
 
+    with conn.cursor() as cur:
+        cur.execute("CREATE SCHEMA base_airtable_campfire")
+        cur.execute("CREATE TABLE base_airtable_campfire._dlt_loads (load_id text)")
+        cur.execute("CREATE TABLE base_airtable_campfire.events (id text, title text)")
+    conn.commit()
+
     rep1 = run_sync_cycle(client, conn, mode="incremental")
     assert rep1.status == "ok"
     assert rep1.bases_scanned == 2 and rep1.bases_synced == 2
-    assert rep1.bases_skipped_dlt_managed == 1
+    assert rep1.bases_skipped_dlt_managed == 0
     assert rep1.rows_fetched == 2
-    assert rep1.rows_written_typed == 1  # only custom base wrote typed schema
+    assert rep1.rows_written_typed == 2  # the dlt-held base stages its typed tables
     assert rep1.rows_written_raw == 2    # BOTH bases wrote to base_airtable_raw_all_bases!
 
     # Single fetch per table!
@@ -1771,8 +1780,22 @@ def test_option_c_dual_write_dlt_guard_comments_widening_rename_and_hash_real_po
     custom_call = next(c for c in client.list_calls if c["base_id"] == base_custom)
     assert "fldSecret" not in custom_call["field_ids"]
 
-    # dlt-managed schema was NOT created
-    assert _q(conn, "SELECT schema_name FROM information_schema.schemata WHERE schema_name = 'base_airtable_campfire'") == []
+    # The dlt-held schema is untouched; the base went to base_airtable_campfire_<short id>
+    assert _q(
+        conn,
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'base_airtable_campfire' ORDER BY 1",
+    ) == [("_dlt_loads",), ("events",)]
+    assert _q(
+        conn,
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema = 'base_airtable_campfire' AND table_name = 'events' ORDER BY 1",
+    ) == [("id",), ("title",)]
+    assert _q(conn, "SELECT count(*) FROM base_airtable_campfire_ydryyq.events")[0][0] == 1
+    assert _q(
+        conn,
+        "SELECT DISTINCT target_schema FROM ops.airtable_sync_state WHERE base_id = %s",
+        (base_dlt,),
+    ) == [("base_airtable_campfire_ydryyq",)]
     # Custom typed schema & table created with comments
     schema_comment = _q(
         conn, "SELECT obj_description(oid, 'pg_namespace') FROM pg_namespace WHERE nspname = 'base_airtable_synthetic_program'"
@@ -2393,12 +2416,22 @@ def test_gate1_hot_demotion_dlt_duplicate_guard_missing_base_and_per_base_isolat
         },
     )
 
-    # 1) Two bases both named "Campfire" (dlt-managed): NEITHER bypasses dlt guard via disambiguation!
+    # 1) Two bases both named "Campfire", neither of them the real Campfire base:
+    # base_airtable_campfire is pinned to that base (warehouse_catalog.json), so
+    # each gets a schema of its own and neither takes the pinned name.
     r_dlt = run_sync_cycle(client, conn, mode="incremental", base_ids=[base_dlt_1, base_dlt_2])
     assert r_dlt.status == "ok"
-    assert r_dlt.bases_skipped_dlt_managed == 2
-    assert r_dlt.rows_written_typed == 0
+    assert r_dlt.bases_skipped_dlt_managed == 0
+    assert r_dlt.rows_written_typed == 2
     assert r_dlt.rows_written_raw == 2
+    campfire_schemas = dict(_q(
+        conn,
+        "SELECT DISTINCT base_id, target_schema FROM ops.airtable_sync_state WHERE base_id = ANY(%s)",
+        ([base_dlt_1, base_dlt_2],),
+    ))
+    assert len(set(campfire_schemas.values())) == 2
+    assert all(v.startswith("base_airtable_campfire_") for v in campfire_schemas.values())
+    assert _q(conn, "SELECT 1 FROM pg_namespace WHERE nspname = 'base_airtable_campfire'") == []
 
     # 2) Pins: AIRTABLE_SYNC_HOT_BASE_IDS pins A and B hot. Unpinning B hands it back to
     #    automatic tiering, which demotes it once idle; pinned A is never demoted.
@@ -4609,6 +4642,8 @@ def test_reconcile_missing_base_circuit_breaker_and_dlt_schema_protection(epheme
             cur.execute("DELETE FROM base_airtable_raw_all_bases.bases WHERE base_id <> %s", (base_live,))
             cur.execute("CREATE SCHEMA base_airtable_campfire")
             cur.execute("CREATE TABLE base_airtable_campfire.events (id TEXT PRIMARY KEY)")
+            # A dlt bookkeeping table marks the schema as still held by a dlt load.
+            cur.execute("CREATE TABLE base_airtable_campfire._dlt_loads (load_id TEXT)")
             cur.execute(
                 "INSERT INTO base_airtable_raw_all_bases.bases (base_id, base_name, schema, _synced_at) VALUES ('appSynthCamp0001', 'Campfire', '[]'::jsonb, %s)",
                 (t0,),

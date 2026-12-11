@@ -5,6 +5,8 @@ sources:
     schema: base_airtable_juice
     tables:
       - name: juice_stretches
+        identifier: juicestretches
         description: "Juice live work 'stretches': start_time/end_time, time_worked_seconds (pauses excluded), email_from_signups_, slack_id, is_canceled."
       - name: jungle_stretches
+        identifier: junglestretches
         description: "Juice 'Jungle' mini-game work stretches: same shape as juice_stretches (start_time, time_worked_seconds, email_from_signups_, is_canceled)."

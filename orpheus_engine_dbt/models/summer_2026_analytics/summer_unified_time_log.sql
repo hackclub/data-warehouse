@@ -555,12 +555,12 @@ milkyway_artlog_hourly AS (
             ELSE SPLIT_PART(LOWER(BTRIM(u.email)), '+', 1)
         END AS user_email,
         proj.projectname AS project_name,
-        NULLIF(BTRIM(proj.github_url), '') AS code_url,
+        NULLIF(BTRIM(proj.githuburl), '') AS code_url,
         SUM(LEAST(al.hours, 24))::numeric AS entry_hours,
         COUNT(*) AS entry_count
     FROM {{ source('airtable_milkyway', 'artlog') }} al
-    JOIN {{ source('airtable_milkyway', 'projects') }} proj ON proj.id = al.projects
-    JOIN {{ source('airtable_milkyway', 'users') }} u ON u.id = proj."user"
+    JOIN {{ source('airtable_milkyway', 'projects') }} proj ON proj.record_id = {{ airtable_first('al.projects') }}
+    JOIN {{ source('airtable_milkyway', 'users') }} u ON u.record_id = {{ airtable_first('proj."user"') }}
     WHERE al.hours > 0
       AND NOT COALESCE(u.is_banned, false)
     GROUP BY 1, 2, 3, 4
@@ -921,16 +921,14 @@ juice_custom_hourly AS (
         ('juice.' || MIN(st.src) || '.time_worked_seconds; stretches=' || COUNT(*)::text) AS source_detail
     FROM (
         SELECT
-            (CASE WHEN jsonb_typeof(email_from_signups_) = 'array'
-                  THEN email_from_signups_->>0 ELSE email_from_signups_#>>'{}' END) AS email,
-            start_time, time_worked_seconds AS secs, is_canceled,
+            {{ airtable_first('email_from_signups') }} AS email,
+            starttime AS start_time, timeworkedseconds AS secs, iscanceled AS is_canceled,
             'Juice stretch'::text AS project_name, 'juice_stretches'::text AS src
         FROM {{ source('airtable_juice', 'juice_stretches') }}
         UNION ALL
         SELECT
-            (CASE WHEN jsonb_typeof(email_from_signups_) = 'array'
-                  THEN email_from_signups_->>0 ELSE email_from_signups_#>>'{}' END),
-            start_time, time_worked_seconds, is_canceled,
+            {{ airtable_first('email_from_signups') }},
+            starttime, timeworkedseconds, iscanceled,
             'Juice jungle stretch'::text, 'jungle_stretches'::text
         FROM {{ source('airtable_juice', 'jungle_stretches') }}
     ) st
@@ -1197,7 +1195,7 @@ sleepover_code_urls AS (
            LOWER(BTRIM(y.project)) AS project_name_key,
            (ARRAY_AGG(NULLIF(BTRIM(y.code_url), '')
                       ORDER BY y.automation_first_submitted_at DESC NULLS LAST,
-                               y.id DESC))[1] AS code_url
+                               y.record_id DESC))[1] AS code_url
     FROM {{ source('airtable_sleepover', 'ysws_project_submission') }} y
     WHERE y.userid IS NOT NULL AND y.userid != ''
       AND y.project IS NOT NULL AND y.project != ''
@@ -1217,10 +1215,9 @@ sleepover_ht_claims AS (
         scu.code_url,
         TIMESTAMP WITH TIME ZONE '2026-01-16 00:00:00+00' AS claim_start_ts
     FROM {{ source('airtable_sleepover', 'projects') }} proj
-    JOIN {{ source('airtable_sleepover', 'projects__registered_users') }} pr
-        ON pr._dlt_parent_id = proj._dlt_id
+    CROSS JOIN LATERAL {{ airtable_values('proj.registered_users') }} AS pr(value)
     JOIN {{ source('airtable_sleepover', 'registered_users') }} ru
-        ON ru.id = pr.value
+        ON ru.record_id = pr.value
     LEFT JOIN sleepover_code_urls scu
         ON scu.userid = proj.userid
         AND scu.project_name_key = LOWER(BTRIM(proj.name))
@@ -1354,13 +1351,12 @@ athena_award_ht_claims AS (
         ru.registered AS claim_start_ts
     FROM {{ source('airtable_athena_award', 'projects') }} p
     JOIN {{ source('airtable_athena_award', 'registered_users') }} ru
-        ON ru.record_id = p.registered_user
+        ON ru.record_id = {{ airtable_first('p.registered_user') }}
     JOIN athena_award_slack_email m ON m.slack_uid = p.slack_id
-    LEFT JOIN (
-        SELECT _dlt_parent_id, MIN(value) AS code_url
-        FROM {{ source('airtable_athena_award', 'projects__code_url') }}
-        GROUP BY 1
-    ) url ON url._dlt_parent_id = p._dlt_id
+    LEFT JOIN LATERAL (
+        SELECT MIN(c.value) AS code_url
+        FROM {{ airtable_values('p.code_url') }} AS c(value)
+    ) url ON TRUE
     WHERE p.project_name IS NOT NULL
       AND LOWER(BTRIM(p.project_name)) NOT IN ('', '_select#', 'other ysws project')
       AND NOT COALESCE(ru.disregard_submissions, false)
@@ -1394,12 +1390,12 @@ milkyway_ht_claims AS (
         END AS user_email,
         LOWER(BTRIM(alias.alias_text)) AS hackatime_alias,
         proj.projectname AS project_name,
-        NULLIF(BTRIM(proj.github_url), '') AS code_url,
-        COALESCE(proj.counting_from, proj.created) AT TIME ZONE 'UTC' AS claim_start_ts
+        NULLIF(BTRIM(proj.githuburl), '') AS code_url,
+        COALESCE(proj.countingfrom, proj.created) AT TIME ZONE 'UTC' AS claim_start_ts
     FROM {{ source('airtable_milkyway', 'projects') }} proj
-    JOIN {{ source('airtable_milkyway', 'users') }} u ON u.id = proj."user"
-    CROSS JOIN LATERAL unnest(string_to_array(proj.hackatime_projects, ',')) AS alias(alias_text)
-    WHERE proj.hackatime_projects IS NOT NULL
+    JOIN {{ source('airtable_milkyway', 'users') }} u ON u.record_id = {{ airtable_first('proj."user"') }}
+    CROSS JOIN LATERAL unnest(string_to_array(proj.hackatimeprojects, ',')) AS alias(alias_text)
+    WHERE proj.hackatimeprojects IS NOT NULL
       AND BTRIM(alias.alias_text) <> ''
       AND NOT COALESCE(u.is_banned, false)
 ),
@@ -1425,11 +1421,18 @@ neighborhood_ht_claims AS (
              ELSE SPLIT_PART(LOWER(BTRIM(hp.email)), '+', 1)
         END AS user_email,
         LOWER(BTRIM(hp.name)) AS hackatime_alias,
-        COALESCE(NULLIF(BTRIM(n.project_name), ''), hp.name) AS project_name,
-        NULLIF(BTRIM(hp.github_link), '') AS code_url,
-        hp.created_at AS claim_start_ts
-    FROM {{ source('airtable_neighborhood', 'hackatime_projects') }} hp
-    LEFT JOIN {{ source('airtable_neighborhood', 'neighbors') }} n ON n.id = hp.neighbor
+        COALESCE(NULLIF(BTRIM(n.projectname), ''), hp.name) AS project_name,
+        NULLIF(BTRIM(hp.githublink), '') AS code_url,
+        hp.createdat AS claim_start_ts
+    FROM (
+        -- email is a lookup of the linked neighbor (a JSONB list); its first
+        -- value is what the old dlt load kept.
+        SELECT h.name, h.githublink, h.createdat,
+               {{ airtable_first('h.email') }} AS email,
+               {{ airtable_first('h.neighbor') }} AS neighbor
+        FROM {{ source('airtable_neighborhood', 'hackatime_projects') }} h
+    ) hp
+    LEFT JOIN {{ source('airtable_neighborhood', 'neighbors') }} n ON n.record_id = hp.neighbor
     WHERE hp.name IS NOT NULL AND BTRIM(hp.name) <> ''
       AND hp.email IS NOT NULL AND BTRIM(hp.email) <> ''
 ),
@@ -1822,9 +1825,10 @@ snowglobe_ht_claims AS (
         LOWER(BTRIM(hp."hackatime_proj_name")) AS hackatime_alias,
         NULL::text AS project_name,
         NULL::text AS code_url,
-        hp."loops_snowglobe_project_creation_time" AT TIME ZONE 'UTC' AS claim_start_ts
+        hp."loops_snowglobeprojectcreationtime" AT TIME ZONE 'UTC' AS claim_start_ts
     FROM {{ source('airtable_snowglobe', 'projects') }} hp
-    JOIN {{ source('airtable_snowglobe', 'users') }} u ON u."slack_id" = hp."slack_id"
+    -- projects.slack_id is a lookup of the linked user (a JSONB list)
+    JOIN {{ source('airtable_snowglobe', 'users') }} u ON u."slack_id" = {{ airtable_first('hp."slack_id"') }}
     WHERE hp."hackatime_proj_name" IS NOT NULL AND hp."hackatime_proj_name" <> ''
 ),
 

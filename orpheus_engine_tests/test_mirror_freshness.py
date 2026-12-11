@@ -30,7 +30,7 @@ def test_all_non_dbt_asset_specs_exist_in_dagster_definitions():
     }
     specs = build_asset_specs(defs_mod.defs)
     non_dbt = [s for s in specs if s.sync_type != "dbt"]
-    assert len(non_dbt) >= 150
+    assert len(non_dbt) >= 95
 
     missing = [spec for spec in non_dbt if spec.asset_key not in all_keys]
     assert not missing, f"Freshness specs reference unknown Dagster assets: {missing}"
@@ -54,8 +54,8 @@ def test_every_active_sling_mirror_and_multi_asset_schemas_are_tracked():
     assert not (sling_mirror_keys - tracked_keys)
 
     # Multi-asset schemas must include both fast and slow assets.
-    assert "campfire_event_warehouse" in by_schema["base_airtable_campfire"]
-    assert "campfire_participants_warehouse" in by_schema["base_airtable_campfire"]
+    # base_airtable_raw_all_bases is written by the native Airtable sync.
+    assert by_schema["base_airtable_raw_all_bases"] == {"airtable_warm_cold_sync"}
     assert "loops_audience" in by_schema["base_loops"]
     assert "loops_campaign_email_contents" in by_schema["base_loops"]
     assert "loops_campaign_contents_to_warehouse" in by_schema["base_loops"]
@@ -73,6 +73,7 @@ def test_derived_cadence_matches_actual_dagster_job_selection():
     materializes it (would have caught hackatime_warehouse_mirror 2h vs 6h)."""
     import orpheus_engine.definitions as defs_mod
     from orpheus_engine import schedules
+    from orpheus_engine.defs.airtable_sync import definitions as airtable_sync_defs
 
     asset_graph = defs_mod.defs.resolve_asset_graph()
     selection_by_schedule = {
@@ -94,7 +95,7 @@ def test_derived_cadence_matches_actual_dagster_job_selection():
         "zoom_daily_schedule": schedules.ZOOM_SELECTION.resolve(
             asset_graph, allow_missing=True
         ),
-        "airtable_raw_all_bases_6h_schedule": schedules.AIRTABLE_RAW_ALL_BASES_SELECTION.resolve(
+        "airtable_warm_cold_schedule": airtable_sync_defs.airtable_warm_cold_sync_job.selection.resolve(
             asset_graph, allow_missing=True
         ),
         "dbt_6h_schedule": schedules.DBT_SELECTION.resolve(asset_graph, allow_missing=True),
@@ -117,15 +118,13 @@ def test_derived_cadence_matches_actual_dagster_job_selection():
     assert schedule_map["hackatime_warehouse_mirror"] == ("materialize_all_assets", 360, 720)
     # Stardance mirror resolves into frequent 15m job.
     assert schedule_map["stardance_warehouse_mirror"] == ("frequent_15min_schedule", 15, 60)
-    # Campfire has mixed-cadence assets: event is 15m, participants is 6h.
-    assert schedule_map["campfire_event_warehouse"] == ("frequent_15min_schedule", 15, 60)
-    assert schedule_map["campfire_participants_warehouse"] == ("materialize_all_assets", 360, 720)
     # Zoom assets run on the dedicated daily 00:10 UTC schedule (24h cadence, 36h stale window).
     assert schedule_map["zoom_meetings"] == ("zoom_daily_schedule", 1440, 2160)
     assert schedule_map["zoom_daily_usage"] == ("zoom_daily_schedule", 1440, 2160)
-    # The raw all-bases Airtable sync has its own 6-hourly job.
-    assert schedule_map["airtable_raw_all_bases_sync"] == (
-        "airtable_raw_all_bases_6h_schedule", 360, 720
+    # base_airtable_raw_all_bases follows the native Airtable sync's hourly warm/cold cycle.
+    raw = next(s for s in specs if s.schema_name == "base_airtable_raw_all_bases")
+    assert (raw.asset_key, raw.schedule_name, raw.expected_cadence_minutes, raw.stale_after_minutes) == (
+        "airtable_warm_cold_sync", "airtable_warm_cold_schedule", 60, 180
     )
     # dbt models outside the frequent and DAU jobs follow the dbt job.
     assert schedule_map["hcb_ysws_true_spend_analytics/ysws_spend_ledger"] == (
@@ -477,36 +476,32 @@ def _cycle(bases_scanned, bases_synced):
     return {"status": "ok", "bases_scanned": bases_scanned, "bases_synced": bases_synced}
 
 
-def test_raw_all_bases_freshness_follows_the_native_airtable_sync_when_it_owns_the_schema(
-    monkeypatch,
-):
-    """Once the Dagster-native Airtable sync owns base_airtable_raw_all_bases, the
-    legacy schedule skips every tick, so the legacy asset's own materializations
-    stop. Its row then takes the native writer's last full coverage."""
+def test_raw_all_bases_freshness_is_the_native_airtable_sync_coverage():
+    """The native Airtable sync is the only writer of base_airtable_raw_all_bases, so
+    its row takes the time the sync last covered every base."""
     from orpheus_engine.defs.freshness.definitions import (
-        LEGACY_RAW_ALL_BASES_ASSET,
-        apply_raw_all_bases_owner,
+        RAW_ALL_BASES_ASSET,
+        RAW_ALL_BASES_SCHEMA,
+        apply_raw_all_bases_coverage,
     )
-    from orpheus_engine.schedules import AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR
 
-    spec = next(s for s in build_asset_specs() if s.asset_key == LEGACY_RAW_ALL_BASES_ASSET)
-    assert spec.schema_name == "base_airtable_raw_all_bases"
+    spec = next(s for s in build_asset_specs() if s.schema_name == RAW_ALL_BASES_SCHEMA)
+    assert spec.asset_key == RAW_ALL_BASES_ASSET
     warm = {"meta": _cycle(40, 40)}
     warm_cold = _native_asset("airtable_warm_cold_sync", warm)
+    earlier = datetime.now(timezone.utc) - timedelta(hours=13)
 
-    legacy_time = datetime.now(timezone.utc) - timedelta(hours=13)
     with dg.instance_for_test() as instance:
-        # The legacy sync still owns the schema: nothing changes.
-        monkeypatch.delenv(AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR, raising=False)
-        times = {LEGACY_RAW_ALL_BASES_ASSET: legacy_time}
-        assert dg.materialize([warm_cold], instance=instance).success
-        assert apply_raw_all_bases_owner(instance, [spec], times) is None
-        assert times[LEGACY_RAW_ALL_BASES_ASSET] == legacy_time
+        # No native sync has done work yet: not covered.
+        times = {RAW_ALL_BASES_ASSET: earlier}
+        assert apply_raw_all_bases_coverage(instance, [spec], times) is None
+        assert times[RAW_ALL_BASES_ASSET] is None
 
-        # The native writer owns it; the hot tier is empty, so warm/cold covers it.
-        monkeypatch.setenv(AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR, "1")
-        assert apply_raw_all_bases_owner(instance, [spec], times)
-        synced = times[LEGACY_RAW_ALL_BASES_ASSET]
+        # The hot tier is empty, so warm/cold covers every base.
+        assert dg.materialize([warm_cold], instance=instance).success
+        times = {RAW_ALL_BASES_ASSET: earlier}
+        synced = apply_raw_all_bases_coverage(instance, [spec], times)
+        assert synced == times[RAW_ALL_BASES_ASSET]
         assert datetime.now(timezone.utc) - synced < timedelta(minutes=1)
 
         # Skipped (lock held) and empty warm/cold runs are not syncs.
@@ -514,61 +509,54 @@ def test_raw_all_bases_freshness_follows_the_native_airtable_sync_when_it_owns_t
         assert dg.materialize([warm_cold], instance=instance).success
         warm["meta"] = _cycle(0, 0)
         assert dg.materialize([warm_cold], instance=instance).success
-        times = {LEGACY_RAW_ALL_BASES_ASSET: legacy_time}
-        apply_raw_all_bases_owner(instance, [spec], times)
-        assert times[LEGACY_RAW_ALL_BASES_ASSET] == synced
+        times = {RAW_ALL_BASES_ASSET: earlier}
+        apply_raw_all_bases_coverage(instance, [spec], times)
+        assert times[RAW_ALL_BASES_ASSET] == synced
 
+    # A spec list without the schema is left alone.
+    times = {RAW_ALL_BASES_ASSET: earlier}
     with dg.instance_for_test() as instance:
-        # No native sync has done work yet: the legacy time stands.
-        times = {LEGACY_RAW_ALL_BASES_ASSET: legacy_time}
-        assert apply_raw_all_bases_owner(instance, [spec], times)
-        assert times[LEGACY_RAW_ALL_BASES_ASSET] == legacy_time
+        assert apply_raw_all_bases_coverage(instance, [], times) is None
+    assert times[RAW_ALL_BASES_ASSET] == earlier
 
 
-def test_raw_all_bases_hot_cycles_never_hide_a_stalled_warm_cold_cycle(monkeypatch):
-    """Hot cycles run every 15 minutes, warm/cold hourly over every other base.
+def test_raw_all_bases_hot_cycles_never_hide_a_stalled_warm_cold_cycle():
+    """Hot cycles run every 2 minutes, warm/cold hourly over every other base.
     Neither an empty hot cycle (status ok, bases_synced 0) nor a real one makes
     the row fresh while warm/cold has not synced."""
     from orpheus_engine.defs.freshness.definitions import (
-        LEGACY_RAW_ALL_BASES_ASSET,
-        apply_raw_all_bases_owner,
+        RAW_ALL_BASES_ASSET,
+        RAW_ALL_BASES_SCHEMA,
+        apply_raw_all_bases_coverage,
     )
-    from orpheus_engine.schedules import AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR
 
-    monkeypatch.setenv(AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR, "1")
-    spec = next(s for s in build_asset_specs() if s.asset_key == LEGACY_RAW_ALL_BASES_ASSET)
+    spec = next(s for s in build_asset_specs() if s.schema_name == RAW_ALL_BASES_SCHEMA)
     hot_meta = {"meta": _cycle(0, 0)}
     hot = _native_asset("airtable_hot_sync", hot_meta)
     reconcile_meta = {"meta": {**_cycle(40, 38), "bases_deferred": 2, "tables_deferred": 3}}
     reconcile = _native_asset("airtable_daily_reconcile", reconcile_meta)
-    legacy_time = datetime.now(timezone.utc) - timedelta(hours=13)
 
     with dg.instance_for_test() as instance:
         # A reconcile whose time budget left bases for the next run did not cover every base.
         assert dg.materialize([reconcile], instance=instance).success
-        times = {LEGACY_RAW_ALL_BASES_ASSET: legacy_time}
-        apply_raw_all_bases_owner(instance, [spec], times)
-        assert times[LEGACY_RAW_ALL_BASES_ASSET] == legacy_time
+        times: dict = {}
+        assert apply_raw_all_bases_coverage(instance, [spec], times) is None
         reconcile_meta["meta"] = {**_cycle(40, 40), "bases_deferred": 0, "tables_deferred": 0}
 
         # (a) An empty hot cycle (no hot base) does not count.
         assert dg.materialize([hot], instance=instance).success
-        times = {LEGACY_RAW_ALL_BASES_ASSET: legacy_time}
-        apply_raw_all_bases_owner(instance, [spec], times)
-        assert times[LEGACY_RAW_ALL_BASES_ASSET] == legacy_time
+        assert apply_raw_all_bases_coverage(instance, [spec], {}) is None
 
         # (b) A real hot cycle does not count either while warm/cold never synced.
         hot_meta["meta"] = _cycle(2, 2)
         assert dg.materialize([hot], instance=instance).success
-        times = {LEGACY_RAW_ALL_BASES_ASSET: legacy_time}
-        apply_raw_all_bases_owner(instance, [spec], times)
-        assert times[LEGACY_RAW_ALL_BASES_ASSET] == legacy_time
+        assert apply_raw_all_bases_coverage(instance, [spec], {}) is None
 
         # The daily reconcile covers every base, so it counts on its own.
         assert dg.materialize([reconcile], instance=instance).success
-        times = {LEGACY_RAW_ALL_BASES_ASSET: legacy_time}
-        apply_raw_all_bases_owner(instance, [spec], times)
-        assert datetime.now(timezone.utc) - times[LEGACY_RAW_ALL_BASES_ASSET] < timedelta(minutes=1)
+        times = {}
+        apply_raw_all_bases_coverage(instance, [spec], times)
+        assert datetime.now(timezone.utc) - times[RAW_ALL_BASES_ASSET] < timedelta(minutes=1)
 
 
 def test_native_raw_all_bases_coverage_is_the_older_incremental_tier_or_the_reconcile():

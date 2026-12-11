@@ -19,8 +19,9 @@
 #   attribution (24h conflict window; 30d when raw first source is Auth)
 # • Use marts_unified.event_priorities to inspect attribution priority
 #   (event=NULL rows are source defaults; event rows override those defaults)
-# • Airtable joins use _dlt_parent_id → _dlt_id pattern; always join on
-#   LOWER(email) when using emails as primary keys
+# • Airtable tables key on record_id; link and lookup fields are JSONB lists
+#   (expand with jsonb_array_elements_text). Join on LOWER(email) when using
+#   emails as primary keys
 # • events table includes all users; filter with WHERE subscribed for subscribed-only
 # • Filter hackatime noise: WHERE event NOT LIKE 'hackatime%' for milestone queries
 set -euo pipefail

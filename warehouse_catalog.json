@@ -254,12 +254,11 @@
       "previous_name": "airtable_arcade__summer_24__app4kcwulfb02bv8q",
       "layer": "base",
       "domain": "airtable_arcade",
-      "source": "fivetran",
-      "status": "frozen",
+      "source": "dagster",
+      "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Paused Fivetran snapshot of an ended program's Airtable base.",
-      "phase2_note": "Paused Fivetran connector: the Phase 2 cutover renames it and gives the schema and its tables to hc_warehouse_dagster.",
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a paused Fivetran snapshot until 2026-12).",
       "phase2_owner": "hc_warehouse_dagster"
     },
     {
@@ -267,11 +266,11 @@
       "previous_name": "airtable_athena_award",
       "layer": "base",
       "domain": "airtable_athena_award",
-      "source": "dlt",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Airtable base athena award: selected tables loaded by dlt (replace, swapped in without locking readers)."
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a per-base dlt load until 2026-12)."
     },
     {
       "name": "base_airtable_audit_logs",
@@ -289,34 +288,33 @@
       "previous_name": "airtable_campfire",
       "layer": "base",
       "domain": "airtable_campfire",
-      "source": "dlt",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Airtable base campfire: selected tables loaded by dlt (replace, swapped in without locking readers)."
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a per-base dlt load until 2026-12)."
     },
     {
       "name": "base_airtable_campfire_flagship",
       "previous_name": "airtable_campfire_flagship",
       "layer": "base",
       "domain": "airtable_campfire_flagship",
-      "source": "dlt",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Airtable base campfire flagship: selected tables loaded by dlt (replace, swapped in without locking readers)."
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a per-base dlt load until 2026-12)."
     },
     {
       "name": "base_airtable_counterspell",
       "previous_name": "airtable_counterspell_appdpwk5t93tsdg4r",
       "layer": "base",
       "domain": "airtable_counterspell",
-      "source": "fivetran",
-      "status": "frozen",
+      "source": "dagster",
+      "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Paused Fivetran snapshot of an ended program's Airtable base.",
-      "phase2_note": "Paused Fivetran connector: the Phase 2 cutover renames it and gives the schema and its tables to hc_warehouse_dagster.",
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a paused Fivetran snapshot until 2026-12).",
       "phase2_owner": "hc_warehouse_dagster"
     },
     {
@@ -324,67 +322,66 @@
       "previous_name": "airtable_daydream",
       "layer": "base",
       "domain": "airtable_daydream",
-      "source": "dlt",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Airtable base daydream: selected tables loaded by dlt (replace, swapped in without locking readers)."
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a per-base dlt load until 2026-12)."
     },
     {
       "name": "base_airtable_daydream_ops",
       "previous_name": "airtable_daydream_ops",
       "layer": "base",
       "domain": "airtable_daydream_ops",
-      "source": "dlt",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Airtable base daydream ops: selected tables loaded by dlt (replace, swapped in without locking readers)."
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a per-base dlt load until 2026-12)."
     },
     {
       "name": "base_airtable_flavortown",
       "previous_name": "airtable_flavortown",
       "layer": "base",
       "domain": "airtable_flavortown",
-      "source": "dlt",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Airtable base flavortown: selected tables loaded by dlt (replace, swapped in without locking readers)."
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a per-base dlt load until 2026-12)."
     },
     {
       "name": "base_airtable_genesis",
       "previous_name": "airtable_genesis",
       "layer": "base",
       "domain": "airtable_genesis",
-      "source": "dlt",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Airtable base genesis: selected tables loaded by dlt (replace, swapped in without locking readers)."
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a per-base dlt load until 2026-12)."
     },
     {
       "name": "base_airtable_hack_club_videos_db",
       "previous_name": "airtable_hack_club_videos_db",
       "layer": "base",
       "domain": "airtable_hack_club_videos_db",
-      "source": "dlt",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Airtable base hack club videos db: selected tables loaded by dlt (replace, swapped in without locking readers)."
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a per-base dlt load until 2026-12)."
     },
     {
       "name": "base_airtable_high_seas",
       "previous_name": "airtable_high_seas___ysws_apptenfycuiyfgcr6",
       "layer": "base",
       "domain": "airtable_high_seas",
-      "source": "fivetran",
-      "status": "frozen",
+      "source": "dagster",
+      "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Paused Fivetran snapshot of an ended program's Airtable base.",
-      "phase2_note": "Paused Fivetran connector: the Phase 2 cutover renames it and gives the schema and its tables to hc_warehouse_dagster.",
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a paused Fivetran snapshot until 2026-12).",
       "phase2_owner": "hc_warehouse_dagster"
     },
     {
@@ -392,23 +389,22 @@
       "previous_name": "airtable_highway",
       "layer": "base",
       "domain": "airtable_highway",
-      "source": "dlt",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Airtable base highway: selected tables loaded by dlt (replace, swapped in without locking readers)."
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a per-base dlt load until 2026-12)."
     },
     {
       "name": "base_airtable_juice",
       "previous_name": "airtable_juice_appfnfjafslg23jlt",
       "layer": "base",
       "domain": "airtable_juice",
-      "source": "fivetran",
-      "status": "frozen",
+      "source": "dagster",
+      "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Paused Fivetran snapshot of an ended program's Airtable base.",
-      "phase2_note": "Paused Fivetran connector: the Phase 2 cutover renames it and gives the schema and its tables to hc_warehouse_dagster.",
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a paused Fivetran snapshot until 2026-12).",
       "phase2_owner": "hc_warehouse_dagster"
     },
     {
@@ -416,33 +412,33 @@
       "previous_name": "airtable_milkyway",
       "layer": "base",
       "domain": "airtable_milkyway",
-      "source": "dlt",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Airtable base milkyway: selected tables loaded by dlt (replace, swapped in without locking readers)."
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a per-base dlt load until 2026-12)."
     },
     {
       "name": "base_airtable_mipmap",
       "previous_name": "airtable_mipmap",
       "layer": "base",
       "domain": "airtable_mipmap",
-      "source": "dlt",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Airtable base mipmap: selected tables loaded by dlt (replace, swapped in without locking readers)."
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a per-base dlt load until 2026-12)."
     },
     {
       "name": "base_airtable_neighborhood",
       "previous_name": "airtable_neighborhood",
       "layer": "base",
       "domain": "airtable_neighborhood",
-      "source": "dlt",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Airtable base neighborhood: selected tables loaded by dlt (replace, swapped in without locking readers)."
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a per-base dlt load until 2026-12)."
     },
     {
       "name": "base_airtable_program_engagements",
@@ -473,12 +469,11 @@
       "previous_name": "airtable_hack_club_scrapyard_appigkif7gbvisalg",
       "layer": "base",
       "domain": "airtable_scrapyard",
-      "source": "fivetran",
-      "status": "frozen",
+      "source": "dagster",
+      "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Paused Fivetran snapshot of an ended program's Airtable base.",
-      "phase2_note": "Paused Fivetran connector: the Phase 2 cutover renames it and gives the schema and its tables to hc_warehouse_dagster.",
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a paused Fivetran snapshot until 2026-12).",
       "phase2_owner": "hc_warehouse_dagster"
     },
     {
@@ -486,66 +481,66 @@
       "previous_name": "airtable_shipwrecked",
       "layer": "base",
       "domain": "airtable_shipwrecked",
-      "source": "dlt",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Airtable base shipwrecked: selected tables loaded by dlt (replace, swapped in without locking readers)."
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a per-base dlt load until 2026-12)."
     },
     {
       "name": "base_airtable_shredder",
       "previous_name": "airtable_shredder",
       "layer": "base",
       "domain": "airtable_shredder",
-      "source": "dlt",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Airtable base shredder: selected tables loaded by dlt (replace, swapped in without locking readers)."
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a per-base dlt load until 2026-12)."
     },
     {
       "name": "base_airtable_slack_nps",
       "previous_name": "airtable_slack_nps",
       "layer": "base",
       "domain": "airtable_slack_nps",
-      "source": "dlt",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Airtable base slack nps: selected tables loaded by dlt (replace, swapped in without locking readers)."
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a per-base dlt load until 2026-12)."
     },
     {
       "name": "base_airtable_sleepover",
       "previous_name": "airtable_sleepover",
       "layer": "base",
       "domain": "airtable_sleepover",
-      "source": "dlt",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Airtable base sleepover: selected tables loaded by dlt (replace, swapped in without locking readers)."
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a per-base dlt load until 2026-12)."
     },
     {
       "name": "base_airtable_snowglobe",
       "previous_name": "airtable_snowglobe",
       "layer": "base",
       "domain": "airtable_snowglobe",
-      "source": "dlt",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Airtable base snowglobe: selected tables loaded by dlt (replace, swapped in without locking readers)."
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a per-base dlt load until 2026-12)."
     },
     {
       "name": "base_airtable_unified_ysws_projects_db",
       "previous_name": "airtable_unified_ysws_projects_db",
       "layer": "base",
       "domain": "airtable_unified_ysws_projects_db",
-      "source": "dlt",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Airtable base unified ysws projects db: selected tables loaded by dlt (replace, swapped in without locking readers)."
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a per-base dlt load until 2026-12)."
     },
     {
       "name": "base_airtable_users",
@@ -563,11 +558,11 @@
       "previous_name": "airtable_wrangler",
       "layer": "base",
       "domain": "airtable_wrangler",
-      "source": "dlt",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Airtable base wrangler: selected tables loaded by dlt (replace, swapped in without locking readers)."
+      "comment": "Airtable base synced by the native Airtable sync under this pinned name (a per-base dlt load until 2026-12)."
     },
     {
       "name": "base_auth",
@@ -1903,7 +1898,153 @@
             "column": "target_schema"
           }
         ],
-        "comment": "One schema per Airtable base, named and created by the Dagster-native Airtable sync (orpheus_engine/defs/airtable_sync). The sync records each base's schema in ops.airtable_sync_state.target_schema; marts_ops.mirror_freshness reports its freshness and table sync status."
+        "comment": "One schema per Airtable base, named and created by the Dagster-native Airtable sync (orpheus_engine/defs/airtable_sync). The sync records each base's schema in ops.airtable_sync_state.target_schema; marts_ops.mirror_freshness reports its freshness and table sync status. pinned_schemas keep the names that per-base dlt loads and Fivetran gave some bases before the native sync took them over, so readers keep their schema; while a pinned name still holds the old loader's tables, the sync writes that base to a schema of its own and scripts/airtable_native_cutover.py swaps it in. Pinned schemas are also listed under schemas, for their Phase 2 history.",
+        "pinned_schemas": [
+          {
+            "source_id": "app4kCWulfB02bV8Q",
+            "schema": "base_airtable_arcade",
+            "replaced": "fivetran",
+            "comment": "Was a paused Fivetran snapshot until 2026-12."
+          },
+          {
+            "source_id": "appwSxpT4lASsosUI",
+            "schema": "base_airtable_athena_award",
+            "replaced": "dlt",
+            "comment": "Was loaded table by table by a per-base dlt load until 2026-12."
+          },
+          {
+            "source_id": "appNV5AaqOvyDryyQ",
+            "schema": "base_airtable_campfire",
+            "replaced": "dlt",
+            "comment": "Was loaded table by table by a per-base dlt load until 2026-12."
+          },
+          {
+            "source_id": "appPtca0Gx3KGw7oJ",
+            "schema": "base_airtable_campfire_flagship",
+            "replaced": "dlt",
+            "comment": "Was loaded table by table by a per-base dlt load until 2026-12."
+          },
+          {
+            "source_id": "appdpwk5T93TsDg4R",
+            "schema": "base_airtable_counterspell",
+            "replaced": "fivetran",
+            "comment": "Was a paused Fivetran snapshot until 2026-12."
+          },
+          {
+            "source_id": "appwaZaIisBPGT8fQ",
+            "schema": "base_airtable_daydream",
+            "replaced": "dlt",
+            "comment": "Was loaded table by table by a per-base dlt load until 2026-12."
+          },
+          {
+            "source_id": "appRHzPloxM3u4hUA",
+            "schema": "base_airtable_daydream_ops",
+            "replaced": "dlt",
+            "comment": "Was loaded table by table by a per-base dlt load until 2026-12."
+          },
+          {
+            "source_id": "appeQS7itMURezTwu",
+            "schema": "base_airtable_flavortown",
+            "replaced": "dlt",
+            "comment": "Was loaded table by table by a per-base dlt load until 2026-12."
+          },
+          {
+            "source_id": "app9KtZZHkh5qWwgF",
+            "schema": "base_airtable_genesis",
+            "replaced": "dlt",
+            "comment": "Was loaded table by table by a per-base dlt load until 2026-12."
+          },
+          {
+            "source_id": "applLfTvXaKUzBU0i",
+            "schema": "base_airtable_hack_club_videos_db",
+            "replaced": "dlt",
+            "comment": "Was loaded table by table by a per-base dlt load until 2026-12."
+          },
+          {
+            "source_id": "appTeNFYcUiYfGcR6",
+            "schema": "base_airtable_high_seas",
+            "replaced": "fivetran",
+            "comment": "Was a paused Fivetran snapshot until 2026-12."
+          },
+          {
+            "source_id": "appuDQSHCdCHyOrxw",
+            "schema": "base_airtable_highway",
+            "replaced": "dlt",
+            "comment": "Was loaded table by table by a per-base dlt load until 2026-12."
+          },
+          {
+            "source_id": "appFNFjaFSLG23JlT",
+            "schema": "base_airtable_juice",
+            "replaced": "fivetran",
+            "comment": "Was a paused Fivetran snapshot until 2026-12."
+          },
+          {
+            "source_id": "appbnxgUpEb0ooWzN",
+            "schema": "base_airtable_milkyway",
+            "replaced": "dlt",
+            "comment": "Was loaded table by table by a per-base dlt load until 2026-12."
+          },
+          {
+            "source_id": "appKvESBbLxXh3sEk",
+            "schema": "base_airtable_mipmap",
+            "replaced": "dlt",
+            "comment": "Was loaded table by table by a per-base dlt load until 2026-12."
+          },
+          {
+            "source_id": "appnsN4MzbnfMY0ai",
+            "schema": "base_airtable_neighborhood",
+            "replaced": "dlt",
+            "comment": "Was loaded table by table by a per-base dlt load until 2026-12."
+          },
+          {
+            "source_id": "appigKiF7GbVISAlg",
+            "schema": "base_airtable_scrapyard",
+            "replaced": "fivetran",
+            "comment": "Was a paused Fivetran snapshot until 2026-12."
+          },
+          {
+            "source_id": "appcfQcNlm6vXUOad",
+            "schema": "base_airtable_shipwrecked",
+            "replaced": "dlt",
+            "comment": "Was loaded table by table by a per-base dlt load until 2026-12."
+          },
+          {
+            "source_id": "app1Knvgk0jNmBuFo",
+            "schema": "base_airtable_shredder",
+            "replaced": "dlt",
+            "comment": "Was loaded table by table by a per-base dlt load until 2026-12."
+          },
+          {
+            "source_id": "appvetUwHQTgkNel3",
+            "schema": "base_airtable_slack_nps",
+            "replaced": "dlt",
+            "comment": "Was loaded table by table by a per-base dlt load until 2026-12."
+          },
+          {
+            "source_id": "appooabEncFeFqZnu",
+            "schema": "base_airtable_sleepover",
+            "replaced": "dlt",
+            "comment": "Was loaded table by table by a per-base dlt load until 2026-12."
+          },
+          {
+            "source_id": "appP8Yyjc3WshfvJg",
+            "schema": "base_airtable_snowglobe",
+            "replaced": "dlt",
+            "comment": "Was loaded table by table by a per-base dlt load until 2026-12."
+          },
+          {
+            "source_id": "app3A5kJwYqxMLOgh",
+            "schema": "base_airtable_unified_ysws_projects_db",
+            "replaced": "dlt",
+            "comment": "Was loaded table by table by a per-base dlt load until 2026-12."
+          },
+          {
+            "source_id": "appznGjUoC1o6jLZd",
+            "schema": "base_airtable_wrangler",
+            "replaced": "dlt",
+            "comment": "Was loaded table by table by a per-base dlt load until 2026-12."
+          }
+        ]
       },
       {
         "prefix": "base_orchard_",

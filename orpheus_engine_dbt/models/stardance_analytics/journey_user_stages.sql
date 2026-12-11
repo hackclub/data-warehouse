@@ -157,8 +157,7 @@ first_verified AS (
 ysws AS (
     SELECT DISTINCT LOWER(p.email_trimmed_lowercased) AS email
     FROM {{ source('unified_ysws', 'approved_projects') }} p
-    JOIN {{ source('unified_ysws', 'approved_projects__ysws_name') }} n
-        ON n._dlt_parent_id = p._dlt_id
+    CROSS JOIN LATERAL {{ airtable_values('p.ysws_name') }} AS n(value)
     WHERE n.value = 'Stardance'
 ),
 

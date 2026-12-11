@@ -193,9 +193,8 @@ def is_sensitive_field_name(name: str) -> bool:
 
 
 # --- Deterministic credential-field filter & JSONB cleaning ----------------------------
-# Ported from orpheus_engine/defs/airtable_raw_all_bases/definitions.py so the
-# polling dual-writer and the legacy 6h sync apply identical deterministic
-# pattern matching + derived-field inheritance, supporting both dict-shaped
+# Deterministic pattern matching + derived-field inheritance (first written for
+# the retired 6-hourly raw all-bases sync), supporting both dict-shaped
 # Airtable REST API fields and attribute-based field objects (including CatalogField).
 
 _NON_CREDENTIAL_FIELD_TYPES = frozenset({
@@ -204,6 +203,10 @@ _NON_CREDENTIAL_FIELD_TYPES = frozenset({
     "count", "multipleRecordLinks", "email", "phoneNumber",
     "createdBy", "lastModifiedBy", "singleCollaborator", "multipleCollaborators",
 })
+# One-time codes are often stored as numbers, so these words make even a number
+# field a credential (a Milkyway "otp" number field, found 2026-12).
+_NUMERIC_CODE_FIELD_TYPES = frozenset({"number"})
+_NUMERIC_CODE_WORDS = frozenset({"otp", "totp", "2fa", "mfa", "passcode"})
 _PASSWORD_WORDS = frozenset({"password", "passwd", "passcode", "passphrase", "passkey"})
 _PASS_WORD = "pass"
 _NETWORK_WORDS = frozenset({"wifi", "wlan", "network"})
@@ -313,6 +316,13 @@ def _has_ordered_pair(words: list[str], first: str, second: str) -> bool:
 @functools.lru_cache(maxsize=131072)
 def is_credential_field_name(name: str, field_type: str | None = None) -> bool:
     """True when an Airtable field's name says it holds a credential and its type can hold one."""
+    if field_type in _NUMERIC_CODE_FIELD_TYPES:
+        words = _field_name_words(name)
+        return (
+            (any(w in _NUMERIC_CODE_WORDS for w in words) or "".join(words) in _NUMERIC_CODE_WORDS)
+            and not any(w in _ABOUT_A_CREDENTIAL_WORDS for w in words)
+            and not (len(words) > 1 and words[-1] == "at")
+        )
     if field_type in _NON_CREDENTIAL_FIELD_TYPES:
         return False
     words = _field_name_words(name)

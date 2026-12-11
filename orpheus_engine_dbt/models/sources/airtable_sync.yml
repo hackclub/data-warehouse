@@ -1,0 +1,15 @@
+version: 2
+
+sources:
+  - name: airtable_sync
+    schema: ops
+    description: >
+      Bookkeeping of the native Airtable sync (orpheus_engine/defs/airtable_sync),
+      which loads every Airtable base into base_airtable_<base> and
+      base_airtable_raw_all_bases. Read through the airtable_base_synced_at macro.
+    tables:
+      - name: airtable_sync_state
+        description: >
+          One row per Airtable table: base_id, table_id, target_schema,
+          target_table, tier and last_synced_at (the end of the last successful
+          poll, whether or not any row changed).

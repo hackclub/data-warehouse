@@ -31,7 +31,8 @@ blueprint_sync AS (
   SELECT MAX(updated_at) AS last_synced_at FROM {{ source('blueprint', 'users') }}
 ),
 sleepover_sync AS (
-  SELECT MAX(inserted_at) AS last_synced_at FROM {{ source('airtable_sleepover', '_dlt_loads') }}
+  -- Sleepover's Airtable base (appooabEncFeFqZnu), synced by airtable_sync
+  SELECT {{ airtable_base_synced_at('appooabEncFeFqZnu') }} AS last_synced_at
 ),
 hack_club_the_game_sync AS (
   SELECT MAX(updated_at AT TIME ZONE 'UTC') AS last_synced_at FROM {{ source('hack_club_the_game', 'users') }}

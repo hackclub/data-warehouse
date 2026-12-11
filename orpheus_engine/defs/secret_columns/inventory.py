@@ -7,11 +7,12 @@ all of them. Each column below gets one treatment:
 
 - EXCLUDE_AT_SOURCE: a live sync copies the table. Its config leaves the column
   out (a Sling `-col`, a positive select list without it, a disabled stream, the
-  dlt Airtable `drop_columns` list, the Loops audience load dropping every
-  base_loops.audience column listed here, or the native Orchard sync, which
-  leaves out every column listed here for its schema and table whatever the
-  table's approval says), and the purge job drops any copy already in the
-  warehouse. A full refresh cannot bring it back, because the sync no longer reads
+  native Airtable sync's deterministic credential-field filter
+  (orpheus_engine/defs/airtable_sync/fields.py), the Loops audience load
+  dropping every base_loops.audience column listed here, or the native Orchard
+  sync, which leaves out every column listed here for its schema and table
+  whatever the table's approval says), and the purge job drops any copy already
+  in the warehouse. A full refresh cannot bring it back, because the sync no longer reads
   it. orpheus_engine_tests/test_secret_columns.py checks every config.
 - DROP_FROZEN_COPY: nothing syncs the table any more (an ended program's mirror,
   a paused connector's snapshot). The purge job drops the column when the sync
@@ -42,10 +43,10 @@ TREATMENTS = (EXCLUDE_AT_SOURCE, DROP_FROZEN_COPY, HIDE_ROWS)
 
 # How a live sync excludes the column.
 SLING = "sling"
-DLT_AIRTABLE = "dlt_airtable"
+AIRTABLE_SYNC = "airtable_sync"
 DLT_LOOPS = "dlt_loops"
 ORCHARD_SYNC = "orchard_sync"
-SYNCS = (SLING, DLT_AIRTABLE, DLT_LOOPS, ORCHARD_SYNC)
+SYNCS = (SLING, AIRTABLE_SYNC, DLT_LOOPS, ORCHARD_SYNC)
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,8 @@ class SecretColumn:
     treatment: str
     kind: str
     sync: str | None = None  # for EXCLUDE_AT_SOURCE: one of SYNCS
+    # For AIRTABLE_SYNC: the Airtable field (name, type) the credential filter matches.
+    airtable_field: tuple[str, str] | None = None
 
     @property
     def qualified(self) -> str:
@@ -70,8 +73,9 @@ def _orchard(schema, table, column, kind):
     return SecretColumn(schema, table, column, EXCLUDE_AT_SOURCE, kind, ORCHARD_SYNC)
 
 
-def _dlt(schema, table, column, kind):
-    return SecretColumn(schema, table, column, EXCLUDE_AT_SOURCE, kind, DLT_AIRTABLE)
+def _airtable(schema, table, column, field_name, field_type, kind):
+    """A credential field of an Airtable base; the native sync never writes it."""
+    return SecretColumn(schema, table, column, EXCLUDE_AT_SOURCE, kind, AIRTABLE_SYNC, (field_name, field_type))
 
 
 def _loops(column, kind):
@@ -140,11 +144,28 @@ SECRET_COLUMNS: tuple[SecretColumn, ...] = (
     _orchard("base_orchard_phantom", "oauth_states", "state", "OAuth state"),
     _orchard("base_orchard_save_point", "users", "hca_access_token", "Hack Club Auth token"),
     _orchard("base_orchard_save_point", "users", "hca_refresh_token", "Hack Club Auth token"),
-    # --- Airtable bases synced by dlt ---
-    _dlt("base_airtable_campfire", "participants", "checkin_token", "event check-in token"),
-    _dlt("base_airtable_milkyway", "users__otp", "value", "one-time password"),
-    _dlt("base_airtable_neighborhood", "neighbors", "token", "login token"),
-    _dlt("base_airtable_snowglobe", "users", "hackatime_access_token", "Hackatime API key"),
+    # --- Airtable bases (native airtable_sync; per-base dlt loads and paused
+    #     Fivetran snapshots until 2026-12). Table and column are the names the
+    #     sync would give them. ---
+    _airtable(_ARCADE, "cohorts", "showcase_user_auth_tokens", "Showcase User Auth Tokens", "multipleLookupValues", "login token"),
+    _airtable(_ARCADE, "projects", "user_auth_token", "User Auth token", "multipleLookupValues", "login token"),
+    _airtable(_ARCADE, "showcase", "creator_auth_token", "Creator Auth Token", "multipleLookupValues", "login token"),
+    _airtable(_ARCADE, "users", "auth_token", "Auth Token", "singleLineText", "login token"),
+    _airtable(_ARCADE, "users", "login_token", "Login Token", "singleLineText", "login token"),
+    _airtable(_ARCADE, "vote", "voter_key", "Voter Key", "multipleLookupValues", "voting key"),
+    _airtable("base_airtable_campfire", "participants", "checkin_token", "checkin_token", "singleLineText", "event check-in token"),
+    _airtable(_HIGH_SEAS, "people", "magic_auth_token", "magic_auth_token", "singleLineText", "sign-in link token"),
+    _airtable(_HIGH_SEAS, "people", "shop_otp", "shop_otp", "singleLineText", "one-time password"),
+    _airtable(_HIGH_SEAS, "shop_addresses", "person_shop_otp", "person:shop_otp", "multipleLookupValues", "one-time password"),
+    _airtable(_JUICE, "signups", "token", "token", "singleLineText", "login token"),
+    _airtable(_JUICE, "ysws_project_submission", "token", "token", "multipleLookupValues", "login token"),
+    _airtable("base_airtable_milkyway", "otp", "otp", "otp", "number", "one-time password"),
+    _airtable("base_airtable_milkyway", "otp", "token", "token", "singleLineText", "login token"),
+    _airtable("base_airtable_neighborhood", "invites", "token", "token", "singleLineText", "invite token"),
+    _airtable("base_airtable_neighborhood", "neighbors", "token", "token", "singleLineText", "login token"),
+    _airtable("base_airtable_neighborhood", "otp", "otp", "OTP", "singleLineText", "one-time password"),
+    _airtable(_SCRAPYARD, "events", "api_password", "API Password", "singleLineText", "API password"),
+    _airtable("base_airtable_snowglobe", "users", "hackatime_access_token", "hackatime_access_token", "singleLineText", "Hackatime API key"),
     # --- Loops audience (dlt): contact properties holding per-person links ---
     # Names are the warehouse (snake_case) names; the load matches the Loops
     # property names after the same normalization dlt applies.
@@ -167,19 +188,6 @@ SECRET_COLUMNS: tuple[SecretColumn, ...] = (
     _frozen("base_fallout", "users", "device_token", "push notification token"),
     _frozen("base_fallout", "users", "hca_token", "Hack Club Auth token"),
     _frozen("base_fallout", "users", "lapse_token", "Lapse token"),
-    # --- Paused Fivetran snapshots of ended programs' Airtable bases ---
-    _frozen(_ARCADE, "cohorts", "showcase_user_auth_tokens", "login token"),
-    _frozen(_ARCADE, "projects", "user_auth_token", "login token"),
-    _frozen(_ARCADE, "showcase", "creator_auth_token", "login token"),
-    _frozen(_ARCADE, "users", "auth_token", "login token"),
-    _frozen(_ARCADE, "users", "login_token", "login token"),
-    _frozen(_ARCADE, "vote", "voter_key", "voting key"),
-    _frozen(_SCRAPYARD, "events", "api_password", "API password"),
-    _frozen(_HIGH_SEAS, "people", "magic_auth_token", "sign-in link token"),
-    _frozen(_HIGH_SEAS, "people", "shop_otp", "one-time password"),
-    _frozen(_HIGH_SEAS, "shop_addresses", "person_shop_otp", "one-time password"),
-    _frozen(_JUICE, "signups", "token", "login token"),
-    _frozen(_JUICE, "ysws_project_submission", "token", "login token"),
     # --- Needed by its own sync ---
     SecretColumn("private", "quickbooks_oauth", "refresh_token", HIDE_ROWS, "QuickBooks OAuth refresh token"),
     SecretColumn(

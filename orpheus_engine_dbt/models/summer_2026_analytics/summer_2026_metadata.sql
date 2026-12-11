@@ -179,12 +179,11 @@ source_updates AS (
         SELECT MAX(_synced_at)::timestamptz FROM {{ source('highway_github', 'repos') }}
     ) s
 
-    -- Sleepover lives in Airtable (DLT sync, not Sling); _dlt_loads.inserted_at
-    -- is the actual sync time, so unlike the Sling mirrors this is true
-    -- pipeline freshness rather than a source-activity proxy.
+    -- Sleepover lives in Airtable (native airtable_sync, not Sling); the sync's
+    -- last poll of the base is the actual sync time, so unlike the Sling mirrors
+    -- this is true pipeline freshness rather than a source-activity proxy.
     UNION ALL
-    SELECT 'sleepover', MAX(inserted_at)::timestamptz
-    FROM {{ source('airtable_sleepover', '_dlt_loads') }}
+    SELECT 'sleepover', {{ airtable_base_synced_at('appooabEncFeFqZnu') }}
 
     UNION ALL
     SELECT 'construct', MAX(last_updated_at)
@@ -212,31 +211,26 @@ source_updates AS (
     ) s
 
     -- Athena Award ended ~2026-02 and its backend is the Airtable base itself
-    -- (no app db), so base rows no longer change; the dlt load time is the
-    -- mirror-freshness signal instead.
+    -- (no app db), so base rows no longer change; the Airtable sync's last poll
+    -- is the mirror-freshness signal instead.
     UNION ALL
-    SELECT 'athena_award', MAX(inserted_at)::timestamptz
-    FROM {{ source('airtable_athena_award', '_dlt_loads') }}
+    SELECT 'athena_award', {{ airtable_base_synced_at('appwSxpT4lASsosUI') }}
 
     -- Milkyway ended ~2026-05-01 and its backend is the Airtable base itself
-    -- (no app db), so like athena_award the dlt load time is the
+    -- (no app db), so like athena_award the Airtable sync's last poll is the
     -- mirror-freshness signal.
     UNION ALL
-    SELECT 'milkyway', MAX(inserted_at)::timestamptz
-    FROM {{ source('airtable_milkyway', '_dlt_loads') }}
+    SELECT 'milkyway', {{ airtable_base_synced_at('appbnxgUpEb0ooWzN') }}
 
-    -- Neighborhood ended 2025-07-31. Its source is Airtable/DLT, so dlt load
-    -- time reflects mirror freshness while the activity window remains closed.
+    -- Neighborhood ended 2025-07-31. Its source is Airtable, so the sync's last
+    -- poll reflects mirror freshness while the activity window remains closed.
     UNION ALL
-    SELECT 'neighborhood', MAX(inserted_at)::timestamptz
-    FROM {{ source('airtable_neighborhood', '_dlt_loads') }}
+    SELECT 'neighborhood', {{ airtable_base_synced_at('appnsN4MzbnfMY0ai') }}
 
-    -- Shiba is Airtable-backed but not configured as a named DLT schema. It is
-    -- synced through the all-bases mirror; the Shiba base id is appg245A41MWc6Rej.
+    -- Shiba is Airtable-backed (base appg245A41MWc6Rej); the model reads it
+    -- from the all-bases records, which the same Airtable sync writes.
     UNION ALL
-    SELECT 'shiba', MAX(_synced_at)::timestamptz
-    FROM {{ source('airtable_raw_all_bases', 'records') }}
-    WHERE base_id = 'appg245A41MWc6Rej'
+    SELECT 'shiba', {{ airtable_base_synced_at('appg245A41MWc6Rej') }}
 
     -- Shipwrecked ended 2025-09-03, but the app is still live and its mirror
     -- still syncs, so these timestamps reflect mirror freshness (not program
@@ -282,33 +276,19 @@ source_updates AS (
     ) s
 
     -- High Seas (ended ~2025-01-31), Arcade (ended ~2024-09), and Juice (ended
-    -- ~2025-05) are replicated by Fivetran, so _fivetran_synced is the
+    -- ~2025-05) are Airtable bases synced by airtable_sync (they were paused
+    -- Fivetran snapshots until 2026-12), so the sync's last poll is the
     -- mirror-freshness signal (the program data is complete, not changing). The
     -- status CASE pins them 'fresh' like highway/moonshot so they never age into
     -- a stale alert.
     UNION ALL
-    SELECT 'high_seas', MAX(last_updated_at)
-    FROM (
-        SELECT MAX(_fivetran_synced)::timestamptz AS last_updated_at FROM {{ source('airtable_high_seas', 'ships') }}
-        UNION ALL
-        SELECT MAX(_fivetran_synced)::timestamptz FROM {{ source('airtable_high_seas', 'people') }}
-    ) s
+    SELECT 'high_seas', {{ airtable_base_synced_at('appTeNFYcUiYfGcR6') }}
 
     UNION ALL
-    SELECT 'arcade', MAX(last_updated_at)
-    FROM (
-        SELECT MAX(_fivetran_synced)::timestamptz AS last_updated_at FROM {{ source('airtable_arcade', 'sessions') }}
-        UNION ALL
-        SELECT MAX(_fivetran_synced)::timestamptz FROM {{ source('airtable_arcade', 'users') }}
-    ) s
+    SELECT 'arcade', {{ airtable_base_synced_at('app4kCWulfB02bV8Q') }}
 
     UNION ALL
-    SELECT 'juice', MAX(last_updated_at)
-    FROM (
-        SELECT MAX(_fivetran_synced)::timestamptz AS last_updated_at FROM {{ source('airtable_juice', 'juice_stretches') }}
-        UNION ALL
-        SELECT MAX(_fivetran_synced)::timestamptz FROM {{ source('airtable_juice', 'jungle_stretches') }}
-    ) s
+    SELECT 'juice', {{ airtable_base_synced_at('appFNFjaFSLG23JlT') }}
 
     UNION ALL
     SELECT 'shrink', MAX(last_updated_at)

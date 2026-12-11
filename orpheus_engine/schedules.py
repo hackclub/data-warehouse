@@ -1,6 +1,3 @@
-import os
-from typing import Any
-
 import dagster as dg
 
 # Assets excluded from the main materialize_all_assets_job
@@ -107,11 +104,11 @@ def _make_skip_if_running_schedule(
 # job loses nothing by not re-syncing these.
 # ---------------------------------------------------------------------------
 
-# Unified YSWS refresh, daily Parquet backup, and warehouse assets
+# Unified YSWS refresh and daily Parquet backup. The warehouse copy of the base
+# comes from the native Airtable sync's hot tier, not from this job.
 UNIFIED_YSWS_SELECTION = (
     dg.AssetSelection.groups("ysws_true_spend_sync") |
     dg.AssetSelection.groups("airtable_unified_ysws_projects_db_refresh") |
-    dg.AssetSelection.groups("dlt_airtable_unified_ysws") |
     dg.AssetSelection.assets("unified_ysws_ysws_programs_weighted_referral_count")
 )
 
@@ -126,37 +123,11 @@ FREQUENT_DBT_ASSETS: tuple[dg.AssetKey, ...] = (
 )
 
 # Frequent sync selection (every 15 minutes)
-# Includes: Slack NPS, Campfire, Campfire Flagship (sources + warehouse mirrors), Zenventory
+# Includes: Zenventory, the frequent dbt models, Stardance mirrors and the
+# freshness view. Airtable bases that used to load here (Slack NPS, Campfire,
+# Campfire Flagship, Sleepover, Daydream, Hack Club Videos DB) are kept fresh
+# by the native Airtable sync's hot tier (airtable_sync ALWAYS_HOT_BASE_IDS).
 FREQUENT_SELECTION = (
-    # Slack NPS
-    dg.AssetSelection.assets("airtable/slack_nps/nps") |
-    dg.AssetSelection.assets("slack_nps_nps_warehouse") |
-    # Campfire Flagship tables
-    dg.AssetSelection.assets("airtable/campfire_flagship/rsvps") |
-    dg.AssetSelection.assets("airtable/campfire_flagship/hour_estimation") |
-    dg.AssetSelection.assets("airtable/campfire_flagship/cool_game_hour_reduction") |
-    # Campfire Flagship warehouse mirrors
-    dg.AssetSelection.assets("campfire_flagship_rsvps_warehouse") |
-    dg.AssetSelection.assets("campfire_flagship_hour_estimation_warehouse") |
-    dg.AssetSelection.assets("campfire_flagship_cool_game_hour_reduction_warehouse") |
-    # Campfire tables
-    dg.AssetSelection.assets("airtable/campfire/event") |
-    dg.AssetSelection.assets("airtable/campfire/organizer") |
-    dg.AssetSelection.assets("airtable/campfire/hcb") |
-    dg.AssetSelection.assets("airtable/campfire/regions") |
-    dg.AssetSelection.assets("airtable/campfire/rsvp") |
-    dg.AssetSelection.assets("airtable/campfire/regional_managers") |
-    dg.AssetSelection.assets("airtable/campfire/organizer_interest") |
-    dg.AssetSelection.assets("airtable/campfire/daydream_events") |
-    # Campfire warehouse mirrors
-    dg.AssetSelection.assets("campfire_event_warehouse") |
-    dg.AssetSelection.assets("campfire_organizer_warehouse") |
-    dg.AssetSelection.assets("campfire_hcb_warehouse") |
-    dg.AssetSelection.assets("campfire_regions_warehouse") |
-    dg.AssetSelection.assets("campfire_rsvp_warehouse") |
-    dg.AssetSelection.assets("campfire_regional_managers_warehouse") |
-    dg.AssetSelection.assets("campfire_organizer_interest_warehouse") |
-    dg.AssetSelection.assets("campfire_daydream_events_warehouse") |
     # Zenventory (AGH Fulfillment)
     dg.AssetSelection.assets("agh_fulfillment_zenventory_items") |
     dg.AssetSelection.assets("agh_fulfillment_zenventory_inventory") |
@@ -168,20 +139,9 @@ FREQUENT_SELECTION = (
     dg.AssetSelection.assets("zenventory_inventory_airtable_sync") |
     # Finance 2026 and Stardance analytics (dbt models)
     dg.AssetSelection.assets(*FREQUENT_DBT_ASSETS) |
-    # Sleepover (source + warehouse mirrors)
-    dg.AssetSelection.groups("airtable_sleepover") |
-    dg.AssetSelection.groups("dlt_airtable_sleepover") |
-    # Daydream game-jam series (two bases: submissions/podium + events/attendees)
-    dg.AssetSelection.groups("airtable_daydream") |
-    dg.AssetSelection.groups("dlt_airtable_daydream") |
-    dg.AssetSelection.groups("airtable_daydream_ops") |
-    dg.AssetSelection.groups("dlt_airtable_daydream_ops") |
     # Stardance (Sling warehouse mirrors)
     dg.AssetSelection.assets("stardance_warehouse_mirror") |
     dg.AssetSelection.assets("stardance_ahoy_warehouse_mirror") |
-    # Hack Club Videos DB (source + warehouse mirrors)
-    dg.AssetSelection.groups("airtable_hack_club_videos_db") |
-    dg.AssetSelection.groups("dlt_airtable_hack_club_videos_db") |
     # Per-mirror freshness view (marts_ops.mirror_freshness)
     dg.AssetSelection.assets("warehouse_mirror_freshness")
 )
@@ -203,19 +163,18 @@ HACKATIME_DAU_DBT_ASSETS: tuple[dg.AssetKey, ...] = (
     dg.AssetKey(["summer_2026_analytics", "dashboard_data_health"]),
 )
 
-# Auto-include upstream source mirrors (sling + airtable DLT) that the DAU dbt
+# Auto-include upstream source mirrors (sling) that the DAU dbt
 # models depend on, via deps: metadata in sources.yml. This prevents the "new
 # program added but its mirror hasn't run yet" failure that killed DAU for 9
 # days when crescent was added. Dashbored wires these deps automatically, so new
 # programs are picked up with no manual selection changes.
 #
 # Subtract FREQUENT_SELECTION to avoid running the same asset in two concurrent
-# jobs. Exclude airtable_raw_all_bases (the multi-hour all-bases sync used by
-# shiba, a historical program whose data never changes).
+# jobs, and the native Airtable sync assets, which run on their own schedules.
 _dau_upstream_mirrors = (
     dg.AssetSelection.assets(*HACKATIME_DAU_DBT_ASSETS).upstream()
     - FREQUENT_SELECTION
-    - dg.AssetSelection.assets("airtable_raw_all_bases_sync")
+    - dg.AssetSelection.assets(*EXCLUDED_FROM_MAIN_JOB)
 )
 
 HACKATIME_DAU_SELECTION = (
@@ -226,11 +185,6 @@ HACKATIME_DAU_SELECTION = (
 # Project search (YSWS mention search + upstream processing deps)
 PROJECT_SEARCH_SELECTION = dg.AssetSelection.groups("unified_ysws_db_processing")
 
-# The raw all-Airtable-bases sync takes ~4 h (238-277 min per run, 2026-11-13 to
-# 11-27). Inside materialize_all_assets_job it started only when that job did,
-# and the all-assets schedule skips while a run is in flight, so it ran about
-# every 15 h instead of every 6 h. Its own job keeps it on a 6 h cadence.
-AIRTABLE_RAW_ALL_BASES_SELECTION = dg.AssetSelection.assets("airtable_raw_all_bases_sync")
 
 # dbt models not already refreshed by the frequent or Hackatime DAU jobs.
 # my_dbt_assets is one multi-asset step. Inside materialize_all_assets_job,
@@ -284,7 +238,6 @@ NO_AUTO_RETRY_TAGS = {"dagster/max_retries": "0"}
 #   hackatime_dau: p50 ~12 min,  p90 ~2.2 h   -> 4 h cap
 #   project_search: new job, no p50 data yet   -> 2 h cap
 #   zoom:          new job, no p50 data yet   -> 4 h cap (daily, after quota reset)
-#   airtable_raw_all_bases: p50 ~4.1 h, max ~4.6 h -> 5.5 h cap (under its 6 h cadence)
 #   dbt:           2 min to 2 h inside all-assets -> 4 h cap (under its 6 h cadence)
 #   hcb_mirror:    98-103 s inside all-assets -> 40 min cap (above the 30 min
 #                  HCB source statement_timeout, so Postgres ends a stuck read first)
@@ -305,7 +258,6 @@ materialize_all_assets_job = dg.define_asset_job(
         - HACKATIME_DAU_SELECTION
         - PROJECT_SEARCH_SELECTION
         - ZOOM_SELECTION
-        - AIRTABLE_RAW_ALL_BASES_SELECTION
         - DBT_SELECTION
         - HCB_MIRROR_SELECTION
     ),
@@ -411,101 +363,6 @@ zoom_daily_schedule = _make_skip_if_running_schedule(
     execution_timezone="UTC",
 )
 
-# 9. Raw all-Airtable-bases job and schedule (every 6 hours, its own job)
-materialize_airtable_raw_all_bases_job = dg.define_asset_job(
-    name="materialize_airtable_raw_all_bases_job",
-    selection=AIRTABLE_RAW_ALL_BASES_SELECTION,
-    tags={
-        "dagster/max_runtime": "19800",  # 5.5 h
-        "orpheus/serial-job": "materialize_airtable_raw_all_bases_job",
-    },
-)
-
-# The legacy 6-hourly raw all-Airtable-bases sync and the Dagster-native
-# airtable_sync Option C dual-writer both target base_airtable_raw_all_bases.
-# Keep them mutually exclusive: once any airtable_sync data schedule/sensor is
-# turned on (or AIRTABLE_SYNC_OWNS_RAW_ALL_BASES=1 is set), the legacy schedule
-# and asset automatically yield so the legacy job never overwrites approval
-# exclusions or redactions written by the dual-writer.
-AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR = "AIRTABLE_SYNC_OWNS_RAW_ALL_BASES"
-AIRTABLE_DUAL_WRITER_INSTIGATORS: frozenset[str] = frozenset({
-    "airtable_warm_cold_schedule",
-    "airtable_daily_reconcile_schedule",
-    "airtable_hot_sync_sensor",
-})
-AIRTABLE_DUAL_WRITER_JOBS: tuple[str, ...] = (
-    "airtable_hot_sync_job",
-    "airtable_warm_cold_sync_job",
-    "airtable_daily_reconcile_job",
-)
-
-
-def airtable_dual_writer_active_reason(instance: Any | None = None) -> str | None:
-    """Return a non-empty reason when the Dagster-native Airtable dual-writer owns raw_all_bases."""
-    if (os.environ.get(AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR) or "").strip().lower() in {"1", "true", "yes"}:
-        return f"{AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR} is enabled"
-    if instance is None:
-        return None
-    if hasattr(instance, "all_instigator_state"):
-        try:
-            for state in instance.all_instigator_state():
-                status_val = getattr(state.status, "value", str(state.status))
-                if state.name in AIRTABLE_DUAL_WRITER_INSTIGATORS and status_val in {
-                    "RUNNING",
-                    "AUTOMATICALLY_RUNNING",
-                }:
-                    return f"{state.name} is {status_val}"
-        except Exception:
-            pass
-    if hasattr(instance, "get_runs"):
-        try:
-            for job_name in AIRTABLE_DUAL_WRITER_JOBS:
-                in_flight = instance.get_runs(
-                    filters=dg.RunsFilter(job_name=job_name, statuses=IN_FLIGHT_STATUSES),
-                    limit=1,
-                )
-                if in_flight:
-                    return f"{job_name} run {in_flight[0].run_id} is {in_flight[0].status.value}"
-        except Exception:
-            pass
-    return None
-
-
-def _airtable_raw_all_bases_schedule_fn(context: dg.ScheduleEvaluationContext):
-    active_reason = airtable_dual_writer_active_reason(context.instance)
-    if active_reason:
-        return dg.SkipReason(
-            f"Skipping legacy materialize_airtable_raw_all_bases_job: "
-            f"Dagster-native airtable_sync dual-writer is active ({active_reason})."
-        )
-    in_flight = context.instance.get_runs(
-        filters=dg.RunsFilter(
-            job_name=materialize_airtable_raw_all_bases_job.name,
-            statuses=IN_FLIGHT_STATUSES,
-        ),
-        limit=1,
-    )
-    if in_flight:
-        run = in_flight[0]
-        return dg.SkipReason(
-            f"Skipping {materialize_airtable_raw_all_bases_job.name} tick: run {run.run_id} is still "
-            f"{run.status.value}. Overlapping runs of the same sync assets "
-            "corrupt shared dlt/sling state; the next tick will pick up."
-        )
-    return dg.RunRequest()
-
-
-airtable_raw_all_bases_6h_schedule = dg.ScheduleDefinition(
-    name="airtable_raw_all_bases_6h_schedule",
-    job=materialize_airtable_raw_all_bases_job,
-    cron_schedule="15 */6 * * *",                          # offset from all-assets :30
-    execution_timezone="America/New_York",
-    execution_fn=_airtable_raw_all_bases_schedule_fn,
-    # New schedules deploy STOPPED unless told otherwise; this one replaces
-    # cadence the all-assets job used to give, so it starts on deploy.
-    default_status=dg.DefaultScheduleStatus.RUNNING,
-)
-
 # 10. dbt models job and schedule (every 6 hours, its own job; see DBT_SELECTION)
 materialize_dbt_job = dg.define_asset_job(
     name="materialize_dbt_job",
@@ -559,7 +416,6 @@ defs = dg.Definitions(
         materialize_frequent_job,
         materialize_project_search_job,
         materialize_zoom_job,
-        materialize_airtable_raw_all_bases_job,
         materialize_dbt_job,
         materialize_hcb_mirror_job,
     ],
@@ -570,7 +426,6 @@ defs = dg.Definitions(
         frequent_15min_schedule,
         project_search_2h_schedule,
         zoom_daily_schedule,
-        airtable_raw_all_bases_6h_schedule,
         dbt_6h_schedule,
         hcb_mirror_15min_schedule,
     ],
