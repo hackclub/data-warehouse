@@ -7,9 +7,10 @@
     python -m warehouse_ops.admin kill-switch on|off --by WHO --reason WHY
     python -m warehouse_ops.admin check
 
-``check`` also checks the read-only query login when
-WAREHOUSE_OPS_QUERY_DATABASE_URL is set. They connect with this container's WAREHOUSE_OPS_DATABASE_URL, so they act as
-hc_warehouse_ops, and every one writes an audit row (method ``CLI``).
+They connect with this container's WAREHOUSE_OPS_DATABASE_URL, so they act as
+hc_warehouse_ops, and every one writes an audit row (method ``CLI``). ``check``
+also checks the read-only query login when WAREHOUSE_OPS_QUERY_DATABASE_URL is
+set.
 
 ``create-key`` prints one JSON object with the token on stdout and nothing else
 there, so the caller can redirect it straight into a 0600 file or Vaultwarden.

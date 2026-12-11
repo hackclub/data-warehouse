@@ -458,6 +458,9 @@ def test_missing_tables_and_hidden_rows(client, keys):
     # The API keys table too.
     resp = post(client, keys["query"], sql="SELECT token_hash FROM private.ops_api_keys")
     assert resp.status_code == 200 and resp.json()["rows"] == []
+    # ops has no row security: pg_read_all_data reads it, as docs.md says.
+    resp = post(client, keys["query"], sql=f"SELECT count(*) > 0 FROM {AUDIT_TABLE}")
+    assert resp.status_code == 200 and resp.json()["rows"] == [[True]]
 
 
 def test_needs_the_scope_and_obeys_the_kill_switch(client, pg, keys):
