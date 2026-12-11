@@ -26,11 +26,13 @@ from orpheus_engine.defs.dlt.assets import AIRTABLE_SECRET_DROP_COLUMNS
 from orpheus_engine.defs.secret_columns import inventory
 from orpheus_engine.defs.secret_columns.inventory import (
     DLT_AIRTABLE,
+    DLT_LOOPS,
     DROP_FROZEN_COPY,
     EXCLUDE_AT_SOURCE,
     HIDE_ROWS,
     SECRET_COLUMNS,
     SLING,
+    SYNCS,
     TREATMENTS,
 )
 from orpheus_engine.defs.secret_columns.purge import purge
@@ -95,7 +97,7 @@ def test_inventory_entries_are_unique_and_well_formed():
         assert column.treatment in TREATMENTS, column
         assert column.kind, column
         if column.treatment == EXCLUDE_AT_SOURCE:
-            assert column.sync in (SLING, DLT_AIRTABLE), column
+            assert column.sync in SYNCS, column
         else:
             assert column.sync is None, column
 
@@ -110,6 +112,7 @@ def test_the_contract_columns_are_in_the_inventory():
         "base_hackatime.sign_in_tokens.token",
         "base_hackatime.admin_api_keys.token",
         "base_hcer_public_github_data.access_tokens.access_token",
+        "base_loops.audience.summer_camp_magic_link",
         "private.quickbooks_oauth.refresh_token",
         "private.orchard_sync_targets.encrypted_password",
     ):
@@ -157,6 +160,22 @@ def test_dlt_airtable_drops_inventory_column(column):
         (column.schema, column.table, column.column), (column.table, column.column)
     )
     assert field in AIRTABLE_SECRET_DROP_COLUMNS[base][table], column.qualified
+
+
+@pytest.mark.parametrize(
+    "column",
+    [c for c in SECRET_COLUMNS if c.sync == DLT_LOOPS],
+    ids=lambda c: c.qualified,
+)
+def test_dlt_loops_drops_inventory_column(column):
+    import polars as pl
+
+    from orpheus_engine.defs.dlt.assets import drop_loops_secret_columns
+
+    frame = pl.DataFrame({"email": ["a@example.invalid"], column.column: ["placeholder"]})
+    out, dropped = drop_loops_secret_columns(frame)
+    assert dropped == [column.column], column.qualified
+    assert column.column not in out.columns
 
 
 def test_frozen_copies_have_no_live_sling_mirror():

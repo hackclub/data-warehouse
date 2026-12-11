@@ -6,8 +6,9 @@ agents' login. A credential copied into the warehouse is therefore readable by
 all of them. Each column below gets one treatment:
 
 - EXCLUDE_AT_SOURCE: a live sync copies the table. Its config leaves the column
-  out (a Sling `-col`, a positive select list without it, a disabled stream, or
-  the dlt `drop_columns` list), and the purge job drops any copy already in the
+  out (a Sling `-col`, a positive select list without it, a disabled stream, the
+  dlt Airtable `drop_columns` list, or the Loops audience load dropping every
+  base_loops.audience column listed here), and the purge job drops any copy already in the
   warehouse. A full refresh cannot bring it back, because the sync no longer reads
   it. orpheus_engine_tests/test_secret_columns.py checks every config.
 - DROP_FROZEN_COPY: nothing syncs the table any more (an ended program's mirror,
@@ -40,6 +41,8 @@ TREATMENTS = (EXCLUDE_AT_SOURCE, DROP_FROZEN_COPY, HIDE_ROWS)
 # How a live sync excludes the column.
 SLING = "sling"
 DLT_AIRTABLE = "dlt_airtable"
+DLT_LOOPS = "dlt_loops"
+SYNCS = (SLING, DLT_AIRTABLE, DLT_LOOPS)
 
 
 @dataclass(frozen=True)
@@ -49,7 +52,7 @@ class SecretColumn:
     column: str
     treatment: str
     kind: str
-    sync: str | None = None  # for EXCLUDE_AT_SOURCE: SLING or DLT_AIRTABLE
+    sync: str | None = None  # for EXCLUDE_AT_SOURCE: one of SYNCS
 
     @property
     def qualified(self) -> str:
@@ -62,6 +65,10 @@ def _sling(schema, table, column, kind):
 
 def _dlt(schema, table, column, kind):
     return SecretColumn(schema, table, column, EXCLUDE_AT_SOURCE, kind, DLT_AIRTABLE)
+
+
+def _loops(column, kind):
+    return SecretColumn("base_loops", "audience", column, EXCLUDE_AT_SOURCE, kind, DLT_LOOPS)
 
 
 def _frozen(schema, table, column, kind):
@@ -130,6 +137,15 @@ SECRET_COLUMNS: tuple[SecretColumn, ...] = (
     _dlt("base_airtable_milkyway", "users__otp", "value", "one-time password"),
     _dlt("base_airtable_neighborhood", "neighbors", "token", "login token"),
     _dlt("base_airtable_snowglobe", "users", "hackatime_access_token", "Hackatime API key"),
+    # --- Loops audience (dlt): contact properties holding per-person links ---
+    # Names are the warehouse (snake_case) names; the load matches the Loops
+    # property names after the same normalization dlt applies.
+    _loops("daydream_check_in_link", "event check-in link token"),
+    _loops("fallin_sign_up", "sign-up link code"),
+    _loops("fallin_sign_up_link", "sign-up link code"),
+    _loops("haven_latest_signup_attend_invite_link", "invite link token"),
+    _loops("intention_formula", "form link token"),
+    _loops("summer_camp_magic_link", "sign-in link token"),
     # --- Ended program, mirror disabled ---
     _frozen("base_fallout", "collapse_timelapses", "session_token", "timelapse session token"),
     _frozen("base_fallout", "hcb_connections", "access_token", "HCB OAuth token"),

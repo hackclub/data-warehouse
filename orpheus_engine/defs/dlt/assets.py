@@ -1,7 +1,9 @@
 import dlt
 from dlt.destinations import postgres # Import the specific destination class
+from dlt.common.normalizers.naming.snake_case import NamingConvention as SnakeCaseNaming
 
 import hashlib
+import re
 import os
 import shutil
 import tempfile
@@ -15,6 +17,7 @@ from dagster import AssetExecutionContext, asset, Output, MetadataValue, AssetIn
 
 from ..airtable.generated_ids import AirtableIDs
 from .lock_safe_postgres import LockSafePostgres
+from ..secret_columns.inventory import excluded_columns
 
 # --- Helper Function for Destination ---
 def warehouse_coolify_destination() -> postgres:
@@ -901,6 +904,41 @@ shredder_assets = create_airtable_sync_assets(
     description="Loads shredder data into the warehouse.base_airtable_shredder schema."
 )
 
+# Loops contact properties that hold per-person sign-in, invite or check-in
+# links. The inventory (orpheus_engine/defs/secret_columns/inventory.py) lists
+# them by warehouse name; the load drops every column that normalizes to one of
+# them, so a full replace can never bring them back.
+LOOPS_AUDIENCE_SCHEMA = "base_loops"
+LOOPS_AUDIENCE_TABLE = "audience"
+# dlt stores a value of a new type in a variant column, <name>__v_<type>.
+_DLT_VARIANT_SUFFIX = re.compile(r"_+v_[a-z0-9]+$")
+
+
+def loops_audience_secret_columns() -> list[str]:
+    return excluded_columns(LOOPS_AUDIENCE_SCHEMA, LOOPS_AUDIENCE_TABLE)
+
+
+def drop_loops_secret_columns(df: pl.DataFrame) -> tuple[pl.DataFrame, list[str]]:
+    """Drop inventory columns from a Loops audience frame, matched by warehouse name.
+
+    Loops names properties in camelCase (summerCampMagicLink); dlt stores them
+    snake_cased (summer_camp_magic_link). A column is dropped when its name, after
+    the same sanitizing and dlt normalization the load applies, is in the
+    inventory. dlt variant columns (<name>__v_text) are dropped with their base.
+    Returns the frame and the dropped source column names.
+    """
+    secret = set(loops_audience_secret_columns())
+    if not secret:
+        return df, []
+    naming = SnakeCaseNaming()
+    dropped = []
+    for col in df.columns:
+        name = naming.normalize_identifier(sanitize_postgres_column_name(col))
+        if name in secret or _DLT_VARIANT_SUFFIX.sub("", name) in secret:
+            dropped.append(col)
+    return (df.drop(dropped) if dropped else df), dropped
+
+
 # --- DLT Asset: Loads Data into Warehouse using DLT ---
 @asset(
     compute_kind="dlt", # Tagging the compute type for UI clarity
@@ -915,8 +953,8 @@ def loops_audience(
     into the data warehouse (Postgres) using dlt.
     """
     pipeline_name = "loops_to_warehouse"
-    dataset_name = "base_loops"  # the Postgres schema
-    table_name = "audience" # This will be the table name within the schema
+    dataset_name = "base_loops"  # the Postgres schema (LOOPS_AUDIENCE_SCHEMA)
+    table_name = "audience"  # the table within the schema (LOOPS_AUDIENCE_TABLE)
 
     context.log.info(f"Starting DLT pipeline '{pipeline_name}' to load data.")
     context.log.info(f"Destination: Postgres, Dataset (Schema): '{dataset_name}', Table: '{table_name}'")
@@ -926,6 +964,11 @@ def loops_audience(
 
     # Apply column name sanitization for PostgreSQL compatibility
     sanitized_df, changed_columns = sanitize_df_columns_for_postgres(loops_processed_audience, context)
+
+    # Leave out the credential-like link columns before anything is logged or loaded.
+    sanitized_df, secret_dropped = drop_loops_secret_columns(sanitized_df)
+    if secret_dropped:
+        context.log.info(f"Dropped {len(secret_dropped)} inventory secret column(s): {secret_dropped}")
 
     # Check for potential data type issues
     context.log.info(f"DataFrame schema:")
@@ -949,6 +992,15 @@ def loops_audience(
 
     def _run_load(active_dir: str):
         pipeline, _ = open_warehouse_pipeline(pipeline_name, dataset_name, active_dir, log=context.log)
+        # Once the purge job has dropped a column, a stored schema that still
+        # lists it would make dlt insert NULLs into a column that is gone.
+        pruned = _prune_dropped_columns_from_stored_schema(
+            pipeline, table_name, loops_audience_secret_columns()
+        )
+        if pruned:
+            context.log.info(
+                f"Removed dropped column(s) {pruned} from the stored dlt schema for '{table_name}'."
+            )
         # Convert Polars DataFrame to dict iterator - DLT will handle nested structures
         info = pipeline.run(
             data=sanitized_df.iter_rows(named=True),
