@@ -471,12 +471,27 @@ def test_no_code_reads_the_dead_fivetran_log():
     assert not offenders, offenders
 
 
+
+def _native_asset(name, outcome):
+    """A stand-in for a native Airtable sync asset; outcome["meta"] is its next metadata."""
+
+    @dg.asset(name=name)
+    def native():
+        return dg.MaterializeResult(metadata=outcome["meta"])
+
+    return native
+
+
+def _cycle(bases_scanned, bases_synced):
+    return {"status": "ok", "bases_scanned": bases_scanned, "bases_synced": bases_synced}
+
+
 def test_raw_all_bases_freshness_follows_the_native_airtable_sync_when_it_owns_the_schema(
     monkeypatch,
 ):
     """Once the Dagster-native Airtable sync owns base_airtable_raw_all_bases, the
     legacy schedule skips every tick, so the legacy asset's own materializations
-    stop. Its row then takes the newest native sync that did work."""
+    stop. Its row then takes the native writer's last full coverage."""
     from orpheus_engine.defs.freshness.definitions import (
         LEGACY_RAW_ALL_BASES_ASSET,
         apply_raw_all_bases_owner,
@@ -485,13 +500,8 @@ def test_raw_all_bases_freshness_follows_the_native_airtable_sync_when_it_owns_t
 
     spec = next(s for s in build_asset_specs() if s.asset_key == LEGACY_RAW_ALL_BASES_ASSET)
     assert spec.schema_name == "base_airtable_raw_all_bases"
-    skip = {"on": False}
-
-    @dg.asset(name="airtable_warm_cold_sync")
-    def warm_cold():
-        if skip["on"]:
-            return dg.MaterializeResult(metadata={"skipped": True, "reason": "lock held"})
-        return dg.MaterializeResult(metadata={"tables_synced": 3})
+    warm = {"meta": _cycle(40, 40)}
+    warm_cold = _native_asset("airtable_warm_cold_sync", warm)
 
     legacy_time = datetime.now(timezone.utc) - timedelta(hours=13)
     with dg.instance_for_test() as instance:
@@ -502,14 +512,16 @@ def test_raw_all_bases_freshness_follows_the_native_airtable_sync_when_it_owns_t
         assert apply_raw_all_bases_owner(instance, [spec], times) is None
         assert times[LEGACY_RAW_ALL_BASES_ASSET] == legacy_time
 
-        # The native writer owns it: the newest native sync counts.
+        # The native writer owns it; the hot tier is empty, so warm/cold covers it.
         monkeypatch.setenv(AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR, "1")
         assert apply_raw_all_bases_owner(instance, [spec], times)
         synced = times[LEGACY_RAW_ALL_BASES_ASSET]
         assert datetime.now(timezone.utc) - synced < timedelta(minutes=1)
 
-        # A skipped native run (another cycle holds the lock) is not a sync.
-        skip["on"] = True
+        # Skipped (lock held) and empty warm/cold runs are not syncs.
+        warm["meta"] = {"skipped": True, "reason": "lock held"}
+        assert dg.materialize([warm_cold], instance=instance).success
+        warm["meta"] = _cycle(0, 0)
         assert dg.materialize([warm_cold], instance=instance).success
         times = {LEGACY_RAW_ALL_BASES_ASSET: legacy_time}
         apply_raw_all_bases_owner(instance, [spec], times)
@@ -520,3 +532,68 @@ def test_raw_all_bases_freshness_follows_the_native_airtable_sync_when_it_owns_t
         times = {LEGACY_RAW_ALL_BASES_ASSET: legacy_time}
         assert apply_raw_all_bases_owner(instance, [spec], times)
         assert times[LEGACY_RAW_ALL_BASES_ASSET] == legacy_time
+
+
+def test_raw_all_bases_hot_cycles_never_hide_a_stalled_warm_cold_cycle(monkeypatch):
+    """Hot cycles run every 15 minutes, warm/cold hourly over every other base.
+    Neither an empty hot cycle (status ok, bases_synced 0) nor a real one makes
+    the row fresh while warm/cold has not synced."""
+    from orpheus_engine.defs.freshness.definitions import (
+        LEGACY_RAW_ALL_BASES_ASSET,
+        apply_raw_all_bases_owner,
+    )
+    from orpheus_engine.schedules import AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR
+
+    monkeypatch.setenv(AIRTABLE_SYNC_OWNS_RAW_ALL_BASES_VAR, "1")
+    spec = next(s for s in build_asset_specs() if s.asset_key == LEGACY_RAW_ALL_BASES_ASSET)
+    hot_meta = {"meta": _cycle(0, 0)}
+    hot = _native_asset("airtable_hot_sync", hot_meta)
+    reconcile = _native_asset("airtable_daily_reconcile", {"meta": _cycle(40, 40)})
+    legacy_time = datetime.now(timezone.utc) - timedelta(hours=13)
+
+    with dg.instance_for_test() as instance:
+        # (a) An empty hot cycle (no hot base) does not count.
+        assert dg.materialize([hot], instance=instance).success
+        times = {LEGACY_RAW_ALL_BASES_ASSET: legacy_time}
+        apply_raw_all_bases_owner(instance, [spec], times)
+        assert times[LEGACY_RAW_ALL_BASES_ASSET] == legacy_time
+
+        # (b) A real hot cycle does not count either while warm/cold never synced.
+        hot_meta["meta"] = _cycle(2, 2)
+        assert dg.materialize([hot], instance=instance).success
+        times = {LEGACY_RAW_ALL_BASES_ASSET: legacy_time}
+        apply_raw_all_bases_owner(instance, [spec], times)
+        assert times[LEGACY_RAW_ALL_BASES_ASSET] == legacy_time
+
+        # The daily reconcile covers every base, so it counts on its own.
+        assert dg.materialize([reconcile], instance=instance).success
+        times = {LEGACY_RAW_ALL_BASES_ASSET: legacy_time}
+        apply_raw_all_bases_owner(instance, [spec], times)
+        assert datetime.now(timezone.utc) - times[LEGACY_RAW_ALL_BASES_ASSET] < timedelta(minutes=1)
+
+
+def test_native_raw_all_bases_coverage_is_the_older_incremental_tier_or_the_reconcile():
+    from orpheus_engine.defs.freshness.definitions import (
+        NativeSyncHistory,
+        native_raw_all_bases_coverage,
+    )
+
+    now = datetime.now(timezone.utc)
+    recent, stale, older = now - timedelta(minutes=10), now - timedelta(hours=20), now - timedelta(hours=30)
+    none = NativeSyncHistory(last_synced=None, tier_has_bases=None)
+
+    def hist(t, has=True):
+        return NativeSyncHistory(last_synced=t, tier_has_bases=has)
+
+    # Hot fresh, warm/cold stalled: as old as warm/cold.
+    assert native_raw_all_bases_coverage(hist(recent), hist(stale), none) == stale
+    # Hot tier has bases but none synced yet: no incremental coverage.
+    assert native_raw_all_bases_coverage(hist(None), hist(recent), none) is None
+    # Empty hot tier (latest hot cycle scanned nothing): warm/cold alone.
+    assert native_raw_all_bases_coverage(hist(older, has=False), hist(recent), none) == recent
+    assert native_raw_all_bases_coverage(none, hist(recent), none) == recent
+    # A newer daily reconcile covers everything.
+    assert native_raw_all_bases_coverage(hist(recent), hist(older), hist(stale)) == stale
+    # An older reconcile does not lift a stalled warm/cold above itself.
+    assert native_raw_all_bases_coverage(hist(recent), hist(stale), hist(older)) == stale
+    assert native_raw_all_bases_coverage(none, none, none) is None

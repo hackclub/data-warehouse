@@ -146,6 +146,29 @@ def test_load_after_rename_goes_to_the_new_schema(renamed, tmp_path):
         assert _rows(cur, f"SELECT count(*) FROM {NEW}.projects__links") == [(1,)]
 
 
+def test_pin_wins_after_dlt_already_made_the_old_schema_again(renamed, tmp_path):
+    """Production shape: after the rename, plain loads (with every nested table non-empty)
+    succeeded into a re-made OLD schema and stored newer state there. The pin still
+    reads the state in NEW and loads into NEW."""
+    v1b = [{"id": "rec1", "name": "one", "links": ["recA"], "owners": ["recX"], "extra": "new col"}]
+    for _ in range(2):
+        _run(_plain_pipeline(renamed, tmp_path, NEW), v1b)
+    with closing(_connect(renamed)) as conn, conn.cursor() as cur:
+        assert OLD in _schemas(cur)
+
+    pipeline, stale = open_warehouse_pipeline("rename_test_projects", NEW, _dir(tmp_path), log=_Log())
+    assert stale == OLD
+    check_loaded_dataset(_run(pipeline, v1b), NEW)
+    with closing(_connect(renamed)) as conn, conn.cursor() as cur:
+        assert _rows(cur, f"SELECT id, extra FROM {NEW}.projects") == [("rec1", "new col")]
+
+    pipeline, stale = open_warehouse_pipeline("rename_test_projects", NEW, _dir(tmp_path), log=_Log())
+    assert stale is None
+    check_loaded_dataset(_run(pipeline, [{"id": "rec9", "name": "n", "links": [], "owners": []}]), NEW)
+    with closing(_connect(renamed)) as conn, conn.cursor() as cur:
+        assert _rows(cur, f"SELECT count(*) FROM {NEW}.projects__links") == [(0,)]
+
+
 def test_first_load_needs_no_pin(pg_url, tmp_path, monkeypatch):  # noqa: F811 - pytest fixture
     monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", pg_url)
     dataset = "base_airtable_fresh_rename_test"

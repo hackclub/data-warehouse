@@ -491,27 +491,85 @@ def fetch_latest_materializations(
 # assets. Once a native schedule or sensor is on, the legacy schedule skips every
 # tick, so the legacy asset never materializes again (2026-12-10: last run
 # 15:35 UTC, native writer on from 23:42 UTC). While the native writer owns the
-# schema, the legacy asset's row takes the newest real native data sync.
+# schema, the legacy asset's row takes the time the native writer last covered
+# every base (see native_raw_all_bases_coverage).
 LEGACY_RAW_ALL_BASES_ASSET = "airtable_raw_all_bases_sync"
+NATIVE_HOT_SYNC = "airtable_hot_sync"
+NATIVE_WARM_COLD_SYNC = "airtable_warm_cold_sync"
+NATIVE_DAILY_RECONCILE = "airtable_daily_reconcile"
 NATIVE_RAW_ALL_BASES_WRITERS: tuple[str, ...] = (
-    "airtable_hot_sync",
-    "airtable_warm_cold_sync",
-    "airtable_daily_reconcile",
+    NATIVE_HOT_SYNC,
+    NATIVE_WARM_COLD_SYNC,
+    NATIVE_DAILY_RECONCILE,
 )
-# How far back to look past skipped native materializations (lock held, config missing).
+# How far back to look past skipped or empty native materializations.
 _NATIVE_MATERIALIZATION_LOOKBACK = 50
 
 
-def _latest_unskipped_materialization(instance: dg.DagsterInstance, key: dg.AssetKey) -> datetime | None:
-    """Newest materialization of key that did work (its metadata has no skipped=True)."""
+def _metadata_value(metadata: Mapping[str, Any], name: str) -> Any:
+    entry = metadata.get(name)
+    return getattr(entry, "value", entry)
+
+
+@dataclass(frozen=True)
+class NativeSyncHistory:
+    """What one native Airtable asset's recent materializations show."""
+
+    last_synced: datetime | None  # newest run that synced at least one base
+    tier_has_bases: bool | None  # newest non-skipped run scanned any base; None if no such run
+
+
+def native_sync_history(instance: dg.DagsterInstance, key: dg.AssetKey) -> NativeSyncHistory:
+    """Newest run of key that synced a base, and whether its tier had any base at all.
+
+    A run counts as a sync only if its metadata says bases_synced > 0. Skipped
+    runs (skipped=True: lock held, config missing) and empty runs (a hot cycle
+    with no hot base reports status ok and bases_synced 0) are not syncs.
+    """
     records = instance.fetch_materializations(key, limit=_NATIVE_MATERIALIZATION_LOOKBACK).records
+    last_synced = None
+    tier_has_bases = None
     for record in records:
         materialization = record.asset_materialization
-        skipped = materialization.metadata.get("skipped") if materialization else None
-        if getattr(skipped, "value", skipped) is True:
+        metadata = materialization.metadata if materialization else {}
+        if _metadata_value(metadata, "skipped") is True:
             continue
-        return datetime.fromtimestamp(record.timestamp, tz=timezone.utc)
-    return None
+        if tier_has_bases is None:
+            scanned = _metadata_value(metadata, "bases_scanned")
+            synced = _metadata_value(metadata, "bases_synced")
+            tier_has_bases = bool((scanned or 0) > 0 or (synced or 0) > 0)
+        if (_metadata_value(metadata, "bases_synced") or 0) > 0:
+            last_synced = datetime.fromtimestamp(record.timestamp, tz=timezone.utc)
+            break
+    return NativeSyncHistory(last_synced=last_synced, tier_has_bases=tier_has_bases)
+
+
+def native_raw_all_bases_coverage(
+    hot: NativeSyncHistory,
+    warm_cold: NativeSyncHistory,
+    daily_reconcile: NativeSyncHistory,
+) -> datetime | None:
+    """When the native writer last brought every base up to date.
+
+    The hourly warm/cold cycle covers every base outside the hot tier, the hot
+    cycle covers the hot tier, and the daily reconcile covers all of them. So
+    the schema is as fresh as the older of hot and warm/cold, or the daily
+    reconcile if that is newer. When the hot tier is empty (or no hot cycle has
+    run), warm/cold alone stands for the incremental tiers. A fresh hot cycle
+    never hides a stalled warm/cold cycle.
+    """
+    def newest(*times: datetime | None) -> datetime | None:
+        return max((t for t in times if t is not None), default=None)
+
+    if hot.tier_has_bases:
+        incremental = (
+            min(hot.last_synced, warm_cold.last_synced)
+            if hot.last_synced and warm_cold.last_synced
+            else None
+        )
+    else:
+        incremental = warm_cold.last_synced
+    return newest(incremental, daily_reconcile.last_synced)
 
 
 def apply_raw_all_bases_owner(
@@ -521,8 +579,9 @@ def apply_raw_all_bases_owner(
 ) -> str | None:
     """Judge the legacy raw_all_bases asset by the native writer when that owns the schema.
 
-    Updates times in place. Returns why the native writer owns the schema, or
-    None when the legacy sync still does (then nothing changes).
+    Updates times in place: the newer of the legacy sync's last full run and the
+    native writer's last full coverage. Returns why the native writer owns the
+    schema, or None when the legacy sync still does (then nothing changes).
     """
     from orpheus_engine.schedules import airtable_dual_writer_active_reason
 
@@ -531,11 +590,13 @@ def apply_raw_all_bases_owner(
     reason = airtable_dual_writer_active_reason(instance)
     if not reason:
         return None
-    candidates = [times.get(LEGACY_RAW_ALL_BASES_ASSET)] + [
-        _latest_unskipped_materialization(instance, dg.AssetKey(key))
-        for key in NATIVE_RAW_ALL_BASES_WRITERS
-    ]
-    times[LEGACY_RAW_ALL_BASES_ASSET] = max((t for t in candidates if t is not None), default=None)
+    coverage = native_raw_all_bases_coverage(
+        native_sync_history(instance, dg.AssetKey(NATIVE_HOT_SYNC)),
+        native_sync_history(instance, dg.AssetKey(NATIVE_WARM_COLD_SYNC)),
+        native_sync_history(instance, dg.AssetKey(NATIVE_DAILY_RECONCILE)),
+    )
+    legacy = times.get(LEGACY_RAW_ALL_BASES_ASSET)
+    times[LEGACY_RAW_ALL_BASES_ASSET] = max((t for t in (legacy, coverage) if t is not None), default=None)
     return reason
 
 
