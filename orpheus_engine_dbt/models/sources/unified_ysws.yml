@@ -19,8 +19,6 @@ sources:
             description: "Approved projects (ships), unweighted."
           - name: weighted_total
             description: "Weighted approved projects."
-          - name: total_spend
-            description: "Airtable's stated spend. For real spend use marts_hcb_ysws_true_spend.ysws_spend_by_program."
       - name: ysws_authors
         description: >
           The YSWS reviewer/staff roster ("YSWS Authors"). hcb_budget_fund is a
