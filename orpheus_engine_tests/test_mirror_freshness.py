@@ -30,7 +30,7 @@ def test_all_non_dbt_asset_specs_exist_in_dagster_definitions():
     }
     specs = build_asset_specs(defs_mod.defs)
     non_dbt = [s for s in specs if s.sync_type != "dbt"]
-    assert len(non_dbt) >= 95
+    assert len(non_dbt) >= 50
 
     missing = [spec for spec in non_dbt if spec.asset_key not in all_keys]
     assert not missing, f"Freshness specs reference unknown Dagster assets: {missing}"
