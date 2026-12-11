@@ -110,7 +110,10 @@
 {#-
   One DO block that applies the entries. lock_timeout_ms > 0 makes a COMMENT
   that would wait on a lock (a table mid-reload) give up after that long and
-  skip that relation with a NOTICE; the hook's own setting is restored after.
+  skip that relation with a NOTICE, as does a deadlock with a sync that holds
+  one relation and wants another this block already commented (the block's
+  locks on other relations are held until the hook commits). The hook's own
+  setting is restored after.
   Inside a model's transaction (lock_timeout_ms = 0) it waits as usual, since
   that transaction already holds the locks it needs.
 -#}
@@ -156,7 +159,7 @@ BEGIN
         END IF;
       END LOOP;
     EXCEPTION
-      WHEN lock_not_available THEN
+      WHEN lock_not_available OR deadlock_detected THEN
         RAISE NOTICE 'warehouse docs: % is locked; its comments are left for the next run', rel_name;
       WHEN insufficient_privilege THEN
         RAISE NOTICE 'warehouse docs: this login may not comment on %; skipped', rel_name;

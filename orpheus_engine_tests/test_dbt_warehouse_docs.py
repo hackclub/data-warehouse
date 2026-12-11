@@ -11,6 +11,8 @@ macros (skipped when dbt or initdb/pg_ctl are missing):
   undocumented column, and a comment someone else wrote are left alone;
 - a relation the dbt login may not comment on is skipped with a notice, and a
   documented relation or column that does not exist is skipped, not an error;
+- a base table another session holds locked is skipped after the hook's
+  lock_timeout, the run still succeeds, and the next run writes its comments;
 - a second run writes nothing (no COMMENT statement, so no lock);
 - scripts/check_warehouse_docs.py reads the same entries back and reports no
   difference, and reports a missing column and a stale comment when there is one.
@@ -204,7 +206,7 @@ def test_model_and_source_docs_become_comments(docs_project, pg_url):
 
     with closing(_connect(pg_url)) as conn, conn.cursor() as cur:
         # The derived table and the marts view carry the model's docs.
-        assert _table_comment(cur, "derived_shop.orders") == ORDERS
+        assert _table_comment(cur, "derived_shop.customers") == "Customers (model aliased to customers)."
         assert _table_comment(cur, "marts_shop.orders") == f"{ORDERS}\n\n{VIEW_SUFFIX}"
         for relation in ("derived_shop.orders", "marts_shop.orders"):
             assert _column_comment(cur, relation, "amount_cents") == "Order total in cents (divide by 100 for dollars)."
@@ -279,6 +281,25 @@ def test_recreated_view_and_reloaded_base_table_get_their_comments_back(docs_pro
         assert _column_comment(cur, "marts_shop.orders", "amount_cents") == "Order total in cents (divide by 100 for dollars)."
         assert _table_comment(cur, "base_shop.payments") == "Raw payments mirrored from the shop database."
         assert _column_comment(cur, "base_shop.payments", "deleted_at") == "Soft delete: filter deleted_at IS NULL."
+
+
+@pytest.mark.spread_across_workers  # a cold dbt run
+def test_locked_base_table_is_skipped_not_waited_on(docs_project, pg_url):
+    """A sync holding a base table's lock costs the on-run-end hook its
+    lock_timeout, not the run: the table is skipped and the rest is written."""
+    project, profiles = docs_project
+    with closing(_connect(pg_url)) as holder, holder.cursor() as cur:
+        cur.execute("BEGIN")
+        cur.execute("LOCK TABLE base_shop.payments IN ACCESS EXCLUSIVE MODE")
+        result = _run_dbt(["run", "-s", "aliased"], project, profiles)
+        cur.execute("ROLLBACK")
+    assert "ERROR=0" in result.stdout
+    with closing(_connect(pg_url)) as conn, conn.cursor() as cur:
+        assert _table_comment(cur, "base_shop.payments") is None
+        assert _table_comment(cur, "derived_shop.customers") == "Customers (model aliased to customers)."
+    _run_dbt(["run", "-s", "aliased"], project, profiles)
+    with closing(_connect(pg_url)) as conn, conn.cursor() as cur:
+        assert _table_comment(cur, "base_shop.payments") == "Raw payments mirrored from the shop database."
 
 
 @pytest.mark.spread_across_workers  # a cold dbt run
