@@ -15,6 +15,8 @@
     bin/warehouse-ops airtable hot-bases [list | set app… | unset app…] [--ops-run-ref <ref>] [--reason "…"]
     bin/warehouse-ops freshness [--schema s] [--status stale] [--stale-only]
     bin/warehouse-ops freshness-assets [--schema s] [--stale-only]
+    bin/warehouse-ops query (--sql "SELECT …" | --file q.sql | --stdin) [--max-rows 1000] \\
+        [--timeout 30] [--ops-run-ref <ref>] [--reason "…"]
 
 The key comes from WAREHOUSE_OPS_API_KEY, or the file named by
 WAREHOUSE_OPS_API_KEY_FILE; never from argv. WAREHOUSE_OPS_URL overrides the
@@ -95,6 +97,17 @@ def build_request(args: argparse.Namespace, stdin_text: str | None = None) -> tu
         if args.stale_only:
             query["stale_only"] = ["true"]
         return "GET", "/api/ops/freshness" + ("/assets" if cmd == "freshness-assets" else ""), None, query
+    if cmd == "query":
+        if args.sql is not None:
+            sql = args.sql
+        elif args.stdin or args.file == "-":
+            sql = stdin_text if stdin_text is not None else sys.stdin.read()
+        else:
+            sql = Path(args.file).read_text(encoding="utf-8")
+        if not sql.strip():
+            raise Usage("the SQL is empty")
+        body = {"sql": sql, "max_rows": args.max_rows, "timeout_seconds": args.timeout}
+        return "POST", "/api/ops/warehouse/query", with_reason(body), query
     if cmd == "orchard":
         op = args.op
         if op in ("pending-reviews", "status"):
@@ -174,6 +187,15 @@ def parser() -> argparse.ArgumentParser:
         src = sp.add_mutually_exclusive_group(required=True)
         src.add_argument("--file")
         src.add_argument("--stdin", action="store_true")
+
+    q = sub.add_parser("query", help="read-only SQL against the warehouse (warehouse:query)")
+    q_src = q.add_mutually_exclusive_group(required=True)
+    q_src.add_argument("--sql")
+    q_src.add_argument("--file", help="a .sql file, or - for stdin")
+    q_src.add_argument("--stdin", action="store_true")
+    q.add_argument("--max-rows", type=int, default=1000, help="1-10000")
+    q.add_argument("--timeout", type=int, default=30, help="seconds, 1-110")
+    change_flags(q)
 
     orchard = sub.add_parser("orchard").add_subparsers(dest="op", required=True)
     for op in ("pending-reviews", "status"):

@@ -35,6 +35,7 @@ from starlette.responses import PlainTextResponse, Response
 from starlette.routing import Route
 
 from . import operations as ops
+from . import query as wq
 from .store import SCOPES, Store, StoreError, looks_like_token, PREFIX_LEN
 
 logger = logging.getLogger("warehouse_ops")
@@ -60,6 +61,9 @@ class Settings:
     max_hot_bases: int = 10
     public_url: str = ""
     commit: str = ""
+    # The read-only login for POST /api/ops/warehouse/query; unset turns it off.
+    query_database_url: str = ""
+    max_concurrent_queries: int = 3
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "Settings":
@@ -67,6 +71,12 @@ class Settings:
         url = (env.get("WAREHOUSE_OPS_DATABASE_URL") or "").strip()
         if not url:
             raise RuntimeError("WAREHOUSE_OPS_DATABASE_URL must be set (the hc_warehouse_ops login)")
+        query_url = (env.get("WAREHOUSE_OPS_QUERY_DATABASE_URL") or "").strip()
+        if query_url and query_url == url:
+            raise RuntimeError(
+                "WAREHOUSE_OPS_QUERY_DATABASE_URL must be the hc_warehouse_ops_query login, "
+                "not the same URL as WAREHOUSE_OPS_DATABASE_URL"
+            )
         networks = []
         for part in (env.get("WAREHOUSE_OPS_ALLOWED_CIDRS") or "").split(","):
             if part.strip():
@@ -81,6 +91,8 @@ class Settings:
             max_hot_bases=int(env.get("WAREHOUSE_OPS_MAX_HOT_BASES") or 10),
             public_url=(env.get("WAREHOUSE_OPS_PUBLIC_URL") or "").strip().rstrip("/"),
             commit=(env.get("SOURCE_COMMIT") or "").strip()[:40],
+            query_database_url=query_url,
+            max_concurrent_queries=int(env.get("WAREHOUSE_OPS_MAX_CONCURRENT_QUERIES") or 3),
         )
 
 
@@ -207,6 +219,8 @@ class Prepared:
     status: int = 200
     background_kind: str | None = None
     wait_seconds: int = 0
+    # What the audit row keeps when the call fails; default {"error": message}.
+    audit_error: Callable[[Exception, str], dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)
@@ -422,6 +436,51 @@ def _asset_freshness(app: "OpsApp", request: Request, body: dict, rid: str) -> P
     )
 
 
+# Warehouse (read-only SQL)
+
+
+def _warehouse_query(app: "OpsApp", request: Request, body: dict, rid: str) -> Prepared:
+    if not app.settings.query_database_url:
+        raise HttpError(503, "read-only SQL is not set up on this server (WAREHOUSE_OPS_QUERY_DATABASE_URL)")
+    sql = wq.sql_input(body.get("sql"))
+    max_rows = ops.bounded_int(body.get("max_rows"), "max_rows", wq.DEFAULT_MAX_ROWS, 1, wq.MAX_ROWS)
+    timeout = ops.bounded_int(body.get("timeout_seconds"), "timeout_seconds", wq.DEFAULT_TIMEOUT_SECONDS,
+                              1, wq.MAX_TIMEOUT_SECONDS)
+    run_ref = ops.ops_run_ref(body.get("ops_run_ref"), required=False)
+    tagged = wq.tagged_sql(sql, rid, request.state.key.id)
+    fingerprint = {"sql_sha256": wq.sql_fingerprint(sql), "sql_chars": len(sql)}
+
+    def call() -> Any:
+        if not app.query_slots.acquire(blocking=False):
+            raise HttpError(429, f"{app.settings.max_concurrent_queries} queries are already running; "
+                                 "try again when one finishes")
+        try:
+            return wq.run_query(
+                lambda: app.connect_query(f"warehouse-ops:warehouse-query:{rid[:8]}", timeout),
+                tagged, max_rows=max_rows, timeout_seconds=timeout,
+            )
+        finally:
+            app.query_slots.release()
+
+    def summarize(result: Any) -> dict[str, Any]:
+        # Shape only: never a value, a column name or the SQL text.
+        return fingerprint | {
+            "row_count": result.get("row_count"),
+            "column_count": len(result.get("columns") or []),
+            "truncated_reason": result.get("truncated_reason"),
+            "max_rows": max_rows,
+            "timeout_seconds": timeout,
+        }
+
+    def audit_error(exc: Exception, message: str) -> dict[str, Any]:
+        if isinstance(exc, wq.QueryError):
+            return fingerprint | {"error": "the query failed", "sqlstate": exc.sqlstate}
+        return fingerprint | {"error": message}
+
+    return Prepared(call=call, ops_run_ref=run_ref, reason=ops.reason(body.get("reason")),
+                    summarize=summarize, audit_error=audit_error)
+
+
 # Whoami, jobs, admin
 
 
@@ -543,6 +602,7 @@ ENDPOINTS: list[tuple[str, str, Endpoint]] = [
      Endpoint("airtable.hot-bases.unset", "airtable:write", _airtable_hot_set(False), mutating=True)),
     ("GET", "/api/ops/freshness", Endpoint("freshness", "freshness:read", _freshness)),
     ("GET", "/api/ops/freshness/assets", Endpoint("freshness.assets", "freshness:read", _asset_freshness)),
+    ("POST", "/api/ops/warehouse/query", Endpoint("warehouse.query", "warehouse:query", _warehouse_query)),
     ("GET", "/api/ops/admin/keys", Endpoint("admin.keys", "admin", _admin_keys_list)),
     ("POST", "/api/ops/admin/keys", Endpoint("admin.keys.create", "admin", _admin_keys_create, mutating=True)),
     ("POST", "/api/ops/admin/keys/{key_id}/revoke",
@@ -584,6 +644,7 @@ class OpsApp:
         orchard_client_factory: Callable[[], Any] | None = None,
         connect_source: Callable[..., Any] | None = None,
         catalog_connect_source: Callable[..., Any] | None = None,
+        connect_query: Callable[..., Any] | None = None,
     ):
         self.settings = settings
         self._connect = connect or self._default_connect
@@ -592,6 +653,8 @@ class OpsApp:
         self.connect_source = connect_source or ops.default_connect_source
         self.catalog_connect_source = catalog_connect_source
         self.jobs = Jobs()
+        self._connect_query = connect_query or wq.connect
+        self.query_slots = threading.BoundedSemaphore(max(1, settings.max_concurrent_queries))
         self._unauth_limiter = _UnauthAuditLimiter()
         self.docs = DOCS_PATH.read_text(encoding="utf-8")
 
@@ -620,6 +683,10 @@ class OpsApp:
             raise
         finally:
             conn.close()
+
+    def connect_query(self, app_name: str, timeout_seconds: int) -> Any:
+        """A new connection as the read-only query login (never the ops login)."""
+        return self._connect_query(self.settings.query_database_url, app_name, timeout_seconds)
 
     def require_orchard_token(self) -> None:
         if not self._orchard_client_factory and not self.settings.orchard_api_token:
@@ -744,7 +811,13 @@ class OpsApp:
             result = await run_in_threadpool(prepared.call)
         except Exception as exc:
             status, message = _status_for(exc)
-            self._finish(rid, started, "error", status, {"error": message})
+            detail = {"error": message}
+            if prepared.audit_error:
+                try:
+                    detail = prepared.audit_error(exc, message)
+                except Exception:
+                    detail = {"error": "failed"}
+            self._finish(rid, started, "error", status, detail)
             return error(status, message, rid)
         try:
             detail = prepared.summarize(result)
@@ -845,6 +918,9 @@ def _status_for(exc: Exception) -> tuple[int, str]:
         return 409, str(exc)
     if isinstance(exc, HttpError):
         return exc.status, exc.message
+    if isinstance(exc, wq.QueryUnavailable):
+        logger.warning("warehouse query unavailable: %s", exc)
+        return 503, str(exc)
     if isinstance(exc, psycopg2.errors.InsufficientPrivilege):
         logger.exception("permission denied")
         return 500, "the ops login lacks a privilege for this operation (see the server log)"

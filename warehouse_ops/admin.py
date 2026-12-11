@@ -7,7 +7,8 @@
     python -m warehouse_ops.admin kill-switch on|off --by WHO --reason WHY
     python -m warehouse_ops.admin check
 
-They connect with this container's WAREHOUSE_OPS_DATABASE_URL, so they act as
+``check`` also checks the read-only query login when
+WAREHOUSE_OPS_QUERY_DATABASE_URL is set. They connect with this container's WAREHOUSE_OPS_DATABASE_URL, so they act as
 hc_warehouse_ops, and every one writes an audit row (method ``CLI``).
 
 ``create-key`` prints one JSON object with the token on stdout and nothing else
@@ -102,6 +103,57 @@ def check(app: OpsApp) -> list[str]:
     return problems
 
 
+def check_query_login(app: OpsApp) -> list[str]:
+    """The read-only query login: a limited reader, never the ops login, refused every write."""
+    from . import query as wq
+    from .schema import OPS_ROLE, QUERY_ROLE
+
+    if not app.settings.query_database_url:
+        return []
+    problems = []
+    try:
+        conn = app.connect_query("warehouse-ops:check-query", 30)
+    except Exception as exc:
+        return [f"cannot connect as the query login: {type(exc).__name__}"]
+    try:
+        with conn.cursor() as cur:
+            try:
+                wq.check_login(cur)
+            except wq.QueryUnavailable as exc:
+                return [str(exc)]
+            cur.execute(
+                "SELECT current_user, pg_has_role(current_user, 'pg_read_all_data', 'USAGE'), "
+                "current_setting('default_transaction_read_only')"
+            )
+            user, read_all, read_only = cur.fetchone()
+            if user != QUERY_ROLE:
+                problems.append(f"the query login is {user}, not {QUERY_ROLE}")
+            if user == OPS_ROLE:
+                return problems
+            if not read_all:
+                problems.append(f"{user} lacks pg_read_all_data, so queries cannot read the warehouse")
+            if read_only != "on":
+                problems.append(f"{user} sessions are not read-only by default")
+            cur.execute(
+                "SELECT format('%I.%I', schemaname, tablename) FROM pg_tables "
+                "WHERE schemaname LIKE 'base\\_%' ORDER BY 1 LIMIT 1"
+            )
+            mirrored = cur.fetchone()
+        conn.rollback()
+        probes = [("create a schema", "CREATE SCHEMA warehouse_ops_query_probe")]
+        if mirrored:
+            probes.append((f"delete from {mirrored[0]}", f"DELETE FROM {mirrored[0]} WHERE false"))
+        for label, sql in probes:
+            with conn.cursor() as cur:
+                cur.execute("SET TRANSACTION READ WRITE")
+            problem = _probe_refused(conn, f"query login: {label}", sql)
+            if problem:
+                problems.append(problem)
+    finally:
+        conn.close()
+    return problems
+
+
 def _probe_refused(conn, label: str, sql: str) -> str | None:
     """Run sql in a rolled-back transaction: only a privilege error (or a missing table) passes."""
     import psycopg2
@@ -128,7 +180,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     create.add_argument("--created-by", required=True)
     scopes = create.add_mutually_exclusive_group(required=True)
     scopes.add_argument("--scopes", help="comma-separated")
-    scopes.add_argument("--agent-scopes", action="store_true", help="every scope but admin")
+    scopes.add_argument("--agent-scopes", action="store_true", help="every scope but admin and warehouse:query")
     create.add_argument("--expires-in-days", type=int, default=None)
     sub.add_parser("list-keys")
     revoke = sub.add_parser("revoke-key")
@@ -165,7 +217,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             _audit(app, "cli.kill-switch", "kill-switch", args.by, args.reason, {"engaged": state["engaged"]})
             print(json.dumps(state, default=_default, indent=2))
         elif args.command == "check":
-            problems = check(app)
+            problems = check(app) + check_query_login(app)
             print(json.dumps({"ok": not problems, "problems": problems}, indent=2))
             return 0 if not problems else 1
     except StoreError as exc:

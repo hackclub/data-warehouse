@@ -2,9 +2,10 @@
 
 Base URL: `{BASE_URL}`. These docs: `GET {BASE_URL}/api/ops` (no key needed).
 
-This API runs the warehouse's Orchard and Airtable sync review operations and
-reports freshness. It runs inside the warehouse's own network as its own
-database login, which can touch only the sync bookkeeping tables. The warehouse
+This API runs the warehouse's Orchard and Airtable sync review operations,
+reports freshness and runs read-only SQL. It runs inside the warehouse's own network as its own
+database login, which can touch only the sync bookkeeping tables; read-only SQL
+runs as a second login that can read but never write. The warehouse
 database password, the Orchard API token and the sync encryption key never
 leave the server, and you never need them.
 
@@ -25,6 +26,7 @@ every call answers `401`. Check your key with `GET /api/ops/whoami`.
 | `airtable:read` | Airtable pending reviews, status and hot bases |
 | `airtable:write` | Airtable `apply-approval` and hot-tier changes |
 | `freshness:read` | Mirror and asset freshness |
+| `warehouse:query` | Read-only SQL against the warehouse (returns row values) |
 | `admin` | Keys, the kill switch and the audit log |
 
 ## Rules
@@ -52,6 +54,7 @@ every call answers `401`. Check your key with `GET /api/ops/whoami`.
 | `403` | The key lacks the scope, or your address is not allowed |
 | `404` | Not found |
 | `409` | Conflict (a job of that kind is running; hot-base cap) |
+| `429` | Too many read-only queries running at once; try again shortly |
 | `503` | Turned off, kill switch engaged, or audit log unavailable |
 
 ## Orchard
@@ -189,6 +192,51 @@ schemas: […]}`; `status_counts` always covers every schema.
 
 `marts_ops.asset_freshness`: one row per tracked asset. Query: `schema`,
 `stale_only=true`.
+
+## Warehouse
+
+### `POST /api/ops/warehouse/query` (`warehouse:query`)
+
+Runs one read-only SQL query against the warehouse and returns the rows.
+
+    {
+      "sql": "SELECT schema_name, status FROM marts_ops.mirror_freshness LIMIT 5",
+      "max_rows": 1000,        // 1-10000, default 1000
+      "timeout_seconds": 30,   // 1-110, default 30
+      "ops_run_ref": "…",      // optional
+      "reason": "…"            // optional
+    }
+
+    curl -sS -H "Authorization: Bearer $WAREHOUSE_OPS_API_KEY" \
+      -H 'Content-Type: application/json' \
+      -d '{"sql": "SELECT count(*) FROM marts_ops.mirror_freshness"}' \
+      '{BASE_URL}/api/ops/warehouse/query'
+
+Returns `{columns: [{name, type}], rows: [[…], …], row_count, truncated,
+truncated_reason, max_rows, duration_ms}`. Rows are arrays in column order.
+`numeric` values come back as strings, so no precision is lost; `bytea` as
+`\x…` hex; times as ISO 8601. The result stops at `max_rows` rows or about
+10 MB of JSON, whichever comes first (`truncated: true`, `truncated_reason`
+`max_rows` or `max_bytes`); add a `LIMIT` or aggregate instead.
+
+The rules, the same as the warehouse-mcp query tool's:
+
+- One statement: a `SELECT`, `VALUES`, `TABLE` or `WITH … SELECT`. No writes,
+  DDL, `SET`, transaction control, `DO`, `COPY`, `EXPLAIN` or `$1`
+  parameters, and no function that sleeps, signals other sessions, reads
+  files or runs text as SQL (`400` says which).
+- It runs as its own read-only login (not the ops login), in a read-only
+  transaction that is always rolled back. A query past `timeout_seconds` is
+  cancelled (`400`). A few queries run at once per server (`429` beyond that).
+- The hidden schemas (`ops`, `private`, `internal`, `ops_metabase_uploads`)
+  are not granted to it; `private` tables show no rows.
+- A query error is `400` with PostgreSQL's message and SQLSTATE.
+- The audit log keeps the SQL's SHA-256 and length, the row and column counts
+  and whether it was truncated: never the SQL text, a column name or a value.
+  The SQL runs with a `/* warehouse-ops <request_id> key:<id> */` prefix.
+- `503` if this server has no query login set up.
+
+Query results hold real data. Keep them in memory; never commit or paste them.
 
 ## Admin (`admin`)
 

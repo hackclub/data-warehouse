@@ -11,6 +11,12 @@ into SQL for the admin step; the tests run it on a throwaway Postgres.
 from __future__ import annotations
 
 OPS_ROLE = "hc_warehouse_ops"
+# The second, read-only login that POST /api/ops/warehouse/query runs as
+# (WAREHOUSE_OPS_QUERY_DATABASE_URL). It reads like warehouse-mcp's login
+# (pg_read_all_data, no grant on the hidden schemas) and writes nothing; see
+# scripts/provision_warehouse_ops_login.py --query-login. OPS_ROLE never gets
+# its read access.
+QUERY_ROLE = "hc_warehouse_ops_query"
 
 KEYS_TABLE = "private.ops_api_keys"
 AUDIT_TABLE = "ops.ops_api_audit"

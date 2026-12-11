@@ -31,7 +31,7 @@ ARG SOURCE_COMMIT=""
 ENV SOURCE_COMMIT=${SOURCE_COMMIT}
 
 # Fail the build if an import is missing, rather than the first request.
-RUN python -c "import warehouse_ops.app, warehouse_ops.admin, warehouse_ops.operations"
+RUN python -c "import warehouse_ops.app, warehouse_ops.admin, warehouse_ops.operations, warehouse_ops.query"
 
 RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app
 USER appuser

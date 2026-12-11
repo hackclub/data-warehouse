@@ -29,10 +29,12 @@ SCOPES = {
     "airtable:read": "Airtable pending reviews, status and hot bases",
     "airtable:write": "Airtable apply-approval and hot-tier changes",
     "freshness:read": "marts_ops mirror and asset freshness",
+    "warehouse:query": "Read-only SQL against the warehouse (row values of every mirror and mart)",
     "admin": "Make, list and revoke keys; the kill switch; read the audit log",
 }
-# What the review agent's key gets: everything but admin.
-DEFAULT_AGENT_SCOPES = tuple(s for s in SCOPES if s != "admin")
+# What the review agent's key gets: everything but admin and warehouse:query,
+# which reads every mirror and is given to a key only by name.
+DEFAULT_AGENT_SCOPES = tuple(s for s in SCOPES if s not in ("admin", "warehouse:query"))
 
 _TOKEN_RE = re.compile(r"^whops_[A-Za-z0-9_-]{43}$")
 _NAME_RE = re.compile(r"^[A-Za-z0-9 ._:@()/-]{1,100}$")

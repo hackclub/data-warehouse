@@ -30,6 +30,16 @@ Log in as the login and probe it (from somewhere its pg_hba line admits):
 
     ... --env-file <staged.env> --verify
 
+The read-only query login, hc_warehouse_ops_query, for POST
+/api/ops/warehouse/query. A second login, so hc_warehouse_ops itself never gets
+pg_read_all_data. It is built like warehouse-mcp's login
+(scripts/provision_warehouse_agent_login.py: pg_read_all_data and
+pg_read_all_stats, no grant on the hidden schemas, read-only by default) with
+tighter limits. Add --query-login to the create, disable and verify commands
+above; the URL goes to --write-env-file as WAREHOUSE_OPS_QUERY_DATABASE_URL.
+Its pg_hba line is the same as hc_warehouse_ops's. Leave the URL unset and the
+endpoint answers 503.
+
 See the private ops runbook.
 """
 
@@ -42,7 +52,12 @@ from pathlib import Path
 from typing import Sequence
 from urllib.parse import quote, urlencode
 
-from scripts.provision_warehouse_agent_login import _write_private
+from scripts.provision_warehouse_agent_login import (
+    Login,
+    _write_private,
+    render_setup_sql as render_reader_setup_sql,
+    verify_login,
+)
 from scripts.provision_warehouse_reader import (
     _parse_env_text,
     _quote_ident,
@@ -52,6 +67,7 @@ from scripts.provision_warehouse_reader import (
 )
 from warehouse_ops.schema import (
     OPS_ROLE,
+    QUERY_ROLE,
     render_grant_statements,
     render_own_table_statements,
 )
@@ -64,6 +80,21 @@ ROLE_SETTINGS = {
     "idle_in_transaction_session_timeout": "5min",
     "temp_file_limit": "1GB",
 }
+QUERY_URL_ENV_VAR = "WAREHOUSE_OPS_QUERY_DATABASE_URL"
+QUERY_LOGIN = Login(
+    QUERY_ROLE,
+    # WAREHOUSE_OPS_MAX_CONCURRENT_QUERIES (3) per container, doubled for a deploy
+    # overlap, and 2 for sockets cut but still open on the server.
+    connection_limit=8,
+    settings=(
+        ("default_transaction_read_only", "on"),
+        ("lock_timeout", "10s"),
+        # The API caps a query at 110 s; this is the backstop.
+        ("statement_timeout", "5min"),
+        ("idle_in_transaction_session_timeout", "2min"),
+        ("temp_file_limit", "10GB"),
+    ),
+)
 DEFAULT_HOST = "warehouse-postgres-private"
 DEFAULT_PORT = 5432
 DEFAULT_DBNAME = "postgres"
@@ -121,9 +152,35 @@ def render_disable_sql() -> str:
     ]) + "\n"
 
 
-def build_url(password: str, host: str, port: int, dbname: str) -> str:
+def render_query_setup_sql(scram_verifier: str) -> str:
+    """The query login: one transaction, as warehouse-mcp's login is made."""
+    return render_reader_setup_sql(QUERY_LOGIN, scram_verifier)
+
+
+def render_query_disable_sql() -> str:
+    return "\n".join([
+        "BEGIN;",
+        f"ALTER ROLE {_quote_ident(QUERY_ROLE)} NOLOGIN;",
+        f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = {_quote_literal(QUERY_ROLE)};",
+        "COMMIT;",
+    ]) + "\n"
+
+
+def verify_query_login(url: str) -> list[str]:
+    """The query login's role design and refusals, then the service's own check of it."""
+    from warehouse_ops.admin import check_query_login
+    from warehouse_ops.app import OpsApp, Settings
+
+    failures = verify_login(QUERY_LOGIN, url)
+    if failures:
+        return failures
+    # database_url is not used by this check; it only has to differ.
+    return check_query_login(OpsApp(Settings(database_url="unused", query_database_url=url)))
+
+
+def build_url(password: str, host: str, port: int, dbname: str, role: str = OPS_ROLE) -> str:
     return (
-        f"postgresql://{quote(OPS_ROLE, safe='')}:{quote(password, safe='')}@{host}:{port}/"
+        f"postgresql://{quote(role, safe='')}:{quote(password, safe='')}@{host}:{port}/"
         f"{quote(dbname, safe='')}?{urlencode(URL_QUERY)}"
     )
 
@@ -148,6 +205,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--render-disable-sql-file", type=Path)
     parser.add_argument("--env-file", type=Path, help=f"file with {URL_ENV_VAR}, for --verify")
     parser.add_argument("--verify", action="store_true")
+    parser.add_argument("--query-login", action="store_true",
+                        help=f"act on {QUERY_ROLE} (read-only SQL), not {OPS_ROLE}")
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--dbname", default=DEFAULT_DBNAME)
@@ -157,26 +216,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not (args.render_sql_file and args.write_env_file):
             parser.error("--render-sql-file and --write-env-file go together")
         password = secrets.token_urlsafe(32)
-        _write_private(args.render_sql_file, render_setup_sql(_scram_sha256_verifier(password)))
+        verifier = _scram_sha256_verifier(password)
+        if args.query_login:
+            sql, var, role = render_query_setup_sql(verifier), QUERY_URL_ENV_VAR, QUERY_ROLE
+        else:
+            sql, var, role = render_setup_sql(verifier), URL_ENV_VAR, OPS_ROLE
+        _write_private(args.render_sql_file, sql)
         _write_private(args.write_env_file,
-                       f"{URL_ENV_VAR}={build_url(password, args.host, args.port, args.dbname)}\n")
+                       f"{var}={build_url(password, args.host, args.port, args.dbname, role)}\n")
         print(f"wrote {args.render_sql_file} (verifier only) and {args.write_env_file} (0600)")
         return 0
     if args.render_grants_sql_file:
+        if args.query_login:
+            parser.error("the query login has no table grants; re-run its setup SQL instead")
         _write_private(args.render_grants_sql_file, render_grants_sql())
         print(f"wrote {args.render_grants_sql_file}")
         return 0
     if args.render_disable_sql_file:
-        _write_private(args.render_disable_sql_file, render_disable_sql())
+        _write_private(args.render_disable_sql_file,
+                       render_query_disable_sql() if args.query_login else render_disable_sql())
         print(f"wrote {args.render_disable_sql_file}")
         return 0
     if args.verify:
         if not args.env_file:
             parser.error("--verify needs --env-file")
-        url = _parse_env_text(args.env_file.read_text()).get(URL_ENV_VAR)
+        var = QUERY_URL_ENV_VAR if args.query_login else URL_ENV_VAR
+        url = _parse_env_text(args.env_file.read_text()).get(var)
         if not url:
-            parser.error(f"{args.env_file} has no {URL_ENV_VAR}")
-        failures = verify(url)
+            parser.error(f"{args.env_file} has no {var}")
+        failures = verify_query_login(url) if args.query_login else verify(url)
         for failure in failures:
             print(f"FAIL {failure}")
         print("ok" if not failures else f"{len(failures)} problem(s)")

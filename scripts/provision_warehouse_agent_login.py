@@ -75,6 +75,13 @@ ROLE_SETTINGS = {
 class Login:
     role: str
     connection_limit: int
+    # None: ROLE_SETTINGS. warehouse-ops' query login (scripts/provision_warehouse_ops_login.py
+    # --query-login) uses this design with tighter limits.
+    settings: tuple[tuple[str, str], ...] | None = None
+
+    @property
+    def role_settings(self) -> dict[str, str]:
+        return dict(self.settings) if self.settings is not None else dict(ROLE_SETTINGS)
 
 
 LOGINS = {
@@ -137,7 +144,7 @@ def render_setup_sql(login: Login, scram_verifier: str) -> str:
     ]
     lines += [
         f"ALTER ROLE {role} SET {name} = {_quote_literal(value)};"
-        for name, value in ROLE_SETTINGS.items()
+        for name, value in login.role_settings.items()
     ]
     if login.role == MCP_ROLE:
         lines.append(
@@ -170,10 +177,10 @@ def _write_private(path: Path, content: str) -> None:
 
 def _expected_memberships(login: Login) -> set[tuple]:
     """(role, member, admin, inherit, set) for every membership the login is part of."""
-    return {
-        *((name, login.role, False, True, True) for name in PREDEFINED_ROLES),
-        (MCP_ROLE, AGENT_ROLE, False, True, False),
-    }
+    expected = {(name, login.role, False, True, True) for name in PREDEFINED_ROLES}
+    if login.role in (AGENT_ROLE, MCP_ROLE):
+        expected.add((MCP_ROLE, AGENT_ROLE, False, True, False))
+    return expected
 
 
 def _attribute_failures(cur, login: Login) -> list[str]:
@@ -208,8 +215,8 @@ def _attribute_failures(cur, login: Login) -> list[str]:
         failures.append(f"role memberships are {sorted(memberships)}, not {sorted(expected)}")
     cur.execute("SELECT unnest(rolconfig) FROM pg_roles WHERE rolname = current_user")
     configured = dict(row[0].split("=", 1) for row in cur.fetchall())
-    if configured != ROLE_SETTINGS:
-        failures.append(f"role settings are {configured}, not {ROLE_SETTINGS}")
+    if configured != login.role_settings:
+        failures.append(f"role settings are {configured}, not {login.role_settings}")
     return failures
 
 
