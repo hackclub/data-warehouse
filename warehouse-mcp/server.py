@@ -876,8 +876,9 @@ async def list_tools() -> list[Tool]:
             name="list_columns",
             description=(
                 "List the columns of one table (name, type, nullable, default, comment) "
-                "with pagination. Pass search to keep only columns whose name or comment "
-                "contains it, e.g. list_columns(schema_name='base_loops', "
+                "with pagination, under the table's own comment. Comments are the warehouse's "
+                "documentation: join keys, units and traps. Pass search to keep only columns "
+                "whose name or comment contains it, e.g. list_columns(schema_name='base_loops', "
                 "table_name='audience', search='country'). Use this for wide tables "
                 "instead of querying information_schema.columns."
             ),
@@ -1339,6 +1340,9 @@ async def _dispatch(name: str, arguments: dict[str, Any], state: _CallState) -> 
                 f"{unfiltered_total} columns in all):"
             )
         lines = [header]
+        table_comment = getattr(result, "table_comment", None)
+        if table_comment:
+            lines.append(table_comment)
         if orchard_status:
             lines.append(db._format_orchard_status_lines(orchard_status).rstrip())
         if airtable_status:
@@ -1361,7 +1365,8 @@ async def _dispatch(name: str, arguments: dict[str, Any], state: _CallState) -> 
             default = str(col['column_default'])[:30] if col.get('column_default') else ""
             line = f"| {col_name} | {dtype} | {nullable} | {default} |"
             if with_comments:
-                comment = " ".join(str(col.get('column_comment') or "").split())[:120]
+                # In full: the documented traps are often at the end.
+                comment = " ".join(str(col.get('column_comment') or "").split())
                 comment = comment.replace("|", "\\|")
                 line += f" {comment} |"
             lines.append(line)

@@ -3,6 +3,17 @@ version: 2
 sources:
   - name: airtable_raw_all_bases
     schema: base_airtable_raw_all_bases
+    # Persist these descriptions as Postgres comments (macros/warehouse_docs.sql).
+    meta: {warehouse_docs: true}
     tables:
       - name: records
         description: "Raw Airtable records from all bases (base_id, table_id, record_id, fields JSONB), written by the native Airtable sync (orpheus_engine/defs/airtable_sync), which runs on its own schedules."
+        columns:
+          - name: base_id
+            description: "Airtable base id (app...). Always filter on base_id AND table_id: the table is huge."
+          - name: table_id
+            description: "Airtable table id (tbl...)."
+          - name: record_id
+            description: "Airtable record id (rec...)."
+          - name: fields
+            description: "The record's fields as JSONB, keyed by human-readable field name (fields ->> 'Name')."

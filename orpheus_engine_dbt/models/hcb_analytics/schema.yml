@@ -1,6 +1,344 @@
 version: 2
 
+# Descriptions here become Postgres comments on derived_hcb.* and marts_hcb.*
+# (macros/warehouse_docs.sql). They are public.
+
 models:
+  - name: ledger
+    description: >
+      Every HCB transaction mapped to an organization, one row per
+      (canonical transaction, org mapping), plus one synthetic GRANT-<id> row
+      per card grant whose funding disbursement was deposited. Amounts are
+      signed: negative = money out of the org. There is NO memo column: use
+      display_memo (what HCB shows), raw_memo, friendly_memo or custom_memo.
+      Org fields are org_id / org_name / org_slug; people fields are
+      transacting_user_name / transacting_user_email and counterparty_name.
+      Main-ledger cash is subledger_id IS NULL (card-grant subledgers hold
+      their own funding and card spend). An internal transfer appears twice
+      (once per org); exclude with is_internal_transfer. Event 999 (NoEvent)
+      is a plumbing bucket; never sum the whole ledger as cash. For YSWS spend
+      use marts_hcb_ysws_true_spend, not this table. Lags live HCB by up to a
+      day.
+    columns:
+      - name: transaction_id
+        description: "base_hcb.canonical_transactions.id; for GRANT- rows, base_hcb.card_grants.id (a different id space)."
+      - name: hcb_code
+        description: >
+          HCB transaction group code, 'HCB-<type>-<id>' (e.g. HCB-600 card
+          charge, HCB-500/550 disbursement out/in, HCB-702 fee revenue,
+          HCB-710 reimbursement payout); 'GRANT-<card_grants.id>' for
+          synthetic card-grant rows. Joins marts_hcb.hcb_code_enrichment.
+      - name: transaction_type
+        description: >
+          Type parsed from hcb_code: disbursement, incoming_disbursement,
+          invoice, donation, ach_transfer, wire, paypal_transfer,
+          wise_transfer, check, check_deposit, card_transaction,
+          stripe_service_fee, bank_fee, fee_revenue, expense_payout,
+          payout_holding, fee_reimbursement, raw_transaction, card_grant, other.
+      - name: amount_cents
+        description: "Signed amount in cents (integer). Negative = outflow from the org."
+      - name: amount_dollars
+        description: "amount_cents / 100, rounded to cents. Signed like amount_cents."
+      - name: flow_direction
+        description: "'inflow' when amount_cents > 0, else 'outflow' (zero-amount rows count as outflow)."
+      - name: transaction_date
+        description: "Settled ledger date (date). For when money actually moved, see hcb_code_enrichment.spent_date."
+      - name: transaction_created_at
+        description: "When HCB created the canonical transaction row (timestamp without time zone, UTC)."
+      - name: display_memo
+        description: "The memo HCB displays: coalesce(custom_memo, friendly_memo, raw_memo); 'Grant to <name>' for GRANT- rows. Use this, there is no memo column."
+      - name: raw_memo
+        description: "The bank/processor memo (canonical_transactions.memo); the card grant's purpose for GRANT- rows."
+      - name: friendly_memo
+        description: "HCB's cleaned-up memo, when it computed one."
+      - name: custom_memo
+        description: "Memo an organizer typed on HCB, overriding the others."
+      - name: org_id
+        description: "base_hcb.events.id of the organization (HCB calls orgs 'events'). Joins marts_hcb.orgs.event_id."
+      - name: org_name
+        description: "Organization display name."
+      - name: org_slug
+        description: "Organization slug (hcb.hackclub.com/<slug>). Stable; prefer it over org_name for filters."
+      - name: is_hq
+        description: "TRUE when the org's active plan is HackClubHQ, Internal or HackClubAffiliate. Not the same as who owns the money: HQ cash also sits in other orgs."
+      - name: plan_type
+        description: "Active HCB plan class (e.g. Event::Plan::Standard, Event::Plan::HackClubHQ)."
+      - name: plan_category
+        description: "Core HQ, Internal, Affiliate, Salary or Standard (from plan_type)."
+      - name: is_treasury_account
+        description: "TRUE for treasury plumbing orgs (hcb-sweeps, noevent, reimbursement-clearinghouse, clearing); exclude them from spend analysis."
+      - name: transacting_user_id
+        description: "HCB user mapped to the transaction (card holder, transfer requester); the grant sender for GRANT- rows. Joins marts_hcb.users.user_id."
+      - name: transacting_user_email
+        description: "Email of transacting_user_id as stored by HCB. Join to other sources with lower(trim(...))."
+      - name: transacting_user_name
+        description: "Full name of transacting_user_id."
+      - name: is_internal_transfer
+        description: "TRUE when the same hcb_code is mapped to more than one org (a transfer between HCB orgs, counted once per side)."
+      - name: transaction_source_type
+        description: "HCB's source model for the transaction (e.g. RawColumnTransaction, RawStripeTransaction, WiseTransfer); 'CardGrant' for GRANT- rows."
+      - name: transaction_source_id
+        description: "Id in the table named by transaction_source_type."
+      - name: disbursement_name
+        description: "Disbursement (internal transfer) name, for HCB-500/550 rows."
+      - name: disbursement_state
+        description: "Disbursement aasm_state (e.g. deposited, pending, rejected), for disbursement and GRANT- rows."
+      - name: source_org_name
+        description: "Disbursements: the sending org's name."
+      - name: source_org_slug
+        description: "Disbursements: the sending org's slug."
+      - name: dest_org_name
+        description: "Disbursements: the receiving org's name."
+      - name: dest_org_slug
+        description: "Disbursements: the receiving org's slug."
+      - name: requested_by_name
+        description: "Disbursements: who requested the transfer."
+      - name: fulfilled_by_name
+        description: "Disbursements: who approved/fulfilled it."
+      - name: ach_recipient_name
+        description: "HCB-300 ACH transfers: recipient name."
+      - name: ach_recipient_email
+        description: "HCB-300 ACH transfers: recipient email."
+      - name: ach_payment_for
+        description: "HCB-300 ACH transfers: the 'payment for' note."
+      - name: ach_state
+        description: "HCB-300 ACH transfers: aasm_state."
+      - name: donor_name
+        description: "HCB-200 donations: donor name as entered (shown even when is_anonymous_donation; counterparty_name hides it)."
+      - name: donor_email
+        description: "HCB-200 donations: donor email as entered."
+      - name: donation_message
+        description: "HCB-200 donations: the donor's message."
+      - name: is_anonymous_donation
+        description: "HCB-200 donations: the donor asked to be anonymous."
+      - name: donation_state
+        description: "HCB-200 donations: aasm_state."
+      - name: wire_recipient_name
+        description: "HCB-310 wires: recipient name."
+      - name: wire_memo
+        description: "HCB-310 wires: memo."
+      - name: wire_state
+        description: "HCB-310 wires: aasm_state."
+      - name: check_recipient_name
+        description: "HCB-401 Increase checks: recipient name (NULL for HCB-400 legacy checks)."
+      - name: check_memo
+        description: "HCB-400/401 checks: memo."
+      - name: check_source
+        description: "'increase' (HCB-401) or 'legacy' (HCB-400) check."
+      - name: counterparty_name
+        description: >
+          Who the money went to or came from: the other org for disbursements,
+          else the ACH / donation ('Anonymous Donor' when anonymous) / wire /
+          check / Wise / PayPal recipient, the person reimbursed, or
+          friendly_memo; the grant recipient for GRANT- rows.
+      - name: subledger_id
+        description: "Set when the row is in a card-grant subledger (and on GRANT- rows). Main-ledger org cash: WHERE subledger_id IS NULL."
+      - name: grant_status
+        description: "GRANT- rows: card grant status (0 pending invite, 1 active, 2 completed/expired)."
+      - name: grant_status_name
+        description: "GRANT- rows: grant_status as text."
+      - name: grant_recipient_id
+        description: "GRANT- rows: HCB user id of the grant recipient."
+      - name: grant_recipient_email
+        description: "GRANT- rows: email the grant was sent to."
+      - name: grant_recipient_name
+        description: "GRANT- rows: recipient's full name."
+      - name: stripe_card_id
+        description: "GRANT- rows: base_hcb.stripe_cards.id of the grant's card."
+
+  - name: orgs
+    description: >
+      One row per HCB organization (base_hcb.events), with plan, status,
+      balances, card and card-grant totals and disbursement totals.
+      balance_cents matches the HCB API: settled main-ledger balance + pending
+      outgoing + fronted incoming (when the org may front). Card grants are
+      not deducted from the balance. is_hq is a plan test and does not say who
+      owns the money. Join on event_id (= ledger.org_id).
+    columns:
+      - name: event_id
+        description: "base_hcb.events.id (HCB calls orgs 'events'). Primary key; joins ledger.org_id."
+      - name: slug
+        description: "URL slug (hcb.hackclub.com/<slug>)."
+      - name: name
+        description: "Display name."
+      - name: short_name
+        description: "Short display name, when set."
+      - name: is_hq
+        description: "Active plan is HackClubHQ, Internal or HackClubAffiliate."
+      - name: plan_type
+        description: "Active HCB plan class (e.g. Event::Plan::Standard)."
+      - name: plan_category
+        description: "Core HQ, Internal, Affiliate, Salary or Standard."
+      - name: aasm_state
+        description: "HCB org state (e.g. approved, rejected, awaiting_connect)."
+      - name: is_deleted
+        description: "deleted_at IS NOT NULL (soft-deleted on HCB)."
+      - name: financially_frozen
+        description: "HCB froze the org's money movement."
+      - name: demo_mode
+        description: "The org is in demo mode (no real money)."
+      - name: is_public
+        description: "Transparency mode: the org's ledger is public on HCB."
+      - name: is_indexable
+        description: "The public page may be indexed by search engines."
+      - name: risk_level
+        description: "HCB's risk level integer for the org."
+      - name: fee_waiver_eligible
+        description: "Org may get its HCB fee waived."
+      - name: fee_waiver_applied
+        description: "A fee waiver is applied."
+      - name: can_front_balance
+        description: "Pending incoming money counts toward the balance before it settles (fronting)."
+      - name: description
+        description: "Org description from HCB."
+      - name: website
+        description: "Org website from HCB."
+      - name: country
+        description: "HCB's integer country enum, NOT an ISO code (215 = US, 41 = CA): decode with marts_hcb.hcb_country_codes (country_id -> alpha2)."
+      - name: postal_code
+        description: "Org postal code from HCB."
+      - name: point_of_contact_id
+        description: "HCB user id of the HQ point of contact."
+      - name: poc_email
+        description: "Point of contact's email."
+      - name: poc_name
+        description: "Point of contact's full name."
+      - name: parent_id
+        description: "Parent org's event_id for sub-organizations; NULL at the top."
+      - name: parent_name
+        description: "Parent org's name."
+      - name: parent_slug
+        description: "Parent org's slug."
+      - name: organizer_count
+        description: "Active (not deleted) organizer positions."
+      - name: signatory_count
+        description: "Active organizer positions that are signees."
+      - name: transaction_count
+        description: "Settled main-ledger transactions (subledger_id IS NULL)."
+      - name: settled_balance_cents
+        description: "Sum of settled main-ledger transactions, in cents."
+      - name: pending_outgoing_cents
+        description: "Unsettled, undeclined outgoing pending transactions on the main ledger, in cents (negative)."
+      - name: fee_revenue_cents
+        description: "Sum of base_hcb.fees.amount_cents_as_decimal for the org (fees with a reason). Fee records, not an amount owed and not deducted from balance."
+      - name: fronted_incoming_cents
+        description: "Fronted pending incoming money not yet settled, in cents; counts toward balance_cents only when can_front_balance."
+      - name: balance_cents
+        description: "Balance as the HCB API reports it, in cents: settled + pending outgoing + fronted incoming (when allowed)."
+      - name: balance_dollars
+        description: "balance_cents / 100, rounded to cents."
+      - name: total_inflow_cents
+        description: "Sum of positive settled main-ledger transactions, in cents."
+      - name: total_outflow_cents
+        description: "Sum of negative settled main-ledger transactions, in cents (negative). Gross: includes internal transfers; not spend."
+      - name: first_transaction_date
+        description: "Earliest settled main-ledger transaction date."
+      - name: last_transaction_date
+        description: "Latest settled main-ledger transaction date."
+      - name: total_cards
+        description: "Stripe cards issued on the org."
+      - name: active_cards
+        description: "Cards with Stripe status active."
+      - name: physical_cards
+        description: "Physical cards issued."
+      - name: virtual_cards
+        description: "Virtual cards issued."
+      - name: card_grants_total_cents
+        description: "Face value of card grants whose funding disbursement was deposited, in cents."
+      - name: card_grants_total_count
+        description: "Number of those card grants."
+      - name: card_grants_active_cents
+        description: "Face value of active (status 1) card grants, in cents. Not the unspent amount."
+      - name: card_grants_active_count
+        description: "Number of active card grants."
+      - name: card_grants_completed_cents
+        description: "Face value of completed/expired (status 2) card grants, in cents."
+      - name: card_grants_completed_count
+        description: "Number of completed/expired card grants."
+      - name: disbursements_received_cents
+        description: "Sum of disbursements into the org (any state), in cents."
+      - name: disbursements_sent_cents
+        description: "Sum of disbursements out of the org (any state), in cents (positive)."
+      - name: disbursements_received_count
+        description: "Disbursements into the org."
+      - name: disbursements_sent_count
+        description: "Disbursements out of the org."
+      - name: donation_page_enabled
+        description: "The org's public donation page is on."
+      - name: donation_tiers_enabled
+        description: "Donation tiers are on."
+      - name: discord_guild_id
+        description: "Linked Discord server id, when set."
+      - name: discord_channel_id
+        description: "Linked Discord channel id, when set."
+      - name: created_at
+        description: "When the org was created on HCB (UTC)."
+      - name: activated_at
+        description: "When the org was activated (UTC)."
+      - name: updated_at
+        description: "Last update on HCB (UTC)."
+      - name: deleted_at
+        description: "Soft-delete time; NULL when not deleted."
+      - name: plan_created_at
+        description: "When the active plan was created."
+      - name: is_treasury_account
+        description: "Treasury plumbing org (hcb-sweeps, noevent, reimbursement-clearinghouse, clearing); exclude from spend analysis."
+
+  - name: users
+    description: >
+      One row per HCB user: id, email, slug, names, access level and teenager
+      flag. Join to the ledger on user_id = transacting_user_id and to org
+      roles through marts_hcb.user_positions. Join to other sources on
+      lower(trim(email)).
+    columns:
+      - name: user_id
+        description: "base_hcb.users.id. Primary key."
+      - name: email
+        description: "Login email as HCB stores it. Join with lower(trim(email))."
+      - name: slug
+        description: "User slug on HCB."
+      - name: full_name
+        description: "Full name as entered on HCB."
+      - name: preferred_name
+        description: "Preferred name, when set."
+      - name: access_level
+        description: "HCB platform access level integer: higher = more platform-wide (admin) access; most users have the default."
+      - name: is_teenager
+        description: "HCB's teenager flag (users.teenager): the user said they are a teen. marts_unified.events counts HCB activity only for these users."
+      - name: created_at
+        description: "Sign-up time (UTC)."
+      - name: updated_at
+        description: "Last update (UTC)."
+
+  - name: user_positions
+    description: >
+      Organizer positions: which HCB user has which role on which org, one row
+      per position, including removed ones (is_active = false). Join user_id to
+      marts_hcb.users and org_id to marts_hcb.orgs.event_id.
+    columns:
+      - name: position_id
+        description: "base_hcb.organizer_positions.id."
+      - name: user_id
+        description: "marts_hcb.users.user_id."
+      - name: org_id
+        description: "marts_hcb.orgs.event_id."
+      - name: role_level
+        description: "HCB role integer: 5 reader, 25 member, 100 manager."
+      - name: role_name
+        description: "reader, member, manager or unknown."
+      - name: is_signee
+        description: "The user is a signee (signed the fiscal sponsorship agreement)."
+      - name: fiscal_sponsorship_contract_id
+        description: "The contract the signee signed, when recorded."
+      - name: is_active
+        description: "deleted_at IS NULL. Filter on it for current organizers."
+      - name: created_at
+        description: "When the position was created (UTC)."
+      - name: updated_at
+        description: "Last update (UTC)."
+      - name: deleted_at
+        description: "When the position was removed; NULL while active."
+
   - name: hcb_code_enrichment
     description: >
       Per-hcb_code display enrichment for transaction lists: receipt status,
@@ -14,16 +352,72 @@ models:
       per-expense memo). One row per hcb_code, so ledger joins never fan out.
     columns:
       - name: hcb_code
+        description: "HCB transaction group code; unique. Join marts_hcb.ledger.hcb_code."
         tests: [unique, not_null]
+      - name: hcb_code_row_id
+        description: "base_hcb.hcb_codes.id for the code."
+      - name: receipt_count
+        description: "Receipts attached to the code's HCB page."
+      - name: receipt_marked_no_or_lost
+        description: "Someone marked the receipt lost / never existed (different from simply missing)."
+      - name: tag_labels
+        description: "User-defined per-org tag labels on the transaction, sorted (text[])."
+      - name: spent_date
+        description: "Earliest pending-transaction date: when the card was swiped or the transfer initiated."
+      - name: settled_date
+        description: "Earliest settled canonical-transaction date."
+      - name: settled_after_days
+        description: "settled_date - spent_date in days; NULL when unknown or negative."
+      - name: merchant_name
+        description: "Card transactions: Stripe merchant name."
+      - name: merchant_city
+        description: "Card transactions: merchant city."
+      - name: merchant_country
+        description: "Card transactions: merchant country code (e.g. US, DE)."
+      - name: merchant_category
+        description: "Card transactions: card-network merchant category slug (e.g. computer_software_stores)."
       - name: charge_method
+        description: "Card transactions: keyed_in / swipe / chip / contactless / online."
         tests:
           - accepted_values:
               arguments:
                 values: ['keyed_in', 'swipe', 'chip', 'contactless', 'online']
               config:
                 severity: warn
+      - name: charge_wallet
+        description: "Card transactions: apple_pay / google_pay / samsung_pay when a wallet was used."
+      - name: card_last4
+        description: "Card transactions: last 4 digits of the card."
+      - name: card_name
+        description: "Card transactions: the card's name on HCB."
+      - name: card_type_text
+        description: "Card transactions: 'virtual' or 'physical'."
+      - name: card_user_name
+        description: "Card transactions: the cardholder's full name."
+      - name: card_user_email
+        description: "Card transactions: the cardholder's email."
+      - name: transfer_recipient_name
+        description: "Outgoing payments: recipient (Wise / PayPal / wire / ACH / check); the person reimbursed for HCB-710."
+      - name: transfer_recipient_email
+        description: "Outgoing payments: recipient email, where the rail records one."
       - name: transfer_recipient_country
         description: "ISO alpha-2, decoded from HCB's enum via hcb_country_codes."
+      - name: transfer_purpose
+        description: "The human 'payment for' note (the report title for reimbursements)."
+      - name: transfer_original_amount_cents
+        description: "Amount in the send currency for rails that convert (Wise, wires); the ledger amount stays the settled USD."
+      - name: transfer_original_currency
+        description: "Currency code of transfer_original_amount_cents (e.g. GBP)."
+      - name: transfer_sent_by_name
+        description: "HCB user who initiated the transfer (the person reimbursed, for HCB-710)."
+      - name: transfer_sent_at
+        description: "When the transfer was sent/approved (UTC)."
+      - name: transfer_state
+        description: "Vendor-table aasm_state (deposited, sent, in_transit, rejected, ...)."
+      - name: reimbursement_report_name
+        description: "HCB-710 only: the reimbursement report title."
+      - name: reimbursement_expense_memo
+        description: "HCB-710 only: the per-expense memo (the ledger memo for these rows is an opaque short code)."
 
   - name: hcb_country_codes
     description: >
@@ -32,6 +426,8 @@ models:
       wise_transfers.recipient_country are NOT ISO numeric codes.
     columns:
       - name: country_id
+        description: "HCB's enum integer (e.g. 215 = US, 236 = GB, 41 = CA). Not an ISO numeric code."
         tests: [unique, not_null]
       - name: alpha2
+        description: "ISO 3166-1 alpha-2 code."
         tests: [unique, not_null]

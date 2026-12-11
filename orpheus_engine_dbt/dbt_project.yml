@@ -29,15 +29,21 @@ on-run-end:
   - "{{ grant_schema_usage(['marts_summer_2026', 'derived_summer_2026'], ['metabase', 'metabase_unified_analytics_reader']) }}"
   - "{{ grant_schema_usage(['marts_stardance', 'derived_stardance'], ['metabase', 'metabase_unified_analytics_reader', 'stardance-mcp', 'stardance-sankey']) }}"
   - "{{ grant_schema_usage(['marts_hcb_ysws_true_spend', 'derived_hcb_ysws_true_spend'], ['zrl_2026-leadership-dashboard_crobat']) }}"
+  # Table and column comments from the YAML descriptions, for every model and
+  # every source table with meta: {warehouse_docs: true}, whether or not this
+  # run built it (macros/warehouse_docs.sql). Writes only what differs.
+  - "{{ persist_warehouse_docs() }}"
 
 # Default settings for all models  
 models:
   orpheus_engine_dbt_project:
     # Default materialization for all models
     +materialized: view
-    # The stable marts_<domain>.<model> view over each derived_<domain> table.
+    # The stable marts_<domain>.<model> view over each derived_<domain> table,
+    # then the table's and the view's comments from the model's YAML.
     +post-hook:
       - "{{ publish_mart_view() }}"
+      - "{{ persist_model_docs() }}"
     # Configurations for specific schema groups
     hackatime_analytics:
       +materialized: table

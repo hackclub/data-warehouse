@@ -819,11 +819,13 @@ def like_pattern(text: str, contains: bool = True) -> str:
 
 
 class ColumnListResult(tuple):
-    """2-tuple ``(columns, total)`` carrying optional Orchard/Airtable table status metadata."""
+    """2-tuple ``(columns, total)`` carrying the table's comment and optional
+    Orchard/Airtable table status metadata."""
 
     orchard_status: Optional[Dict[str, Any]]
     airtable_status: Optional[Dict[str, Any]]
     unfiltered_total: int
+    table_comment: Optional[str]
 
     def __new__(
         cls,
@@ -833,11 +835,13 @@ class ColumnListResult(tuple):
         orchard_status: Optional[Dict[str, Any]] = None,
         airtable_status: Optional[Dict[str, Any]] = None,
         unfiltered_total: Optional[int] = None,
+        table_comment: Optional[str] = None,
     ) -> "ColumnListResult":
         obj = super().__new__(cls, (columns, total))
         obj.orchard_status = orchard_status
         obj.airtable_status = airtable_status
         obj.unfiltered_total = total if unfiltered_total is None else unfiltered_total
+        obj.table_comment = table_comment
         return obj
 
 
@@ -1600,6 +1604,19 @@ class Database:
         """
         columns, _ = await self.execute_query_with_params(columns_sql, params)
 
+        table_comment = None
+        if unfiltered_total:
+            comment_rows, _ = await self.execute_query_with_params(
+                """
+                SELECT pg_catalog.obj_description(c.oid, 'pg_class') AS table_comment
+                FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = %s AND c.relname = %s
+                """,
+                (schema_name, table_name),
+            )
+            table_comment = comment_rows[0]["table_comment"] if comment_rows else None
+
         orchard_status = await self._fetch_orchard_table_status(schema_name, table_name)
         airtable_status = await self._fetch_airtable_table_status(schema_name, table_name)
         return ColumnListResult(
@@ -1608,6 +1625,7 @@ class Database:
             orchard_status=orchard_status,
             airtable_status=airtable_status,
             unfiltered_total=unfiltered_total,
+            table_comment=table_comment,
         )
 
     async def list_tables(self, schema_name: str) -> Optional[List[Dict[str, Any]]]:

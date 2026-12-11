@@ -1,0 +1,73 @@
+version: 2
+
+# Descriptions here become Postgres comments on derived_finance_2026.* and
+# marts_finance_2026.* (macros/warehouse_docs.sql). They are public.
+
+models:
+  - name: major_gifts
+    description: >
+      Major gifts from the finance team's 2026 sheet (finance_2026.major_gifts,
+      loaded by Fivetran), one row per sheet row with a donor and an amount
+      cell. amount is NULL when the cell is not a number (e.g. 'TBD').
+    columns:
+      - name: donor
+        description: "The sheet's internal donor name."
+      - name: amount
+        description: "Gift amount in dollars, parsed from the sheet ($ and commas stripped); NULL when not numeric."
+      - name: date
+        description: "Received date, else the date leadership flagged the gift (sheet dates parsed as US M/D/Y)."
+      - name: status
+        description: "'Received' when the sheet has a received date, else 'Awaiting Receipt'."
+      - name: country
+        description: "The sheet's donor origin."
+      - name: source_synced_at
+        description: "When Fivetran last wrote the row (_fivetran_synced)."
+
+  - name: metadata
+    description: >
+      Freshness of the finance_2026 sheets: one row per source sheet with the
+      newest _fivetran_synced stamp. A sheet nobody edits keeps an older stamp
+      even while the connector runs.
+    columns:
+      - name: source_table
+        description: "finance_2026 table: hcb_expense_reporting, major_gifts or monthly_finances."
+      - name: last_materialized_at
+        description: "When dbt last rebuilt this table."
+      - name: last_fivetran_synced_at
+        description: "max(_fivetran_synced) of the sheet: when its current data arrived."
+
+  - name: monthly_summary
+    description: >
+      Hack Club revenue and expenses per month for a trailing 24-month window:
+      HCB fee revenue (HCB-702 transactions), HCB interest and grants and HCB
+      expenses (hcb_expense_reporting sheet), received major gifts, other
+      revenue, HQ interest and total expenses (monthly_finances sheet). Dollars.
+      A month without a sheet row (has_sheet_month = false) has revenue only:
+      its expenses are unknown, not zero.
+    columns:
+      - name: month
+        description: "Month label, e.g. 'Mar 2026'."
+      - name: month_start
+        description: "First day of the month (date). Sort and filter on this."
+      - name: has_sheet_month
+        description: "The monthly_finances sheet has this month; when FALSE, expense and net columns are not meaningful."
+      - name: revenue_total
+        description: "HCB fees + major gifts + other + HQ interest + HCB interest + HCB grants."
+      - name: revenue_hcb
+        description: "HCB fee revenue + HCB interest + HCB grants."
+      - name: revenue_major_gifts
+        description: "Major gifts received that month."
+      - name: revenue_other
+        description: "The sheet's other revenue."
+      - name: revenue_interest
+        description: "HQ interest + HCB interest."
+      - name: revenue_awaiting_receipt
+        description: "Major gifts flagged that month but not yet received (not in revenue_total)."
+      - name: expenses_hcb
+        description: "HCB expenses from the hcb_expense_reporting sheet."
+      - name: expenses_everything_else
+        description: "expenses_total - expenses_hcb."
+      - name: expenses_total
+        description: "Total expenses from the monthly_finances sheet; 0 when the month has no sheet row."
+      - name: net_revenue
+        description: "revenue_total - expenses_total."

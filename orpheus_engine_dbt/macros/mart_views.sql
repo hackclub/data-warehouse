@@ -31,6 +31,9 @@
     every role with USAGE on marts_<domain> USAGE on derived_<domain>. Whoever
     could read a marts_* table before can read its view after.
 
+  The view's table and column comments come from the model's YAML: the
+  persist_model_docs() post-hook that runs next (macros/warehouse_docs.sql).
+
   A model opts out with config(meta={'mart_view': false}) (an intermediate
   table no consumer should read); say why in the model. Models without a
   custom schema, and every non-model node, get no view.
@@ -64,8 +67,6 @@
   {%- set relation_name = this.identifier -%}
   {%- set grants = config.get('grants', {}) or {} -%}
   {%- set select_grantees = grants.get('select', []) or [] -%}
-  {%- set comment = 'Stable interface over ' ~ derived_schema ~ '.' ~ relation_name
-      ~ ' (dbt model ' ~ model.config.get('schema', '') ~ '/' ~ model.name ~ '). Query this view; the table is rebuilt in place.' -%}
 DO $publish_mart_view$
 DECLARE
   derived_schema text := {{ _mart_sql_literal(derived_schema) }};
@@ -131,7 +132,6 @@ BEGIN
       CASE WHEN grantee.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(grantee.grantee)) END);
   END LOOP;
 
-  EXECUTE format('COMMENT ON VIEW %s IS %L', mart_view, {{ _mart_sql_literal(comment) }});
 END
 $publish_mart_view$;
 {%- for grantee in select_grantees %}

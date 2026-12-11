@@ -1362,3 +1362,35 @@ def test_query_tool_replies_explain_timeouts_and_renames(server, monkeypatch):
     slow, renamed = _on_database(server.mcp_url(), monkeypatch, use)
     assert slow.startswith("Query timed out")
     assert "base_loops.audience" in renamed and "does not exist" in renamed
+
+
+def test_list_columns_and_describe_schema_return_the_warehouse_documentation(server, monkeypatch):
+    """Table and column comments (orpheus_engine_dbt/macros/warehouse_docs.sql) reach the
+    tool through its own login. test_list_columns_docs.py checks how the tool prints them."""
+    with server.admin() as conn, conn.cursor() as cur:
+        cur.execute("CREATE TABLE IF NOT EXISTS synced.documented (id int, amount_cents int, note text)")
+        cur.execute("COMMENT ON TABLE synced.documented IS 'One row per order. Join on id.'")
+        cur.execute("COMMENT ON COLUMN synced.documented.amount_cents IS 'Signed cents; divide by 100.'")
+
+    async def use(database):
+        return (
+            await database.list_columns("synced", "documented"),
+            await database.list_columns("synced", "documented", offset=1, limit=1),
+            await database.list_columns("synced", "with_default"),
+            await database.describe_schema("synced"),
+        )
+
+    cols, page, plain, described = _on_database(server.mcp_url(), monkeypatch, use)
+    col_list, total = cols
+    assert total == 3
+    assert cols.table_comment == "One row per order. Join on id."
+    assert [(c["column_name"], c["column_comment"]) for c in col_list] == [
+        ("id", None), ("amount_cents", "Signed cents; divide by 100."), ("note", None),
+    ]
+    assert [(c["column_name"], c["column_comment"]) for c in page[0]] == [
+        ("amount_cents", "Signed cents; divide by 100."),
+    ]
+    assert plain.table_comment is None
+    assert all(c["column_comment"] is None for c in plain[0])
+    assert "One row per order. Join on id." in described
+    assert "- amount_cents: Signed cents; divide by 100." in described

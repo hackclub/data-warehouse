@@ -1,0 +1,74 @@
+version: 2
+
+# Descriptions here become Postgres comments on derived_hackatime.* and
+# marts_hackatime.* (macros/warehouse_docs.sql). They are public.
+
+models:
+  - name: hackatime_users
+    description: >
+      One row per Hackatime account: id, Slack user ID and sign-up time only.
+      Dashboards read this instead of base_hackatime.users. There is no email
+      here: join to people through hackatime_user_id and
+      base_hackatime.email_addresses.user_id, or use the first_email columns of
+      daily_activity and hourly_project_activity.
+    columns:
+      - name: hackatime_user_id
+        description: "base_hackatime.users.id. Joins hackatime_user_id in daily_activity and hourly_project_activity."
+      - name: slack_uid
+        description: "Slack user ID (U...) linked to the account; NULL for accounts without Slack."
+      - name: created_at
+        description: "Account sign-up time (timestamp without time zone, UTC)."
+
+  - name: daily_activity
+    description: >
+      Coding hours per Hackatime user per day, from category = 'coding'
+      heartbeats: the gap to the previous heartbeat, capped at 2 minutes,
+      summed per day. One row per (hackatime_user_id, activity_date). Days are
+      America/New_York calendar days. Contains dirty dates (1969, 2534):
+      bound queries with activity_date <= current_date. The latest day is
+      partial.
+    columns:
+      - name: hackatime_user_id
+        description: "base_hackatime.users.id."
+      - name: activity_date
+        description: "Calendar day in America/New_York (not UTC). Filter activity_date <= current_date: a few rows are far in the future or past."
+      - name: legacy_coding_row_present
+        description: "Always TRUE today (every row comes from coding heartbeats); kept for a future split by category."
+      - name: hackatime_hours
+        description: "Coding hours that day, rounded to 0.01 (idle gaps over 2 minutes count as 2 minutes)."
+      - name: languages_used
+        description: "Comma-separated distinct languages of that day's coding heartbeats; '' when none were recorded."
+      - name: first_email
+        description: "lower(email) of the user's earliest base_hackatime.email_addresses row; NULL when the user has none. Join to people on this."
+
+  - name: hourly_project_activity
+    description: >
+      Coding hours per Hackatime user, project and hour, from category =
+      'coding' heartbeats (gaps capped at 2 minutes, at most 1 hour per row).
+      One row per (hackatime_user_id, project_name, activity_time). TRAP:
+      activity_time is the start of the hour in America/New_York clock time
+      stored with a +00 offset (the hour label is Eastern, not UTC). Contains
+      dirty far-future rows (2534): bound with activity_time < now().
+    columns:
+      - name: hackatime_user_id
+        description: "base_hackatime.users.id."
+      - name: hackatime_first_email
+        description: "lower(email) of the user's earliest base_hackatime.email_addresses row; NULL when none. Join to people on this."
+      - name: project_name
+        description: "Project name as reported by the editor plugin (usually the folder name); NULL when none."
+      - name: activity_time
+        description: >
+          Hour bucket. The wall-clock hour in America/New_York, stored as
+          timestamptz with a +00 offset: 14:00+00 means 2-3 pm Eastern. For
+          true UTC use (activity_time AT TIME ZONE 'UTC') AT TIME ZONE
+          'America/New_York'. Filter activity_time < now().
+      - name: legacy_coding_row_present
+        description: "Always TRUE today (every row comes from coding heartbeats); kept for a future split by category."
+      - name: hackatime_hours
+        description: "Coding hours in that hour for that project, rounded to 0.01, at most 1."
+      - name: languages_used
+        description: "Comma-separated distinct languages seen in that hour."
+      - name: files_edited
+        description: "Comma-separated distinct file names (path stripped) edited in that hour."
+      - name: editors_used
+        description: "Comma-separated distinct editors seen in that hour (e.g. vscode, cursor, zed)."

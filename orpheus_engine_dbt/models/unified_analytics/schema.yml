@@ -1,0 +1,123 @@
+version: 2
+
+# Descriptions here become Postgres comments on derived_unified.* and
+# marts_unified.* (macros/warehouse_docs.sql). They are public: no names,
+# hosts or private data.
+
+models:
+  - name: events
+    description: >
+      One row per (email, event, event time) across Hack Club systems since
+      2024-01-01: Loops profile milestones (one timestamp column per program
+      milestone, unpivoted), Hackatime and Hackatime Legacy coding hours, HCB
+      sessions of teenage users, Slack activity, and Hack Club Auth
+      logins/account events. Program sign-ups are rows with
+      source_system = 'loops' AND event LIKE '%SignUpAt'; ships are
+      event_type = 'ship'. Includes unsubscribed people: filter WHERE
+      subscribed when you need only subscribed contacts. Join to people on
+      email (already lower-cased; also strip +aliases with
+      regexp_replace(email, '\+[^@]*@', '@') to match marts_unified.hack_clubbers
+      attribution).
+    columns:
+      - name: event_date
+        description: >
+          When it happened (timestamptz, UTC). Loops date-only fields are
+          midnight UTC; Slack activity is stamped 23:59 UTC of the active day;
+          Hackatime rows are the start of the coding hour. Bounded to
+          2024-01-01 .. tomorrow.
+      - name: email
+        description: "lower(email) of the person; not trimmed of +aliases. The join key to every other people table."
+      - name: event
+        description: >
+          camelCase event name: a Loops column name (e.g. 'flavortownSignUpAt',
+          'slackJoinedAt', '<program>ApprovedAt'), 'hackatimeActivity',
+          'hackatimeLegacyActivity', 'hcbSeenAt', 'slackSeenAt', or a Hack Club
+          Auth event ('loggedIn - <app name>', 'sessionCreated', '2faEnabled', ...).
+      - name: event_type
+        description: >
+          Coarse class: 'ship' (a Loops *_approved_at milestone), 'loops',
+          'hackatime', 'hackatime_legacy', 'hcb', 'slack', 'auth_hq' (Auth
+          events and logins to HQ apps) or 'auth_community' (logins to
+          community OAuth apps).
+      - name: source_system
+        description: >
+          System the event came from: loops, hackatime, hackatimeLegacy, hcb,
+          slack or hackClubAuth. Note the camelCase values; they key
+          marts_unified.event_priorities.
+      - name: subscribed
+        description: >
+          Loops subscription of this email (any of its Loops rows subscribed).
+          TRUE when the email has no Loops contact at all.
+
+  - name: event_priorities
+    description: >
+      Static priority table used to pick each person's first meaningful event in
+      marts_unified.hack_clubbers. Rows with priority_scope =
+      'source_system_default' (event IS NULL) set a source system's default
+      priority; 'event_override' rows override it for one event. Lower number
+      wins. Unlisted sources get priority 100.
+    columns:
+      - name: priority_scope
+        description: "'source_system_default' (applies to every event of the source) or 'event_override' (one event)."
+      - name: source_system
+        description: "Matches marts_unified.events.source_system (camelCase, e.g. hackClubAuth)."
+      - name: event
+        description: "The overridden event for 'event_override' rows; NULL for source defaults."
+      - name: source_system_priority
+        description: "Rank used for attribution: lower wins (loops 10, hcb 20, slack 30, hackatime 40, ...)."
+      - name: first_meaningful_event_justification
+        description: "Label copied into hack_clubbers.first_meaningful_event_justification when this rule picks the event."
+      - name: priority_description
+        description: "Why the source or event has this priority."
+
+  - name: unified_hack_clubbers
+    description: >
+      One row per Hack Clubber email: everyone with an event in
+      marts_unified.events plus every Loops contact in the 'Hack Clubber' user
+      group. The warehouse's people spine. Join on email (already
+      lower(trim())); to match other sources, compare
+      lower(trim(other.email)), and strip +aliases on both sides when counting
+      per person. Profile fields come from Loops, falling back to the person's
+      Unified YSWS approved projects. first_meaningful_event is the
+      highest-priority event (marts_unified.event_priorities) within 24 hours of
+      the person's first event (30 days when the first event is a Hack Club
+      Auth one).
+    columns:
+      - name: first_name
+        description: "From Loops (alias-stripped email match); NULL when there is no Loops contact."
+      - name: last_name
+        description: "From Loops (alias-stripped email match); NULL when there is no Loops contact."
+      - name: email
+        description: "lower(btrim(email)). Unique. +alias addresses are separate rows that share profile fields."
+      - name: loops_subscribed
+        description: "TRUE when any Loops contact with this alias-stripped email is subscribed; NULL when none exists."
+      - name: gender_best_known
+        description: "Loops calculated_gender_best_known (self-reported where known, else inferred); NULL when unknown."
+      - name: first_meaningful_event
+        description: "The marts_unified.events.event chosen as how this person first arrived; NULL with no observed event."
+      - name: first_meaningful_event_at
+        description: "event_date of first_meaningful_event (timestamptz, UTC). Use for new-vs-returning and cohort analysis."
+      - name: first_meaningful_event_justification
+        description: >
+          Why that event was chosen: 'raw_first_event' (it was the earliest
+          event), '<priority rule>_24h_conflict_window' or
+          '<priority rule>_auth_30d_window' (a higher-priority event in the
+          attribution window won), or 'no_observed_event'.
+      - name: country
+        description: "Country name: Loops geocoded country, else Loops address country, else from approved projects."
+      - name: country_code
+        description: "ISO 3166-1 alpha-2 code, same precedence as country. Report the US (US) on its own."
+      - name: fuzzed_latitude
+        description: >
+          Latitude moved by a salted pseudo-random offset of up to 1 mile, so
+          no exact location is published. Stable per email. NULL without a
+          valid geocode.
+      - name: fuzzed_longitude
+        description: "Longitude fuzzed together with fuzzed_latitude (up to 1 mile). NULL without a valid geocode."
+      - name: weighted_projects_count
+        description: >
+          Sum of the person's approved Unified YSWS projects' weighted
+          contribution (per-author share where set, else the project's weight).
+          A fractional shared-author attribution, not a ship count; 0 with no
+          approved projects. Undercounts programs whose projects all link to the
+          same few author records.

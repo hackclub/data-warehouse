@@ -1,0 +1,226 @@
+version: 2
+
+# Descriptions here become Postgres comments on derived_summer_2026.* and
+# marts_summer_2026.* (macros/warehouse_docs.sql). They are public.
+#
+# Days here are America/New_York calendar days, and every daily table stops at
+# the last complete Eastern day.
+
+models:
+  - name: summer_unified_time_log
+    description: >
+      Hours logged across the Summer 2026 comparison programs (current and
+      past: stardance, flavortown, summer_of_making, siege, high_seas, ...),
+      one row per (hour, program, user, project, source), with cross-program
+      dedup and per-program run windows. Each row carries dau and dau_deduped
+      weights so SUM() gives headcounts: SUM(dau) over a program-day is that
+      program's DAU; SUM(dau_deduped) over a day is the unique overall DAU
+      (stack it by program). The source of every other marts_summer_2026 table.
+    columns:
+      - name: activity_hour
+        description: >
+          Hour of the activity (timestamptz). TRAP: rows with logging_method =
+          'hackatime' inherit marts_hackatime.hourly_project_activity's label,
+          the America/New_York clock hour stored with a +00 offset; rows from
+          program apps (custom logging) are true UTC.
+      - name: program_name
+        description: "Program the hours are credited to (snake_case, e.g. flavortown, hack_club_the_game)."
+      - name: user_email
+        description: "lower(trim(email)) with +aliases stripped (user+tag@x -> user@x). Join other people tables on the same normalization."
+      - name: project_name
+        description: "The program's project title (or the Hackatime project name)."
+      - name: code_url
+        description: "The project's code/repo URL, used to detect one project claimed by several programs."
+      - name: logging_method
+        description: "How the time was logged: 'hackatime' (Hackatime hours claimed via a project alias) or 'custom' (the program's own sessions, journals or devlogs), or a daily/activity-only source: github_commit_days, hardware_build, daily_project_activity, daily_user_activity."
+      - name: raw_hours_logged
+        description: "Hours before the cross-program split."
+      - name: credited_hours_logged
+        description: "raw_hours_logged / split_factor: the hours this program gets. Sum this for hours logged."
+      - name: split_factor
+        description: "Number of programs claiming the same time (via Hackatime alias or code URL); hours are split equally."
+      - name: overlap_type
+        description: "Why the time was split: none, hackatime_alias, code_url or both."
+      - name: overlapping_programs
+        description: "The programs sharing the time, when split."
+      - name: hackatime_alias
+        description: "lower(trim()) Hackatime project name the program claimed; NULL for custom-logged rows."
+      - name: source_detail
+        description: "Custom-logged rows: the source table and row count behind the hour; NULL for Hackatime rows."
+      - name: claim_started_at
+        description: "Hackatime rows: when the user claimed the alias for the program; earlier hours are not attributed."
+      - name: dau
+        description: >
+          The row's share of this person's presence in this program that day
+          (rows of a person in a program-day sum to 1). SUM(dau) over
+          (program, day) = the program's DAU. NULL when the row does not count
+          (no email, or the program's own per-day rule was not met).
+      - name: dau_deduped
+        description: >
+          The row's share of this person's whole day across all programs (sums
+          to 1 per person-day). SUM(dau_deduped) over a day = unique overall
+          DAU; stack it by program. NULL when the person counts in no program
+          that day.
+
+  - name: daily_active_users
+    description: >
+      DAU per program per America/New_York day: distinct people who logged
+      qualifying time or activity in the program's own activity system (not
+      ships). A person active in N programs counts in each, so SUM(dau) across
+      programs overcounts: use daily_active_users_deduped for the unique total.
+      Excludes the current (incomplete) day.
+    columns:
+      - name: program_name
+        description: &summer_program "Program (snake_case, e.g. stardance, flavortown, summer_of_making)."
+      - name: activity_date
+        description: &eastern_day "Calendar day in America/New_York."
+      - name: dau
+        description: "Distinct active people in the program that day."
+      - name: dau_methodology
+        description: &dau_methodology "Which activity defines DAU: hackatime_time, custom_time, hackatime_and_custom_time, daily_project_activity_time, daily_user_activity_time, hardware_build_time_and_journals or github_commit_days."
+
+  - name: daily_active_users_deduped
+    description: >
+      Unique people active in any Summer 2026 comparison program per
+      America/New_York day (each person counted once). Excludes the current
+      day.
+    columns:
+      - name: activity_date
+        description: *eastern_day
+      - name: dau
+        description: "Distinct active people across all programs that day."
+
+  - name: daily_hours_logged_by_program
+    description: >
+      Credited hours per program per America/New_York day (sum of
+      summer_unified_time_log.credited_hours_logged). Excludes the current day
+      and days with no hours.
+    columns:
+      - name: program_name
+        description: *summer_program
+      - name: activity_date
+        description: *eastern_day
+      - name: hours_logged
+        description: "Credited hours (after the cross-program split), rounded to 0.01."
+
+  - name: dashboard_daily_totals
+    description: >
+      One row per complete America/New_York day for the Summer 2026 dashboard:
+      unique DAU, the sum of per-program DAU, active programs, hours, and chart
+      window flags.
+    columns:
+      - name: activity_date
+        description: *eastern_day
+      - name: deduped_dau
+        description: "Unique active people across programs (daily_active_users_deduped)."
+      - name: program_reported_dau
+        description: "SUM of per-program DAU; overcounts people active in several programs."
+      - name: active_programs
+        description: "Programs with a DAU row that day."
+      - name: total_hours_logged
+        description: "Credited hours across programs."
+      - name: hours_per_deduped_active_user
+        description: "total_hours_logged / deduped_dau."
+      - name: latest_complete_date
+        description: &latest_complete_date "The newest complete Eastern day in the table (same on every row)."
+      - name: is_latest_complete_date
+        description: &is_latest "activity_date = latest_complete_date."
+      - name: in_45_day_chart_window
+        description: &in_45 "activity_date is within 45 days of latest_complete_date."
+      - name: days_before_latest
+        description: &days_before "latest_complete_date - activity_date, in days."
+
+  - name: dashboard_program_daily_metrics
+    description: >
+      One row per program per complete America/New_York day for the Summer
+      2026 dashboard: DAU, hours, hours per active user, methodology and source
+      health labels, and chart window flags.
+    columns:
+      - name: program_name
+        description: *summer_program
+      - name: program_label
+        description: "Display name of the program."
+      - name: activity_date
+        description: *eastern_day
+      - name: dau
+        description: "The program's DAU (daily_active_users.dau)."
+      - name: hours_logged
+        description: "The program's credited hours that day."
+      - name: hours_per_active_user
+        description: "hours_logged / dau."
+      - name: dau_methodology
+        description: *dau_methodology
+      - name: dau_methodology_label
+        description: "Display label for dau_methodology."
+      - name: program_source_health
+        description: "The program source's freshness: fresh, lagging, stale or unknown (summer_2026_metadata)."
+      - name: program_last_source_updated_at
+        description: "Newest source timestamp for the program in the warehouse."
+      - name: latest_complete_date
+        description: *latest_complete_date
+      - name: is_latest_complete_date
+        description: *is_latest
+      - name: in_45_day_chart_window
+        description: *in_45
+      - name: days_before_latest
+        description: *days_before
+
+  - name: dashboard_dau_methodology
+    description: "One row per program and DAU methodology, with display labels, for the dashboard legend."
+    columns:
+      - name: program_name
+        description: *summer_program
+      - name: program
+        description: "Display name of the program."
+      - name: dau_methodology
+        description: *dau_methodology
+      - name: methodology
+        description: "Display label for dau_methodology."
+
+  - name: summer_2026_metadata
+    description: >
+      One row per Summer 2026 source (each program, plus the shared Hackatime
+      source): type, start date, newest source timestamp in the warehouse
+      mirror and a freshness status. last_source_updated_at is the newest
+      updated/activity timestamp in the mirrored data, not the sync time.
+    columns:
+      - name: program_name
+        description: "Program, or 'hackatime' for the shared activity source."
+      - name: source_type
+        description: "'program db' or 'shared activity source'."
+      - name: program_start_date
+        description: "Program launch date; NULL for Hackatime."
+      - name: last_materialized_at
+        description: "When dbt last rebuilt this table."
+      - name: last_source_updated_at
+        description: "Newest updated/activity timestamp in the program's mirrored data."
+      - name: source_age_hours
+        description: "Hours since last_source_updated_at, rounded to 0.1."
+      - name: source_freshness_status
+        description: &freshness "fresh, lagging (over 6h; 2h for Hackatime), stale (over 24h; 6h for Hackatime) or unknown. Ended programs are pinned fresh."
+
+  - name: dashboard_data_health
+    description: >
+      Dashboard table of source freshness, one row per summer_2026_metadata
+      source, sorted worst first.
+    columns:
+      - name: health
+        description: "Fresh, Lagging, Stale or Unknown (display form of source_freshness_status)."
+      - name: source
+        description: "Program, or 'hackatime'."
+      - name: type
+        description: "'program db' or 'shared activity source'."
+      - name: latest_update_et
+        description: "last_source_updated_at formatted in Eastern time (e.g. 'Jun 3, 02:15 PM')."
+      - name: age
+        description: "Source age as text: '<1h', '5h' or '2.5d'."
+      - name: source_freshness_status
+        description: *freshness
+      - name: source_age_hours
+        description: "Hours since the newest source timestamp."
+      - name: last_source_updated_at
+        description: "Newest source timestamp."
+      - name: last_materialized_at
+        description: "When dbt last rebuilt the metadata."
+      - name: health_sort_key
+        description: "0 stale, 1 unknown, 2 lagging, 3 fresh: sort ascending for worst first."

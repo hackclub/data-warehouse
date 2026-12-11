@@ -1,0 +1,29 @@
+version: 2
+
+# Descriptions here become Postgres comments on derived_infra_ticketing.* and
+# marts_infra_ticketing.* (macros/warehouse_docs.sql). They are public.
+
+models:
+  - name: infra_tickets
+    description: >
+      Infrastructure tickets from their Airtable tracking table (read from
+      base_airtable_raw_all_bases), one row per ticket. Every column is
+      Airtable text, including the dates and the blocker flag: cast before
+      comparing.
+    columns:
+      - name: record_id
+        description: "Airtable record id of the ticket."
+      - name: title
+        description: "Ticket title."
+      - name: status
+        description: "Ticket status as set in Airtable."
+      - name: is_blocker
+        description: "Airtable 'blocker' field as text (e.g. 'true'); not a boolean column."
+      - name: system
+        description: "The system the ticket is about."
+      - name: created_at
+        description: "Creation time (ISO text from Airtable)."
+      - name: status_changed_at
+        description: "When the status last changed (ISO text from Airtable)."
+      - name: feature_request
+        description: "Airtable 'feature_request' field as text."

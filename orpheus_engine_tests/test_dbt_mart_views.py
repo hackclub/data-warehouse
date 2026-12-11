@@ -54,6 +54,7 @@ models:
     +materialized: table
     +post-hook:
       - "{{ publish_mart_view() }}"
+      - "{{ persist_model_docs() }}"
 """
 
 MODELS = {
@@ -89,7 +90,7 @@ def mart_project(tmp_path, pg_url, admin_url):
     project = tmp_path / "project"
     (project / "models").mkdir(parents=True)
     (project / "macros").mkdir()
-    for name in ("generate_schema_name.sql", "mart_views.sql", "security_invoker_views.sql"):
+    for name in ("generate_schema_name.sql", "mart_views.sql", "security_invoker_views.sql", "warehouse_docs.sql"):
         shutil.copy(MACROS / name, project / "macros" / name)
     (project / "dbt_project.yml").write_text(PROJECT_YML)
     for name, sql in MODELS.items():
@@ -279,6 +280,8 @@ def _project_roles() -> set[str]:
 
     walk(yaml.safe_load(text)["models"])
     for hook in yaml.safe_load(text)["on-run-end"]:
+        if "grant_schema_usage" not in hook:
+            continue
         roles.update(re.findall(r"'([^']+)'", hook.split("],", 1)[1]))
     return roles
 
@@ -306,6 +309,9 @@ def test_real_project_builds_derived_tables_with_marts_views(tmp_path, pg_url, a
             assert _kind(cur, f"derived_{domain}", name)[0] == "r"
             assert _kind(cur, f"marts_{domain}", name)[:2] == ("v", ["security_invoker=true"])
             assert _rows(cur, f"SELECT count(*) > 0 FROM marts_{domain}.{name}") == [(True,)]
+            # The model's YAML description is on the table and the view.
+            for schema in (f"derived_{domain}", f"marts_{domain}"):
+                assert _rows(cur, f"SELECT obj_description('{schema}.{name}'::regclass, 'pg_class') IS NOT NULL") == [(True,)]
         # unified_analytics' configured readers get the view and the table.
         for role in ("metabase_unified_analytics_reader",):
             assert _rows(

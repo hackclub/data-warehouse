@@ -3,9 +3,24 @@ version: 2
 sources:
   - name: unified_ysws
     schema: base_airtable_unified_ysws_projects_db
+    # Persist these descriptions as Postgres comments (macros/warehouse_docs.sql).
+    meta: {warehouse_docs: true}
     tables:
       - name: ysws_programs
         description: "YSWS program registry from Airtable; hcb column links programs to HCB org URLs."
+        columns:
+          - name: record_id
+            description: "Airtable record id (rec...): the stable program key; names get renamed."
+          - name: name
+            description: "Program name."
+          - name: hcb
+            description: "URL of the program's HCB org; the only link from a program to its money (marts_hcb_ysws_true_spend)."
+          - name: unweighted_total
+            description: "Approved projects (ships), unweighted."
+          - name: weighted_total
+            description: "Weighted approved projects."
+          - name: total_spend
+            description: "Airtable's stated spend. For real spend use marts_hcb_ysws_true_spend.ysws_spend_by_program."
       - name: ysws_authors
         description: >
           The YSWS reviewer/staff roster ("YSWS Authors"). hcb_budget_fund is a
@@ -14,3 +29,28 @@ sources:
           reports every way it is broken.
       - name: approved_projects
         description: "Unified YSWS approved projects with email and weighted project contribution fields."
+        columns:
+          - name: record_id
+            description: "Airtable record id (rec...). Join exports on this."
+          - name: email
+            description: "Author email as entered (not normalized): join on lower(trim(email))."
+          - name: email_trimmed_lowercased
+            description: "Airtable's lower(trim(email)) of the author."
+          - name: approved_at
+            description: "Approval time. Membership in this table is the approval; there is no status column."
+          - name: ysws
+            description: "JSONB array of the Airtable record ids of the YSWS programs (ysws_programs.record_id) the project was approved under. The stable join key for attributing projects to a program; names get renamed."
+          - name: ysws_name
+            description: "Program name(s) the project was approved under (a JSON list). Renames break name matches; prefer ysws."
+          - name: ysws_weighted_project_contribution
+            description: "The project's weight (a weighted project = 10 weighted hours)."
+          - name: ysws_weighted_project_contribution_per_author
+            description: "The project's weight divided across its authors."
+          - name: hours_spent
+            description: "Hours the author reported."
+          - name: override_hours_spent
+            description: "Reviewer-set hours that replace hours_spent when present."
+          - name: code_url
+            description: "Repository URL."
+          - name: playable_url
+            description: "Demo / live URL."

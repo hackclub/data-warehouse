@@ -1,0 +1,38 @@
+version: 2
+
+# Descriptions here become Postgres comments on derived_stardance.* and
+# marts_stardance.* (macros/warehouse_docs.sql). They are public.
+
+models:
+  - name: journey_user_stages
+    description: >
+      Stardance -> YSWS DB journey: one row per (signup email, stage reached),
+      for funnels and Sankey diagrams. Population: every email entered on
+      stardance.hackclub.com (fraud/banned excluded). COUNT(*) WHERE
+      stage_code = '<code>' is a stage's size; a person has one row per stage
+      reached, so filter to one stage before joining to avoid fan-out.
+    columns:
+      - name: email
+        description: "Signup email. Join to other people tables on lower(trim(email))."
+      - name: user_id
+        description: "base_stardance.users.id; NULL for RSVP-only emails at stage 1."
+      - name: country_code
+        description: "ISO 3166-1 alpha-2 from the signup-time IP geocode (~99% coverage)."
+      - name: country
+        description: "Country display name from the same geocode; falls back to the code."
+      - name: stage_order
+        description: "1..16 in funnel order. Sort on this."
+      - name: stage_code
+        description: "Stage code ('1', '2A', '3', ... '11C', ... '16'); letters mark the branch-specific stages."
+      - name: stage_label
+        description: "Human-readable stage with its code, e.g. '10. Post >=1 devlog'."
+      - name: known_email
+        description: "The email was in Loops before its first Stardance visit (path through 2A, not 5B)."
+      - name: auth_done
+        description: "Linked a Hack Club Auth identity."
+      - name: verified_during
+        description: "Verified identity more than 1 hour after account creation (stage 11C)."
+      - name: already_verified
+        description: "Was verified at (or within 1 hour of) account creation, so skips 11C."
+      - name: in_ysws_db
+        description: "Has an approved Stardance project in the Unified YSWS DB."

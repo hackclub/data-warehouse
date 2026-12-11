@@ -1,12 +1,61 @@
 version: 2
 
+# meta: {warehouse_docs: true} persists these descriptions as Postgres comments
+# on the base_hackatime tables (macros/warehouse_docs.sql). They are public.
+
 sources:
   - name: hackatime_raw
     schema: base_hackatime
+    meta: {warehouse_docs: true}
     tables:
       - name: heartbeats
-        description: "Raw heartbeat data replicated from the Hackatime production database by Sling."
+        description: >
+          Raw Hackatime heartbeats replicated from the Hackatime production
+          database by Sling. Very large.
+          Never scan it: use marts_hackatime.daily_activity or
+          hourly_project_activity. If you must, filter on user_id and time.
         meta: { dagster: { deps: ['hackatime_warehouse_mirror'] } }
+        columns:
+          - name: user_id
+            description: "base_hackatime.users.id."
+          - name: time
+            description: "Heartbeat time as Unix epoch (double precision); some rows are in ms or µs. Convert with to_timestamp() after normalizing."
+          - name: category
+            description: "WakaTime category; 'coding' is what the marts count as coding time."
+          - name: project
+            description: "Project name sent by the editor plugin."
+          - name: editor
+            description: "Editor plugin name (vscode, cursor, zed, ...)."
+          - name: language
+            description: "Language of the file."
+          - name: deleted_at
+            description: "Soft delete: filter deleted_at IS NULL."
       - name: users
-        description: "Hackatime users; slack_uid -> hackatime user id identity linkage."
+        description: >
+          Hackatime accounts. No email column: emails are in
+          base_hackatime.email_addresses (join on user_id). Token and secret
+          columns are not mirrored. Select only the columns you need.
         meta: { dagster: { deps: ['hackatime_warehouse_mirror'] } }
+        columns:
+          - name: id
+            description: "Hackatime user id (= hackatime_user_id in marts_hackatime)."
+          - name: slack_uid
+            description: "Slack user ID linked to the account."
+          - name: github_username
+            description: "Linked GitHub username."
+          - name: trust_level
+            description: "0 blue (unscored), 1 red (convicted of fraud), 2 green (trusted), 3 yellow (suspected; hidden from the user)."
+          - name: country_code
+            description: "Country the user set (ISO alpha-2)."
+          - name: created_at
+            description: "Account creation time (UTC)."
+      - name: email_addresses
+        description: >
+          Email addresses of Hackatime users, several per user. The marts take
+          the earliest (lowest id) as the user's first_email.
+        meta: { dagster: { deps: ['hackatime_warehouse_mirror'] } }
+        columns:
+          - name: user_id
+            description: "base_hackatime.users.id."
+          - name: email
+            description: "Address as entered. Join on lower(trim(email))."

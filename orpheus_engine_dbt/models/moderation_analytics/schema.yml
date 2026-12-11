@@ -1,0 +1,65 @@
+version: 2
+
+# Descriptions here become Postgres comments on derived_moderation.* and
+# marts_moderation.* (macros/warehouse_docs.sql). They are public.
+
+models:
+  - name: fd_cases
+    description: >
+      Slack moderation (FD) cases from their Airtable tracking table (read from
+      base_airtable_raw_all_bases), one row per case, with response times and
+      reaction-based state flags. Use is_genuinely_open for the real open
+      backlog: many 'Open' rows are empty or were never forwarded.
+    columns:
+      - name: record_id
+        description: "Airtable record id of the case."
+      - name: status
+        description: "Case status in Airtable (e.g. Open)."
+      - name: created_at
+        description: "When the case was created."
+      - name: closed_at
+        description: "When the case was closed; NULL while open."
+      - name: content
+        description: "The reported message text. Moderation content: do not copy it into reports."
+      - name: has_content
+        description: "content is not blank."
+      - name: hang_time_hours
+        description: "Airtable's 'Hang time in hours': how long the case has been open (or was, until closed)."
+      - name: reply_time_seconds
+        description: "Seconds until the first reply."
+      - name: reply_time_minutes
+        description: "reply_time_seconds / 60, rounded to 0.1."
+      - name: resolve_time_seconds
+        description: "Seconds until resolution."
+      - name: resolve_time_hours
+        description: "resolve_time_seconds / 3600, rounded to 0.1."
+      - name: forwarded_ts
+        description: "Slack timestamp of the message forwarded to the moderation channel; NULL when never forwarded."
+      - name: dm_ts
+        description: "Slack timestamp of the related DM."
+      - name: dm_channel
+        description: "Slack channel id of the related DM."
+      - name: thread_url
+        description: "Link to the Slack thread for the case."
+      - name: is_ban
+        description: "The case was marked with the ban reaction."
+      - name: is_urgent
+        description: "Marked urgent (bangbang reaction)."
+      - name: is_pending
+        description: "Marked pending (hourglass reaction)."
+      - name: is_resolved_reaction
+        description: "Marked resolved (white_check_mark reaction)."
+      - name: is_rejected
+        description: "Marked rejected (red-x reaction)."
+      - name: selection
+        description: "The option selected on the case in Slack."
+      - name: selection_ts
+        description: "Slack timestamp of that selection."
+      - name: lyla_records
+        description: "Linked records in the moderation log (Airtable 'LYLA Records' field)."
+      - name: hang_time_bucket
+        description: "Age bucket from hang_time_hours: 1_fresh (<4h), 2_active (<24h), 3_warm (<72h), 4_aging (<7d), 5_old (<30d), 6_stale (<90d), 7_ancient."
+      - name: is_genuinely_open
+        description: "Status 'Open', forwarded, and has content: the real open backlog."
+      - name: _synced_at
+        description: "When the raw Airtable mirror last synced the record."

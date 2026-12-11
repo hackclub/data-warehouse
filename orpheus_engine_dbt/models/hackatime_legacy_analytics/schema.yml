@@ -1,0 +1,32 @@
+version: 2
+
+# Descriptions here become Postgres comments on derived_hackatime_legacy.* and
+# marts_hackatime_legacy.* (macros/warehouse_docs.sql). They are public.
+
+models:
+  - name: hackatime_legacy_hourly_project_activity
+    description: >
+      Coding hours per user, project and hour from the Hackatime Legacy
+      (WakaTime-compatible) server's heartbeats (base_hackatime_legacy), built
+      the same way as marts_hackatime.hourly_project_activity (heartbeat gaps
+      capped at 2 minutes, at most 1 hour per row). hackatime_user_id is the
+      legacy text user id, not a current Hackatime id; count people across
+      both tables by email. Same TRAP as the current table:
+      activity_time is America/New_York clock time stored with a +00 offset.
+    columns:
+      - name: hackatime_user_id
+        description: "Legacy Hackatime user id (text; usually the Slack user ID, U...). Not base_hackatime.users.id."
+      - name: hackatime_first_email
+        description: "lower(email) from base_hackatime_legacy.users; NULL when the user has no email."
+      - name: project_name
+        description: "Project name as reported by the editor plugin."
+      - name: activity_time
+        description: "Hour bucket: the America/New_York wall-clock hour stored as timestamptz with a +00 offset (not true UTC)."
+      - name: hackatime_hours
+        description: "Coding hours in that hour for that project, rounded to 0.01, at most 1."
+      - name: languages_used
+        description: "Comma-separated distinct languages seen in that hour."
+      - name: files_edited
+        description: "Comma-separated distinct file names (path stripped) edited in that hour."
+      - name: editors_used
+        description: "Comma-separated distinct editors seen in that hour."

@@ -1,34 +1,89 @@
 version: 2
 
+# Descriptions here become Postgres comments on derived_hcb_ysws_true_spend.*
+# and marts_hcb_ysws_true_spend.* (macros/warehouse_docs.sql). They are public:
+# no names, hosts or private data.
+#
+# Columns repeated across models share their text through YAML anchors (&name)
+# and aliases (*name).
+
 models:
   - name: ysws_spend_programs
     description: >
       YSWS spend program registry: one row per canonical program root HCB org.
-      Roots come from Airtable ysws_programs HCB links plus exceptional manual
-      entries. Nested Airtable roots roll up to their highest registered HCB
-      ancestor through base_hcb.events.parent_id.
+      A program maps to HCB only through the hcb link on its Unified YSWS DB
+      (Airtable) record; that org and all its HCB sub-orgs are the program's
+      money (no name or money-flow heuristics). Two linked orgs in one HCB chain
+      are two programs. Several Airtable records can share one root (program
+      versions), so names and record ids are aggregated. One extra row,
+      bucket = 'marketing', is HQ marketing (not a YSWS program).
     columns:
       - name: root_event_id
+        description: &root_event_id "HCB org (marts_hcb.orgs.event_id) at the root of the program's tree. The program key across these tables."
         tests: [unique, not_null]
       - name: root_slug
+        description: &root_slug "Slug of the root org (hcb.hackclub.com/<slug>)."
         tests: [unique, not_null]
+      - name: program_name
+        description: &program_name "Program name(s) from Unified YSWS, ' / '-joined when several Airtable records share the root; 'Marketing (HQ, not a YSWS program)' for the marketing row."
+      - name: member_names
+        description: "Airtable program names backed by this root (display only)."
+      - name: member_ids
+        description: >
+          Airtable record ids (rec...) of those programs: the stable join key to
+          base_airtable_unified_ysws_projects_db.ysws_programs.id and
+          approved_projects__ysws.value. Empty for the marketing row.
+      - name: bucket
+        description: &bucket "'program' for YSWS programs, 'marketing' for the HQ marketing tree."
+      - name: is_ysws_program
+        description: &is_ysws_program "FALSE only for the marketing row."
+      - name: match_source
+        description: "How the root was registered: 'unified_ysws_hcb_link' or 'manual_non_program'."
 
   - name: ysws_spend_org_tree
     description: >
-      Every HCB org in each program's tree, discovered via base_hcb.events.parent_id
-      recursive descent. Descent stops at other canonical program roots and at
-      personal author/reviewer pots. Grain: (root_event_id, event_id).
+      Every HCB org in each program's tree: the linked root plus all its
+      descendants through base_hcb.events.parent_id. Descent stops at another
+      program's root and at soft-deleted orgs, so each org belongs to at most
+      one program. Grain: (root_event_id, event_id).
     columns:
+      - name: program_name
+        description: *program_name
+      - name: bucket
+        description: *bucket
+      - name: is_ysws_program
+        description: *is_ysws_program
+      - name: root_event_id
+        description: *root_event_id
+      - name: root_slug
+        description: *root_slug
       - name: event_id
-        description: "Belongs to exactly one program tree."
+        description: "The org in the tree (marts_hcb.orgs.event_id). Belongs to exactly one program tree."
         tests: [unique, not_null]
+      - name: org_slug
+        description: "The org's slug."
+      - name: org_name
+        description: "The org's name."
+      - name: depth
+        description: "Levels below the root (0 = root)."
+      - name: is_root
+        description: "TRUE for the root org."
+      - name: balance_cents
+        description: "The org's current HCB balance in cents (marts_hcb.orgs.balance_cents). Not spend."
+      - name: total_outflow_cents
+        description: "The org's gross settled main-ledger outflow in cents (negative). Not true spend."
+      - name: card_grants_total_cents
+        description: "Face value of the org's deposited card grants, in cents."
+      - name: card_grants_active_cents
+        description: "Face value of the org's active card grants, in cents. Not what is left on the cards."
 
   - name: ysws_spend_ledger
     description: >
       The queryable true-spend ledger: every main-ledger outflow of every
       program-tree org, classified into A/C (true spend), B/D/X (not this
-      program's spend), or I (intra-tree, netted). Card-grant subledger rows
-      excluded; unspent grant cards count as spend at funding time.
+      program's spend), I (intra-tree, netted) or M (synthetic marketing
+      offset). Card-grant subledger rows excluded; unspent grant cards count as
+      spend at funding time.
       True spend = SUM(outflow_dollars) WHERE is_true_spend.
       Also carries SYNTHETIC marketing backfill rows (spend_bucket =
       'marketing_backfill', hcb_code = 'BACKFILL-<airtable record id>') built
@@ -36,21 +91,80 @@ models:
       ysws-marketing org, plus BACKFILL-OFFSET- rows that net
       already-program-counted payments out of the paying program.
     columns:
-      - name: spend_category
-        tests:
-          - not_null
-          - accepted_values:
-              arguments:
-                values: ['A', 'B', 'C', 'D', 'X', 'I', 'M']
+      - name: program_name
+        description: *program_name
+      - name: bucket
+        description: *bucket
+      - name: root_event_id
+        description: *root_event_id
+      - name: root_slug
+        description: *root_slug
+      - name: org_id
+        description: "The tree org the outflow left (marts_hcb.orgs.event_id)."
+      - name: org_slug
+        description: "Slug of org_id."
+      - name: org_name
+        description: "Name of org_id."
+      - name: transaction_id
+        description: "marts_hcb.ledger.transaction_id; NULL for synthetic rows."
+      - name: hcb_code
+        description: "HCB code of the outflow; 'BACKFILL-…' or 'BACKFILL-OFFSET-…' for synthetic marketing rows. Joins marts_hcb.ledger / hcb_code_enrichment."
+      - name: transaction_date
+        description: "Settled ledger date (the accrual date for spend reporting); see spent_date for when money moved."
+      - name: transaction_type
+        description: "marts_hcb.ledger.transaction_type (e.g. disbursement, card_transaction); 'synthetic_backfill' for backfill rows."
+      - name: transaction_source_type
+        description: "marts_hcb.ledger.transaction_source_type."
+      - name: amount_cents
+        description: "Signed ledger amount in cents (negative for an outflow; positive on M offsets)."
+      - name: amount_dollars
+        description: "Signed ledger amount in dollars (negative for an outflow)."
+      - name: outflow_dollars
+        description: "Money out, as a positive number (-amount_dollars). Negative on synthetic M offsets so sums net. Sum this."
+      - name: display_memo
+        description: "marts_hcb.ledger.display_memo."
+      - name: disbursement_name
+        description: "Disbursement name, for transfers."
+      - name: dest_org_slug
+        description: "Receiving org of a disbursement (NULL or org_slug itself for card-grant funding)."
+      - name: dest_org_name
+        description: "Receiving org's name."
+      - name: counterparty_name
+        description: "marts_hcb.ledger.counterparty_name."
+      - name: is_internal_transfer
+        description: "marts_hcb.ledger.is_internal_transfer."
+      - name: ledger_initiated_by_name
+        description: "Requester of a disbursement, else the ledger's mapped user; prefer initiated_by_name."
+      - name: ach_payment_for
+        description: "The 'payment for' note on ACH transfers (superseded by transfer_purpose)."
       - name: spend_bucket
-        tests: [not_null]
-      - name: hcb_url
         description: >
-          Clickable link to the transaction's page on hcb.hackclub.com. Real
-          rows link to their own transaction; synthetic OFFSET-/BACKFILL- rows
-          link to the linked real transaction that generated them, when there
-          is one. NULL when nothing resolvable exists (e.g. GRANT- pseudo-codes
-          or unlinked backfills).
+          Fine classification: grants, external_spend, other_external,
+          program_chapters, program_funding, marketing_backfill (A);
+          internal_payment, fines (C); author_fund (B); host_return (D);
+          wash_roundtrip, inter_org (X); intra_tree (I); marketing_offset (M).
+        tests: [not_null]
+      - name: is_synthetic_offset
+        description: "TRUE on synthetic M rows (not real HCB transactions)."
+      - name: linked_transaction_id
+        description: "M rows: the marketing-side ledger transaction this offset nets out."
+      - name: linked_hcb_code
+        description: "Synthetic rows: the real HCB code (or GRANT-<id>) the row was generated from."
+      - name: linked_org_slug
+        description: "Synthetic rows: the org of the linked transaction."
+      - name: receipt_count
+        description: &receipt_count "Receipts attached to the transaction's HCB page (via hcb_code_enrichment)."
+      - name: receipt_marked_no_or_lost
+        description: &receipt_lost "TRUE when someone marked the receipt lost / never existed on HCB."
+      - name: tag_labels
+        description: &tag_labels "User-defined HCB tag labels on the transaction, sorted."
+      - name: spent_date
+        description: &spent_date >
+          When the money actually moved (earliest pending-transaction date:
+          card swipe / transfer initiation). transaction_date is the settled
+          ledger date.
+      - name: settled_after_days
+        description: &settled_after_days "Days between spent_date and settlement; NULL when unknown."
       - name: initiated_by_name
         description: >
           Who made the payment: the vendor-table sender for Wise / PayPal /
@@ -58,62 +172,69 @@ models:
           bookkeeper, not the sender), the requesting user for disbursements,
           else the cardholder who swiped. The person reimbursed, for
           expense_payout rows. NULL for synthetic rows.
-      - name: ach_payment_for
-        description: "The 'payment for' note on ACH transfers (superseded by transfer_purpose)."
+      - name: card_last4
+        description: &card_last4 "Last 4 digits of the card, for card transactions."
+      - name: charge_method
+        description: &charge_method "keyed_in / swipe / chip / contactless / online."
+      - name: charge_wallet
+        description: &charge_wallet "apple_pay / google_pay / samsung_pay, when a wallet was used."
+      - name: merchant_country
+        description: &merchant_country "Card-network merchant country code (e.g. DE)."
+      - name: merchant_category
+        description: &merchant_category "Card-network merchant category slug (e.g. computer_software_stores)."
       - name: transfer_recipient_name
-        description: >
+        description: &transfer_recipient_name >
           Who an outgoing payment went to (Wise / PayPal / wire / ACH /
           Increase-check recipient; the person reimbursed for expense_payout
           rows). NULL for cards, disbursements, and synthetic rows.
       - name: transfer_recipient_email
-        description: "Recipient email, where the rail records one."
+        description: &transfer_recipient_email "Recipient email, where the rail records one."
       - name: transfer_recipient_country
-        description: "Recipient country as ISO alpha-2 (Wise + wires only)."
+        description: &transfer_recipient_country "Recipient country as ISO alpha-2 (Wise + wires only)."
       - name: transfer_purpose
-        description: >
+        description: &transfer_purpose >
           The human 'payment for' note (report title for expense_payout
           rows). Superset of ach_payment_for.
       - name: transfer_original_amount_cents
-        description: >
+        description: &transfer_original_amount_cents >
           For rails sent in a foreign currency (Wise, wires): the amount in
           the send currency. The row's amount_dollars stays the settled USD.
       - name: transfer_original_currency
-        description: "Currency code of transfer_original_amount_cents (e.g. GBP)."
+        description: &transfer_original_currency "Currency code of transfer_original_amount_cents (e.g. GBP)."
       - name: transfer_sent_by_name
-        description: "The HCB user who initiated the transfer, per the vendor table."
+        description: &transfer_sent_by_name "The HCB user who initiated the transfer, per the vendor table."
       - name: transfer_sent_at
-        description: "When the transfer was sent/approved, per the vendor table."
+        description: &transfer_sent_at "When the transfer was sent/approved, per the vendor table."
       - name: transfer_state
-        description: "Vendor-table aasm_state: deposited / settled / sent / in_transit / pending / rejected / failed / reversed."
+        description: &transfer_state "Vendor-table aasm_state: deposited / settled / sent / in_transit / pending / rejected / failed / reversed."
       - name: reimbursement_report_name
-        description: "expense_payout rows: the reimbursement report's title."
+        description: &reimbursement_report_name "expense_payout rows: the reimbursement report's title."
       - name: reimbursement_expense_memo
-        description: >
+        description: &reimbursement_expense_memo >
           expense_payout rows: the per-expense memo — the human-readable
           label for HCB-710 rows, whose ledger memo is an opaque short code.
-      - name: card_last4
-        description: "Last 4 digits of the card, for card transactions."
-      - name: charge_method
-        description: "keyed_in / swipe / chip / contactless / online."
-      - name: charge_wallet
-        description: "apple_pay / google_pay / samsung_pay, when a wallet was used."
-      - name: merchant_country
-        description: "Card-network merchant country code (e.g. DE)."
-      - name: merchant_category
-        description: "Card-network merchant category slug (e.g. computer_software_stores)."
-      - name: receipt_count
-        description: "Receipts attached to the transaction's HCB page (via hcb_code_enrichment)."
-      - name: receipt_marked_no_or_lost
-        description: "TRUE when someone marked the receipt lost / never existed on HCB."
-      - name: tag_labels
-        description: "User-defined HCB tag labels on the transaction, sorted."
-      - name: spent_date
+      - name: hcb_url
         description: >
-          When the money actually moved (earliest pending-transaction date:
-          card swipe / transfer initiation). transaction_date is the settled
-          ledger date.
-      - name: settled_after_days
-        description: "Days between spent_date and settlement; NULL when unknown."
+          Clickable link to the transaction's page on hcb.hackclub.com. Real
+          rows link to their own transaction; synthetic OFFSET-/BACKFILL- rows
+          link to the linked real transaction that generated them, when there
+          is one. NULL when nothing resolvable exists (e.g. GRANT- pseudo-codes
+          or unlinked backfills).
+      - name: spend_category
+        description: >
+          A spent_on_event and C internal_cost are true spend; B author_fund,
+          D returned_to_hq and X other_internal are not this program's spend;
+          I intra_tree is netted; M is a synthetic negative marketing offset
+          (also counted in true spend so totals net).
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['A', 'B', 'C', 'D', 'X', 'I', 'M']
+      - name: spend_bucket_label
+        description: "Human-readable label for spend_bucket, prefixed with its category letter."
+      - name: is_true_spend
+        description: "TRUE for categories A, C and M. True spend = SUM(outflow_dollars) WHERE is_true_spend."
 
   - name: ysws_grant_spend
     description: >
@@ -129,23 +250,89 @@ models:
       with every column still tying out. accrual_month is the FUNDING month;
       transaction_date is the underlying transaction's own date.
     columns:
+      - name: program_name
+        description: *program_name
+      - name: bucket
+        description: *bucket
+      - name: root_event_id
+        description: *root_event_id
+      - name: root_slug
+        description: *root_slug
+      - name: org_id
+        description: "Program-tree org that funded the grant."
+      - name: org_slug
+        description: "Slug of org_id."
+      - name: org_name
+        description: "Name of org_id."
+      - name: grant_id
+        description: "base_hcb.card_grants.id."
+        tests: [not_null]
       - name: allocation_kind
+        description: "'spend' (a card transaction on the grant) or 'unspent' (funding not spent, returned or expired)."
         tests:
           - not_null
           - accepted_values:
               arguments:
                 values: ['spend', 'unspent']
       - name: accrual_month
+        description: "First day of the grant's FUNDING month this amount is attributed to."
         tests: [not_null]
       - name: allocated_dollars
+        description: "Dollars attributed to this row and accrual_month (positive). Sum this; it ties to the ledger's grants bucket."
         tests: [not_null]
-      - name: grant_id
-        tests: [not_null]
+      - name: hcb_code
+        description: "HCB code of the card transaction (spend) or funding disbursement (unspent)."
+      - name: transaction_date
+        description: "The underlying transaction's own date (not the accrual month)."
+      - name: transaction_type
+        description: "marts_hcb.ledger.transaction_type of the underlying row; 'card_grant' on unspent rows."
+      - name: txn_dollars
+        description: "The underlying transaction's full outflow, before splitting across funding months."
+      - name: display_memo
+        description: "marts_hcb.ledger.display_memo of the underlying row."
       - name: is_partial_allocation
         description: >
           TRUE on 'spend' rows whose transaction was split across several
           funding months (grant top-ups); allocated_dollars is then this
           month's share of txn_dollars.
+      - name: funded_dollars
+        description: "Unspent rows: the funding row's amount; NULL on spend rows."
+      - name: funding_initiated_by_name
+        description: "Unspent rows: who requested the funding disbursement."
+      - name: grant_recipient_name
+        description: "Grant recipient's name on HCB."
+      - name: grant_recipient_email
+        description: "Email the grant was sent to."
+      - name: grant_purpose
+        description: "The grant's purpose text on HCB."
+      - name: grant_funded_total_dollars
+        description: "Everything ever funded onto this grant (all months)."
+      - name: grant_spent_total_dollars
+        description: "Everything ever spent from this grant's card."
+      - name: initiated_by_name
+        description: "Spend rows: the cardholder (or grant recipient); unspent rows: the funding requester."
+      - name: merchant_name
+        description: "Spend rows: Stripe merchant name."
+      - name: merchant_country
+        description: *merchant_country
+      - name: merchant_category
+        description: *merchant_category
+      - name: card_last4
+        description: *card_last4
+      - name: charge_method
+        description: *charge_method
+      - name: charge_wallet
+        description: *charge_wallet
+      - name: receipt_count
+        description: "Spend rows: receipts attached on HCB; NULL on unspent rows."
+      - name: receipt_marked_no_or_lost
+        description: *receipt_lost
+      - name: tag_labels
+        description: *tag_labels
+      - name: spent_date
+        description: *spent_date
+      - name: settled_after_days
+        description: *settled_after_days
       - name: hcb_url
         description: >
           The underlying transaction's HCB page: the card swipe for 'spend'
@@ -153,17 +340,99 @@ models:
 
   - name: ysws_spend_by_program
     description: >
-      Per-program rollup reconciling gross outflow = true spend (A+C) +
-      not-spend (B+D+X) + intra-tree (I), with the legacy stated-spend figure,
-      overstatement %, tree balance, and cost per weighted hour.
+      Per-program rollup, one row per program root. Start here for YSWS spend,
+      cost or cost per hour. Reconciles gross_outflow = true_spend (A+C) +
+      not-spend (B+D+X) + intra_tree (I), with the legacy stated-spend figure,
+      overstatement %, tree balance, grant-card balances, and cost per weighted
+      hour. Never answer spend from HCB total_spent or gross outflow. If the
+      data looks stale, report last_outflow_date.
     columns:
+      - name: program_name
+        description: *program_name
+      - name: bucket
+        description: *bucket
+      - name: is_ysws_program
+        description: *is_ysws_program
+      - name: match_source
+        description: "How the root was registered (ysws_spend_programs.match_source)."
+      - name: member_ids
+        description: "Airtable record ids of the programs backed by this root (join key to Unified YSWS)."
       - name: root_event_id
+        description: *root_event_id
         tests: [unique, not_null]
+      - name: root_slug
+        description: *root_slug
+      - name: org_count
+        description: "Orgs in the program's tree."
+      - name: first_outflow_date
+        description: "Earliest real outflow in the tree."
+      - name: last_outflow_date
+        description: "Latest real outflow in the tree: report it as the data's as-of date."
+      - name: true_spend_dollars
+        description: "A + C (+ M offsets, negative): what the program really spent, in dollars."
+      - name: spent_on_event_dollars
+        description: "Category A: grants to makers (incl. unspent cards), external spend, chapters."
+      - name: internal_cost_dollars
+        description: "Category C: payments to HQ service orgs (postage, fulfillment, hosting) and fines."
+      - name: author_fund_dollars
+        description: "Category B: transfers into personal author/reviewer budgets (not this program's spend)."
+      - name: returned_to_hq_dollars
+        description: "Category D: overfunding returned to HQ."
+      - name: other_internal_dollars
+        description: "Category X: round-trip washes and transfers to other programs."
+      - name: intra_tree_dollars
+        description: "Category I: transfers between the program's own orgs (netted)."
+      - name: gross_outflow_dollars
+        description: "All real outflows (A+C+B+D+X+I). Not spend; shown only for reconciliation."
+      - name: stated_outflow_dollars
+        description: "Legacy 'stated spend' (raised - balance = gross main-ledger outflow over the tree). Overstates spend."
+      - name: stated_overstatement_pct
+        description: "How much stated_outflow_dollars overstates true_spend_dollars, in percent."
+      - name: funded_by_marketing_dollars
+        description: "Budget the marketing tree funded, netted out of this program's true spend (M offsets)."
+      - name: balance_dollars
+        description: "Money still sitting in the tree's orgs. Not spend yet."
+      - name: card_grants_funded_dollars
+        description: "Money committed to grant cards (already inside true_spend_dollars)."
+      - name: card_grants_active_face_dollars
+        description: "Face value of grants HCB marks active. NOT what is left on the cards; use card_grants_remaining_dollars."
+      - name: card_grants_remaining_dollars
+        description: "What is still on the program's grant cards, measured from each grant's subledger."
+      - name: grant_card_count
+        description: "Card grants with deposited funding in the tree."
+      - name: weighted_projects
+        description: "Sum of approved projects' weighted contribution, matched by Airtable program record id. NULL when none."
+      - name: weighted_hours
+        description: "weighted_projects * 10 (a weighted project is 10 weighted hours)."
+      - name: approved_project_count
+        description: "Approved Unified YSWS projects linked to the program's record ids."
+      - name: cost_per_weighted_hour
+        description: "true_spend_dollars / weighted_hours; NULL without weighted hours."
 
   - name: ysws_spend_monthly
     description: >
-      Program x month x spend_category time series of outflows for dashboards
-      and date-windowed true-spend reporting.
+      Program x month x spend_category time series of outflows, summed from
+      ysws_spend_ledger, for dashboards and date-windowed true-spend reporting
+      (SUM(true_spend_dollars) over a month range).
+    columns:
+      - name: program_name
+        description: *program_name
+      - name: bucket
+        description: *bucket
+      - name: root_event_id
+        description: *root_event_id
+      - name: root_slug
+        description: *root_slug
+      - name: month
+        description: "First day of the transaction_date month."
+      - name: spend_category
+        description: "A, B, C, D, X, I or M (see ysws_spend_ledger.spend_category)."
+      - name: outflow_dollars
+        description: "Sum of outflow_dollars for the category and month."
+      - name: true_spend_dollars
+        description: "The part that is true spend (A, C, M); NULL for non-spend categories."
+      - name: transaction_count
+        description: "Ledger rows summed."
 
   - name: ysws_author_budget_ledger
     description: >
@@ -172,24 +441,100 @@ models:
       SUM(outflow_dollars) WHERE is_personal_spend; map slug to person
       downstream.
     columns:
-      - name: budget_bucket
-        tests: [not_null]
+      - name: budget_event_id
+        description: &budget_event_id "The budget org (marts_hcb.orgs.event_id)."
+      - name: budget_slug
+        description: &budget_slug "The budget org's slug (usually ysws-budget-*)."
+      - name: budget_name
+        description: &budget_name "The budget org's name."
+      - name: transaction_id
+        description: "marts_hcb.ledger.transaction_id."
+      - name: hcb_code
+        description: "HCB code; joins marts_hcb.ledger / hcb_code_enrichment."
       - name: hcb_url
         description: "Clickable link to the transaction's page on hcb.hackclub.com."
+      - name: transaction_date
+        description: "Settled ledger date."
+      - name: transaction_type
+        description: "marts_hcb.ledger.transaction_type."
+      - name: transaction_source_type
+        description: "marts_hcb.ledger.transaction_source_type."
+      - name: flow_direction
+        description: "'inflow' or 'outflow'."
+      - name: amount_dollars
+        description: "Signed amount (negative = out of the budget)."
+      - name: outflow_dollars
+        description: "-amount_dollars: positive for money out, negative for money in."
+      - name: display_memo
+        description: "marts_hcb.ledger.display_memo."
+      - name: disbursement_name
+        description: "Disbursement name, for transfers."
+      - name: source_org_slug
+        description: "Disbursements: sending org slug."
+      - name: source_org_name
+        description: "Disbursements: sending org name."
+      - name: dest_org_slug
+        description: "Disbursements: receiving org slug."
+      - name: dest_org_name
+        description: "Disbursements: receiving org name."
+      - name: counterparty_name
+        description: "marts_hcb.ledger.counterparty_name."
       - name: initiated_by_name
         description: >
           Who initiated the transaction, where HCB records one. NULL for card
           swipes and other rows with no recorded user.
+      - name: ach_payment_for
+        description: "The 'payment for' note on ACH transfers (superseded by transfer_purpose)."
       - name: receipt_count
         description: "Receipts attached to the transaction's HCB page."
       - name: receipt_marked_no_or_lost
-        description: "TRUE when someone marked the receipt lost / never existed on HCB."
+        description: *receipt_lost
       - name: tag_labels
-        description: "User-defined HCB tag labels on the transaction, sorted."
+        description: *tag_labels
       - name: spent_date
         description: "When the money actually moved (earliest pending-transaction date)."
       - name: settled_after_days
-        description: "Days between spent_date and settlement; NULL when unknown."
+        description: *settled_after_days
+      - name: card_last4
+        description: *card_last4
+      - name: charge_method
+        description: *charge_method
+      - name: charge_wallet
+        description: *charge_wallet
+      - name: merchant_country
+        description: *merchant_country
+      - name: merchant_category
+        description: *merchant_category
+      - name: transfer_recipient_name
+        description: *transfer_recipient_name
+      - name: transfer_recipient_email
+        description: *transfer_recipient_email
+      - name: transfer_recipient_country
+        description: *transfer_recipient_country
+      - name: transfer_purpose
+        description: *transfer_purpose
+      - name: transfer_original_amount_cents
+        description: *transfer_original_amount_cents
+      - name: transfer_original_currency
+        description: *transfer_original_currency
+      - name: transfer_sent_by_name
+        description: *transfer_sent_by_name
+      - name: transfer_sent_at
+        description: *transfer_sent_at
+      - name: transfer_state
+        description: *transfer_state
+      - name: reimbursement_report_name
+        description: *reimbursement_report_name
+      - name: reimbursement_expense_memo
+        description: *reimbursement_expense_memo
+      - name: budget_bucket
+        description: >
+          funding_received or other_inflow (money in); card_grant_funding
+          (disbursement to the pot's own grant cards), transfer_to_org (back to
+          a program or HQ), internal_leg, external_spend (money out).
+        tests: [not_null]
+      - name: is_personal_spend
+        description: "TRUE for card_grant_funding and external_spend outflows. Personal spend = SUM(outflow_dollars) WHERE is_personal_spend."
 
   - name: ysws_budget_people
     description: >
@@ -200,14 +545,34 @@ models:
       payout columns.
     columns:
       - name: person_record_id
+        description: &person_record_id "Airtable record id in the YSWS Authors roster (base_airtable_unified_ysws_projects_db.ysws_authors.id)."
         tests: [unique, not_null]
+      - name: person_name
+        description: &person_name "Name on the roster record."
+      - name: airtable_record_url
+        description: &airtable_record_url "Link to the roster record in Airtable."
+      - name: hcb_budget_field
+        description: "The roster's raw 'HCB Budget Fund' text (a hand-typed URL)."
+      - name: linked_slug
+        description: "Org slug parsed from hcb_budget_field; NULL when it cannot be parsed."
+      - name: budget_event_id
+        description: *budget_event_id
+      - name: budget_slug
+        description: *budget_slug
+      - name: budget_name
+        description: *budget_name
       - name: link_status
+        description: "linked, no_budget_link, unparseable_budget_link or org_not_found."
         tests:
           - not_null
           - accepted_values:
               values: [linked, no_budget_link, unparseable_budget_link, org_not_found]
+      - name: has_budget
+        description: "The link resolved to an HCB org."
       - name: grants_attributed_dollars
         description: "Dollar value of grants credited to this person as a reviewer."
+      - name: weighted_grants
+        description: "Weighted grants credited to this person as a reviewer (roster total)."
 
   - name: ysws_budget_orgs
     description: >
@@ -218,22 +583,98 @@ models:
       a program root.
     columns:
       - name: budget_event_id
+        description: *budget_event_id
         tests: [unique, not_null]
       - name: budget_slug
+        description: *budget_slug
         tests: [unique, not_null]
+      - name: budget_name
+        description: *budget_name
+      - name: hcb_url
+        description: "The budget org's page on hcb.hackclub.com."
       - name: matched_by
+        description: "Which signal claimed the org: slug, name or airtable (roster link)."
         tests:
           - not_null
           - accepted_values: { values: [slug, name, airtable] }
+      - name: parent_slug
+        description: "Slug of the budget org's HCB parent."
+      - name: aasm_state
+        description: "HCB org state."
+      - name: is_public
+        description: "The budget's ledger is public on HCB."
+      - name: balance_cents
+        description: "Current HCB balance, in cents."
+      - name: card_grants_total_cents
+        description: "Face value of deposited card grants, in cents."
+      - name: card_grants_active_cents
+        description: "Face value of active card grants, in cents. Not what is left on the cards."
+      - name: person_record_id
+        description: *person_record_id
+      - name: person_name
+        description: *person_name
+      - name: airtable_record_url
+        description: *airtable_record_url
+      - name: has_person
+        description: "A roster record links to this budget."
+      - name: also_program_name
+        description: "The program whose root this budget also is, if any."
+      - name: is_also_program_root
+        description: "The budget is also a YSWS program root (its spend also counts in ysws_spend_*)."
 
   - name: ysws_author_budgets
     description: >
       One row per YSWS individual budget: personal spend, transfers back to
       orgs (excluded from personal spend), funding received, balance, and the
-      person it belongs to (NULL when the roster link is missing).
+      person it belongs to (NULL when the roster link is missing). Drill into
+      ysws_author_budget_ledger WHERE is_personal_spend.
     columns:
       - name: budget_event_id
+        description: *budget_event_id
         tests: [unique, not_null]
+      - name: budget_slug
+        description: *budget_slug
+      - name: budget_name
+        description: *budget_name
+      - name: hcb_url
+        description: "The budget org's page on hcb.hackclub.com."
+      - name: matched_by
+        description: "slug, name or airtable (see ysws_budget_orgs)."
+      - name: person_record_id
+        description: *person_record_id
+      - name: person_name
+        description: *person_name
+      - name: airtable_record_url
+        description: *airtable_record_url
+      - name: has_person
+        description: "A roster record links to this budget."
+      - name: is_also_program_root
+        description: "The budget is also a YSWS program root."
+      - name: also_program_name
+        description: "That program's name."
+      - name: is_public
+        description: "The budget's ledger is public on HCB."
+      - name: first_activity_date
+        description: "Earliest main-ledger transaction."
+      - name: last_activity_date
+        description: "Latest main-ledger transaction."
+      - name: personal_spend_dollars
+        description: "The pot's own external spend + card-grant funding."
+      - name: transferred_to_orgs_dollars
+        description: "Sent back to programs or HQ; excluded from personal spend."
+      - name: funding_received_dollars
+        description: "Disbursements into the budget."
+      - name: other_inflow_dollars
+        description: "Other money in (refunds, returns)."
+      - name: balance_dollars
+        description: "Current HCB balance."
+      - name: card_grants_funded_dollars
+        description: "Face value of deposited card grants."
+      - name: card_grants_unspent_dollars
+        description: >
+          TRAP: despite the name, the face value of grants HCB marks active,
+          not what is left on the cards (grants marked active are mostly
+          spent). Do not report it as unspent money.
 
   - name: marketing_videos_db_payments
     description: >
@@ -244,7 +685,34 @@ models:
       unmatched payments become synthetic BACKFILL- rows in ysws_spend_ledger.
     columns:
       - name: airtable_record_id
+        description: "Airtable record id of the payment."
         tests: [unique, not_null]
+      - name: airtable_record_url
+        description: "Link to the payment record in Airtable."
+      - name: payment_date
+        description: "Payment 'Date' field."
+      - name: amount_dollars
+        description: "Payment 'Amount' field, in dollars."
+      - name: description
+        description: "Payment 'Description' field."
+      - name: person_record_id
+        description: "Airtable record id of the paid author (first linked Person)."
+      - name: person_name
+        description: "The paid author's name."
+      - name: person_slack_user_id
+        description: "The paid author's Slack user id."
+      - name: canonical_url_source
+        description: "The payment's 'Canonical URL Source' (often an HCB transaction page)."
+      - name: url_hcb_code
+        description: "HCB code parsed from canonical_url_source, when it is an HCB transaction page."
+      - name: is_ignored
+        description: "The record's 'Ignore Me' field is filled in; ignored payments get no backfill row."
+      - name: matched_marketing_org_hcb_code
+        description: "The real marketing-tree transaction the payment matched; NULL when unmatched (then it is backfilled)."
+      - name: marketing_org_match_method
+        description: "canonical_url_hcb_code or amount_and_date (same amount within 3 days); NULL when unmatched."
+      - name: airtable_synced_at
+        description: "When the raw Airtable mirror last synced the record."
 
   - name: ysws_other_spend
     description: >
@@ -255,23 +723,35 @@ models:
       paid out through the HCB reimbursement clearinghouse), and OpenAI /
       Anthropic spend from HQ and central non-program YSWS orgs.
     columns:
-      - name: source_key
-        tests: [unique, not_null]
       - name: cost_type
+        description: "security_bounty, fulfillment_bounty, servers or ai."
         tests:
           - not_null
           - accepted_values:
               arguments:
                 values: ['security_bounty', 'fulfillment_bounty', 'servers', 'ai']
       - name: transaction_date
+        description: "Date of the cost."
         tests: [not_null]
-      - name: amount_dollars
-        tests: [not_null]
+      - name: source_system
+        description: "Where the row came from: hcb_ysws_spend_ledger, hcb_hq, hcb_ai, hcb_reimbursement, or a program's fulfillment payouts (flavortown, stardance)."
+      - name: source_id
+        description: "Id within source_system (ledger transaction id, HCB code or payout-run id)."
+      - name: source_key
+        description: "source_system || ':' || source_id; unique."
+        tests: [unique, not_null]
+      - name: source_reference
+        description: "The HCB code, when the row is an HCB transaction."
       - name: hcb_url
         description: >
           Clickable link to the underlying HCB transaction, for rows whose
           source_reference is an HCB code (security bounties, server charges).
           NULL for fulfillment bounty payout runs.
+      - name: detail
+        description: "Short label: the program (bounties) or the vendor/category of the cost."
+      - name: amount_dollars
+        description: "Cost in dollars (positive)."
+        tests: [not_null]
       - name: initiated_by_name
         description: >
           Who initiated the underlying HCB transaction, where recorded. NULL
@@ -279,10 +759,71 @@ models:
       - name: receipt_count
         description: "Receipts attached to the underlying HCB page; NULL for payout runs."
       - name: receipt_marked_no_or_lost
-        description: "TRUE when someone marked the receipt lost / never existed on HCB."
+        description: *receipt_lost
       - name: tag_labels
         description: "User-defined HCB tag labels on the underlying transaction."
       - name: spent_date
         description: "When the money actually moved (earliest pending-transaction date)."
       - name: settled_after_days
-        description: "Days between spent_date and settlement; NULL when unknown."
+        description: *settled_after_days
+      - name: card_last4
+        description: *card_last4
+      - name: charge_method
+        description: *charge_method
+      - name: charge_wallet
+        description: *charge_wallet
+
+  - name: ysws_unlinked_programs
+    description: >
+      Unified YSWS DB programs whose HCB link cannot map money (the program
+      side of the fix-it list; ysws_unmatched_orgs is the org side). One row
+      per Airtable program record with a gap.
+    columns:
+      - name: program_id
+        description: "Airtable record id of the program."
+      - name: program_name
+        description: "Program name in Unified YSWS."
+      - name: hcb_field
+        description: "The program's raw hcb field."
+      - name: linked_slug
+        description: "Slug parsed from hcb_field."
+      - name: gap_type
+        description: "no_hcb_link, unparseable_hcb (not an hcb.hackclub.com org URL), org_not_found (slug matches no org) or org_deleted."
+
+  - name: ysws_unmatched_orgs
+    description: >
+      HQ-owned HCB orgs that no program tree claims but whose structure or
+      money says a link is missing: the org-side fix-it list for the mapping
+      contract in ysws_spend_programs. Grain: (event_id, reason).
+    columns:
+      - name: event_id
+        description: "The unmatched org (marts_hcb.orgs.event_id)."
+      - name: org_slug
+        description: "Its slug."
+      - name: org_name
+        description: "Its name."
+      - name: reason
+        description: >
+          parent_of_mapped_root (its child is a linked root but it is not),
+          funded_by_mapped_program (a program disbursed money to it) or
+          funds_mapped_program (it disbursed money into a program).
+      - name: related_programs
+        description: "The mapped programs involved, comma-separated."
+      - name: parent_slug
+        description: "Its HCB parent's slug."
+      - name: parent_is_mapped
+        description: "Its parent is in some program tree."
+      - name: is_hq
+        description: "marts_hcb.orgs.is_hq (always TRUE here: the scope is HQ-owned orgs)."
+      - name: plan_category
+        description: "marts_hcb.orgs.plan_category."
+      - name: dollars_from_programs
+        description: "Deposited disbursements from mapped programs into this org."
+      - name: dollars_to_programs
+        description: "Deposited disbursements from this org into mapped programs."
+      - name: gross_outflow_dollars
+        description: "The org's gross settled outflow (not spend)."
+      - name: balance_dollars
+        description: "The org's current balance."
+      - name: hcb_url
+        description: "The org's page on hcb.hackclub.com."

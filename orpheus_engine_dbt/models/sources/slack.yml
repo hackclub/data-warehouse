@@ -1,12 +1,60 @@
 version: 2
 
+# meta: {warehouse_docs: true} persists these descriptions as Postgres comments
+# on the base_slack tables (macros/warehouse_docs.sql). They are public.
+
 sources:
   - name: slack
     schema: base_slack
+    meta: {warehouse_docs: true}
     tables:
       - name: member_analytics_csv
-        description: "Slack member analytics data from CSV export."
+        description: >
+          Slack member analytics from a CSV export (all-time totals per member,
+          accounts back to 2014; a snapshot, not refreshed daily). Columns keep
+          the export's quoted names ("User ID", "Last active (UTC)") and every
+          value is text. The email column is empty: join "User ID" to
+          base_slack.member_metadata.user_id for the email.
         meta: { dagster: { deps: ['slack_member_analytics_csv'] } }
+        columns:
+          - name: User ID
+            description: "Slack user ID; join to member_metadata.user_id."
+          - name: email
+            description: "Empty in practice: use member_metadata.email."
+          - name: Last active (UTC)
+            description: "Text date such as 'Mar 5, 2025'; parse with to_date(..., 'Mon DD, YYYY')."
       - name: member_analytics
-        description: "Slack member analytics data."
+        description: >
+          Daily Slack member analytics from the Slack API: one row per (date,
+          user). Starts 2025-11-20 and typically lags about a week. For older
+          history use member_analytics_csv.
         meta: { dagster: { deps: ['slack_member_analytics'] } }
+        columns:
+          - name: date
+            description: "The day the row describes."
+          - name: user_id
+            description: "Slack user ID."
+          - name: email_address
+            description: "Member email. Join on lower(trim(...))."
+          - name: is_active
+            description: "The member was active that day."
+          - name: messages_posted_count
+            description: "Messages posted that day."
+      - name: member_metadata
+        description: >
+          Slack workspace member profiles (one row per user): names, email,
+          time zone, role and bot/deleted flags. The email bridge for the Slack
+          analytics tables.
+        columns:
+          - name: user_id
+            description: "Slack user ID."
+          - name: email
+            description: "Profile email. Join on lower(trim(email))."
+          - name: is_bot
+            description: "Bot user; exclude when counting people."
+          - name: deleted
+            description: "Deactivated account."
+          - name: is_restricted
+            description: "Multi-channel guest."
+          - name: is_ultra_restricted
+            description: "Single-channel guest."

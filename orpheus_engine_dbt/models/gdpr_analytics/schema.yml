@@ -1,0 +1,29 @@
+version: 2
+
+# Descriptions here become Postgres comments on derived_gdpr.* and
+# marts_gdpr.* (macros/warehouse_docs.sql). They are public.
+
+models:
+  - name: gdpr_requests
+    description: >
+      Data-protection (GDPR) requests from their Airtable tracking table (read
+      from base_airtable_raw_all_bases), one row per request. Status, type,
+      deadline and resolution only: no requester details. Dates are Airtable
+      text, not typed.
+    columns:
+      - name: record_id
+        description: "Airtable record id of the request."
+      - name: status
+        description: "Request status as set in Airtable."
+      - name: request_type
+        description: "Kind of request (e.g. deletion, access), as set in Airtable."
+      - name: submitted_at
+        description: "When the request was submitted (text as Airtable returns it; cast before comparing)."
+      - name: deadline
+        description: "Airtable's calculated response deadline (text)."
+      - name: over_deadline
+        description: "Airtable's over-deadline flag (1 = past the deadline)."
+      - name: extension_days
+        description: "Days the deadline was extended."
+      - name: resolution
+        description: "How the request was resolved."

@@ -1,0 +1,67 @@
+version: 2
+
+# Descriptions here become Postgres comments on derived_spring_2026.* and
+# marts_spring_2026.* (macros/warehouse_docs.sql). They are public.
+
+models:
+  - name: spring_2026_metadata
+    description: >
+      One row per Spring 2026 program: start date, when dbt last rebuilt the
+      tables, the newest source timestamp in the warehouse mirror, and the
+      cross-program dedup method used by unified_time_log.
+    columns:
+      - name: program_name
+        description: "Program (blueprint, flavortown, sleepover, horizons, stasis, hack_club_the_game)."
+      - name: program_start_date
+        description: "First day hours count for the program."
+      - name: last_materialized_at
+        description: "When dbt last rebuilt this table."
+      - name: last_source_synced_at
+        description: "Newest updated_at (or dlt load time) in the program's mirrored source: a freshness signal, not the sync time."
+      - name: dedup_method
+        description: "'equal_split'."
+      - name: dedup_description
+        description: "How shared hours are split across programs."
+
+  - name: unified_time_log
+    description: >
+      Hours logged across the Spring 2026 programs, one row per (hour, program,
+      user, project, source): Hackatime coding hours claimed by a program via a
+      project alias, plus each program's own logged time (sessions, journals,
+      devlogs, reviews). Time claimed by several programs is split equally
+      (credited_hours_logged). Only hours on or after each program's start
+      date and claim date. Superseded for the summer dashboards by
+      marts_summer_2026.summer_unified_time_log.
+    columns:
+      - name: activity_hour
+        description: >
+          Hour of the activity (timestamptz). TRAP: rows with logging_method =
+          'hackatime' inherit marts_hackatime.hourly_project_activity's label,
+          the America/New_York clock hour stored with a +00 offset; rows from
+          program apps (custom logging) are true UTC.
+      - name: program_name
+        description: "Program the hours are credited to (snake_case, e.g. flavortown, hack_club_the_game)."
+      - name: user_email
+        description: "lower(trim(email)) with +aliases stripped (user+tag@x -> user@x). Join other people tables on the same normalization."
+      - name: project_name
+        description: "The program's project title (or the Hackatime project name)."
+      - name: code_url
+        description: "The project's code/repo URL, used to detect one project claimed by several programs."
+      - name: logging_method
+        description: "How the time was logged: 'hackatime' (Hackatime hours claimed via a project alias) or 'custom' (the program's own sessions, journals or devlogs)."
+      - name: raw_hours_logged
+        description: "Hours before the cross-program split."
+      - name: credited_hours_logged
+        description: "raw_hours_logged / split_factor: the hours this program gets. Sum this for hours logged."
+      - name: split_factor
+        description: "Number of programs claiming the same time (via Hackatime alias or code URL); hours are split equally."
+      - name: overlap_type
+        description: "Why the time was split: none, hackatime_alias, code_url or both."
+      - name: overlapping_programs
+        description: "The programs sharing the time, when split."
+      - name: hackatime_alias
+        description: "lower(trim()) Hackatime project name the program claimed; NULL for custom-logged rows."
+      - name: source_detail
+        description: "Custom-logged rows: the source table and row count behind the hour; NULL for Hackatime rows."
+      - name: claim_started_at
+        description: "Hackatime rows: when the user claimed the alias for the program; earlier hours are not attributed."

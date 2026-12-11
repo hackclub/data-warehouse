@@ -3,11 +3,20 @@ version: 2
 sources:
   - name: hcb
     schema: base_hcb
+    # Persist these descriptions as Postgres comments (macros/warehouse_docs.sql).
+    meta: {warehouse_docs: true}
     tables:
       # Users & Activity
       - name: users
         description: "HCB users table."
         meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
+        columns:
+          - name: id
+            description: "HCB user id (= marts_hcb.users.user_id)."
+          - name: email
+            description: "Login email as stored by HCB. Join on lower(trim(email))."
+          - name: teenager
+            description: "The user said they are a teen; marts_unified.events counts HCB activity only for these users."
       - name: user_seen_at_histories
         description: "HCB user session windows (period_start_at/period_end_at)."
         meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
@@ -18,15 +27,42 @@ sources:
       - name: events
         description: "Organizations/accounts on HCB. Has deleted_at for soft deletes."
         meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
+        columns:
+          - name: id
+            description: "Org id. HCB calls organizations 'events'; marts_hcb uses org_id / event_id."
+          - name: slug
+            description: "URL slug (hcb.hackclub.com/<slug>)."
+          - name: parent_id
+            description: "Parent org id for sub-organizations; the YSWS true-spend trees follow it."
+          - name: country
+            description: "HCB's integer country enum, not ISO: decode with marts_hcb.hcb_country_codes."
+          - name: deleted_at
+            description: "Soft delete: filter deleted_at IS NULL."
       - name: event_plans
         description: "Plan types for events - used to identify HQ orgs."
         meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
       - name: canonical_transactions
         description: "Main transaction ledger - all financial transactions."
         meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
+        columns:
+          - name: amount_cents
+            description: "Signed amount in cents (negative = money out). Integer cents, not dollars."
+          - name: date
+            description: "Settled ledger date."
+          - name: memo
+            description: "Raw bank/processor memo. HCB shows coalesce(custom_memo, friendly_memo, memo) (marts_hcb.ledger.display_memo)."
+          - name: hcb_code
+            description: "Transaction group code 'HCB-<type>-<id>' (e.g. HCB-702 fee revenue, HCB-500 disbursement)."
       - name: canonical_event_mappings
         description: "Links transactions to events (and optionally users)."
         meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
+        columns:
+          - name: canonical_transaction_id
+            description: "base_hcb.canonical_transactions.id."
+          - name: event_id
+            description: "The org the transaction belongs to. Event 999 'Hack Club NoEvent' is a plumbing bucket: exclude it."
+          - name: subledger_id
+            description: "Set for card-grant subledger rows; main-ledger balances use subledger_id IS NULL."
       - name: canonical_pending_transactions
         description: "Pending/unsettled transactions (checks awaiting deposit, etc.)."
         meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
@@ -42,6 +78,11 @@ sources:
       - name: fees
         description: "Fee records for transactions (10% HCB fee, etc.)."
         meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
+        columns:
+          - name: reason
+            description: "Fee kind. HCB fee revenue is reason 'HACK CLUB FEE' (collections on HCB-702); do not sum 'REVENUE' rows."
+          - name: amount_cents_as_decimal
+            description: "Fee amount in cents (numeric)."
       - name: hcb_codes
         description: "Unique transaction group identifiers (HCB-XXX-XXXXX format)."
         meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
@@ -49,6 +90,15 @@ sources:
       - name: disbursements
         description: "Internal transfers between HCB accounts."
         meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
+        columns:
+          - name: amount
+            description: "Amount in cents (positive)."
+          - name: event_id
+            description: "Receiving org."
+          - name: source_event_id
+            description: "Sending org."
+          - name: aasm_state
+            description: "State; 'deposited' means the money moved."
       - name: ach_transfers
         description: "Outgoing ACH payments to external accounts."
         meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
@@ -124,6 +174,15 @@ sources:
       - name: card_grants
         description: "Card grants issued to users - funding for cards from org balance."
         meta: { dagster: { asset_key: ['hcb_warehouse_mirror'] } }
+        columns:
+          - name: amount_cents
+            description: "Grant face value in cents. Not what is left on the card."
+          - name: status
+            description: "0 pending invite, 1 active, 2 completed/expired. Lifecycle, not balance."
+          - name: subledger_id
+            description: "The grant's subledger: its card spend and returns live there."
+          - name: disbursement_id
+            description: "The funding disbursement; count a grant only when that disbursement is deposited."
       # Tags/Metadata
       - name: tags
         description: "User-defined tags for transactions (per-event)."

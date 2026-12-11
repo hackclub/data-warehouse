@@ -1,9 +1,116 @@
 version: 2
 
+# meta: {warehouse_docs: true} persists these descriptions as Postgres comments
+# on the base_loops tables (macros/warehouse_docs.sql). They are public.
+
 sources:
   - name: loops
     schema: base_loops
+    meta: {warehouse_docs: true}
     tables:
       - name: audience
-        description: "Loops audience data loaded into warehouse via DLT"
+        description: >
+          Loops contacts (Hack Club's email list), loaded by dlt: one row per
+          contact and about 1,000 columns, one timestamp per program milestone
+          (e.g. <program>_sign_up_at, <program>_approved_at). Never SELECT *
+          or describe the whole table: list columns first. Prefer
+          marts_unified.hack_clubbers / marts_unified.events for people and
+          milestones. Mailing-list membership is base_loops.audience_mailing_lists,
+          not the loops_mailing_list_* columns.
         meta: { dagster: { asset_key: ['loops_audience'] } }
+        columns:
+          - name: email
+            description: "Contact email (the Loops key). Join on lower(trim(email)); strip +aliases when counting people."
+          - name: subscribed
+            description: "Whether the contact is subscribed to Loops email."
+          - name: user_group
+            description: "Loops user group; 'Hack Clubber' marks members (marts_unified.events reads only these)."
+          - name: source
+            description: "Where Loops says the contact came from."
+          - name: slack_id
+            description: "Slack user ID, when known. Sparsely filled and has duplicates: never join on it."
+          - name: first_name
+            description: "First name as entered."
+          - name: last_name
+            description: "Last name as entered."
+          - name: birthday
+            description: "Birthday as entered (sensitive; keep out of reports)."
+          - name: github_username
+            description: "GitHub username, when known."
+          - name: address_country
+            description: "Country from the mailing address, as typed."
+          - name: calculated_geocoded_country_name
+            description: "Country name from geocoding the contact's address or location."
+          - name: calculated_geocoded_country_code
+            description: "ISO alpha-2 code from geocoding."
+          - name: calculated_geocoded_latitude
+            description: "Geocoded latitude (exact: do not publish; marts_unified.hack_clubbers has fuzzed coordinates)."
+          - name: calculated_geocoded_longitude
+            description: >
+              Geocoded longitude. TRAP: NULL for many contacts that have a
+              latitude; the value is then in calculated_geocoded_longitude__v_text
+              with a leading apostrophe. Use coalesce(calculated_geocoded_longitude,
+              calculated_geocoded_longitudeupd,
+              nullif(ltrim(calculated_geocoded_longitude__v_text, ''''), '')::float).
+          - name: calculated_gender_best_known
+            description: "Self-reported gender where known, else inferred."
+          - name: loops_mailing_list_cm03y2mi000ha0lmhff7pczm4_blot
+            description: >
+              Legacy flag for the 'Hack Club Announcements' list (originally
+              'Blot'). NULL for many contacts that are on the list: use
+              base_loops.audience_mailing_lists for membership.
+          - name: created_at
+            description: "When the contact was created in Loops."
+          - name: updated_at
+            description: "When the contact was last updated in Loops."
+          - name: _dlt_id
+            description: "dlt row id; changes on every reload. Never use as a join key across loads."
+      - name: audience_mailing_lists
+        description: >
+          Authoritative Loops mailing-list membership: one row per (email,
+          mailing list). mailing_list_id cm03y2mi000ha0lmhff7pczm4 is 'Hack Club
+          Announcements'. Names are in base_loops.mailing_lists.
+        columns:
+          - name: email
+            description: "Contact email; join to base_loops.audience.email."
+          - name: mailing_list_id
+            description: "base_loops.mailing_lists.id."
+      - name: mailing_lists
+        description: "Loops mailing lists: id, name, description, public flag."
+        columns:
+          - name: id
+            description: "Mailing list id (joins audience_mailing_lists.mailing_list_id and campaigns.mailing_list_id)."
+          - name: friendly_name
+            description: "List name shown in Loops."
+      - name: campaigns
+        description: >
+          Loops email campaigns: subject, sender, send time, content, and
+          aggregate opens/clicks/unsubscribes. Per-recipient results are in
+          base_loops.campaign_metrics.
+        columns:
+          - name: id
+            description: "Campaign id; joins campaign_metrics.campaign_id."
+          - name: sent_at
+            description: "When the campaign was sent; NULL for drafts."
+          - name: sent_count
+            description: "Recipients the campaign was sent to."
+          - name: mailing_list_id
+            description: "The list the campaign went to; NULL when sent to a filtered audience (see audience_filter_json)."
+      - name: campaign_metrics
+        description: >
+          Per-recipient results of each Loops campaign: one row per (campaign,
+          email) with opens, clicks, bounces, complaints and unsubscribes.
+          Clicks are a better engagement signal than opens.
+        columns:
+          - name: campaign_id
+            description: "base_loops.campaigns.id."
+          - name: email
+            description: "Recipient email. Join on lower(trim(email))."
+          - name: delivered_at
+            description: "When the email was delivered."
+          - name: opens
+            description: "Open count (inflated by mail privacy proxies)."
+          - name: clicks
+            description: "Click count."
+          - name: unsubscribed_date
+            description: "When the recipient unsubscribed from this campaign; NULL if not."

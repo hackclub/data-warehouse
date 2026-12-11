@@ -1,18 +1,37 @@
 version: 2
 
+# meta: {warehouse_docs: true} persists these descriptions as Postgres comments
+# on the base_auth tables (macros/warehouse_docs.sql). They are public.
+
 sources:
   - name: auth
     schema: base_auth
+    meta: {warehouse_docs: true}
     tables:
       - name: activities
-        description: "Auth activity log (logins, profile updates, etc.). Minimal columns only."
+        description: "Hack Club Auth activity log (logins, profile updates, etc.). Minimal columns only."
         meta: { dagster: { deps: ['auth_warehouse_mirror'] } }
+        columns:
+          - name: owner_id
+            description: "base_auth.identities.id when owner_type = 'Identity'."
+          - name: key
+            description: "Activity key, e.g. 'oauth_token.create' (an app login) or 'identity_session.create'."
+          - name: trackable_id
+            description: "Id of the tracked object; base_auth.oauth_access_tokens.id when trackable_type = 'OAuthToken'."
+          - name: created_at
+            description: "When it happened (UTC)."
       - name: identities
-        description: "Auth identities - only id and primary_email accessible."
+        description: "Hack Club Auth identities - only id and primary_email accessible."
         meta: { dagster: { deps: ['auth_warehouse_mirror'] } }
+        columns:
+          - name: primary_email
+            description: "The identity's primary email. Join on lower(trim(...))."
       - name: oauth_access_tokens
         description: "OAuth access tokens - only id, application_id, resource_owner_id accessible."
         meta: { dagster: { deps: ['auth_warehouse_mirror'] } }
       - name: oauth_applications
         description: "OAuth applications - only id, name, trust_level accessible."
         meta: { dagster: { deps: ['auth_warehouse_mirror'] } }
+        columns:
+          - name: trust_level
+            description: "0 = HQ official app, 1 = community untrusted, 2 = community trusted."

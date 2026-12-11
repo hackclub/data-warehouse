@@ -1,9 +1,20 @@
 version: 2
 
+# meta: {warehouse_docs: true} persists these descriptions as Postgres comments
+# on base_hackatime_legacy (macros/warehouse_docs.sql). They are public.
+
 sources:
   - name: hackatime_legacy_raw
     schema: base_hackatime_legacy
+    meta: {warehouse_docs: true}
     tables:
       - name: heartbeats
-        description: "Raw heartbeat data replicated from the Hackatime Legacy database by Sling."
+        description: >
+          Raw heartbeats replicated from the Hackatime Legacy database by
+          Sling. Large: use marts_hackatime_legacy.hackatime_legacy_hourly_project_activity.
         meta: { dagster: { deps: ['hackatime_legacy_warehouse_mirror'] } }
+        columns:
+          - name: user_id
+            description: "Legacy user id (text; usually the Slack user ID). Not a current Hackatime id."
+          - name: time
+            description: "Heartbeat time (timestamp without time zone, UTC)."
