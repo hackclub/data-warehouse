@@ -201,10 +201,14 @@ def _extract_target_schema(replication_config: Mapping[str, Any] | None, fallbac
 
 
 def _discover_dbt_model_assets() -> list[tuple[str, str]]:
-    """Return (marts_<dir>, '<dir>/<model>') pairs from orpheus_engine_dbt/models/.
+    """Return (schema, '<dir>/<model>') pairs from orpheus_engine_dbt/models/.
 
-    The schema follows orpheus_engine_dbt/macros/generate_schema_name.sql:
-    marts_<dir> without its "_analytics" suffix.
+    Each model has two rows: derived_<domain>, where dbt builds its table
+    (orpheus_engine_dbt/macros/generate_schema_name.sql), and marts_<domain>,
+    where consumers read its view (macros/mart_views.sql). <domain> is <dir>
+    without its "_analytics" suffix. The view is as fresh as the table, so
+    both rows carry the model's last materialization, and a reader filtering
+    mirror_freshness on either schema name sees it.
     """
     models_root = Path(__file__).resolve().parents[3] / "orpheus_engine_dbt" / "models"
     if not models_root.is_dir():
@@ -213,9 +217,10 @@ def _discover_dbt_model_assets() -> list[tuple[str, str]]:
     for subdir in sorted(models_root.iterdir()):
         if not subdir.is_dir() or subdir.name in ("sources", "__pycache__"):
             continue
-        schema_name = f"marts_{subdir.name.removesuffix('_analytics')}"
+        domain = subdir.name.removesuffix("_analytics")
         for sql_file in sorted(subdir.glob("*.sql")):
-            pairs.append((schema_name, f"{subdir.name}/{sql_file.stem}"))
+            for layer in ("derived", "marts"):
+                pairs.append((f"{layer}_{domain}", f"{subdir.name}/{sql_file.stem}"))
     return pairs
 
 
@@ -319,7 +324,7 @@ def build_asset_specs(defs: dg.Definitions | None = None) -> list[AssetFreshness
                 schema_name = "base_" + group[len("dlt_"):]
                 entries[(schema_name, key_str)] = "dlt"
 
-    # 3. dbt mart models (marts_<dir> schemas).
+    # 3. dbt models: derived_<domain> tables and their marts_<domain> views.
     for schema_name, key_str in _discover_dbt_model_assets():
         entries[(schema_name, key_str)] = "dbt"
 

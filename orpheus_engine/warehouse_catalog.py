@@ -12,8 +12,13 @@ and checks a live database against the catalog (``check-catalog``).
 
 Layers
 ------
+The three data layers match the personal data warehouse and HCB CRM:
+
 ``base``      faithful source data (Sling mirrors, dlt and Dagster syncs, Fivetran)
-``marts``     modelled, stable interfaces (dbt models, marts_ops)
+``derived``   the dbt models' materialized tables (``derived_<domain>``)
+``marts``     stable read interfaces: a ``security_invoker`` view
+              ``marts_<domain>.<model>`` over each derived table
+              (``orpheus_engine_dbt/macros/mart_views.sql``), and marts_ops
 ``ops``       operational, not analysis data: sync machinery (``ops``) and
               Metabase uploads (``ops_metabase_uploads``). Hidden.
 ``private``   credentials a sync needs, behind row-level security. Hidden.
@@ -24,11 +29,17 @@ Names
 -----
 ``base_orchard_<name>`` for Sling mirrors of Orchard-hosted program databases,
 ``base_airtable_<base>`` for Airtable data, ``base_<name>`` for other sources,
-``marts_<name>`` for modelled schemas (dbt writes ``marts_<schema>`` through
-``orpheus_engine_dbt/macros/generate_schema_name.sql``; ``marts_ops`` holds the
-freshness views), the hidden schemas as they are, and the exceptions in
+``derived_<name>`` for the dbt models' tables (dbt writes ``derived_<schema>``
+through ``orpheus_engine_dbt/macros/generate_schema_name.sql``),
+``marts_<name>`` for the views over them (``marts_ops`` holds the freshness
+views), the hidden schemas as they are, and the exceptions in
 ``phase2_exceptions`` (``finance_2026``: Fivetran cannot rename a live
 destination schema).
+
+Phase 3 (the derived layer) adds the ``derived_*`` schemas (status
+``new_phase3``). ``scripts/derived_layer_cutover.py`` creates them with the
+grants of their ``marts_*`` schema and moves each dbt table there, leaving a
+view; dbt does the same on its next run if the script has not.
 
 Dynamic schemas
 ---------------
@@ -50,12 +61,16 @@ from typing import Optional
 
 CATALOG_PATH = Path(__file__).resolve().parents[1] / "warehouse_catalog.json"
 
-LAYERS = ("base", "marts", "ops", "private", "internal", "system")
+LAYERS = ("base", "derived", "marts", "ops", "private", "internal", "system")
+# Layers agents discover (warehouse-mcp lists them).
+DATA_LAYERS = ("base", "derived", "marts")
 HIDDEN_LAYERS = ("ops", "private", "internal", "system")
 ACCESS_VALUES = ("agents", "hidden", "owner_only")
 SOURCES = ("sling", "dlt", "dagster", "dbt", "fivetran", "metabase", "postgres", "legacy")
 SOURCE_HOSTS = ("orchard", "external")
-STATUSES = ("live", "frozen", "new_phase1", "drop_phase1", "new_phase2", "drop_phase2")
+STATUSES = (
+    "live", "frozen", "new_phase1", "drop_phase1", "new_phase2", "drop_phase2", "new_phase3",
+)
 MAX_IDENTIFIER_BYTES = 63
 
 
@@ -85,14 +100,19 @@ class CatalogSchema:
 
     @property
     def phase1_name(self) -> Optional[str]:
-        """Its name before the Phase 2 cutover (None if the cutover creates it)."""
-        if self.status == "new_phase2":
+        """Its name before the Phase 2 cutover (None if Phase 2 or 3 creates it)."""
+        if self.status in ("new_phase2", "new_phase3"):
             return None
         return self.previous_name or self.name
 
     @property
     def exists_after_phase2(self) -> bool:
+        """Whether it exists once Phase 2 ran (a Phase 3 schema counts: it may or may not yet)."""
         return self.status not in ("drop_phase1", "drop_phase2")
+
+    @property
+    def new_in_phase3(self) -> bool:
+        return self.status == "new_phase3"
 
 
 @lru_cache(maxsize=1)
@@ -184,3 +204,20 @@ def phase2_steps(path: Path = CATALOG_PATH) -> dict:
 
 
 HIDDEN_SCHEMAS: tuple[str, ...] = hidden_schemas()
+
+
+def derived_marts_pairs(path: Path = CATALOG_PATH) -> tuple[tuple[str, str, str], ...]:
+    """(dbt schema, derived schema, marts schema) for every dbt domain, sorted.
+
+    dbt builds the tables in the derived schema and keeps a view of each in the
+    marts schema of the same domain (orpheus_engine_dbt/macros/mart_views.sql).
+    """
+    schemas = load_schemas(path)
+    marts = {s.dbt_schema: s.name for s in schemas if s.layer == "marts" and s.source == "dbt" and s.status == "live"}
+    return tuple(
+        sorted(
+            (s.dbt_schema, s.name, marts[s.dbt_schema])  # type: ignore[index]
+            for s in schemas
+            if s.layer == "derived" and s.source == "dbt"
+        )
+    )

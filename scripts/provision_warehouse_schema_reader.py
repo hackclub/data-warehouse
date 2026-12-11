@@ -7,8 +7,8 @@ in its own schemas, including ones the syncs create later, and nothing else.
 
 Readers are listed in READERS. Today there is one:
 
-    hcb_growth  hcb_growth_reader, schemas base_hcb and marts_hcb, for the
-                HCB growth app's HC_WAREHOUSE_URL
+    hcb_growth  hcb_growth_reader, schemas base_hcb, derived_hcb and marts_hcb,
+                for the HCB growth app's HC_WAREHOUSE_URL
 
 Create it, or give it a new password (running this again does that). --env-file is
 any file with the agents' WAREHOUSE_COOLIFY_URL; the new URL keeps its options and
@@ -130,8 +130,9 @@ class SchemaReader:
 READERS = {
     "hcb_growth": SchemaReader(
         role="hcb_growth_reader",
-        # base_hcb: the raw mirror. marts_hcb: the dbt models (ledger, orgs, ...).
-        schemas=("base_hcb", "marts_hcb"),
+        # base_hcb: the raw mirror. marts_hcb: the dbt models (ledger, orgs, ...), which
+        # are security_invoker views over derived_hcb's tables, so it reads both.
+        schemas=("base_hcb", "derived_hcb", "marts_hcb"),
         # The HCB growth app runs 6 warehouse assets, each with one connection, and
         # its analytics asset reconnects after a dropped one; 8 leaves room for overlap.
         connection_limit=8,

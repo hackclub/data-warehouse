@@ -21,16 +21,23 @@ clean-targets:         # Directories removed by `dbt clean`
   - "dbt_packages"
   - "logs"
 
+# Models build tables in derived_<domain>; publish_mart_view() keeps a view of
+# each at marts_<domain>.<model> (macros/mart_views.sql). The marts views are
+# security_invoker, so a reader needs USAGE on both schemas. grant_schema_usage
+# skips a schema that does not exist yet (a subset run before its first build).
 on-run-end:
-  - "GRANT USAGE ON SCHEMA marts_summer_2026 TO metabase, metabase_unified_analytics_reader"
-  - "GRANT USAGE ON SCHEMA marts_stardance TO metabase, metabase_unified_analytics_reader, \"stardance-mcp\", \"stardance-sankey\""
-  - "GRANT USAGE ON SCHEMA marts_hcb_ysws_true_spend TO \"zrl_2026-leadership-dashboard_crobat\""
+  - "{{ grant_schema_usage(['marts_summer_2026', 'derived_summer_2026'], ['metabase', 'metabase_unified_analytics_reader']) }}"
+  - "{{ grant_schema_usage(['marts_stardance', 'derived_stardance'], ['metabase', 'metabase_unified_analytics_reader', 'stardance-mcp', 'stardance-sankey']) }}"
+  - "{{ grant_schema_usage(['marts_hcb_ysws_true_spend', 'derived_hcb_ysws_true_spend'], ['zrl_2026-leadership-dashboard_crobat']) }}"
 
 # Default settings for all models  
 models:
   orpheus_engine_dbt_project:
     # Default materialization for all models
     +materialized: view
+    # The stable marts_<domain>.<model> view over each derived_<domain> table.
+    +post-hook:
+      - "{{ publish_mart_view() }}"
     # Configurations for specific schema groups
     hackatime_analytics:
       +materialized: table

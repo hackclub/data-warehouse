@@ -234,6 +234,7 @@ def cluster(tmp_path_factory):
         with closing(connect("warehouse")) as conn, conn.cursor() as cur:
             cur.execute(f"CREATE SCHEMA base_hcb AUTHORIZATION {SYNC_ROLE}")
             cur.execute(f"CREATE SCHEMA marts_hcb AUTHORIZATION {SYNC_ROLE}")
+            cur.execute(f"CREATE SCHEMA derived_hcb AUTHORIZATION {SYNC_ROLE}")
             reader = schema_reader.READERS["hcb_growth"]
             cur.execute(f"CREATE ROLE {reader.role} LOGIN NOINHERIT")
             cur.execute(schema_reader.render_grants_sql(reader))

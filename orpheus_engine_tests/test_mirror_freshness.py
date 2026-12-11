@@ -60,9 +60,10 @@ def test_every_active_sling_mirror_and_multi_asset_schemas_are_tracked():
     assert "loops_campaign_email_contents" in by_schema["base_loops"]
     assert "loops_campaign_contents_to_warehouse" in by_schema["base_loops"]
 
-    # dbt mart schemas are covered too.
+    # dbt schemas are covered too: the derived tables and the marts views over them.
     assert "marts_unified" in by_schema
     assert "unified_analytics/events" in by_schema["marts_unified"]
+    assert by_schema["derived_unified"] == by_schema["marts_unified"]
     # joe_warehouse_mirror writes to schema base_fraud_joe
     assert "joe_warehouse_mirror" in by_schema["base_fraud_joe"]
 
@@ -156,7 +157,7 @@ def test_raw_hcb_mirror_is_15_minutes_and_stale_after_30_apart_from_its_dbt_mode
         ("hcb_warehouse_mirror", "sling", 15, 30)
     ]
     hcb_dbt = {s.schema_name for s in specs if s.asset_key.startswith("hcb_") and s.sync_type == "dbt"}
-    assert hcb_dbt == {"marts_hcb", "marts_hcb_ysws_true_spend"}
+    assert hcb_dbt == {"derived_hcb", "derived_hcb_ysws_true_spend", "marts_hcb", "marts_hcb_ysws_true_spend"}
 
 
 def test_hcb_freshness_counts_successful_materializations_only():

@@ -25,6 +25,8 @@ import server as mcp_server  # noqa: E402
 CORE = [
     "base_hcb",
     "base_loops",
+    "derived_hackatime",
+    "derived_unified",
     "marts_hackatime",
     "marts_ops",
     "marts_unified",
@@ -71,8 +73,11 @@ def test_unfiltered_call_returns_a_compact_overview(monkeypatch, arguments):
     text, fake = _call(monkeypatch, arguments)
     fake.list_schemas.assert_awaited_once_with()
 
-    # core schemas in full (marts first, then base, then other), nothing else listed
-    assert _listed(text) == ["marts_hackatime", "marts_ops", "marts_unified", "base_hcb", "base_loops", "public"]
+    # core schemas in full (marts first, then derived, base, other), nothing else listed
+    assert _listed(text) == [
+        "marts_hackatime", "marts_ops", "marts_unified", "derived_hackatime", "derived_unified",
+        "base_hcb", "base_loops", "public",
+    ]
     assert "base_airtable_base_0001" not in text
     assert "base_orchard_program_001" not in text
     assert f"{len(WAREHOUSE)} total" in text
@@ -94,9 +99,11 @@ def test_overview_says_how_to_browse_the_collapsed_namespaces(monkeypatch):
 def test_overview_groups_core_schemas_and_keeps_unknown_ones(monkeypatch):
     text, _ = _call(monkeypatch, {})
     marts = text.index("Modelled tables (marts_*, prefer these), 3:")
+    derived = text.index("Tables behind the marts views (derived_*, same rows and names), 2:")
     base = text.index("Raw source data (base_*), 2:")
     other = text.index("Other schemas, 1:")
-    assert marts < text.index("marts_ops") < base < text.index("base_hcb") < other < text.index("public")
+    assert marts < text.index("marts_ops") < derived < text.index("derived_unified") < base
+    assert base < text.index("base_hcb") < other < text.index("public")
 
 
 def test_overview_with_empty_namespaces(monkeypatch):
@@ -125,11 +132,12 @@ def test_overview_of_an_empty_warehouse(monkeypatch):
 
 
 def test_group_schemas_loses_nothing():
-    schemas = WAREHOUSE + ["Base_Airtable_Mixed", "MARTS_upper", "base_", "basement"]
+    schemas = WAREHOUSE + ["Base_Airtable_Mixed", "MARTS_upper", "Derived_Upper", "base_", "basement"]
     groups = warehouse_db.group_schemas(schemas)
     assert sorted(sum(groups.values(), [])) == sorted(schemas)
     assert "Base_Airtable_Mixed" in groups["base_airtable_"]
     assert "MARTS_upper" in groups["marts"]
+    assert "Derived_Upper" in groups["derived"]
     assert "base_" in groups["base"]
     assert "basement" in groups["other"]
 

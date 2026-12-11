@@ -215,6 +215,7 @@ def cluster(tmp_path_factory):
             cur.execute(f"CREATE SCHEMA base_hcb AUTHORIZATION {SYNC_ROLE}")
             # The reader's other schema, made by dbt in production.
             cur.execute(f"CREATE SCHEMA marts_hcb AUTHORIZATION {SYNC_ROLE}")
+            cur.execute(f"CREATE SCHEMA derived_hcb AUTHORIZATION {SYNC_ROLE}")
             reader = schema_reader.READERS["hcb_growth"]
             cur.execute(f"CREATE ROLE {reader.role} LOGIN NOINHERIT")
             cur.execute(schema_reader.render_grants_sql(reader))

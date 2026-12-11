@@ -532,13 +532,16 @@ def check_catalog(cur, phase: str = "after") -> list[str]:
     schemas = wc.load_schemas()
     if phase == "before":
         expected = {
-            s.phase1_name for s in schemas if s.status not in ("drop_phase1", "new_phase2")
+            s.phase1_name for s in schemas if s.status not in ("drop_phase1", "new_phase2", "new_phase3")
         }
     else:
-        expected = {s.name for s in schemas if s.exists_after_phase2}
+        expected = {s.name for s in schemas if s.exists_after_phase2 and not s.new_in_phase3}
+    # Phase 3 (scripts/derived_layer_cutover.py) adds the derived_* schemas; they
+    # may exist or not here, and that script's check-catalog requires them.
+    phase3 = {s.name for s in schemas if s.new_in_phase3}
     dynamic = set().union(*dynamic_schema_names(cur).values())
     failures = []
-    undeclared = sorted(live - expected - dynamic)
+    undeclared = sorted(live - expected - dynamic - phase3)
     missing = sorted(expected - live)
     collisions = sorted(dynamic & {s.name for s in schemas})
     if undeclared:

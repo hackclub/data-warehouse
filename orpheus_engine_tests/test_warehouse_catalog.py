@@ -29,7 +29,7 @@ BY_NAME = {s.name: s for s in SCHEMAS}
 DOCUMENT = wc.load_catalog_document()
 
 _SLING_OBJECT_RE = re.compile(r'"object":\s*f?"([a-z0-9_]+)\.')
-_PHASE2_RE = re.compile(r"^(base|marts)_[a-z0-9]+(?:_[a-z0-9]+)*$")
+_PHASE2_RE = re.compile(r"^(base|derived|marts)_[a-z0-9]+(?:_[a-z0-9]+)*$")
 _IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 
 
@@ -66,8 +66,14 @@ def test_entry_values_are_valid(schema):
         assert schema.source_host is None, schema.name
     if schema.source == "dbt":
         assert schema.dbt_schema
-        old = schema.name if schema.dropped_in_phase1 else schema.previous_name
-        assert old == f"public_{schema.dbt_schema}"
+        if schema.layer == "derived":
+            # New in Phase 3: no name before it.
+            assert schema.new_in_phase3 and schema.previous_name is None, schema.name
+        else:
+            old = schema.name if schema.dropped_in_phase1 else schema.previous_name
+            assert old == f"public_{schema.dbt_schema}"
+    if schema.new_in_phase3:
+        assert schema.layer == "derived" and schema.previous_name is None, schema.name
     if schema.previous_name is not None:
         assert _IDENT_RE.match(schema.previous_name), schema.previous_name
         assert schema.previous_name != schema.name, schema.name
@@ -111,6 +117,8 @@ def test_phase2_naming_rules(schema):
             assert target.startswith("base_"), schema.name
         if schema.layer == "marts":
             assert target.startswith("marts_"), schema.name
+        if schema.layer == "derived":
+            assert target.startswith("derived_"), schema.name
     if schema.source == "sling" and schema.layer == "base":
         if schema.source_host == "orchard":
             assert target.startswith("base_orchard_"), schema.name
@@ -128,7 +136,7 @@ def test_phase2_naming_rules(schema):
         if schema.previous_name is not None and schema.previous_name.startswith("airtable_"):
             assert target == f"base_{schema.previous_name}"
     if schema.source == "dbt":
-        assert target == f"marts_{schema.dbt_schema.removesuffix('_analytics')}"
+        assert target == f"{schema.layer}_{schema.dbt_schema.removesuffix('_analytics')}"
 
 
 def test_phase2_exceptions():
@@ -210,7 +218,7 @@ def test_hidden_schemas_are_hidden():
             assert schema.discoverable is False, schema.name
             assert schema.access != "agents", schema.name
         if schema.discoverable:
-            assert schema.access == "agents" and schema.layer in ("base", "marts"), schema.name
+            assert schema.access == "agents" and schema.layer in wc.DATA_LAYERS, schema.name
 
 
 def test_warehouse_mcp_hides_exactly_the_catalogs_hidden_schemas():
@@ -339,15 +347,41 @@ def _dbt_schemas() -> set[str]:
 
 
 def test_every_dbt_schema_is_declared():
+    """dbt builds each model's table in derived_<domain> (macros/generate_schema_name.sql)
+    and its view in marts_<domain> (macros/mart_views.sql); both are declared."""
     dbt_schemas = _dbt_schemas()
     assert dbt_schemas
     for schema in dbt_schemas:
-        target = f"marts_{schema.removesuffix('_analytics')}"  # macros/generate_schema_name.sql
-        entry = BY_NAME.get(target)
-        assert entry is not None, f"dbt builds {target}; declare it"
-        assert entry.source == "dbt" and entry.status == "live" and entry.dbt_schema == schema
+        domain = schema.removesuffix("_analytics")
+        derived = BY_NAME.get(f"derived_{domain}")
+        assert derived is not None, f"dbt builds derived_{domain}; declare it"
+        assert (derived.source, derived.layer, derived.dbt_schema) == ("dbt", "derived", schema)
+        assert derived.status == "new_phase3" and derived.discoverable and derived.access == "agents"
+        marts = BY_NAME.get(f"marts_{domain}")
+        assert marts is not None, f"dbt publishes views in marts_{domain}; declare it"
+        assert (marts.source, marts.layer, marts.status, marts.dbt_schema) == ("dbt", "marts", "live", schema)
+        assert marts.domain == derived.domain
+        assert f"derived_{domain}" in marts.comment and f"marts_{domain}" in derived.comment
     live = {s.dbt_schema for s in SCHEMAS if s.source == "dbt" and s.status == "live"}
     assert live == dbt_schemas, live ^ dbt_schemas
+    derived = {s.dbt_schema for s in SCHEMAS if s.layer == "derived"}
+    assert derived == dbt_schemas, derived ^ dbt_schemas
+    assert [(d, m) for _, d, m in wc.derived_marts_pairs()] == sorted(
+        (f"derived_{s.removesuffix('_analytics')}", f"marts_{s.removesuffix('_analytics')}") for s in dbt_schemas
+    )
+
+
+def test_layers_match_the_personal_data_warehouse_and_hcb_crm():
+    """base_* -> derived_* -> marts_*, and the same hidden schemas."""
+    assert wc.DATA_LAYERS == ("base", "derived", "marts")
+    assert list(DOCUMENT["layers"])[:3] == ["base", "derived", "marts"]
+    assert set(wc.DATA_LAYERS).isdisjoint(wc.HIDDEN_LAYERS)
+    layers = {s.layer for s in SCHEMAS if s.discoverable}
+    assert layers == set(wc.DATA_LAYERS)
+    macro = (REPO_ROOT / "orpheus_engine_dbt" / "macros" / "generate_schema_name.sql").read_text()
+    assert "derived_{{ dbt_schema_domain(custom_schema_name) }}" in macro
+    project = (REPO_ROOT / "orpheus_engine_dbt" / "dbt_project.yml").read_text()
+    assert "{{ publish_mart_view() }}" in project
 
 
 def test_every_schema_the_code_creates_is_declared():
@@ -434,9 +468,9 @@ def test_phase2_renames_are_complete():
         assert kept not in renames
     assert not set(renames) & set(wc.phase1_dropped_schemas())
     # Every schema that exists before Phase 2 is renamed, kept or split: none is lost.
-    before = {s.phase1_name for s in SCHEMAS if s.status not in ("drop_phase1", "new_phase2")}
+    before = {s.phase1_name for s in SCHEMAS if s.status not in ("drop_phase1", "new_phase2", "new_phase3")}
     kept = {s.name for s in SCHEMAS if s.exists_after_phase2 and s.previous_name is None
-            and s.status != "new_phase2"}
+            and s.status not in ("new_phase2", "new_phase3")}
     assert before == set(renames) | kept | {"warehouse_metadata"}
 
 

@@ -2,8 +2,8 @@
 
 ``hc_warehouse_ops`` owns three tables of its own and may otherwise read and
 write only the sync bookkeeping below. It has no predefined role such as
-``pg_read_all_data``: it cannot read mirrored data (``base_*``, ``marts_*``
-other than ``marts_ops``), ``private.orchard_sync_targets`` or any other
+``pg_read_all_data``: it cannot read mirrored data (``base_*``, ``derived_*``,
+``marts_*`` other than ``marts_ops``), ``private.orchard_sync_targets`` or any other
 credential table. ``scripts/provision_warehouse_ops_login.py`` renders this
 into SQL for the admin step; the tests run it on a throwaway Postgres.
 """

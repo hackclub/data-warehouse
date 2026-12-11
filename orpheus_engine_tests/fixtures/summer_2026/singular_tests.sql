@@ -1,7 +1,8 @@
 -- Minimal contracts for the relations referenced by Summer singular tests.
 -- In particular the hourly log exposes activity_hour, not activity_date.
-CREATE SCHEMA marts_summer_2026;
-SET search_path = marts_summer_2026;
+-- dbt tests ref() the tables, which dbt builds in derived_summer_2026.
+CREATE SCHEMA derived_summer_2026;
+SET search_path = derived_summer_2026;
 CREATE TABLE summer_unified_time_log (
     activity_hour timestamptz, program_name text, user_email text,
     raw_hours_logged numeric, logging_method text, dau numeric, dau_deduped numeric

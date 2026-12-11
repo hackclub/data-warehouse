@@ -82,11 +82,14 @@ COLLAPSED_SCHEMA_PREFIXES = ("base_orchard_", "base_airtable_")
 def group_schemas(schemas: List[str]) -> Dict[str, List[str]]:
     """Split schema names into the list_schemas overview groups, losing none.
 
-    Groups: ``marts`` (marts_*), ``base`` (other base_*), ``base_orchard_`` and
-    ``base_airtable_`` (the collapsed namespaces) and ``other`` (everything else).
+    Groups follow the warehouse layers (warehouse_catalog.json): ``marts``
+    (marts_*, the stable views), ``derived`` (derived_*, the dbt models' tables
+    behind them), ``base`` (other base_*), ``base_orchard_`` and ``base_airtable_``
+    (the collapsed namespaces) and ``other`` (everything else).
     """
     groups: Dict[str, List[str]] = {
         "marts": [],
+        "derived": [],
         "base": [],
         "base_orchard_": [],
         "base_airtable_": [],
@@ -99,6 +102,8 @@ def group_schemas(schemas: List[str]) -> Dict[str, List[str]]:
             groups[collapsed].append(schema)
         elif low.startswith("marts_"):
             groups["marts"].append(schema)
+        elif low.startswith("derived_"):
+            groups["derived"].append(schema)
         elif low.startswith("base_"):
             groups["base"].append(schema)
         else:

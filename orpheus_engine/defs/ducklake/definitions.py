@@ -1469,6 +1469,70 @@ def ensure_schema_exists_ducklake(conn: duckdb.DuckDBPyConnection, schema: str):
     conn.execute(f'CREATE SCHEMA IF NOT EXISTS ducklake."{schema}"')
 
 
+# Views marts_<domain>.<name> over the derived_<domain>.<name> table of the same
+# name: the dbt layout since the derived layer (orpheus_engine_dbt/macros/mart_views.sql).
+MART_VIEWS_SQL = r"""
+    SELECT vn.nspname, v.relname, tn.nspname
+    FROM pg_class v
+    JOIN pg_namespace vn ON vn.oid = v.relnamespace
+    JOIN pg_namespace tn ON tn.nspname = 'derived_' || substr(vn.nspname, length('marts_') + 1)
+    JOIN pg_class t ON t.relnamespace = tn.oid AND t.relname = v.relname AND t.relkind = 'r'
+    WHERE v.relkind = 'v' AND vn.nspname LIKE 'marts\_%'
+    ORDER BY 1, 2
+"""
+
+
+def get_mart_views(conn) -> List[Tuple[str, str, str]]:
+    """(marts schema, name, derived schema) for every marts view over a derived table."""
+    with conn.cursor() as cur:
+        cur.execute(MART_VIEWS_SQL)
+        return [(m, name, d) for m, name, d in cur.fetchall()]
+
+
+def _quote_duck(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def publish_mart_views_ducklake(
+    duck_conn: duckdb.DuckDBPyConnection, mart_views: Sequence[Tuple[str, str, str]], log=logger
+) -> Dict[str, Any]:
+    """Give DuckLake the warehouse's marts_* views, so its readers keep those names.
+
+    The sync copies tables only (pg_tables), so dbt's tables arrive under
+    derived_<domain>. For each marts view over a derived table that DuckLake
+    has, this drops the marts_* table an earlier sync copied (it stopped
+    changing when the table moved) and creates the view in its place. The view
+    names its table without a catalog, so it works however a reader attaches
+    the lake.
+    """
+    published, missing, failed = 0, [], []
+    for marts_schema, name, derived_schema in mart_views:
+        if not table_exists_in_ducklake(duck_conn, derived_schema, name):
+            missing.append(f"{derived_schema}.{name}")
+            continue
+        target = f"ducklake.{_quote_duck(marts_schema)}.{_quote_duck(name)}"
+        try:
+            ensure_schema_exists_ducklake(duck_conn, marts_schema)
+            kind = duck_conn.execute(
+                "SELECT table_type FROM information_schema.tables "
+                "WHERE table_catalog = 'ducklake' AND table_schema = ? AND table_name = ?",
+                [marts_schema, name],
+            ).fetchone()
+            if kind and kind[0] == "BASE TABLE":
+                duck_conn.execute(f"DROP TABLE {target}")
+            duck_conn.execute(
+                f"CREATE OR REPLACE VIEW {target} AS "
+                f"SELECT * FROM {_quote_duck(derived_schema)}.{_quote_duck(name)}"
+            )
+            published += 1
+        except Exception as exc:  # one bad view must not stop the others
+            failed.append(f"{marts_schema}.{name}: {exc}")
+            log.warning(f"  Could not publish DuckLake view {marts_schema}.{name}: {exc}")
+    if missing:
+        log.info(f"  {len(missing)} marts views wait for their derived table in DuckLake: {missing[:5]}")
+    return {"published": published, "missing": missing, "failed": failed}
+
+
 def sync_table_schema(
     pg_conn,
     duck_conn: duckdb.DuckDBPyConnection,
@@ -2919,6 +2983,21 @@ def _ducklake_sync_impl(context: dg.AssetExecutionContext) -> dg.Output[None]:
         signal.signal(signal.SIGTERM, original_sigterm)
         signal.signal(signal.SIGINT, original_sigint)
     
+    # The marts_* views over the derived_* tables just synced.
+    mart_view_result: Dict[str, Any] = {"published": 0, "missing": [], "failed": []}
+    if not progress.terminated and DEBUG_SYNC_TABLE_PATTERNS is None:
+        pg_conn = get_warehouse_connection()
+        try:
+            mart_views = get_mart_views(pg_conn)
+        finally:
+            pg_conn.close()
+        duck_conn = get_ducklake_connection()
+        try:
+            mart_view_result = publish_mart_views_ducklake(duck_conn, mart_views, log)
+        finally:
+            cleanup_ducklake_connection(duck_conn)
+        log.info(f"✓ DuckLake marts views: {mart_view_result['published']} of {len(mart_views)}")
+
     # Final statistics
     final_snapshot = progress.get_snapshot()
     
@@ -2993,6 +3072,8 @@ def _ducklake_sync_impl(context: dg.AssetExecutionContext) -> dg.Output[None]:
             "num_workers": num_workers,
             "total_seconds": total_time,
             "terminated": was_terminated,
+            "mart_views_published": mart_view_result["published"],
+            "mart_views_failed": len(mart_view_result["failed"]),
         },
     )
 

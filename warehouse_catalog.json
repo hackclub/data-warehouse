@@ -1,9 +1,10 @@
 {
   "version": 2,
-  "description": "Every schema in the Hack Club warehouse under its name from Phase 2 on: its layer, its name before Phase 2 (previous_name), whether agents discover it, who may read it, and what it holds. (previous_name, name) is the one old-to-new mapping every follow-up reads. orpheus_engine_tests/test_warehouse_catalog.py checks it against the code; scripts/schema_reorg_cutover.py renames previous_name to name and checks a live database against it.",
+  "description": "Every schema in the Hack Club warehouse under its name from Phase 2 on: its layer, its name before Phase 2 (previous_name), whether agents discover it, who may read it, and what it holds. Three data layers, as in the personal data warehouse and HCB CRM: base_* (source data), derived_* (the dbt models' tables) and marts_* (stable views consumers read). (previous_name, name) is the one old-to-new mapping every follow-up reads. orpheus_engine_tests/test_warehouse_catalog.py checks it against the code; scripts/schema_reorg_cutover.py renames previous_name to name and checks a live database against it.",
   "layers": {
     "base": "Faithful source data: Sling mirrors, dlt and Dagster syncs, Fivetran snapshots.",
-    "marts": "Modelled, stable interfaces for analysis (dbt models and marts_ops).",
+    "derived": "Modelled tables: dbt materializes every model in derived_<domain> (orpheus_engine_dbt/macros/generate_schema_name.sql). Readable by agents; consumers should read the marts_<domain> view of the same name.",
+    "marts": "Stable read interfaces: marts_<domain>.<model> is a security_invoker view over derived_<domain>.<model> that dbt keeps in step on every run (orpheus_engine_dbt/macros/mart_views.sql), and marts_ops holds the freshness views.",
     "ops": "Operational schemas, not analysis data: sync machinery (ops: staging tables, sync state) and Metabase uploads (ops_metabase_uploads). Hidden from discovery.",
     "private": "Credentials a sync needs. Row-level security with no policy. Hidden.",
     "internal": "Implementation-only objects such as extensions. Hidden.",
@@ -18,7 +19,7 @@
     "sling": "Sling mirror of a program's Postgres database (orpheus_engine/defs/sling).",
     "dlt": "dlt load (orpheus_engine/defs/dlt).",
     "dagster": "Written by a Dagster asset's own code.",
-    "dbt": "dbt model schema public_<schema> (orpheus_engine_dbt).",
+    "dbt": "dbt model schema <schema>_analytics (orpheus_engine_dbt): tables in derived_<schema>, views in marts_<schema>; public_<schema>_analytics before Phase 2.",
     "fivetran": "Fivetran connector.",
     "metabase": "Metabase uploads.",
     "postgres": "Postgres itself or an extension.",
@@ -34,7 +35,8 @@
     "new_phase1": "Created by Phase 1 (scripts/phase1_schema_prep.py).",
     "drop_phase1": "Dropped during Phase 1 landing; phase2_name is null.",
     "new_phase2": "Created by the Phase 2 cutover (scripts/schema_reorg_cutover.py).",
-    "drop_phase2": "Emptied and dropped by the Phase 2 cutover."
+    "drop_phase2": "Emptied and dropped by the Phase 2 cutover.",
+    "new_phase3": "Created by Phase 3, the derived layer: dbt builds its tables there and marts_<domain> keeps a view of each (scripts/derived_layer_cutover.py)."
   },
   "hidden_schemas": [
     "internal",
@@ -1492,6 +1494,138 @@
       "comment": "Zoom meetings, participants and usage reports."
     },
     {
+      "name": "derived_finance_2026",
+      "layer": "derived",
+      "domain": "finance_2026_analytics",
+      "source": "dbt",
+      "status": "new_phase3",
+      "discoverable": true,
+      "access": "agents",
+      "comment": "Tables behind the marts_finance_2026 views (dbt models finance_2026_analytics/*). 2026 finance rollups (major gifts, monthly summary) and sheet freshness from finance_2026. Query marts_finance_2026; dbt rebuilds these tables each run.",
+      "dbt_schema": "finance_2026_analytics"
+    },
+    {
+      "name": "derived_gdpr",
+      "layer": "derived",
+      "domain": "gdpr_analytics",
+      "source": "dbt",
+      "status": "new_phase3",
+      "discoverable": true,
+      "access": "agents",
+      "comment": "Tables behind the marts_gdpr views (dbt models gdpr_analytics/*). GDPR request tracking. Query marts_gdpr; dbt rebuilds these tables each run.",
+      "dbt_schema": "gdpr_analytics"
+    },
+    {
+      "name": "derived_hackatime",
+      "layer": "derived",
+      "domain": "hackatime_analytics",
+      "source": "dbt",
+      "status": "new_phase3",
+      "discoverable": true,
+      "access": "agents",
+      "comment": "Tables behind the marts_hackatime views (dbt models hackatime_analytics/*). Hackatime daily and hourly activity rollups, and a users table (id, Slack ID, sign-up time). Query marts_hackatime; dbt rebuilds these tables each run.",
+      "dbt_schema": "hackatime_analytics"
+    },
+    {
+      "name": "derived_hackatime_legacy",
+      "layer": "derived",
+      "domain": "hackatime_legacy_analytics",
+      "source": "dbt",
+      "status": "new_phase3",
+      "discoverable": true,
+      "access": "agents",
+      "comment": "Tables behind the marts_hackatime_legacy views (dbt models hackatime_legacy_analytics/*). Legacy Hackatime hourly project activity. Query marts_hackatime_legacy; dbt rebuilds these tables each run.",
+      "dbt_schema": "hackatime_legacy_analytics"
+    },
+    {
+      "name": "derived_hcb",
+      "layer": "derived",
+      "domain": "hcb_analytics",
+      "source": "dbt",
+      "status": "new_phase3",
+      "discoverable": true,
+      "access": "agents",
+      "comment": "Tables behind the marts_hcb views (dbt models hcb_analytics/*). HCB ledger, organizations, users and positions modelled from the hcb mirror. Query marts_hcb; dbt rebuilds these tables each run.",
+      "dbt_schema": "hcb_analytics"
+    },
+    {
+      "name": "derived_hcb_ysws_true_spend",
+      "layer": "derived",
+      "domain": "hcb_ysws_true_spend_analytics",
+      "source": "dbt",
+      "status": "new_phase3",
+      "discoverable": true,
+      "access": "agents",
+      "comment": "Tables behind the marts_hcb_ysws_true_spend views (dbt models hcb_ysws_true_spend_analytics/*). YSWS true spend: grant and other spend by program from HCB. Query marts_hcb_ysws_true_spend; dbt rebuilds these tables each run.",
+      "dbt_schema": "hcb_ysws_true_spend_analytics"
+    },
+    {
+      "name": "derived_infra_ticketing",
+      "layer": "derived",
+      "domain": "infra_ticketing_analytics",
+      "source": "dbt",
+      "status": "new_phase3",
+      "discoverable": true,
+      "access": "agents",
+      "comment": "Tables behind the marts_infra_ticketing views (dbt models infra_ticketing_analytics/*). Infrastructure ticket tracking. Query marts_infra_ticketing; dbt rebuilds these tables each run.",
+      "dbt_schema": "infra_ticketing_analytics"
+    },
+    {
+      "name": "derived_moderation",
+      "layer": "derived",
+      "domain": "moderation_analytics",
+      "source": "dbt",
+      "status": "new_phase3",
+      "discoverable": true,
+      "access": "agents",
+      "comment": "Tables behind the marts_moderation views (dbt models moderation_analytics/*). Moderation (FD) case tracking. Query marts_moderation; dbt rebuilds these tables each run.",
+      "dbt_schema": "moderation_analytics"
+    },
+    {
+      "name": "derived_spring_2026",
+      "layer": "derived",
+      "domain": "spring_2026_analytics",
+      "source": "dbt",
+      "status": "new_phase3",
+      "discoverable": true,
+      "access": "agents",
+      "comment": "Tables behind the marts_spring_2026 views (dbt models spring_2026_analytics/*). Spring 2026 program analytics. Query marts_spring_2026; dbt rebuilds these tables each run.",
+      "dbt_schema": "spring_2026_analytics"
+    },
+    {
+      "name": "derived_stardance",
+      "layer": "derived",
+      "domain": "stardance_analytics",
+      "source": "dbt",
+      "status": "new_phase3",
+      "discoverable": true,
+      "access": "agents",
+      "comment": "Tables behind the marts_stardance views (dbt models stardance_analytics/*). Stardance sign-up journey funnel. Query marts_stardance; dbt rebuilds these tables each run.",
+      "dbt_schema": "stardance_analytics"
+    },
+    {
+      "name": "derived_summer_2026",
+      "layer": "derived",
+      "domain": "summer_2026_analytics",
+      "source": "dbt",
+      "status": "new_phase3",
+      "discoverable": true,
+      "access": "agents",
+      "comment": "Tables behind the marts_summer_2026 views (dbt models summer_2026_analytics/*). Summer 2026 daily active users and dashboard totals. Query marts_summer_2026; dbt rebuilds these tables each run.",
+      "dbt_schema": "summer_2026_analytics"
+    },
+    {
+      "name": "derived_unified",
+      "layer": "derived",
+      "domain": "unified_analytics",
+      "source": "dbt",
+      "status": "new_phase3",
+      "discoverable": true,
+      "access": "agents",
+      "comment": "Tables behind the marts_unified views (dbt models unified_analytics/*). Cross-program identity layer: one row per Hack Clubber, every event, and first-meaningful-event attribution. Query marts_unified; dbt rebuilds these tables each run.",
+      "dbt_schema": "unified_analytics"
+    },
+    {
       "name": "finance_2026",
       "layer": "base",
       "domain": "finance_2026",
@@ -1531,7 +1665,7 @@
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "2026 finance rollups (major gifts, monthly summary) and sheet freshness from finance_2026.",
+      "comment": "2026 finance rollups (major gifts, monthly summary) and sheet freshness from finance_2026. Views over derived_finance_2026.",
       "dbt_schema": "finance_2026_analytics"
     },
     {
@@ -1543,7 +1677,7 @@
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "GDPR request tracking.",
+      "comment": "GDPR request tracking. Views over derived_gdpr.",
       "dbt_schema": "gdpr_analytics"
     },
     {
@@ -1555,7 +1689,7 @@
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Hackatime daily and hourly activity rollups, and a users table (id, Slack ID, sign-up time).",
+      "comment": "Hackatime daily and hourly activity rollups, and a users table (id, Slack ID, sign-up time). Views over derived_hackatime.",
       "dbt_schema": "hackatime_analytics"
     },
     {
@@ -1567,7 +1701,7 @@
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Legacy Hackatime hourly project activity.",
+      "comment": "Legacy Hackatime hourly project activity. Views over derived_hackatime_legacy.",
       "dbt_schema": "hackatime_legacy_analytics"
     },
     {
@@ -1579,7 +1713,7 @@
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "HCB ledger, organizations, users and positions modelled from the hcb mirror.",
+      "comment": "HCB ledger, organizations, users and positions modelled from the hcb mirror. Views over derived_hcb.",
       "dbt_schema": "hcb_analytics"
     },
     {
@@ -1591,7 +1725,7 @@
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "YSWS true spend: grant and other spend by program from HCB.",
+      "comment": "YSWS true spend: grant and other spend by program from HCB. Views over derived_hcb_ysws_true_spend.",
       "dbt_schema": "hcb_ysws_true_spend_analytics"
     },
     {
@@ -1603,7 +1737,7 @@
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Infrastructure ticket tracking.",
+      "comment": "Infrastructure ticket tracking. Views over derived_infra_ticketing.",
       "dbt_schema": "infra_ticketing_analytics"
     },
     {
@@ -1615,7 +1749,7 @@
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Moderation (FD) case tracking.",
+      "comment": "Moderation (FD) case tracking. Views over derived_moderation.",
       "dbt_schema": "moderation_analytics"
     },
     {
@@ -1638,7 +1772,7 @@
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Spring 2026 program analytics.",
+      "comment": "Spring 2026 program analytics. Views over derived_spring_2026.",
       "dbt_schema": "spring_2026_analytics"
     },
     {
@@ -1650,7 +1784,7 @@
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Stardance sign-up journey funnel.",
+      "comment": "Stardance sign-up journey funnel. Views over derived_stardance.",
       "dbt_schema": "stardance_analytics"
     },
     {
@@ -1662,7 +1796,7 @@
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Summer 2026 daily active users and dashboard totals.",
+      "comment": "Summer 2026 daily active users and dashboard totals. Views over derived_summer_2026.",
       "dbt_schema": "summer_2026_analytics"
     },
     {
@@ -1674,7 +1808,7 @@
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Cross-program identity layer: one row per Hack Clubber, every event, and first-meaningful-event attribution.",
+      "comment": "Cross-program identity layer: one row per Hack Clubber, every event, and first-meaningful-event attribution. Views over derived_unified.",
       "dbt_schema": "unified_analytics"
     },
     {

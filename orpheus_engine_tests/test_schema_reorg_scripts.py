@@ -202,7 +202,8 @@ LEGACY_FIVETRAN = "airtable_unified_ysws_projects_db_app3a5kjwyqxmlogh"
 def _phase1_schemas():
     """Every schema production has before Phase 2 (Phase 1 names), from the catalog."""
     return sorted(
-        s.phase1_name for s in wc.load_schemas() if s.status not in ("drop_phase1", "new_phase2")
+        s.phase1_name for s in wc.load_schemas()
+        if s.status not in ("drop_phase1", "new_phase2", "new_phase3")
     )
 
 

@@ -103,13 +103,18 @@ def server(tmp_path_factory):
             cur.execute("CREATE VIEW public.everyone_reads AS SELECT 1 AS one")
             cur.execute("GRANT SELECT ON public.everyone_reads TO PUBLIC")
         with running.as_sync() as conn, conn.cursor() as cur:
-            for schema in ("base_hcb", "marts_hcb", "base_loops"):
+            for schema in ("base_hcb", "derived_hcb", "marts_hcb", "base_loops"):
                 cur.execute(f"CREATE SCHEMA {schema}")
             cur.execute("CREATE TABLE base_hcb.fees (id int, reason text, amount_cents_as_decimal numeric)")
             cur.execute("INSERT INTO base_hcb.fees VALUES (1, 'REVENUE', 100)")
             cur.execute("CREATE VIEW base_hcb.revenue_fees AS SELECT * FROM base_hcb.fees WHERE reason = 'REVENUE'")
-            cur.execute("CREATE TABLE marts_hcb.ledger (org_id int, amount_cents bigint)")
-            cur.execute("INSERT INTO marts_hcb.ledger VALUES (1, 500)")
+            # The derived layer: dbt's table in derived_hcb, a security_invoker view
+            # in marts_hcb (orpheus_engine_dbt/macros/mart_views.sql).
+            cur.execute("CREATE TABLE derived_hcb.ledger (org_id int, amount_cents bigint)")
+            cur.execute("INSERT INTO derived_hcb.ledger VALUES (1, 500)")
+            cur.execute(
+                "CREATE VIEW marts_hcb.ledger WITH (security_invoker = true) AS SELECT * FROM derived_hcb.ledger"
+            )
             cur.execute("CREATE TABLE base_loops.audience (id int)")
         running.apply(provision.render_setup_sql(READER, _scram_sha256_verifier(PASSWORD)))
         yield running
@@ -138,7 +143,7 @@ def test_setup_sql_holds_only_a_verifier_and_no_broad_grant():
 
 
 def _assert_grants_both_schemas(sql: str) -> None:
-    for schema in ("base_hcb", "marts_hcb"):
+    for schema in ("base_hcb", "derived_hcb", "marts_hcb"):
         assert f'GRANT USAGE ON SCHEMA "{schema}" TO "hcb_growth_reader";' in sql
         assert f'GRANT SELECT ON ALL TABLES IN SCHEMA "{schema}" TO "hcb_growth_reader";' in sql
         for creator in provision.TABLE_CREATORS:
@@ -165,7 +170,8 @@ def test_grants_sql_keeps_the_password_and_drop_sql_undoes_every_grant():
 
 
 def test_hcb_growth_reader_reads_only_the_hcb_schemas():
-    assert READER.schemas == ("base_hcb", "marts_hcb")
+    # marts_hcb's views are security_invoker over derived_hcb's tables.
+    assert READER.schemas == ("base_hcb", "derived_hcb", "marts_hcb")
     # The HCB growth app's 6 warehouse assets, with room for a reconnect.
     assert READER.connection_limit == 8
     assert READER.url_env_var == "HC_WAREHOUSE_URL"
@@ -238,7 +244,7 @@ def test_other_schemas_are_refused(server, sql):
         "CREATE TABLE base_hcb.reader_made (i int)",
         "UPDATE marts_hcb.ledger SET org_id = org_id",
         "DELETE FROM marts_hcb.ledger",
-        "TRUNCATE marts_hcb.ledger",
+        "TRUNCATE derived_hcb.ledger",
         "CREATE TABLE marts_hcb.reader_made (i int)",
         "CREATE TEMP TABLE reader_temp (i int)",
         "CREATE SCHEMA reader_schema",
@@ -365,7 +371,7 @@ def test_grants_sql_brings_the_hcb_only_role_up_to_date_and_keeps_its_password(s
         probe_table=READER.probe_table, denied_tables=("marts_hcb.ledger", "base_loops.audience"),
     )
     revoke = provision.render_drop_sql(READER).split("DO $$ BEGIN")[0]
-    revoke = "\n".join(line for line in revoke.splitlines() if "marts_hcb" in line)
+    revoke = "\n".join(line for line in revoke.splitlines() if "marts_hcb" in line or "derived_hcb" in line)
     server.apply(f"BEGIN;\n{revoke}\nALTER ROLE {ROLE} CONNECTION LIMIT 5;\nCOMMIT;")
     try:
         with server.agent() as conn, conn.cursor() as cur:

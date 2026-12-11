@@ -195,6 +195,7 @@ def format_schema_overview(schemas: list[str]) -> str:
     ]
     sections = (
         ("marts", "Modelled tables (marts_*, prefer these)"),
+        ("derived", "Tables behind the marts views (derived_*, same rows and names)"),
         ("base", "Raw source data (base_*)"),
         ("other", "Other schemas"),
     )
@@ -431,8 +432,10 @@ async def list_tools() -> list[Tool]:
                 "List the schemas in the data warehouse.\n\n"
                 "Schemas are named by layer: base_<source> (raw source data), "
                 "base_orchard_<program> (Orchard program databases), base_airtable_<base> "
-                "(Airtable), marts_<subject> (modelled tables; prefer these).\n\n"
-                "With no arguments it returns an overview: every marts_* and other "
+                "(Airtable), derived_<subject> (the modelled tables dbt builds) and "
+                "marts_<subject> (a view of each derived table under its stable name; "
+                "prefer these).\n\n"
+                "With no arguments it returns an overview: every marts_*, derived_* and other "
                 "schema in full, and only counts for the many base_orchard_* "
                 "and base_airtable_* schemas. To browse those, pass prefix and/or "
                 "search, e.g. list_schemas(prefix='base_airtable_', search='ysws'). "

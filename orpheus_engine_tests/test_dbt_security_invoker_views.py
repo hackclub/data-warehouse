@@ -61,7 +61,9 @@ def _profiles(directory: Path, url: str, profile: str, schema: str = "public") -
     return directory
 
 
-def _run_dbt(args: list[str], cwd: Path, profiles_dir: Path, extra_env: dict | None = None):
+def _run_dbt(
+    args: list[str], cwd: Path, profiles_dir: Path, extra_env: dict | None = None, check: bool = True
+):
     env = {
         **os.environ,
         "DBT_SEND_ANONYMOUS_USAGE_STATS": "false",
@@ -72,7 +74,8 @@ def _run_dbt(args: list[str], cwd: Path, profiles_dir: Path, extra_env: dict | N
         [_dbt(), *args, "--profiles-dir", str(profiles_dir)],
         cwd=cwd, env=env, text=True, capture_output=True, timeout=600,
     )
-    assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
+    if check:
+        assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
     return result
 
 
@@ -183,4 +186,5 @@ def test_real_project_parses_and_compiles_with_the_macro(tmp_path, pg_url):
     assert "macro.orpheus_engine_dbt_project.postgres__create_view_as" in manifest
     journey = next(target.rglob("stardance_analytics/journey_user_stages.sql")).read_text()
     assert "public_loops_analytics" not in journey
-    assert '"marts_unified"."events"' in journey
+    # ref() reads the derived table, not the marts view over it (macros/mart_views.sql).
+    assert '"derived_unified"."events"' in journey
