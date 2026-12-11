@@ -276,6 +276,8 @@ def test_orphaned_running_rows_are_closed_by_the_next_run_real_postgres(ephemera
     assert rows[dead_a] == rows[dead_b] == (ORPHANED_RUN_STATUS, True, True)
     assert rows[orchard] == ("running", False, False)  # another source's rows are never touched
     assert rows[report.sync_run_id] == ("ok", True, False)
+    assert _n(conn, "SELECT (stats->>'orphaned_runs_closed')::int FROM ops.permission_sync_runs "
+                    "WHERE sync_run_id = %s", (report.sync_run_id,)) == 2
     warning = next(r.getMessage() for r in caplog.records if "airtable_permission_runs_orphaned" in r.getMessage())
     assert json.loads(warning)["sync_run_ids"] == [dead_a, dead_b]
 

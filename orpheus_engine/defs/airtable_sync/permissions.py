@@ -789,8 +789,8 @@ def sync_airtable_permissions(
         report = _run_locked(
             client, conn, account_id, run_id=run_id, started=started, scope=scope,
             allow_empty=allow_empty, secret_list=secret_list, max_workers=max_workers,
+            orphaned_runs_closed=len(orphaned),
         )
-        report.stats["orphaned_runs_closed"] = len(orphaned)
         return report
     finally:
         try:
@@ -810,6 +810,7 @@ def _run_locked(
     allow_empty: bool,
     secret_list: tuple[str, ...],
     max_workers: int | None,
+    orphaned_runs_closed: int = 0,
 ) -> PermissionSyncReport:
     collected: CollectedAirtablePermissions | None = None
     try:
@@ -853,6 +854,7 @@ def _run_locked(
         raise
     report.duration_ms = int((time.monotonic() - started) * 1000)
     report.stats.update({k: v for k, v in collected.stats.items()})
+    report.stats["orphaned_runs_closed"] = orphaned_runs_closed
     s = collected.stats
     finish_permission_run(
         conn,
