@@ -239,7 +239,7 @@ def full_warehouse(server):
         "END $$;",
     ]
     for name in ["ops", "private", "internal"] + managed:
-        owner = FIVETRAN if name in transfers or name in ("finance_2026", LEGACY_FIVETRAN) else SYNC
+        owner = FIVETRAN if name in transfers or name == "finance_2026" else SYNC
         statements += [
             f'CREATE SCHEMA "{name}" AUTHORIZATION {owner};',
             f'GRANT USAGE ON SCHEMA "{name}" TO "{AGENT.role}";',
@@ -308,6 +308,83 @@ def test_check_catalog_before_and_after(full_warehouse):
         assert cutover.check_catalog(cur, "before") != []
 
 
+def test_check_catalog_accepts_registered_native_sync_schemas(full_warehouse):
+    """Native Airtable/Orchard schemas pass when their sync's state table names them."""
+    _exec(full_warehouse, cutover.render_cutover_sql(cutover.select_renames()))
+    with full_warehouse.agent() as conn, conn.cursor() as cur:
+        # Before the native syncs ever ran, their state tables do not exist.
+        assert cutover.dynamic_schema_names(cur) == {"base_airtable_": set(), "base_orchard_": set()}
+        assert cutover.check_catalog(cur, "after") == []
+    _exec(full_warehouse, """
+        CREATE TABLE ops.airtable_sync_state (base_id text, table_id text, target_schema text);
+        CREATE TABLE ops.orchard_sync_state (database_id text, target_schema text);
+        CREATE TABLE ops.orchard_sync_table_status (database_id text, target_schema text, table_name text);
+        INSERT INTO ops.airtable_sync_state VALUES
+            ('appExample1', 'tbl1', 'base_airtable_example_one'),
+            ('appExample1', 'tbl2', 'base_airtable_example_one'),
+            ('appExample2', 'tbl1', 'base_airtable_example_two'),
+            ('appExample3', 'tbl1', NULL),
+            ('appExample4', 'tbl1', 'not_a_native_prefix');
+        INSERT INTO ops.orchard_sync_state VALUES ('db1', 'base_orchard_example_db');
+        -- A database the catalog sync has seen before its first data sync.
+        INSERT INTO ops.orchard_sync_table_status VALUES ('db2', 'base_orchard_example_new', 't');
+        CREATE SCHEMA base_airtable_example_one;
+        CREATE SCHEMA base_airtable_example_two;
+        CREATE SCHEMA base_orchard_example_db;
+        CREATE SCHEMA base_orchard_example_new;
+    """)
+    with full_warehouse.agent() as conn, conn.cursor() as cur:
+        assert cutover.dynamic_schema_names(cur) == {
+            "base_airtable_": {"base_airtable_example_one", "base_airtable_example_two"},
+            "base_orchard_": {"base_orchard_example_db", "base_orchard_example_new"},
+        }
+        assert cutover.check_catalog(cur, "after") == []
+
+    # A schema with a native prefix that no sync registered is still undeclared,
+    # and so is a registered name without the family's prefix.
+    _exec(full_warehouse, "CREATE SCHEMA base_airtable_stray; CREATE SCHEMA not_a_native_prefix;")
+    with full_warehouse.agent() as conn, conn.cursor() as cur:
+        (failure,) = cutover.check_catalog(cur, "after")
+    assert "not in warehouse_catalog.json" in failure
+    assert "base_airtable_stray" in failure and "not_a_native_prefix" in failure
+    assert "example" not in failure
+    _exec(full_warehouse, "DROP SCHEMA base_airtable_stray; DROP SCHEMA not_a_native_prefix;")
+
+    # A native sync writing a schema the catalog lists as another source's fails.
+    _exec(full_warehouse, "INSERT INTO ops.airtable_sync_state VALUES ('appExample5', 'tbl1', 'base_airtable_arcade')")
+    with full_warehouse.agent() as conn, conn.cursor() as cur:
+        (failure,) = cutover.check_catalog(cur, "after")
+    assert "registered by a native sync" in failure and "base_airtable_arcade" in failure
+
+
+def test_check_catalog_cli_reports_native_schema_counts(monkeypatch, capsys):
+    class Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class Conn:
+        def cursor(self):
+            return Cursor()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cutover, "_connect_readonly", lambda env_file: Conn())
+    monkeypatch.setattr(cutover, "check_catalog", lambda cur, phase: [])
+    monkeypatch.setattr(
+        cutover,
+        "dynamic_schema_names",
+        lambda cur: {"base_airtable_": {"base_airtable_a", "base_airtable_b"}, "base_orchard_": {"base_orchard_c"}},
+    )
+    assert cutover.main(["check-catalog", "--env-file", "unused.env", "--phase", "after"]) == 0
+    out = capsys.readouterr().out
+    assert "2 base_airtable_*" in out and "1 base_orchard_*" in out
+    assert "0 failures" in out
+
+
 def test_full_cutover_does_every_step_keeps_grants_and_rolls_back(full_warehouse):
     renames = cutover.select_renames()
     assert len(renames) == len(wc.phase2_renames()) == 119
@@ -327,12 +404,12 @@ def test_full_cutover_does_every_step_keeps_grants_and_rolls_back(full_warehouse
         "FROM pg_class WHERE relnamespace = n.oid AND relkind = 'r') FROM pg_namespace n "
         "WHERE nspname = 'base_airtable_arcade'",
     ) == [(SYNC, [SYNC])]
-    # finance_2026 and the kept Fivetran copy are untouched.
+    # finance_2026 is untouched.
     assert _fetch(
         full_warehouse,
-        "SELECT nspname, pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname IN (%s, %s) ORDER BY 1",
-        (LEGACY_FIVETRAN, "finance_2026"),
-    ) == [(LEGACY_FIVETRAN, FIVETRAN), ("finance_2026", FIVETRAN)]
+        "SELECT nspname, pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = %s",
+        ("finance_2026",),
+    ) == [("finance_2026", FIVETRAN)]
     # Grants and column grants moved with the schemas.
     assert _fetch(
         full_warehouse,
@@ -478,6 +555,13 @@ def test_drop_recreated_dlt_schemas_refuses_dependents_and_other_owners(full_war
 
 
 def test_drop_legacy_unified_ysws_is_restrict(full_warehouse):
+    # Dropped in production on 2026-12-10, so the catalog (and the fixture) no
+    # longer has it; recreate it to show the step never drops a schema with tables.
+    _exec(
+        full_warehouse,
+        f'CREATE SCHEMA "{LEGACY_FIVETRAN}" AUTHORIZATION {FIVETRAN}; '
+        f'CREATE TABLE "{LEGACY_FIVETRAN}".t (id int);',
+    )
     with pytest.raises(psycopg2.errors.DependentObjectsStillExist):
         _exec(full_warehouse, cutover.render_drop_legacy_unified_ysws_sql())
     _exec(full_warehouse, f'DROP TABLE "{LEGACY_FIVETRAN}".t')

@@ -133,19 +133,21 @@ def test_phase2_naming_rules(schema):
 
 def test_phase2_exceptions():
     exceptions = DOCUMENT["phase2_exceptions"]
-    assert set(exceptions) == {
-        "finance_2026", "public", "airtable_unified_ysws_projects_db_app3a5kjwyqxmlogh",
-    }
+    assert set(exceptions) == {"finance_2026", "public"}
     finance = BY_NAME["finance_2026"]
     assert (finance.source, finance.status, finance.previous_name) == ("fivetran", "live", None)
     assert "Fivetran" in finance.phase2_note
     live_fivetran = [s.name for s in SCHEMAS if s.source == "fivetran" and s.status == "live"]
     assert live_fivetran == ["finance_2026"]
-    # The old Fivetran copy of the Unified YSWS base keeps its name until the
-    # Metabase follow-up repoints its cards, then is dropped.
-    legacy = BY_NAME["airtable_unified_ysws_projects_db_app3a5kjwyqxmlogh"]
-    assert legacy.previous_name is None and legacy.phase2_owner is None
-    assert "Metabase" in legacy.phase2_note
+
+
+def test_dropped_legacy_unified_ysws_snapshot_is_gone():
+    """The old Fivetran copy of the Unified YSWS base was dropped after Metabase
+    moved to base_airtable_unified_ysws_projects_db, so the catalog no longer lists it."""
+    legacy = "airtable_unified_ysws_projects_db_app3a5kjwyqxmlogh"
+    assert legacy not in BY_NAME
+    assert legacy not in DOCUMENT["phase2_exceptions"]
+    assert "base_airtable_unified_ysws_projects_db" in BY_NAME
 
 
 def test_named_phase2_targets():
@@ -365,6 +367,40 @@ def test_every_schema_the_code_creates_is_declared():
         assert BY_NAME[name].exists_after_phase2, f"{path} still uses dropped schema {name!r}"
 
 
+def test_dynamic_schema_families_match_the_native_syncs():
+    """The native Airtable and Orchard syncs name their schemas at run time; the
+    catalog declares each family by prefix and the state tables that list them."""
+    from orpheus_engine.defs.airtable_sync import engine as airtable_engine
+    from orpheus_engine.defs.orchard_sync import approvals as orchard_approvals
+    from orpheus_engine.defs.orchard_sync import config as orchard_config
+    from orpheus_engine.defs.orchard_sync import state as orchard_state
+
+    families = {f.prefix: f for f in wc.dynamic_schema_families()}
+    assert set(families) == {airtable_engine.AIRTABLE_TARGET_PREFIX, orchard_config.ORCHARD_TARGET_PREFIX}
+
+    airtable = families[airtable_engine.AIRTABLE_TARGET_PREFIX]
+    assert [(r.table, r.column) for r in airtable.registries] == [
+        (airtable_engine.SYNC_STATE_TABLE, "target_schema"),
+    ]
+    orchard = families[orchard_config.ORCHARD_TARGET_PREFIX]
+    assert [(r.table, r.column) for r in orchard.registries] == [
+        (orchard_state.DB_STATE_TABLE, "target_schema"),
+        (orchard_approvals.TABLE_STATUS_TABLE, "target_schema"),
+    ]
+    assert orchard.source_host == "orchard"
+    for family in families.values():
+        assert (family.layer, family.source, family.access, family.discoverable) == (
+            "base", "dagster", "agents", True,
+        )
+        assert family.comment and "marts_ops.mirror_freshness" in family.comment
+        for registry in family.registries:
+            # Registries live in the hidden ops schema, which the catalog declares.
+            assert registry.table.split(".")[0] in DOCUMENT["hidden_schemas"]
+        assert family.owns(f"{family.prefix}example")
+        assert not family.owns(family.prefix)
+        assert not family.owns(f"x{family.prefix}example")
+
+
 def test_phase1_moves_point_at_hidden_schemas():
     from orpheus_engine.defs.quickbooks_online import definitions as qbo
     from orpheus_engine.defs.slack import definitions as slack
@@ -394,8 +430,7 @@ def test_phase2_renames_are_complete():
     assert renames["hcb"] == "base_hcb"
     assert renames["flavortown"] == "base_orchard_flavortown"
     assert renames["public_unified_analytics"] == "marts_unified"
-    for kept in ("finance_2026", "public", "ops", "private", "internal", "warehouse_metadata",
-                 "airtable_unified_ysws_projects_db_app3a5kjwyqxmlogh"):
+    for kept in ("finance_2026", "public", "ops", "private", "internal", "warehouse_metadata"):
         assert kept not in renames
     assert not set(renames) & set(wc.phase1_dropped_schemas())
     # Every schema that exists before Phase 2 is renamed, kept or split: none is lost.

@@ -29,6 +29,15 @@ Names
 freshness views), the hidden schemas as they are, and the exceptions in
 ``phase2_exceptions`` (``finance_2026``: Fivetran cannot rename a live
 destination schema).
+
+Dynamic schemas
+---------------
+The Dagster-native Airtable and Orchard syncs create one schema per Airtable
+base (``base_airtable_<base>``) or Orchard database (``base_orchard_<db>``) at
+run time. They are declared as families under ``dynamic_schemas`` rather than
+one by one: a live schema belongs to a family when its name has the family's
+prefix and one of its registry tables (``ops.airtable_sync_state``,
+``ops.orchard_sync_state``, ``ops.orchard_sync_table_status``) names it.
 """
 
 from __future__ import annotations
@@ -128,6 +137,45 @@ def phase2_name_map(path: Path = CATALOG_PATH) -> dict[str, str]:
 def phase2_owner_transfers(path: Path = CATALOG_PATH) -> tuple[tuple[str, str], ...]:
     """(name, new owner) for every schema the cutover gives to another owner."""
     return tuple(sorted((s.name, s.phase2_owner) for s in load_schemas(path) if s.phase2_owner))
+
+
+@dataclass(frozen=True)
+class SchemaRegistry:
+    """A table and column where a native sync records the schemas it created."""
+
+    table: str  # schema-qualified, e.g. ops.airtable_sync_state
+    column: str
+
+
+@dataclass(frozen=True)
+class DynamicSchemaFamily:
+    """Schemas a Dagster-native sync creates at run time, one per source base or database."""
+
+    prefix: str
+    layer: str
+    source: str
+    discoverable: bool
+    access: str
+    registries: tuple[SchemaRegistry, ...]
+    comment: str
+    source_host: Optional[str] = None
+
+    def owns(self, schema: str) -> bool:
+        return schema.startswith(self.prefix) and len(schema) > len(self.prefix)
+
+
+def dynamic_schema_families(path: Path = CATALOG_PATH) -> tuple[DynamicSchemaFamily, ...]:
+    """The native Airtable and Orchard schema families (``dynamic_schemas`` in the catalog)."""
+    families = load_catalog_document(path).get("dynamic_schemas", {}).get("families", [])
+    return tuple(
+        DynamicSchemaFamily(
+            **{
+                **family,
+                "registries": tuple(SchemaRegistry(**r) for r in family["registries"]),
+            }
+        )
+        for family in families
+    )
 
 
 def phase2_steps(path: Path = CATALOG_PATH) -> dict:

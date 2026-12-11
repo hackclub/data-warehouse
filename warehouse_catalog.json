@@ -44,8 +44,7 @@
   ],
   "phase2_exceptions": {
     "finance_2026": "Live Fivetran destination; Fivetran cannot rename it in place.",
-    "public": "Postgres's default schema.",
-    "airtable_unified_ysws_projects_db_app3a5kjwyqxmlogh": "Paused Fivetran snapshot kept under its name until the Metabase follow-up repoints its cards and drops it."
+    "public": "Postgres's default schema."
   },
   "schemas": [
     {
@@ -227,17 +226,6 @@
       "discoverable": false,
       "access": "hidden",
       "comment": "Old dlt staging schema, replaced by ops.dlt_stg__* tables. Dropped after the new dlt code has loaded every dataset."
-    },
-    {
-      "name": "airtable_unified_ysws_projects_db_app3a5kjwyqxmlogh",
-      "layer": "base",
-      "domain": "airtable_unified_ysws_projects_db_fivetran",
-      "source": "fivetran",
-      "status": "frozen",
-      "discoverable": true,
-      "access": "agents",
-      "comment": "Paused Fivetran snapshot of an ended program's Airtable base.",
-      "phase2_note": "Kept under its Fivetran name: Metabase cards still read it. The Metabase follow-up repoints them to base_airtable_unified_ysws_projects_db, then drops this schema (scripts/schema_reorg_cutover.py sql drop-legacy-unified-ysws)."
     },
     {
       "name": "airtable_unified_ysws_projects_db_staging",
@@ -1766,6 +1754,44 @@
       "phase2_note": "Split by the Phase 2 cutover: asset_sync_status moves to ops, the views asset_freshness and mirror_freshness move to marts_ops; then the empty schema is dropped."
     }
   ],
+  "dynamic_schemas": {
+    "description": "Schema families that a Dagster-native sync creates at run time, one per source base or database, so they are not listed one by one under schemas. A live schema belongs to a family when its name starts with the prefix and a registry table of that family names it. scripts/schema_reorg_cutover.py check-catalog accepts these schemas and fails if one is also declared under schemas (two syncs writing one schema).",
+    "families": [
+      {
+        "prefix": "base_airtable_",
+        "layer": "base",
+        "source": "dagster",
+        "discoverable": true,
+        "access": "agents",
+        "registries": [
+          {
+            "table": "ops.airtable_sync_state",
+            "column": "target_schema"
+          }
+        ],
+        "comment": "One schema per Airtable base, named and created by the Dagster-native Airtable sync (orpheus_engine/defs/airtable_sync). The sync records each base's schema in ops.airtable_sync_state.target_schema; marts_ops.mirror_freshness reports its freshness and table sync status."
+      },
+      {
+        "prefix": "base_orchard_",
+        "layer": "base",
+        "source": "dagster",
+        "source_host": "orchard",
+        "discoverable": true,
+        "access": "agents",
+        "registries": [
+          {
+            "table": "ops.orchard_sync_state",
+            "column": "target_schema"
+          },
+          {
+            "table": "ops.orchard_sync_table_status",
+            "column": "target_schema"
+          }
+        ],
+        "comment": "One schema per Orchard Postgres database, named and created by the Dagster-native Orchard sync (orpheus_engine/defs/orchard_sync). A table syncs only after a human approval. The sync records each database's schema in ops.orchard_sync_state.target_schema and each table's status in ops.orchard_sync_table_status; marts_ops.mirror_freshness reports its freshness and table sync status."
+      }
+    ]
+  },
   "phase2": {
     "description": "What the Phase 2 cutover does besides renaming each previous_name to name. scripts/schema_reorg_cutover.py renders it.",
     "relation_moves": [

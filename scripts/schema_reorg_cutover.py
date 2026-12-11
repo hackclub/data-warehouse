@@ -47,6 +47,10 @@ sync still running against an old name would recreate it.
     # Rollback: the reverse (takes the snapshot to recreate the dropped views)
     ... sql --rollback [--snapshot <scratch>/acl-before.json]
 
+``check-catalog`` also accepts the schemas the Dagster-native Airtable and
+Orchard syncs create at run time (``dynamic_schemas`` in the catalog: a
+``base_airtable_*`` or ``base_orchard_*`` schema their state tables name).
+
 ``--only`` renames just the given schemas (previous names) and skips the extra
 steps. ``regrant`` renders GRANT USAGE statements from a snapshot onto the new
 names: a rename keeps grants, so this only repairs drift that verify reports.
@@ -368,7 +372,11 @@ def render_drop_recreated_dlt_schemas_sql() -> str:
 
 
 def render_drop_legacy_unified_ysws_sql() -> str:
-    """For the Metabase follow-up, once no card reads the old Fivetran copy."""
+    """For the Metabase follow-up, once no card reads the old Fivetran copy.
+
+    Done in production on 2026-12-10, and the schema left warehouse_catalog.json.
+    Kept for other copies of the warehouse; it drops nothing that still has tables.
+    """
     return "\n".join([
         "BEGIN;",
         f"SET LOCAL lock_timeout = {_literal(LOCK_TIMEOUT)};",
@@ -492,8 +500,33 @@ def verify_extras(cur) -> list[str]:
     return failures
 
 
+def dynamic_schema_names(cur) -> dict[str, set[str]]:
+    """Schemas each native sync family's registry tables name, by family prefix.
+
+    Only names with the family's prefix count. A registry table that does not
+    exist yet (the sync never ran) names nothing.
+    """
+    found: dict[str, set[str]] = {}
+    for family in wc.dynamic_schema_families():
+        names = found.setdefault(family.prefix, set())
+        for registry in family.registries:
+            if not _relation(cur, registry.table):
+                continue
+            cur.execute(
+                f"SELECT DISTINCT {_ident(registry.column)} FROM {_qualified(registry.table)} "
+                f"WHERE {_ident(registry.column)} IS NOT NULL"
+            )
+            names.update(r[0] for r in cur.fetchall() if family.owns(r[0]))
+    return found
+
+
 def check_catalog(cur, phase: str = "after") -> list[str]:
-    """Live schemas against warehouse_catalog.json, before or after the cutover."""
+    """Live schemas against warehouse_catalog.json, before or after the cutover.
+
+    A live schema the catalog does not list one by one passes when a native
+    sync family (``dynamic_schemas``) registers it. A schema both listed and
+    registered fails: two syncs would write it.
+    """
     cur.execute("SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'")
     live = {r[0] for r in cur.fetchall()}
     schemas = wc.load_schemas()
@@ -503,13 +536,19 @@ def check_catalog(cur, phase: str = "after") -> list[str]:
         }
     else:
         expected = {s.name for s in schemas if s.exists_after_phase2}
+    dynamic = set().union(*dynamic_schema_names(cur).values())
     failures = []
-    undeclared = sorted(live - expected)
+    undeclared = sorted(live - expected - dynamic)
     missing = sorted(expected - live)
+    collisions = sorted(dynamic & {s.name for s in schemas})
     if undeclared:
         failures.append(f"live schemas not in warehouse_catalog.json ({phase} Phase 2): {undeclared}")
     if missing:
         failures.append(f"catalog schemas missing ({phase} Phase 2): {missing}")
+    if collisions:
+        failures.append(
+            f"schemas both declared in warehouse_catalog.json and registered by a native sync: {collisions}"
+        )
     return failures
 
 
@@ -613,7 +652,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 0
             if args.command == "check-catalog":
                 failures = check_catalog(cur, args.phase)
-                checked = "catalog"
+                dynamic = dynamic_schema_names(cur)
+                counts = ", ".join(f"{len(names)} {prefix}*" for prefix, names in sorted(dynamic.items()))
+                checked = f"catalog (plus native sync schemas registered: {counts})"
             else:
                 renames = select_renames(only)
                 before = json.loads(snapshot_path.read_text()) if snapshot_path else None

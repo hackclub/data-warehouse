@@ -2,8 +2,11 @@
 
 Materializes ``ops.asset_sync_status`` (hidden) from Dagster's latest
 successful ``ASSET_MATERIALIZATION`` timestamps (plus the newest
-``_fivetran_synced`` stamp of each live Fivetran schema and explicit untracked
-entries for unmanaged warehouse schemas) and exposes two live SQL views in
+``_fivetran_synced`` stamp of each live Fivetran schema, one row per native
+``base_airtable_*`` / ``base_orchard_*`` schema from the Dagster-native syncs'
+own state tables (``ops.airtable_sync_state`` / ``ops.airtable_sync_table_status``
+and ``ops.orchard_sync_state`` / ``ops.orchard_sync_table_status``), and
+explicit untracked entries for unmanaged warehouse schemas) and exposes two live SQL views in
 ``marts_ops`` (``security_invoker``, so a reader needs read access to the table,
 as the agents' and query tool's logins have through ``pg_read_all_data``):
 
@@ -12,7 +15,10 @@ as the agents' and query tool's logins have through ``pg_read_all_data``):
   against ``NOW()`` at query time.
 - ``marts_ops.mirror_freshness``: one row per warehouse schema using
   a worst-of rollup across all assets writing to that schema, so a schema with
-  even one stale or never-synced asset is flagged ``is_stale = TRUE``.
+  even one stale or never-synced asset is flagged ``is_stale = TRUE``. A native
+  schema whose tables all wait for a review (``drift_paused``,
+  ``pending_initial_review``) or error is ``paused``; ``table_status_counts``
+  and ``sync_note`` show each native schema's tables by sync status.
 
 Every Dagster asset's expected cadence is derived directly from the job
 selections in ``orpheus_engine.schedules`` rather than hand-maintained.
@@ -20,6 +26,7 @@ selections in ``orpheus_engine.schedules`` rather than hand-maintained.
 
 import hashlib
 import importlib
+import json
 import os
 import pkgutil
 from dataclasses import dataclass
@@ -159,12 +166,16 @@ def _sql_literal(value: str) -> str:
 class AssetFreshnessSpec:
     schema_name: str
     asset_key: str  # slash-joined for multi-part keys (e.g. "unified_analytics/events")
-    sync_type: str  # sling | dlt | api | dbt | fivetran | untracked
+    sync_type: str  # sling | dlt | api | dbt | fivetran | airtable_sync | orchard_sync | untracked
     schedule_name: str
     expected_cadence_minutes: int
     stale_after_minutes: int
-    tracking_status: str = "tracked"  # tracked | untracked
+    tracking_status: str = "tracked"  # tracked | paused | untracked
     untracked_reason: str | None = None
+    # Native per-base/per-database syncs only: the schema's tables by sync status,
+    # as sorted (status, count) pairs, and a one-line summary for readers.
+    table_status_counts: tuple[tuple[str, int], ...] | None = None
+    sync_note: str | None = None
 
     def dagster_asset_key(self) -> dg.AssetKey:
         return dg.AssetKey(self.asset_key.split("/"))
@@ -341,13 +352,26 @@ FRESHNESS_DDL_STATEMENTS: tuple[str, ...] = (
         tracking_status TEXT NOT NULL DEFAULT 'tracked',
         untracked_reason TEXT,
         recorded_at TIMESTAMPTZ NOT NULL,
+        table_status_counts JSONB,
+        sync_note TEXT,
         PRIMARY KEY (schema_name, asset_key)
     )
     """,
 )
 
+# Columns added after the table first shipped. Added only when the views are
+# rebuilt (below), so a routine run takes no ACCESS EXCLUSIVE lock for them.
+FRESHNESS_TABLE_UPGRADE_STATEMENTS: tuple[str, ...] = (
+    f"ALTER TABLE {FRESHNESS_TABLE} ADD COLUMN IF NOT EXISTS table_status_counts JSONB",
+    f"ALTER TABLE {FRESHNESS_TABLE} ADD COLUMN IF NOT EXISTS sync_note TEXT",
+)
+
 # The views are only rebuilt when this text changes (see _ensure_freshness_views),
 # not on every 15-minute run: each rebuild takes an ACCESS EXCLUSIVE lock.
+#
+# tracking_status is tracked, paused or untracked. paused rows are native
+# Airtable/Orchard schemas whose tables all wait for a review (or error): they
+# count as stale, with their own status so a reader can tell them from a broken sync.
 FRESHNESS_VIEW_DDL_STATEMENTS: tuple[str, ...] = (
     f"""
     CREATE VIEW {ASSET_FRESHNESS_VIEW} WITH (security_invoker = true) AS
@@ -367,20 +391,25 @@ FRESHNESS_VIEW_DDL_STATEMENTS: tuple[str, ...] = (
         stale_after_minutes,
         CASE
             WHEN tracking_status = 'untracked' THEN NULL
+            WHEN tracking_status = 'paused' THEN TRUE
             WHEN last_synced_at IS NULL THEN TRUE
             ELSE (NOW() - last_synced_at > make_interval(mins => stale_after_minutes))
         END AS is_stale,
         CASE
             WHEN tracking_status = 'untracked' THEN 'untracked'
+            WHEN tracking_status = 'paused' THEN 'paused'
             WHEN last_synced_at IS NULL THEN 'never_synced'
             WHEN NOW() - last_synced_at > make_interval(mins => stale_after_minutes) THEN 'stale'
             ELSE 'fresh'
         END AS status,
+        table_status_counts,
+        sync_note,
         recorded_at
     FROM {FRESHNESS_TABLE}
     ORDER BY
         CASE
             WHEN tracking_status = 'untracked' THEN 2
+            WHEN tracking_status = 'paused' THEN 0
             WHEN last_synced_at IS NULL OR NOW() - last_synced_at > make_interval(mins => stale_after_minutes) THEN 0
             ELSE 1
         END,
@@ -399,8 +428,9 @@ FRESHNESS_VIEW_DDL_STATEMENTS: tuple[str, ...] = (
                     CASE af.status
                         WHEN 'never_synced' THEN 0
                         WHEN 'stale' THEN 1
-                        WHEN 'fresh' THEN 2
-                        ELSE 3
+                        WHEN 'paused' THEN 2
+                        WHEN 'fresh' THEN 3
+                        ELSE 4
                     END,
                     af.age_hours DESC NULLS FIRST,
                     af.asset_key
@@ -410,15 +440,19 @@ FRESHNESS_VIEW_DDL_STATEMENTS: tuple[str, ...] = (
     rolled AS (
         SELECT
             schema_name,
-            COUNT(*) FILTER (WHERE tracking_status = 'tracked')::integer AS asset_count,
-            COUNT(*) FILTER (WHERE tracking_status = 'tracked' AND is_stale IS TRUE)::integer AS stale_asset_count,
-            MIN(last_synced_at) FILTER (WHERE tracking_status = 'tracked') AS oldest_synced_at,
-            MAX(last_synced_at) FILTER (WHERE tracking_status = 'tracked') AS newest_synced_at,
-            BOOL_OR(is_stale) FILTER (WHERE tracking_status = 'tracked') AS any_stale,
-            BOOL_OR(status = 'never_synced') FILTER (WHERE tracking_status = 'tracked') AS any_never_synced,
-            BOOL_OR(status = 'stale') FILTER (WHERE tracking_status = 'tracked') AS any_synced_stale,
+            COUNT(*) FILTER (WHERE tracking_status <> 'untracked')::integer AS asset_count,
+            COUNT(*) FILTER (WHERE tracking_status <> 'untracked' AND is_stale IS TRUE)::integer AS stale_asset_count,
+            MIN(last_synced_at) FILTER (WHERE tracking_status <> 'untracked') AS oldest_synced_at,
+            MAX(last_synced_at) FILTER (WHERE tracking_status <> 'untracked') AS newest_synced_at,
+            BOOL_OR(is_stale) FILTER (WHERE tracking_status <> 'untracked') AS any_stale,
+            BOOL_OR(status = 'never_synced') FILTER (WHERE tracking_status <> 'untracked') AS any_never_synced,
+            BOOL_OR(status = 'stale') FILTER (WHERE tracking_status <> 'untracked') AS any_synced_stale,
+            BOOL_OR(status = 'paused') AS any_paused,
             BOOL_AND(tracking_status = 'untracked') AS all_untracked,
             MAX(untracked_reason) AS untracked_reason,
+            (ARRAY_AGG(table_status_counts ORDER BY asset_key)
+                FILTER (WHERE table_status_counts IS NOT NULL))[1] AS table_status_counts,
+            STRING_AGG(sync_note, ' ' ORDER BY asset_key) AS sync_note,
             MAX(recorded_at) AS recorded_at
         FROM {ASSET_FRESHNESS_VIEW}
         GROUP BY schema_name
@@ -446,10 +480,14 @@ FRESHNESS_VIEW_DDL_STATEMENTS: tuple[str, ...] = (
         CASE
             WHEN r.all_untracked THEN 'untracked'
             WHEN r.any_never_synced AND NOT COALESCE(r.any_synced_stale, FALSE) THEN 'never_synced'
+            WHEN COALESCE(r.any_synced_stale, FALSE) THEN 'stale'
+            WHEN r.any_paused THEN 'paused'
             WHEN COALESCE(r.any_stale, TRUE) THEN 'stale'
             ELSE 'fresh'
         END AS status,
         r.untracked_reason,
+        r.table_status_counts,
+        r.sync_note,
         r.recorded_at
     FROM rolled r
     JOIN ranked w ON w.schema_name = r.schema_name AND w.worst_rank = 1
@@ -606,13 +644,273 @@ def apply_raw_all_bases_owner(
     return reason
 
 
+# --- Dagster-native per-base Airtable and per-database Orchard schemas ------------
+#
+# The native syncs create one schema per Airtable base (base_airtable_<base>) or
+# Orchard database (base_orchard_<db>) at run time, so no static asset maps to
+# them. Their freshness and table status come from the syncs' own state tables
+# (warehouse_catalog.json "dynamic_schemas" names the same registries).
+AIRTABLE_NATIVE_SYNC_TYPE = "airtable_sync"
+ORCHARD_NATIVE_SYNC_TYPE = "orchard_sync"
+AIRTABLE_NATIVE_PREFIX = "base_airtable_"
+ORCHARD_NATIVE_PREFIX = "base_orchard_"
+AIRTABLE_SYNC_STATE_TABLE = "ops.airtable_sync_state"
+AIRTABLE_SYNC_TABLE_STATUS_TABLE = "ops.airtable_sync_table_status"
+ORCHARD_SYNC_STATE_TABLE = "ops.orchard_sync_state"
+ORCHARD_SYNC_TABLE_STATUS_TABLE = "ops.orchard_sync_table_status"
+
+# Table sync statuses both native syncs use (their *_sync_table_status CHECKs).
+NATIVE_STATUS_SYNCING = "syncing"
+NATIVE_STATUS_DRIFT_PAUSED = "drift_paused"
+NATIVE_STATUS_PENDING_REVIEW = "pending_initial_review"
+NATIVE_STATUS_ERROR = "error"
+NATIVE_STATUS_EXCLUDED = "excluded"
+# Statuses where a table should sync but does not: a schema change or a new
+# table waits for a human review, or the table errors. Approvals are made
+# outside this asset; freshness only reports them.
+NATIVE_HELD_STATUSES: tuple[str, ...] = (
+    NATIVE_STATUS_DRIFT_PAUSED,
+    NATIVE_STATUS_PENDING_REVIEW,
+    NATIVE_STATUS_ERROR,
+)
+_NATIVE_STATUS_ORDER: tuple[str, ...] = (
+    NATIVE_STATUS_SYNCING,
+    *NATIVE_HELD_STATUSES,
+    NATIVE_STATUS_EXCLUDED,
+)
+_NATIVE_STATUS_MEANING: dict[str, str] = {
+    NATIVE_STATUS_DRIFT_PAUSED: "schema changed, paused until reviewed",
+    NATIVE_STATUS_PENDING_REVIEW: "new, waiting for first review",
+    NATIVE_STATUS_ERROR: "sync error",
+}
+
+# Airtable: hot bases sync from airtable_hot_sync_sensor (every 120 s, hot
+# interval 60 s); every other base from the hourly airtable_warm_cold_schedule
+# (15 * * * *). The daily reconcile covers all of them. A warm/cold base is
+# stale after three missed hourly cycles; a hot base after an hour, since the
+# hourly cycle skips hot bases.
+AIRTABLE_HOT_SCHEDULE = "airtable_hot_sync_sensor"
+AIRTABLE_WARM_COLD_SCHEDULE = "airtable_warm_cold_schedule"
+_AIRTABLE_HOT_CADENCE_MINUTES = 2
+_AIRTABLE_HOT_STALE_MINUTES = 60
+_AIRTABLE_WARM_COLD_CADENCE_MINUTES = 60
+_AIRTABLE_WARM_COLD_STALE_MINUTES = 180
+
+# Orchard: orchard_data_sync_sensor (every 120 s) syncs a database when its
+# activity tier is due (SyncSettings defaults: hot 60 s, warm 300 s, cold
+# 1800 s; repeated errors back off to at most the cold interval).
+ORCHARD_SCHEDULE = "orchard_data_sync_sensor"
+_ORCHARD_TIER_CADENCE_MINUTES: dict[str, int] = {"hot": 2, "warm": 5, "cold": 30}
+_ORCHARD_STALE_MINUTES = 120
+
+
+@dataclass(frozen=True)
+class NativeSchemaState:
+    """What a native sync's state tables say about one warehouse schema."""
+
+    schema_name: str
+    sync_type: str  # AIRTABLE_NATIVE_SYNC_TYPE | ORCHARD_NATIVE_SYNC_TYPE
+    table_status_counts: Mapping[str, int]
+    # The time the schema's syncing tables were last all brought up to date:
+    # the oldest syncing table (Airtable) or the database's last clean sync
+    # cycle (Orchard). None if one has never synced.
+    last_synced_at: datetime | None
+    # The newest sync of any of its tables, syncing or not.
+    newest_synced_at: datetime | None = None
+    consecutive_errors: int = 0
+    tier: str | None = None  # Airtable: hot if any table is hot. Orchard: activity tier.
+
+
+def _native_cadence(state: NativeSchemaState) -> tuple[str, int, int]:
+    if state.sync_type == AIRTABLE_NATIVE_SYNC_TYPE:
+        if state.tier == "hot":
+            return AIRTABLE_HOT_SCHEDULE, _AIRTABLE_HOT_CADENCE_MINUTES, _AIRTABLE_HOT_STALE_MINUTES
+        return (
+            AIRTABLE_WARM_COLD_SCHEDULE,
+            _AIRTABLE_WARM_COLD_CADENCE_MINUTES,
+            _AIRTABLE_WARM_COLD_STALE_MINUTES,
+        )
+    cadence = _ORCHARD_TIER_CADENCE_MINUTES.get(state.tier or "", _ORCHARD_TIER_CADENCE_MINUTES["cold"])
+    return ORCHARD_SCHEDULE, cadence, _ORCHARD_STALE_MINUTES
+
+
+def _ordered_status_counts(counts: Mapping[str, int]) -> list[tuple[str, int]]:
+    known = [(s, counts[s]) for s in _NATIVE_STATUS_ORDER if counts.get(s)]
+    other = sorted((s, n) for s, n in counts.items() if s not in _NATIVE_STATUS_ORDER and n)
+    return known + other
+
+
+def native_sync_note(state: NativeSchemaState) -> str:
+    """One line for readers: who syncs the schema and what each table is doing."""
+    source = "Airtable base" if state.sync_type == AIRTABLE_NATIVE_SYNC_TYPE else "Orchard database"
+    total = sum(state.table_status_counts.values())
+    parts = []
+    for status, count in _ordered_status_counts(state.table_status_counts):
+        meaning = _NATIVE_STATUS_MEANING.get(status)
+        parts.append(f"{count} {status}" + (f" ({meaning})" if meaning else ""))
+    note = f"Native {source} sync, {total} table{'s' if total != 1 else ''}: " + (
+        ", ".join(parts) if parts else "none"
+    )
+    if state.consecutive_errors > 0:
+        note += f"; last {state.consecutive_errors} sync attempt(s) failed"
+    return note + "."
+
+
+def native_schema_spec(state: NativeSchemaState) -> tuple[AssetFreshnessSpec, datetime | None]:
+    """The freshness row and sync time for one native Airtable or Orchard schema.
+
+    - Any table syncing: tracked, judged by the syncing tables only.
+    - No table syncing, but some held (drift_paused, pending_initial_review,
+      error): paused. Nothing keeps the schema current until a review.
+    - Every table excluded (or none known): untracked.
+    """
+    counts = state.table_status_counts
+    syncing = counts.get(NATIVE_STATUS_SYNCING, 0)
+    held = sum(counts.get(s, 0) for s in NATIVE_HELD_STATUSES)
+    schedule_name, cadence, stale_after = _native_cadence(state)
+    note = native_sync_note(state)
+    reason = None
+    if syncing > 0:
+        tracking, synced_at = "tracked", state.last_synced_at
+    elif held > 0:
+        tracking, synced_at = "paused", state.newest_synced_at
+    else:
+        tracking, synced_at = "untracked", None
+        reason = "Native sync enrolled this schema but no table in it is approved to sync"
+    spec = AssetFreshnessSpec(
+        schema_name=state.schema_name,
+        asset_key=f"{state.sync_type}/{state.schema_name}",
+        sync_type=state.sync_type,
+        schedule_name=schedule_name,
+        expected_cadence_minutes=cadence,
+        stale_after_minutes=stale_after,
+        tracking_status=tracking,
+        untracked_reason=reason,
+        table_status_counts=tuple(_ordered_status_counts(counts)),
+        sync_note=note,
+    )
+    return spec, synced_at
+
+
+def _regclass_exists(cur: Any, name: str) -> bool:
+    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (name,))
+    return bool(cur.fetchone()[0])
+
+
+def _like_prefix(prefix: str) -> str:
+    return prefix.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%") + "%"
+
+
+def fetch_native_schema_states(cur: Any) -> list[NativeSchemaState]:
+    """Read the native Airtable and Orchard state tables (read-only), one entry per schema.
+
+    A state table that does not exist yet (the sync never ran) contributes nothing.
+    """
+    states: list[NativeSchemaState] = []
+
+    if _regclass_exists(cur, AIRTABLE_SYNC_STATE_TABLE):
+        has_status = _regclass_exists(cur, AIRTABLE_SYNC_TABLE_STATUS_TABLE)
+        # A table with sync state but no status row yet was written by the data
+        # sync, so it counts as syncing until the catalog sync classifies it.
+        status_expr = f"COALESCE(ts.sync_status, '{NATIVE_STATUS_SYNCING}')" if has_status else f"'{NATIVE_STATUS_SYNCING}'"
+        status_join = (
+            f"LEFT JOIN {AIRTABLE_SYNC_TABLE_STATUS_TABLE} ts "
+            "ON ts.base_id = s.base_id AND ts.table_id = s.table_id"
+            if has_status
+            else ""
+        )
+        cur.execute(
+            f"""
+            SELECT s.target_schema,
+                   {status_expr} AS sync_status,
+                   COUNT(*)::integer,
+                   MIN(s.last_synced_at),
+                   MAX(s.last_synced_at),
+                   BOOL_OR(s.last_synced_at IS NULL),
+                   MAX(s.consecutive_errors)::integer,
+                   BOOL_OR(s.tier = 'hot')
+            FROM {AIRTABLE_SYNC_STATE_TABLE} s
+            {status_join}
+            WHERE s.target_schema LIKE %s
+            GROUP BY 1, 2
+            """,
+            (_like_prefix(AIRTABLE_NATIVE_PREFIX),),
+        )
+        by_schema: dict[str, list[tuple]] = {}
+        for row in cur.fetchall():
+            by_schema.setdefault(row[0], []).append(row[1:])
+        for schema_name, rows in sorted(by_schema.items()):
+            syncing = [r for r in rows if r[0] == NATIVE_STATUS_SYNCING]
+            if syncing and not any(r[4] for r in syncing):
+                last_synced = min(r[2] for r in syncing)
+            else:
+                last_synced = None
+            states.append(
+                NativeSchemaState(
+                    schema_name=schema_name,
+                    sync_type=AIRTABLE_NATIVE_SYNC_TYPE,
+                    table_status_counts={r[0]: r[1] for r in rows},
+                    last_synced_at=last_synced,
+                    newest_synced_at=max((r[3] for r in rows if r[3] is not None), default=None),
+                    consecutive_errors=max((r[5] or 0 for r in syncing), default=0),
+                    tier="hot" if any(r[6] for r in rows) else "warm",
+                )
+            )
+
+    orchard_counts: dict[str, dict[str, int]] = {}
+    orchard_newest: dict[str, datetime | None] = {}
+    if _regclass_exists(cur, ORCHARD_SYNC_TABLE_STATUS_TABLE):
+        cur.execute(
+            f"""
+            SELECT target_schema, sync_status, COUNT(*)::integer, MAX(last_synced_at)
+            FROM {ORCHARD_SYNC_TABLE_STATUS_TABLE}
+            WHERE target_schema LIKE %s
+            GROUP BY 1, 2
+            """,
+            (_like_prefix(ORCHARD_NATIVE_PREFIX),),
+        )
+        for schema_name, status, count, newest in cur.fetchall():
+            orchard_counts.setdefault(schema_name, {})[status] = count
+            if newest is not None:
+                prev = orchard_newest.get(schema_name)
+                orchard_newest[schema_name] = newest if prev is None else max(prev, newest)
+    orchard_db: dict[str, tuple[str | None, datetime | None, int]] = {}
+    if _regclass_exists(cur, ORCHARD_SYNC_STATE_TABLE):
+        cur.execute(
+            f"""
+            SELECT target_schema, activity_tier, last_synced_at, consecutive_errors
+            FROM {ORCHARD_SYNC_STATE_TABLE}
+            WHERE target_schema LIKE %s
+            """,
+            (_like_prefix(ORCHARD_NATIVE_PREFIX),),
+        )
+        for schema_name, tier, synced, errors in cur.fetchall():
+            orchard_db[schema_name] = (tier, synced, errors or 0)
+    for schema_name in sorted(set(orchard_counts) | set(orchard_db)):
+        tier, db_synced, errors = orchard_db.get(schema_name, (None, None, 0))
+        states.append(
+            NativeSchemaState(
+                schema_name=schema_name,
+                sync_type=ORCHARD_NATIVE_SYNC_TYPE,
+                table_status_counts=orchard_counts.get(schema_name, {}),
+                # A clean cycle brings every approved, syncing table up to date.
+                last_synced_at=db_synced,
+                newest_synced_at=orchard_newest.get(schema_name),
+                consecutive_errors=errors,
+                tier=tier,
+            )
+        )
+    return states
+
+
 def discover_warehouse_extra_specs(
     conn: Any,
     tracked_schemas: set[str],
 ) -> tuple[list[AssetFreshnessSpec], dict[str, datetime | None]]:
     """Inspect the warehouse Postgres read-only for:
-    1. Live Fivetran schemas (LIVE_FIVETRAN_SCHEMAS: MAX(_fivetran_synced) over their tables), and
-    2. Any remaining non-system schemas with tables, recorded explicitly as untracked.
+    1. Native per-base Airtable and per-database Orchard schemas (their sync state tables),
+    2. Live Fivetran schemas (LIVE_FIVETRAN_SCHEMAS: MAX(_fivetran_synced) over their tables), and
+    3. Any remaining non-system schemas with tables, recorded explicitly as untracked.
     """
     extra_specs: list[AssetFreshnessSpec] = []
     extra_times: dict[str, datetime | None] = {}
@@ -664,6 +962,20 @@ def discover_warehouse_extra_specs(
             """
         )
         fivetran_synced_schemas = {row[0] for row in cur.fetchall()}
+
+        native_states = fetch_native_schema_states(cur)
+
+    # Native schemas that hold tables get a row even if a Dagster asset also
+    # writes there, so the rollup sees both writers.
+    live_schemas = set(all_schemas)
+    for state in native_states:
+        if state.schema_name not in live_schemas:
+            continue
+        spec, synced_at = native_schema_spec(state)
+        extra_specs.append(spec)
+        if spec.tracking_status != "untracked":
+            extra_times[spec.asset_key] = synced_at
+        seen.add(state.schema_name)
 
     for schema_name in all_schemas:
         if schema_name in seen:
@@ -746,60 +1058,91 @@ _DELETED_ROWS_CAVEAT = (
 # DDL hash, so changing them rebuilds the views.
 FRESHNESS_VIEW_DESCRIPTIONS: dict[str, str] = {
     ASSET_FRESHNESS_VIEW: (
-        "Sync freshness, one row per Dagster asset (and one per untracked schema). "
+        "Sync freshness, one row per Dagster asset, per native Airtable base or "
+        "Orchard database schema, and per untracked schema. "
         "Query this before trusting recent data. " + _DELETED_ROWS_CAVEAT
     ),
     FRESHNESS_VIEW: (
         "Sync freshness, one row per warehouse schema. The row shows the worst "
         "asset in the schema (worst_asset_key): one stale asset makes the schema "
-        "stale. Query this before trusting recent data; use "
+        "stale. A native Airtable or Orchard schema whose tables all wait for a "
+        "review is paused (see table_status_counts and sync_note). Query this "
+        "before trusting recent data; use "
         f"{ASSET_FRESHNESS_VIEW} for each asset. " + _DELETED_ROWS_CAVEAT
     ),
 }
 
 _SHARED_COLUMN_DESCRIPTIONS: dict[str, str] = {
     "schema_name": "Warehouse schema (Postgres namespace) the data lands in.",
-    "sync_type": "How the data arrives: sling, dlt, api, dbt, fivetran or untracked.",
+    "sync_type": (
+        "How the data arrives: sling, dlt, api, dbt, fivetran, airtable_sync "
+        "(native per-base Airtable sync), orchard_sync (native per-database "
+        "Orchard sync) or untracked."
+    ),
     "schedule_name": (
-        "Dagster schedule that runs the asset (materialize_all_assets, "
-        "frequent_15min_schedule, ...), or untracked."
+        "Dagster schedule or sensor that runs the sync (materialize_all_assets, "
+        "frequent_15min_schedule, airtable_warm_cold_schedule, "
+        "orchard_data_sync_sensor, ...), or untracked."
     ),
     "last_synced_at": (
-        "Time of the last successful sync (Dagster materialization or Fivetran "
-        "sync). NULL if never synced or untracked."
+        "Time of the last successful sync (Dagster materialization, Fivetran "
+        "sync, or for native Airtable/Orchard schemas the oldest syncing "
+        "table's or the database's last clean sync). For a paused schema, its "
+        "newest table sync. NULL if never synced or untracked."
     ),
     "age_hours": "Hours since last_synced_at, computed at query time. NULL if never synced or untracked.",
     "expected_cadence_minutes": "How often the schedule runs, in minutes (taken from its cron).",
     "stale_after_minutes": "Age in minutes after which the row is stale. Larger than the cadence, to allow for slow runs.",
-    "is_stale": "TRUE if older than stale_after_minutes or never synced. NULL for untracked.",
+    "is_stale": "TRUE if older than stale_after_minutes, never synced or paused. NULL for untracked.",
     "status": (
         "fresh = synced within stale_after_minutes; stale = older than that; "
-        "never_synced = tracked but no successful sync recorded; untracked = no "
+        "never_synced = tracked but no successful sync recorded; paused = a "
+        "native Airtable or Orchard schema where no table syncs because each "
+        "waits for a review (drift_paused, pending_initial_review) or errors, "
+        "so its data is not kept current; untracked = no "
         "Dagster asset or live connector syncs it, so freshness is unknown "
         "(see untracked_reason)."
     ),
     "untracked_reason": "Why the schema is untracked (for example a paused Fivetran connector). NULL if tracked.",
+    "table_status_counts": (
+        "Native Airtable/Orchard schemas only: number of tables per sync status "
+        "(syncing, drift_paused, pending_initial_review, error, excluded) as "
+        "JSON, e.g. {\"syncing\": 4, \"drift_paused\": 1}. Tables other than "
+        "syncing are not updated. NULL for other schemas."
+    ),
+    "sync_note": (
+        "Native Airtable/Orchard schemas only: a one-line summary of the "
+        "schema's tables by sync status and any failing sync attempts. NULL "
+        "for other schemas."
+    ),
     "recorded_at": "When the warehouse_mirror_freshness asset last wrote this row (it runs every 15 minutes).",
 }
 
 FRESHNESS_COLUMN_DESCRIPTIONS: dict[str, dict[str, str]] = {
     ASSET_FRESHNESS_VIEW: {
         **_SHARED_COLUMN_DESCRIPTIONS,
-        "asset_key": "Dagster asset key (path joined with /), or untracked/<schema> for an untracked schema.",
-        "tracking_status": "tracked or untracked.",
+        "asset_key": (
+            "Dagster asset key (path joined with /), airtable_sync/<schema> or "
+            "orchard_sync/<schema> for a native schema, or untracked/<schema> "
+            "for an untracked schema."
+        ),
+        "tracking_status": (
+            "tracked, paused (native schema with no table syncing while tables "
+            "wait for review) or untracked."
+        ),
     },
     FRESHNESS_VIEW: {
         **_SHARED_COLUMN_DESCRIPTIONS,
         "worst_asset_key": "The least fresh asset in the schema; its cadence and age fill this row.",
-        "asset_count": "Number of tracked assets that write to the schema.",
-        "stale_asset_count": "Number of those assets that are stale or never synced.",
+        "asset_count": "Number of tracked or paused assets that write to the schema.",
+        "stale_asset_count": "Number of those assets that are stale, never synced or paused.",
         "last_synced_at": (
             "Oldest last successful sync across the schema's assets. NULL if any "
             "asset never synced, or the schema is untracked."
         ),
         "newest_synced_at": "Newest last successful sync across the schema's assets.",
         "age_hours": "Hours since the worst asset's last sync, computed at query time.",
-        "is_stale": "TRUE if any tracked asset in the schema is stale or never synced. NULL for untracked.",
+        "is_stale": "TRUE if any tracked asset in the schema is stale, never synced or paused. NULL for untracked.",
     },
 }
 
@@ -835,6 +1178,8 @@ def _ensure_freshness_views(cur: Any) -> bool:
         return False
     cur.execute(f"DROP VIEW IF EXISTS {FRESHNESS_VIEW}")
     cur.execute(f"DROP VIEW IF EXISTS {ASSET_FRESHNESS_VIEW}")
+    for ddl in FRESHNESS_TABLE_UPGRADE_STATEMENTS:
+        cur.execute(ddl)
     for ddl in FRESHNESS_VIEW_DDL_STATEMENTS:
         cur.execute(ddl)
     for view in views:
@@ -865,6 +1210,8 @@ def write_mirror_freshness(
             spec.tracking_status,
             spec.untracked_reason,
             now,
+            None if spec.table_status_counts is None else json.dumps(dict(spec.table_status_counts)),
+            spec.sync_note,
         )
         for spec in specs
     ]
@@ -886,8 +1233,10 @@ def write_mirror_freshness(
                 last_synced_at,
                 tracking_status,
                 untracked_reason,
-                recorded_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                recorded_at,
+                table_status_counts,
+                sync_note
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
             """,
             rows,
         )
@@ -935,14 +1284,21 @@ def warehouse_mirror_freshness(context: AssetExecutionContext) -> Nothing:
         > spec.stale_after_minutes * 60
     )
     untracked_count = sum(1 for s in all_specs if s.tracking_status == "untracked")
+    paused_count = sum(1 for s in all_specs if s.tracking_status == "paused")
+    native_count = sum(
+        1 for s in all_specs if s.sync_type in (AIRTABLE_NATIVE_SYNC_TYPE, ORCHARD_NATIVE_SYNC_TYPE)
+    )
     context.log.info(
-        "Updated %s and %s with %d rows (%d tracked assets, %d stale, %d untracked schemas)",
+        "Updated %s and %s with %d rows (%d tracked assets, %d stale, %d paused, "
+        "%d untracked schemas; %d native Airtable/Orchard schemas)",
         ASSET_FRESHNESS_VIEW,
         FRESHNESS_VIEW,
         count,
         len(tracked_only),
         stale_count,
+        paused_count,
         untracked_count,
+        native_count,
     )
     context.add_output_metadata(
         {
@@ -950,6 +1306,8 @@ def warehouse_mirror_freshness(context: AssetExecutionContext) -> Nothing:
             "tracked_asset_count": len(tracked_only),
             "stale_asset_count": stale_count,
             "untracked_schema_count": untracked_count,
+            "paused_schema_count": paused_count,
+            "native_schema_count": native_count,
             "view": FRESHNESS_VIEW,
             "asset_view": ASSET_FRESHNESS_VIEW,
         }

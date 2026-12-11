@@ -391,7 +391,7 @@ def test_views_explain_themselves_to_sql_readers(server):
                     assert column_comments, view
                     missing = [col for col, text in column_comments.items() if not text]
                     assert missing == [], (view, missing)
-                    for value in ("fresh", "stale", "never_synced", "untracked"):
+                    for value in ("fresh", "stale", "never_synced", "paused", "untracked"):
                         assert value in column_comments["status"]
                     assert "cron" in column_comments["expected_cadence_minutes"]
         finally:
@@ -604,3 +604,407 @@ def test_native_raw_all_bases_coverage_is_the_older_incremental_tier_or_the_reco
     # An older reconcile does not lift a stalled warm/cold above itself.
     assert native_raw_all_bases_coverage(hist(recent), hist(stale), hist(older)) == stale
     assert native_raw_all_bases_coverage(none, none, none) is None
+
+
+# --- Native per-base Airtable and per-database Orchard schemas ----------------------
+
+
+def _native_state(**overrides):
+    from orpheus_engine.defs.freshness.definitions import (
+        AIRTABLE_NATIVE_SYNC_TYPE,
+        NativeSchemaState,
+    )
+
+    values = {
+        "schema_name": "base_airtable_example",
+        "sync_type": AIRTABLE_NATIVE_SYNC_TYPE,
+        "table_status_counts": {"syncing": 2},
+        "last_synced_at": datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+        "newest_synced_at": datetime(2026, 1, 1, 12, 5, tzinfo=timezone.utc),
+        "consecutive_errors": 0,
+        "tier": "warm",
+    }
+    values.update(overrides)
+    return NativeSchemaState(**values)
+
+
+def test_native_schema_spec_tracks_syncing_tables_and_reports_the_rest():
+    from orpheus_engine.defs.freshness.definitions import native_schema_spec
+
+    synced = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    spec, at = native_schema_spec(
+        _native_state(
+            table_status_counts={"excluded": 3, "syncing": 4, "drift_paused": 1},
+            last_synced_at=synced,
+        )
+    )
+    assert (spec.tracking_status, spec.sync_type, spec.asset_key) == (
+        "tracked", "airtable_sync", "airtable_sync/base_airtable_example",
+    )
+    assert at == synced
+    assert (spec.schedule_name, spec.expected_cadence_minutes, spec.stale_after_minutes) == (
+        "airtable_warm_cold_schedule", 60, 180,
+    )
+    # Ordered: syncing, the held statuses, excluded.
+    assert spec.table_status_counts == (("syncing", 4), ("drift_paused", 1), ("excluded", 3))
+    assert spec.sync_note == (
+        "Native Airtable base sync, 8 tables: 4 syncing, "
+        "1 drift_paused (schema changed, paused until reviewed), 3 excluded."
+    )
+    assert spec.untracked_reason is None
+
+
+def test_native_schema_spec_pauses_a_schema_with_no_syncing_table():
+    from orpheus_engine.defs.freshness.definitions import (
+        ORCHARD_NATIVE_SYNC_TYPE,
+        native_schema_spec,
+    )
+
+    newest = datetime(2026, 1, 1, 9, 0, tzinfo=timezone.utc)
+    spec, at = native_schema_spec(
+        _native_state(
+            schema_name="base_orchard_example",
+            sync_type=ORCHARD_NATIVE_SYNC_TYPE,
+            table_status_counts={"drift_paused": 1, "pending_initial_review": 2, "excluded": 1},
+            last_synced_at=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+            newest_synced_at=newest,
+            tier="hot",
+        )
+    )
+    assert spec.tracking_status == "paused"
+    # The newest table sync, not the database's last cycle: nothing is copied now.
+    assert at == newest
+    assert (spec.schedule_name, spec.expected_cadence_minutes, spec.stale_after_minutes) == (
+        "orchard_data_sync_sensor", 2, 120,
+    )
+    assert "1 drift_paused" in spec.sync_note and "2 pending_initial_review" in spec.sync_note
+    assert spec.sync_note.startswith("Native Orchard database sync, 4 tables:")
+
+    # Error tables alone pause the schema too.
+    spec, _ = native_schema_spec(_native_state(table_status_counts={"error": 1}))
+    assert spec.tracking_status == "paused"
+    assert "1 error (sync error)" in spec.sync_note
+
+
+def test_native_schema_spec_untracks_a_schema_whose_tables_are_all_excluded():
+    from orpheus_engine.defs.freshness.definitions import native_schema_spec
+
+    for counts in ({"excluded": 5}, {}):
+        spec, at = native_schema_spec(_native_state(table_status_counts=counts))
+        assert spec.tracking_status == "untracked"
+        assert at is None
+        assert "no table" in spec.untracked_reason
+
+
+def test_native_cadence_follows_tier_and_errors_show_in_the_note():
+    from orpheus_engine.defs.freshness.definitions import (
+        ORCHARD_NATIVE_SYNC_TYPE,
+        native_schema_spec,
+    )
+
+    hot, _ = native_schema_spec(_native_state(tier="hot"))
+    assert (hot.schedule_name, hot.expected_cadence_minutes, hot.stale_after_minutes) == (
+        "airtable_hot_sync_sensor", 2, 60,
+    )
+    for tier, cadence in (("hot", 2), ("warm", 5), ("cold", 30), (None, 30), ("odd", 30)):
+        spec, _ = native_schema_spec(
+            _native_state(schema_name="base_orchard_x", sync_type=ORCHARD_NATIVE_SYNC_TYPE, tier=tier)
+        )
+        assert spec.expected_cadence_minutes == cadence, tier
+        assert spec.stale_after_minutes > cadence
+    failing, _ = native_schema_spec(_native_state(consecutive_errors=3, table_status_counts={"syncing": 1}))
+    assert failing.sync_note == "Native Airtable base sync, 1 table: 1 syncing; last 3 sync attempt(s) failed."
+
+
+def test_native_constants_match_the_syncs():
+    """State tables, prefixes, statuses and cadences come from the sync code."""
+    from dagster._utils.schedules import get_smallest_cron_interval
+
+    from orpheus_engine.defs.airtable_sync import approvals as airtable_approvals
+    from orpheus_engine.defs.airtable_sync import config as airtable_config
+    from orpheus_engine.defs.airtable_sync import definitions as airtable_defs
+    from orpheus_engine.defs.airtable_sync import engine as airtable_engine
+    from orpheus_engine.defs.freshness import definitions as fresh
+    from orpheus_engine.defs.orchard_sync import approvals as orchard_approvals
+    from orpheus_engine.defs.orchard_sync import config as orchard_config
+    from orpheus_engine.defs.orchard_sync import definitions as orchard_defs
+    from orpheus_engine.defs.orchard_sync import state as orchard_state
+
+    assert fresh.AIRTABLE_SYNC_STATE_TABLE == airtable_engine.SYNC_STATE_TABLE
+    assert fresh.AIRTABLE_SYNC_TABLE_STATUS_TABLE == airtable_approvals.TABLE_STATUS_TABLE
+    assert fresh.ORCHARD_SYNC_STATE_TABLE == orchard_state.DB_STATE_TABLE
+    assert fresh.ORCHARD_SYNC_TABLE_STATUS_TABLE == orchard_approvals.TABLE_STATUS_TABLE
+    assert fresh.AIRTABLE_NATIVE_PREFIX == airtable_engine.AIRTABLE_TARGET_PREFIX
+    assert fresh.ORCHARD_NATIVE_PREFIX == orchard_config.ORCHARD_TARGET_PREFIX
+    statuses = (fresh.NATIVE_STATUS_SYNCING, *fresh.NATIVE_HELD_STATUSES, fresh.NATIVE_STATUS_EXCLUDED)
+    assert set(statuses) == set(airtable_approvals.STATUSES)
+
+    # Airtable: hourly warm/cold schedule; hot sensor every 120 s with a 60 s hot interval.
+    warm_cold = airtable_defs.airtable_warm_cold_schedule
+    assert warm_cold.name == fresh.AIRTABLE_WARM_COLD_SCHEDULE
+    assert get_smallest_cron_interval(warm_cold.cron_schedule, warm_cold.execution_timezone) == timedelta(
+        minutes=fresh._AIRTABLE_WARM_COLD_CADENCE_MINUTES
+    )
+    hot_sensor = airtable_defs.airtable_hot_sync_sensor
+    assert hot_sensor.name == fresh.AIRTABLE_HOT_SCHEDULE
+    hot_interval_s = max(hot_sensor.minimum_interval_seconds, airtable_config.AirtableSyncSettings.hot_interval_s)
+    assert fresh._AIRTABLE_HOT_CADENCE_MINUTES * 60 == hot_interval_s
+    assert fresh._AIRTABLE_HOT_STALE_MINUTES > fresh._AIRTABLE_HOT_CADENCE_MINUTES
+    assert fresh._AIRTABLE_WARM_COLD_STALE_MINUTES > fresh._AIRTABLE_WARM_COLD_CADENCE_MINUTES
+
+    # Orchard: the sensor's interval or the tier's, whichever is longer.
+    orchard_sensor = orchard_defs.orchard_data_sync_sensor
+    assert orchard_sensor.name == fresh.ORCHARD_SCHEDULE
+    settings = orchard_config.SyncSettings
+    for tier, interval_s in (
+        ("hot", settings.hot_interval_s),
+        ("warm", settings.warm_interval_s),
+        ("cold", settings.cold_interval_s),
+    ):
+        expected = max(interval_s, orchard_sensor.minimum_interval_seconds) // 60
+        assert fresh._ORCHARD_TIER_CADENCE_MINUTES[tier] == expected, tier
+    # Error backoff is capped at the cold interval, inside the stale window.
+    assert fresh._ORCHARD_STALE_MINUTES >= 2 * fresh._ORCHARD_TIER_CADENCE_MINUTES["cold"]
+
+
+def _create_native_state_tables(conn):
+    from orpheus_engine.defs.airtable_sync.approvals import ensure_approvals_schema as airtable_approvals_ddl
+    from orpheus_engine.defs.airtable_sync.engine import ensure_sync_state_schema
+    from orpheus_engine.defs.orchard_sync.approvals import ensure_approvals_schema as orchard_approvals_ddl
+    from orpheus_engine.defs.orchard_sync.state import ensure_orchard_sync_schema
+
+    ensure_sync_state_schema(conn)
+    airtable_approvals_ddl(conn)
+    ensure_orchard_sync_schema(conn)
+    orchard_approvals_ddl(conn)
+
+
+def _drop_native_state(conn, schemas):
+    with conn.cursor() as cur:
+        for table in (
+            "ops.airtable_sync_state",
+            "ops.airtable_sync_table_status",
+            "ops.orchard_sync_state",
+            "ops.orchard_sync_table_status",
+        ):
+            cur.execute(f"DELETE FROM {table}")
+        for schema in schemas:
+            cur.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+    conn.commit()
+
+
+def test_native_schemas_get_real_freshness_and_table_status(server):
+    """Synthetic native Airtable and Orchard state, through the real state-table
+    DDL, to marts_ops.mirror_freshness as the agents' and query tool's logins read it."""
+    now = datetime.now(timezone.utc)
+    live = {
+        "base_airtable_example_fresh",
+        "base_airtable_example_old",
+        "base_airtable_example_hot",
+        "base_airtable_example_new_table",
+        "base_orchard_example_ok",
+        "base_orchard_example_paused",
+        "base_orchard_example_excluded",
+        "base_orchard_example_failing",
+        "base_orchard_example_shared",
+    }
+    with server.admin() as conn:
+        _create_native_state_tables(conn)
+        _drop_native_state(conn, live)
+        with conn.cursor() as cur:
+            for schema in live:
+                cur.execute(f'CREATE SCHEMA "{schema}"')
+                cur.execute(f'CREATE TABLE "{schema}".example_table (id int)')
+            cur.executemany(
+                "INSERT INTO ops.airtable_sync_state "
+                "(base_id, table_id, last_synced_at, tier, consecutive_errors, target_schema, target_table) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                [
+                    ("appA", "tbl1", now - timedelta(minutes=10), "warm", 0, "base_airtable_example_fresh", "t1"),
+                    ("appA", "tbl2", now - timedelta(minutes=20), "warm", 0, "base_airtable_example_fresh", "t2"),
+                    ("appA", "tbl3", now - timedelta(days=9), "warm", 0, "base_airtable_example_fresh", "t3"),
+                    ("appB", "tbl1", now - timedelta(hours=5), "warm", 0, "base_airtable_example_old", "t1"),
+                    ("appC", "tbl1", now - timedelta(minutes=90), "hot", 0, "base_airtable_example_hot", "t1"),
+                    ("appD", "tbl1", now - timedelta(minutes=5), "warm", 0, "base_airtable_example_new_table", "t1"),
+                    ("appD", "tbl2", None, "warm", 0, "base_airtable_example_new_table", None),
+                    # Never written to the warehouse: no schema, no row.
+                    ("appE", "tbl1", now, "warm", 0, "base_airtable_example_no_schema", "t1"),
+                    ("appF", "tbl1", now, "warm", 0, None, None),
+                ],
+            )
+            cur.executemany(
+                "INSERT INTO ops.airtable_sync_table_status (base_id, table_id, sync_status) VALUES (%s, %s, %s)",
+                [
+                    ("appA", "tbl1", "syncing"),
+                    ("appA", "tbl2", "syncing"),
+                    ("appA", "tbl3", "drift_paused"),  # old, but paused: not part of the syncing age
+                    ("appB", "tbl1", "syncing"),
+                    ("appC", "tbl1", "syncing"),
+                    # appD has no status rows yet: written by the data sync, so syncing.
+                ],
+            )
+            cur.executemany(
+                "INSERT INTO ops.orchard_sync_state "
+                "(database_id, target_schema, project_id, activity_tier, last_synced_at, consecutive_errors) "
+                "VALUES (%s, %s, 'proj', %s, %s, %s)",
+                [
+                    ("db_ok", "base_orchard_example_ok", "warm", now - timedelta(minutes=4), 0),
+                    ("db_paused", "base_orchard_example_paused", "hot", now - timedelta(minutes=1), 0),
+                    ("db_excl", "base_orchard_example_excluded", "cold", now - timedelta(minutes=1), 0),
+                    ("db_fail", "base_orchard_example_failing", "warm", now - timedelta(hours=3), 4),
+                    ("db_shared", "base_orchard_example_shared", "warm", now - timedelta(minutes=2), 0),
+                ],
+            )
+            cur.executemany(
+                "INSERT INTO ops.orchard_sync_table_status "
+                "(database_id, target_schema, source_schema, table_name, warehouse_table_name, sync_status, last_synced_at) "
+                "VALUES (%s, %s, 'public', %s, %s, %s, %s)",
+                [
+                    ("db_ok", "base_orchard_example_ok", "a", "a", "syncing", now - timedelta(hours=7)),
+                    ("db_ok", "base_orchard_example_ok", "b", "b", "syncing", now - timedelta(minutes=4)),
+                    ("db_ok", "base_orchard_example_ok", "c", "c", "pending_initial_review", None),
+                    ("db_ok", "base_orchard_example_ok", "d", "d", "excluded", None),
+                    ("db_paused", "base_orchard_example_paused", "a", "a", "drift_paused", now - timedelta(days=2)),
+                    ("db_paused", "base_orchard_example_paused", "b", "b", "pending_initial_review", None),
+                    ("db_excl", "base_orchard_example_excluded", "a", "a", "excluded", None),
+                    ("db_fail", "base_orchard_example_failing", "a", "a", "syncing", now - timedelta(hours=3)),
+                    ("db_shared", "base_orchard_example_shared", "a", "a", "drift_paused", now - timedelta(days=1)),
+                ],
+            )
+        conn.commit()
+
+        # A Dagster asset also writes one native schema: the rollup sees both.
+        shared_asset = AssetFreshnessSpec(
+            "base_orchard_example_shared", "example_shared_asset", "api", "frequent_15min_schedule", 15, 60
+        )
+        try:
+            extra_specs, extra_times = discover_warehouse_extra_specs(conn, {"base_orchard_example_shared"})
+            write_mirror_freshness(
+                conn,
+                [shared_asset, *extra_specs],
+                {"example_shared_asset": now - timedelta(minutes=5), **extra_times},
+                recorded_at=now,
+            )
+            native = {s.schema_name: s for s in extra_specs if s.sync_type in ("airtable_sync", "orchard_sync")}
+            assert set(native) == live
+            # Native schemas are never also reported as untracked schemas.
+            assert not [s for s in extra_specs if s.asset_key.startswith("untracked/base_") and s.schema_name in live]
+
+            for role_url in (server.agent_url(), server.mcp_url()):
+                reader = psycopg2.connect(role_url)
+                try:
+                    with reader.cursor() as cur:
+                        cur.execute(
+                            f"SELECT schema_name, status, is_stale, sync_type, worst_asset_key, "
+                            f"table_status_counts, sync_note, last_synced_at, untracked_reason, asset_count "
+                            f"FROM {FRESHNESS_VIEW} WHERE schema_name = ANY(%s)",
+                            (sorted(live),),
+                        )
+                        rows = {r[0]: r[1:] for r in cur.fetchall()}
+                        cur.execute(
+                            f"SELECT asset_key, status, tracking_status FROM {ASSET_FRESHNESS_VIEW} "
+                            "WHERE schema_name = 'base_orchard_example_shared' ORDER BY asset_key"
+                        )
+                        shared_assets = cur.fetchall()
+                finally:
+                    reader.close()
+
+                assert set(rows) == live
+                fresh = rows["base_airtable_example_fresh"]
+                assert fresh[:4] == ("fresh", False, "airtable_sync", "airtable_sync/base_airtable_example_fresh")
+                assert fresh[4] == {"syncing": 2, "drift_paused": 1}
+                assert "1 drift_paused" in fresh[5]
+                # Judged by the oldest syncing table, not the paused one.
+                assert abs(fresh[6] - (now - timedelta(minutes=20))) < timedelta(seconds=1)
+
+                assert rows["base_airtable_example_old"][:2] == ("stale", True)
+                assert rows["base_airtable_example_hot"][:2] == ("stale", True)  # hot: stale after 60 min
+                assert rows["base_airtable_example_new_table"][:2] == ("never_synced", True)
+                assert rows["base_airtable_example_new_table"][4] == {"syncing": 2}
+
+                ok = rows["base_orchard_example_ok"]
+                assert ok[:3] == ("fresh", False, "orchard_sync")
+                assert ok[4] == {"syncing": 2, "pending_initial_review": 1, "excluded": 1}
+                assert "1 pending_initial_review (new, waiting for first review)" in ok[5]
+                # The database's last clean cycle, not the oldest table's last copy.
+                assert abs(ok[6] - (now - timedelta(minutes=4))) < timedelta(seconds=1)
+
+                paused = rows["base_orchard_example_paused"]
+                assert paused[:2] == ("paused", True)
+                assert paused[4] == {"drift_paused": 1, "pending_initial_review": 1}
+                assert abs(paused[6] - (now - timedelta(days=2))) < timedelta(seconds=1)
+
+                excluded = rows["base_orchard_example_excluded"]
+                assert excluded[:2] == ("untracked", None)
+                assert excluded[4] == {"excluded": 1}
+                assert "no table" in excluded[7]
+
+                failing = rows["base_orchard_example_failing"]
+                assert failing[:2] == ("stale", True)
+                assert "last 4 sync attempt(s) failed" in failing[5]
+
+                # Fresh asset + paused native writer: the schema is paused, and both count.
+                shared = rows["base_orchard_example_shared"]
+                assert shared[:2] == ("paused", True)
+                assert shared[8] == 2
+                assert shared_assets == [
+                    ("example_shared_asset", "fresh", "tracked"),
+                    ("orchard_sync/base_orchard_example_shared", "paused", "paused"),
+                ]
+        finally:
+            _drop_native_state(conn, live)
+
+
+def test_a_stale_writer_outranks_a_paused_one(server):
+    now = datetime.now(timezone.utc)
+    specs = [
+        AssetFreshnessSpec("base_orchard_rank", "rank_asset", "api", "frequent_15min_schedule", 15, 60),
+        AssetFreshnessSpec(
+            "base_orchard_rank", "orchard_sync/base_orchard_rank", "orchard_sync", "orchard_data_sync_sensor",
+            5, 120, tracking_status="paused", table_status_counts=(("drift_paused", 1),),
+            sync_note="Native Orchard database sync, 1 table: 1 drift_paused.",
+        ),
+    ]
+    with server.admin() as conn:
+        write_mirror_freshness(
+            conn, specs,
+            {"rank_asset": now - timedelta(hours=3), "orchard_sync/base_orchard_rank": now - timedelta(days=1)},
+            recorded_at=now,
+        )
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT status, worst_asset_key, stale_asset_count, table_status_counts, sync_note "
+                f"FROM {FRESHNESS_VIEW} WHERE schema_name = 'base_orchard_rank'"
+            )
+            status, worst, stale_count, counts, note = cur.fetchone()
+    assert (status, worst, stale_count) == ("stale", "rank_asset", 2)
+    assert counts == {"drift_paused": 1}
+    assert note.startswith("Native Orchard database sync")
+
+
+def test_existing_freshness_table_gains_the_new_columns(server):
+    """A table from before this change is upgraded when the views are rebuilt."""
+    from orpheus_engine.defs.freshness.definitions import FRESHNESS_TABLE
+
+    spec = AssetFreshnessSpec("base_stardance", "stardance_warehouse_mirror", "sling", "frequent_15min_schedule", 15, 60)
+    now = datetime.now(timezone.utc)
+    with server.admin() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DROP SCHEMA IF EXISTS marts_ops CASCADE")
+            cur.execute(f"DROP TABLE IF EXISTS {FRESHNESS_TABLE}")
+            cur.execute(
+                f"""
+                CREATE TABLE {FRESHNESS_TABLE} (
+                    schema_name TEXT NOT NULL, asset_key TEXT NOT NULL, sync_type TEXT NOT NULL,
+                    schedule_name TEXT NOT NULL, expected_cadence_minutes INTEGER NOT NULL,
+                    stale_after_minutes INTEGER NOT NULL, last_synced_at TIMESTAMPTZ,
+                    tracking_status TEXT NOT NULL DEFAULT 'tracked', untracked_reason TEXT,
+                    recorded_at TIMESTAMPTZ NOT NULL, PRIMARY KEY (schema_name, asset_key)
+                )
+                """
+            )
+        conn.commit()
+        assert write_mirror_freshness(conn, [spec], {spec.asset_key: now}, recorded_at=now) == 1
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT status, table_status_counts, sync_note FROM {FRESHNESS_VIEW} WHERE schema_name = 'base_stardance'")
+            assert cur.fetchone() == ("fresh", None, None)
