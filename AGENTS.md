@@ -25,10 +25,15 @@ Note: If you are working in a git worktree and need credentials, check the paren
 - **Postgres**: We build a custom Postgres image from this repo and use it
 - **Always check existing deployment setup before adding configuration files**
 
+## Deploying and verifying
+- **A push to `main` redeploys and cancels every run in flight.** Agents coordinate deploys with a claim. Use exactly these claim names, never another spelling: `warehouse-dagster-deploy` (the Dagster app; any push to `main`) and `warehouse-mcp-deploy` (the `warehouse-mcp` app). Two names for one deploy let two agents redeploy over each other.
+- **Piggyback, never push over a held claim.** If another agent holds the claim, either hand it your commits to go out in its deploy, or wait until it releases the claim, then rebase on `origin/main` and push. One deploy, one verification.
+- **Verify with a small run, not the all-assets job.** `materialize_all_assets_job` takes hours; do not wait for it. After a schema, infrastructure or engine change, run the 3-engine smoke: `bin/warehouse-smoke --reason "<why>" run` (one fast dlt, Sling and dbt asset from `materialize_frequent_job`; a minute or two; `bin/warehouse-smoke plan` shows the selection). For a fix to one asset, run only that asset: `bin/warehouse-smoke --reason "<why>" run --job <scheduled job that selects it> --asset <key>`. Both are subset runs of a scheduled job, so they queue behind that job's runs instead of overlapping them. Run them only to verify your own deploy.
+
 ## Servers / Etc
 This is deployed on Coolify to the server `ssh root@warehouse.limited.selfhosted.hackclub.com`. You can SSH into it (read only) to inspect how healthy the server is. You can also check `.env` in the parent repo if you're on a worktree to to access the prod Dagster database to query it to get logs and understand health of the system.
 
-**One exception to read only:** `bin/warehouse-admin-psql` and `bin/warehouse-dbt --elevated` write through the host. Use them only with a written `--reason`, and only for a runbook step that names them or a request that asks for the write. See the private ops runbook (the `warehouse-dagster-prod-health` skill).
+**One exception to read only:** `bin/warehouse-admin-psql` and `bin/warehouse-dbt --elevated` write through the host (`bin/warehouse-smoke run` launches a Dagster run the same way; see "Deploying and verifying"). Use them only with a written `--reason`, and only for a runbook step that names them or a request that asks for the write. See the private ops runbook (the `warehouse-dagster-prod-health` skill).
 
 **`WAREHOUSE_COOLIFY_URL` has three different values, on purpose.** In the parent `.env` and Vaultwarden's `.env` note it is the agents' login, `hc_warehouse_agent`, which cannot change existing data. In the `warehouse-mcp` Coolify app only, it is that tool's login, `hc_warehouse_mcp`, with the same grants. In the Dagster app's Coolify settings, the host `.env` and that app's containers it is the superuser login the syncs use. Never copy it from one place to another: that breaks every sync or the query tool's own limits.
 

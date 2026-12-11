@@ -46,8 +46,7 @@ from _warehouse_relay import (  # noqa: E402
     Refused,
     clean_reason,
     fail,
-    find_container,
-    relay_argv,
+    container_exec_argv,
 )
 
 # Each command, and the secrets it needs from the caller's environment.
@@ -241,8 +240,7 @@ def run_elevated(command: str, sync_args: list[str], reason: str) -> int:
     env = secrets_from_env(command)
     forwarded_args, stdin_data = _prepare_stdin_payload(command, sync_args)
     program = build_program(command, forwarded_args, reason, env, stdin_data=stdin_data)
-    name = find_container(APP_CONTAINER_VAR)
-    remote = relay_argv(["docker", "exec", "-i", name, f"{container.APP_ROOT}/.venv/bin/python", "-"])
+    remote = container_exec_argv(APP_CONTAINER_VAR, [f"{container.APP_ROOT}/.venv/bin/python", "-"])
     print(
         f"warehouse-airtable-sync: elevated airtable_sync {command} from {_describe_checkout()}; "
         f"reason: {reason}",

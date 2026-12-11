@@ -1,10 +1,11 @@
 """Shared by bin/warehouse-admin-psql, bin/warehouse-dbt, bin/warehouse-orchard-sync and bin/warehouse-airtable-sync.
 Standard library only.
 
-Finds settings, reaches the warehouse host over SSH and picks one running
-container. The relay and the container names stay out of this public repo: they
-come from the environment or the parent repo's .env (see
-the private ops runbook).
+Finds settings and reaches the warehouse host over SSH. One SSH session both
+picks the running container and runs the command in it (`container_exec_argv`),
+so every call costs one connection, not two. The relay and the container names
+stay out of this public repo: they come from the environment or the parent
+repo's .env (see the private ops runbook).
 """
 
 from __future__ import annotations
@@ -101,36 +102,73 @@ def relay_argv(remote_argv: list[str]) -> list[str]:
     return [*relay, remote]
 
 
-def find_container(setting_name: str) -> str:
-    """The one running container named <value> or <value>-<deploy timestamp>.
+# Coolify's container names: letters, digits, dot, dash and underscore. Anything
+# else is refused before it can reach the remote shell or the grep pattern.
+CONTAINER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+
+
+def _pick_container_script(setting_name: str, base: str, tool: str) -> str:
+    """POSIX sh that prints the one matching running container, or refuses (exit 2).
+
+    Runs on the warehouse host inside the same SSH session as the command, so
+    picking the container costs no extra connection.
+    """
+    pattern = base.replace(".", r"\.") + DEPLOY_TIMESTAMP_SUFFIX
+    expected = (
+        f"{tool}: expected one running container named {base} or {base}-<timestamp> "
+        f"for {setting_name}, found"
+    )
+    list_failed = f"{tool}: could not list containers on the warehouse host (docker ps failed)"
+    q = shlex.quote
+    return "\n".join(
+        [
+            f"names=$(docker ps --format {q('{{.Names}}')}) || {{ printf '%s\\n' {q(list_failed)} >&2; exit 2; }}",
+            f"matches=$(printf '%s\\n' \"$names\" | grep -Ex {q(pattern)} || true)",
+            "count=$(printf '%s\\n' \"$matches\" | grep -c . || true)",
+            'if [ "$count" -ne 1 ]; then',
+            "  found=$(printf '%s\\n' \"$matches\" | awk 'NF { printf \"%s%s\", (n++ ? \", \" : \"\"), $0 }')",
+            '  if [ -n "$found" ]; then',
+            '    hint=": $found. If a deploy is running, wait for it to finish."',
+            "  else",
+            '    hint=". Check that it is running and that the setting is right."',
+            "  fi",
+            f"  printf '%s %s%s\\n' {q(expected)} \"$count\" \"$hint\" >&2",
+            "  exit 2",
+            "fi",
+        ]
+    )
+
+
+def container_exec_argv(
+    setting_name: str, command: list[str], exec_options: list[str] | None = None
+) -> list[str]:
+    """One SSH session that picks the container and runs `docker exec -i` in it.
+
+    The remote shell lists running containers, keeps the one named <value> or
+    <value>-<deploy timestamp> and `exec`s `docker exec -i [options] <name>
+    <command>`, so stdin, stdout, stderr and the exit code are the command's own.
 
     Only a timestamp counts as a suffix: Coolify runs a <value>-proxy beside a
     database, and that must neither match nor stand in for it when the database is
-    down. Refuses on zero or several, such as in the middle of a deploy.
+    down. On zero or several matches (such as in the middle of a deploy) or a
+    failed `docker ps`, the remote shell prints why on stderr and exits 2 without
+    reading stdin. An SSH failure keeps ssh's own exit code (255) and message.
     """
     base = required_setting(setting_name)
-    result = subprocess.run(
-        relay_argv(["docker", "ps", "--format", "{{.Names}}"]),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
+    if not CONTAINER_NAME.fullmatch(base):
+        raise Refused(f"{setting_name} is not a container name: {base!r}")
+    tool = Path(sys.argv[0]).name or "warehouse"
+    exec_words = ["docker", "exec", "-i", *(exec_options or [])]
+    script = "\n".join(
+        [
+            _pick_container_script(setting_name, base, tool),
+            "exec "
+            + " ".join(shlex.quote(word) for word in exec_words)
+            + ' "$matches" '
+            + " ".join(shlex.quote(word) for word in command),
+        ]
     )
-    if result.returncode != 0:
-        raise Refused(
-            f"could not list containers through {RELAY_VAR} "
-            f"(exit {result.returncode}): {result.stderr.strip()[-300:]}"
-        )
-    pattern = re.compile(re.escape(base) + DEPLOY_TIMESTAMP_SUFFIX)
-    matches = [name for name in result.stdout.split() if pattern.fullmatch(name)]
-    if len(matches) != 1:
-        raise Refused(
-            f"expected one running container named {base} or {base}-<timestamp> "
-            f"for {setting_name}, found {len(matches)}"
-            + (": " + ", ".join(matches) + ". If a deploy is running, wait for it to finish."
-               if matches
-               else ". Check that it is running and that the setting is right.")
-        )
-    return matches[0]
+    return relay_argv(["sh", "-c", script])
 
 
 def fail(message: str) -> int:

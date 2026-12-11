@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Verify a deploy with one small Dagster run instead of the full all-assets job.
+
+    bin/warehouse-smoke plan
+        Prints what a run would select. Touches nothing.
+
+    bin/warehouse-smoke --reason "why" run
+        The 3-engine smoke: launches one subset run of materialize_frequent_job with
+        one fast dlt asset (and its Airtable source), one fast Sling mirror and one
+        fast dbt model, waits for it, and checks each asset materialized. Takes a
+        minute or two. Use it after a schema, infrastructure or engine change.
+
+    bin/warehouse-smoke --reason "why" run --job <job> --asset a/b --asset c
+        A targeted subset run, for a fix to one asset: name the asset(s) and the
+        scheduled job that already selects them.
+
+The run is launched as a subset of a scheduled job, so it carries that job's
+orpheus/serial-job tag and Dagster queues it behind any run of the same job rather
+than syncing the same assets twice at once. It reaches Dagster through the app
+container over one SSH session (bin/_warehouse_relay.py). It writes only what a
+scheduled run of those assets writes. It never cancels or retries a run.
+
+Exit codes: 0 passed; 1 the run failed or an asset did not materialize; 2 refused
+or could not launch; 3 still running at --timeout-minutes (left running).
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+BIN_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN_DIR))
+
+import _warehouse_smoke_container as container  # noqa: E402
+from _warehouse_relay import (  # noqa: E402
+    APP_CONTAINER_VAR,
+    Refused,
+    clean_reason,
+    container_exec_argv,
+    fail,
+)
+
+
+def parse_asset(text: str) -> tuple[str, ...]:
+    parts = tuple(text.strip().split("/"))
+    if not parts or any(not part.strip() for part in parts):
+        raise Refused(f"--asset {text!r} is not an asset key like a/b/c")
+    return parts
+
+
+def selection(job: str | None, assets: list[str]) -> tuple[str, list[tuple[str, ...]]]:
+    if not assets:
+        if job and job != container.SMOKE_JOB:
+            raise Refused("--job needs --asset; the default smoke runs on " + container.SMOKE_JOB)
+        return container.SMOKE_JOB, list(container.SMOKE_ASSETS)
+    if not job:
+        raise Refused("--asset needs --job: the scheduled job that already selects those assets")
+    return job, [parse_asset(asset) for asset in assets]
+
+
+def describe(job: str, assets: list[tuple[str, ...]]) -> str:
+    lines = [f"job: {job}"]
+    for path in assets:
+        key = "/".join(path)
+        engine = container.SMOKE_ENGINES.get(key)
+        lines.append(f"  {key}" + (f"  ({engine})" if engine else ""))
+    return "\n".join(lines)
+
+
+def run(job: str, assets: list[tuple[str, ...]], reason: str, timeout_minutes: float, poll_seconds: float) -> int:
+    payload = {
+        "job": job,
+        "assets": [list(path) for path in assets],
+        "reason": reason,
+        "timeout_seconds": int(timeout_minutes * 60),
+        "poll_seconds": poll_seconds,
+    }
+    payload_b64 = base64.b64encode(json.dumps(payload).encode()).decode("ascii")
+    source = (BIN_DIR / "_warehouse_smoke_container.py").read_text()
+    program = f"{source}\n\nsys.exit(container_main({payload_b64!r}))\n"
+    remote = container_exec_argv(APP_CONTAINER_VAR, [f"{container.APP_ROOT}/.venv/bin/python", "-"])
+    print(f"warehouse-smoke: {describe(job, assets)}\nreason: {reason}", file=sys.stderr, flush=True)
+    return subprocess.run(remote, input=program, text=True).returncode
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Verify a deploy with one small Dagster run.",
+        usage='warehouse-smoke plan | warehouse-smoke --reason "<why>" run [--job J --asset a/b ...]',
+    )
+    parser.add_argument("--reason", help="why this run is needed (required for run)")
+    parser.add_argument("command", choices=["plan", "run"])
+    parser.add_argument("--job", help="scheduled job that selects --asset (default: the 3-engine smoke)")
+    parser.add_argument("--asset", action="append", default=[], help="asset key a/b/c; repeat for more")
+    parser.add_argument("--timeout-minutes", type=float, default=20.0)
+    parser.add_argument("--poll-seconds", type=float, default=10.0)
+    args = parser.parse_args()
+
+    try:
+        job, assets = selection(args.job, args.asset)
+        if args.command == "plan":
+            print(describe(job, assets))
+            return 0
+        if not 0 < args.timeout_minutes <= 240:
+            raise Refused("--timeout-minutes must be between 0 and 240")
+        if not 2 <= args.poll_seconds <= 300:
+            raise Refused("--poll-seconds must be between 2 and 300")
+        return run(job, assets, clean_reason(args.reason), args.timeout_minutes, args.poll_seconds)
+    except (Refused, OSError) as error:
+        return fail(str(error))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

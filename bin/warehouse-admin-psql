@@ -28,8 +28,7 @@ from _warehouse_relay import (  # noqa: E402
     Refused,
     clean_reason,
     fail,
-    find_container,
-    relay_argv,
+    container_exec_argv,
 )
 
 
@@ -46,14 +45,10 @@ def main() -> int:
     try:
         reason = clean_reason(args.reason)
         sql = args.sql if args.sql is not None else args.file.read_text()
-        container = find_container(POSTGRES_CONTAINER_VAR)
-        command = relay_argv(
-            [
-                "docker", "exec", "-i",
-                "-e", f"PGAPPNAME=elevated:{reason}",
-                container,
-                "psql", "-U", "postgres", "-X", "-v", "ON_ERROR_STOP=1", "-f", "-",
-            ]
+        command = container_exec_argv(
+            POSTGRES_CONTAINER_VAR,
+            ["psql", "-U", "postgres", "-X", "-v", "ON_ERROR_STOP=1", "-f", "-"],
+            exec_options=["-e", f"PGAPPNAME=elevated:{reason}"],
         )
     except (Refused, OSError) as error:
         return fail(str(error))

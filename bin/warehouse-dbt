@@ -40,8 +40,7 @@ from _warehouse_relay import (  # noqa: E402
     Refused,
     clean_reason,
     fail,
-    find_container,
-    relay_argv,
+    container_exec_argv,
     required_setting,
 )
 
@@ -125,8 +124,7 @@ def run_elevated(command: str, dbt_args: list[str], reason: str) -> int:
     project_dir = _project_dir()
     if not (project_dir / "dbt_project.yml").is_file():
         raise Refused(f"no dbt project at {project_dir}")
-    name = find_container(APP_CONTAINER_VAR)
-    remote = relay_argv(["docker", "exec", "-i", name, f"{container.APP_ROOT}/.venv/bin/python", "-"])
+    remote = container_exec_argv(APP_CONTAINER_VAR, [f"{container.APP_ROOT}/.venv/bin/python", "-"])
 
     payload = json.dumps({"command": command, "args": dbt_args, "reason": reason})
     payload_b64 = base64.b64encode(payload.encode()).decode("ascii")

@@ -590,6 +590,9 @@ args = sys.argv[1:]
 with open(os.environ["STUB_LOG"], "a") as log:
     log.write("docker " + json.dumps(args) + "\\n")
 if args[0] == "ps":
+    if os.environ.get("STUB_PS_EXIT"):
+        print("Cannot connect to the Docker daemon", file=sys.stderr)
+        sys.exit(int(os.environ["STUB_PS_EXIT"]))
     print(os.environ["STUB_CONTAINERS"].replace(",", "\\n"))
     sys.exit(0)
 assert args[0] == "exec" and args[1] == "-i"
@@ -690,6 +693,18 @@ class Host:
     def logged(self) -> str:
         return self.log.read_text() if self.log.exists() else ""
 
+    def docker_execs(self) -> list[list[str]]:
+        """The `docker exec` calls that reached the fake host, as argv lists."""
+        return [
+            json.loads(line.split(" ", 1)[1])
+            for line in self.logged().splitlines()
+            if line.startswith("docker ") and json.loads(line.split(" ", 1)[1])[:1] == ["exec"]
+        ]
+
+    def ssh_sessions(self) -> int:
+        """Local SSH connections: the first hop of WAREHOUSE_SSH_RELAY."""
+        return sum(line.startswith("ssh fake-relay ") for line in self.logged().splitlines())
+
 
 @pytest.fixture
 def host(tmp_path, server):
@@ -760,7 +775,9 @@ def test_admin_psql_refuses_unless_one_container_matches(host, containers, expec
     result = host.run(ADMIN_PSQL, "--reason", "test", "-c", "SELECT 1", STUB_CONTAINERS=containers)
     assert result.returncode == 2
     assert expected in result.stderr
-    assert "exec" not in host.logged()
+    assert "warehouse-admin-psql: expected one running container" in result.stderr
+    assert host.docker_execs() == []
+    assert host.ssh_sessions() == 1
 
 
 def test_admin_psql_picks_postgres_beside_its_proxy(host):
@@ -783,6 +800,61 @@ def test_relay_quotes_the_remote_command_once_per_ssh_hop(monkeypatch):
     after_first_hop = shlex.split(argv[-1])
     assert len(after_first_hop) == 1
     assert shlex.split(after_first_hop[0]) == remote
+
+
+def test_admin_psql_uses_one_ssh_session_to_pick_the_container_and_run(host):
+    result = host.run(ADMIN_PSQL, "--reason", "test", "-c", "SELECT 1")
+    assert result.returncode == 0, result.stderr
+    assert host.ssh_sessions() == 1
+    docker_calls = [line.split(" ", 1)[0] for line in host.logged().splitlines() if line.startswith("docker ")]
+    assert docker_calls == ["docker", "docker"]  # `ps` then `exec`, inside that one session
+    assert [call[:1] for call in host.docker_execs()] == [["exec"]]
+
+
+def test_relay_reports_a_failed_docker_ps_and_runs_nothing(host):
+    result = host.run(ADMIN_PSQL, "--reason", "test", "-c", "SELECT 1", STUB_PS_EXIT="1")
+    assert result.returncode == 2
+    assert "could not list containers on the warehouse host" in result.stderr
+    assert "Cannot connect to the Docker daemon" in result.stderr
+    assert host.docker_execs() == []
+
+
+@pytest.mark.parametrize("bad", ["x;touch pwned", "$(touch pwned)", "-rf", "a b", "name*"])
+def test_relay_refuses_a_container_setting_that_is_not_a_name(host, bad):
+    result = host.run(ADMIN_PSQL, "--reason", "test", "-c", "SELECT 1", WAREHOUSE_POSTGRES_CONTAINER=bad)
+    assert result.returncode == 2
+    assert "WAREHOUSE_POSTGRES_CONTAINER is not a container name" in result.stderr
+    assert host.logged() == ""
+    assert not (host.root / "pwned").exists()
+
+
+def test_relay_treats_a_dot_in_the_container_setting_literally(host):
+    result = host.run(
+        ADMIN_PSQL, "--reason", "test", "-c", "SELECT 1",
+        WAREHOUSE_POSTGRES_CONTAINER="pg.main", STUB_CONTAINERS="pgxmain,pg.main-proxy",
+    )
+    assert result.returncode == 2 and "found 0" in result.stderr
+
+
+def test_container_exec_argv_is_one_word_per_hop_and_execs_in_the_same_shell(monkeypatch):
+    relay = _load_tool("_warehouse_relay", REPO_ROOT / "bin" / "_warehouse_relay.py")
+    monkeypatch.setenv("WAREHOUSE_DOTENV", "/nonexistent/.env")
+    monkeypatch.setenv("WAREHOUSE_SSH_RELAY", "ssh first ssh second")
+    monkeypatch.setenv("WAREHOUSE_APP_CONTAINER", "app-container")
+    argv = relay.container_exec_argv(
+        "WAREHOUSE_APP_CONTAINER", ["python", "-c", "print('$HOME')"], exec_options=["-e", "A=b c"]
+    )
+    assert argv[:-1] == ["ssh", "first", "ssh", "second"]
+    after_first_hop = shlex.split(argv[-1])
+    assert len(after_first_hop) == 1
+    sh, flag, script = shlex.split(after_first_hop[0])
+    assert (sh, flag) == ("sh", "-c")
+    last_line = script.splitlines()[-1]
+    assert last_line.startswith("exec docker exec -i")
+    assert shlex.split(last_line) == [
+        "exec", "docker", "exec", "-i", "-e", "A=b c", "$matches", "python", "-c", "print('$HOME')",
+    ]
+    assert script.count("docker ps --format") == 1
 
 
 def test_admin_psql_names_a_missing_relay_setting(host):
@@ -1045,7 +1117,7 @@ def test_elevated_refuses_unless_one_app_container_matches(host, project, contai
     result = host.run(WAREHOUSE_DBT, "--elevated", "--reason", "x", "run", STUB_CONTAINERS=containers)
     assert result.returncode == 2
     assert expected in result.stderr
-    assert "exec" not in host.logged()
+    assert host.docker_execs() == []
 
 
 @pytest.mark.spread_across_workers  # a cold dbt run
