@@ -672,6 +672,59 @@ def load_dlt_managed_airtable_schemas(catalog_path: Path | None = None) -> froze
     )
 
 
+def adopt_pinned_schemas(
+    conn: Any,
+    *,
+    pinned: Mapping[str, str],
+    persisted: Mapping[str, str],
+    resolved: Mapping[str, str],
+) -> list[tuple[str, str, str]]:
+    """Rename a base's existing schema to its newly pinned name.
+
+    When ``warehouse_catalog.json`` pins a base that the sync already writes under
+    another name (a program added after its base was first synced), and the pinned
+    name is free, the existing schema is renamed in place and
+    ``ops.airtable_sync_state`` follows, so nothing is reloaded and no copy is left
+    behind. A pinned name that still holds an old loader's schema is not resolved to
+    (see ``resolve_base_schema_names``) and is left to
+    ``scripts/airtable_native_cutover.py``. Returns ``(base_id, old, new)`` per rename.
+    """
+    moves = [
+        (bid, old, resolved[bid])
+        for bid, old in persisted.items()
+        if bid in pinned and resolved.get(bid) == pinned[bid] and old and old != pinned[bid]
+    ]
+    done: list[tuple[str, str, str]] = []
+    for base_id, old, new in moves:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(%s)", (airtable_schema_lock_key(),))
+            cur.execute("SET LOCAL lock_timeout = '10s'")
+            cur.execute(
+                "SELECT to_regnamespace(%s) IS NOT NULL, to_regnamespace(%s) IS NOT NULL",
+                (_quote_ident_text(old), _quote_ident_text(new)),
+            )
+            old_exists, new_exists = cur.fetchone()
+            renamed = bool(old_exists and not new_exists)
+            if renamed:
+                # Only a real rename keeps the cursors; otherwise the tables reload
+                # into the pinned schema (sync_table resets on a target change).
+                cur.execute(sql.SQL("ALTER SCHEMA {} RENAME TO {}").format(sql.Identifier(old), sql.Identifier(new)))
+                cur.execute(
+                    f"UPDATE {SYNC_STATE_TABLE} SET target_schema = %s, updated_at = NOW() "
+                    "WHERE base_id = %s AND target_schema = %s",
+                    (new, base_id, old),
+                )
+        conn.commit()
+        if renamed:
+            logger.info("Pinned Airtable base %s: renamed schema %s to %s", base_id, old, new)
+            done.append((base_id, old, new))
+    return done
+
+
+def _quote_ident_text(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
 def load_pinned_airtable_schemas(catalog_path: Path | None = None) -> dict[str, str]:
     """``base_id -> schema`` for the bases whose schema name ``warehouse_catalog.json`` pins."""
     path = Path(catalog_path) if catalog_path is not None else CATALOG_PATH
@@ -3746,12 +3799,14 @@ def run_sync_cycle(
     dlt_managed = load_dlt_managed_airtable_schemas(catalog_path) | load_legacy_held_schemas(conn)
     all_bases = client.list_bases()
     persisted_schemas = _load_persisted_base_schemas(conn)
+    pinned = load_pinned_airtable_schemas(catalog_path)
     all_schema_names = resolve_base_schema_names(
         ((str(b["id"]), str(b.get("name") or b["id"])) for b in all_bases if b.get("id")),
         persisted=persisted_schemas,
-        pinned=load_pinned_airtable_schemas(catalog_path),
+        pinned=pinned,
         unavailable=dlt_managed,
     )
+    adopt_pinned_schemas(conn, pinned=pinned, persisted=persisted_schemas, resolved=all_schema_names)
 
     include_set = {str(b).strip() for b in base_ids if str(b).strip()} if base_ids is not None else None
     exclude_set = {str(b).strip() for b in (exclude_base_ids or ()) if str(b).strip()}

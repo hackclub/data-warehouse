@@ -343,3 +343,44 @@ def test_one_element_lists_fill_scalar_columns():
     assert coerce_pg_value([1, 2], "DOUBLE PRECISION") is None
     assert coerce_pg_value(["Arcade"], "TEXT") == '["Arcade"]'
     assert coerce_pg_value(["Arcade"], "JSONB") == '["Arcade"]'
+
+
+def test_a_new_pin_renames_the_base_schema_in_place(ephemeral_pg, tmp_path):  # noqa: F811
+    """dashbored pins a program's base to base_airtable_<program>; the sync renames the
+    schema it already writes for that base, keeps its rows and cursors, and leaves no copy."""
+    import json
+
+    from orpheus_engine import warehouse_catalog as wc
+    from orpheus_engine.defs.airtable_sync import run_sync_cycle
+
+    base, table = "appSynthAdopt0001", "tblSynthAdopt0001"
+    t = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+
+    def client(records):
+        return FakeDualWriteClient(
+            bases=[{"id": base, "name": "Some Airtable Title"}],
+            tables_by_base={base: [{"id": table, "name": "Projects",
+                                    "fields": [{"id": "fldName", "name": "Name", "type": "singleLineText"}]}]},
+            pages_by_table={(base, table): [({"records": records}, t)]},
+        )
+
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_adopt_pin"))
+    first = run_sync_cycle(client([{"id": "rec1", "fields": {"fldName": "one"}}]), conn, mode="incremental")
+    assert first.status == "ok"
+    assert _q(conn, "SELECT count(*) FROM base_airtable_some_airtable_title.projects")[0][0] == 1
+
+    doc = json.loads(wc.CATALOG_PATH.read_text())
+    family = next(f for f in doc["dynamic_schemas"]["families"] if f["prefix"] == "base_airtable_")
+    family["pinned_schemas"].append({"source_id": base, "schema": "base_airtable_new_program", "comment": "test"})
+    catalog = tmp_path / "warehouse_catalog.json"
+    catalog.write_text(json.dumps(doc))
+
+    c2 = client([{"id": "rec2", "fields": {"fldName": "two"}}])
+    second = run_sync_cycle(c2, conn, mode="incremental", catalog_path=catalog)
+    assert second.status == "ok"
+    assert c2.list_calls[0]["filter_by_formula"]  # incremental: the cursor survived the rename
+    assert _q(conn, "SELECT count(*) FROM base_airtable_new_program.projects")[0][0] == 2
+    assert _q(conn, "SELECT to_regnamespace('base_airtable_some_airtable_title') IS NULL")[0][0]
+    assert _q(conn, "SELECT DISTINCT target_schema FROM ops.airtable_sync_state WHERE base_id = %s", (base,)) == [
+        ("base_airtable_new_program",)
+    ]

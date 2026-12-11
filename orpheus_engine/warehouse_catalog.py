@@ -183,13 +183,15 @@ class PinnedSchema:
     """A source base whose schema keeps a fixed name instead of the one the sync would derive.
 
     ``replaced`` names the old loader whose schema had that name before the native
-    sync took it over (``dlt``, ``fivetran`` or ``sling``).
+    sync took it over (``dlt``, ``fivetran`` or ``sling``); it is empty for a base
+    pinned from the start (a program added through dashbored), whose existing
+    native schema the sync renames to the pinned name.
     """
 
     source_id: str
     schema: str
-    replaced: str
     comment: str
+    replaced: str = ""
 
 
 @dataclass(frozen=True)
@@ -233,7 +235,7 @@ def loaded_by_in_phase2(schema: CatalogSchema, path: Path = CATALOG_PATH) -> str
     """
     for family in dynamic_schema_families(path):
         for pin in family.pinned_schemas:
-            if pin.schema == schema.name:
+            if pin.schema == schema.name and pin.replaced:
                 return pin.replaced
     return schema.source
 
