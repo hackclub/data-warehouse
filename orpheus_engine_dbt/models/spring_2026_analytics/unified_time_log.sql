@@ -21,7 +21,7 @@
 --   3. Claim start date enforcement — only attributes hours after claim date
 --   4. Dual overlap detection — GREATEST(hackatime claim count, URL overlap count)
 --   5. Flavortown devlog custom time — post_devlogs.duration_seconds
---   6. Proper sleepover joins — via projects__registered_users (not correlated subquery)
+--   6. Proper sleepover joins — via the projects.registered_users link list (not correlated subquery)
 --   7. URL-based splitting applied to custom sources too
 -- ============================================================================
 

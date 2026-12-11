@@ -163,11 +163,11 @@ HACKATIME_DAU_DBT_ASSETS: tuple[dg.AssetKey, ...] = (
     dg.AssetKey(["summer_2026_analytics", "dashboard_data_health"]),
 )
 
-# Auto-include upstream source mirrors (sling) that the DAU dbt
-# models depend on, via deps: metadata in sources.yml. This prevents the "new
-# program added but its mirror hasn't run yet" failure that killed DAU for 9
-# days when crescent was added. Dashbored wires these deps automatically, so new
-# programs are picked up with no manual selection changes.
+# Auto-include upstream Sling mirrors that the DAU dbt models depend on, via
+# deps: metadata in sources.yml. This prevents the "new program added but its
+# mirror hasn't run yet" failure that killed DAU for 9 days when crescent was
+# added. Airtable sources have no deps: the native Airtable sync polls every
+# base on its own schedules.
 #
 # Subtract FREQUENT_SELECTION to avoid running the same asset in two concurrent
 # jobs, and the native Airtable sync assets, which run on their own schedules.
@@ -274,7 +274,7 @@ materialize_all_assets_schedule = _make_skip_if_running_schedule(
     cron_schedule="30 */6 * * *",                           # minute hour day month weekday
 )
 
-# 3. Unified YSWS refresh, daily Parquet backup, and warehouse assets job
+# 3. Unified YSWS refresh and daily Parquet backup job
 materialize_unified_ysws_job = dg.define_asset_job(
     name="materialize_unified_ysws_job",
     selection=UNIFIED_YSWS_SELECTION,
@@ -363,7 +363,7 @@ zoom_daily_schedule = _make_skip_if_running_schedule(
     execution_timezone="UTC",
 )
 
-# 10. dbt models job and schedule (every 6 hours, its own job; see DBT_SELECTION)
+# 9. dbt models job and schedule (every 6 hours, its own job; see DBT_SELECTION)
 materialize_dbt_job = dg.define_asset_job(
     name="materialize_dbt_job",
     selection=DBT_SELECTION,
@@ -384,7 +384,7 @@ dbt_6h_schedule = _make_skip_if_running_schedule(
     default_status=dg.DefaultScheduleStatus.RUNNING,
 )
 
-# 11. HCB mirror job and schedule (every 15 minutes, its own job; see
+# 10. HCB mirror job and schedule (every 15 minutes, its own job; see
 # HCB_MIRROR_SELECTION). Ticks at :02/:17/:32/:47, clear of the :00/:15/:30/:45
 # jobs, hackatime :10, project search :50 and the secret-column purge :40.
 materialize_hcb_mirror_job = dg.define_asset_job(
@@ -407,7 +407,7 @@ hcb_mirror_15min_schedule = _make_skip_if_running_schedule(
     default_status=dg.DefaultScheduleStatus.RUNNING,
 )
 
-# 12. Wrap in a Definitions so Dagster can find it
+# 11. Wrap in a Definitions so Dagster can find it
 defs = dg.Definitions(
     jobs=[
         materialize_all_assets_job,

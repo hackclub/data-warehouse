@@ -122,7 +122,7 @@ hours AS (
     -- Record ids, not names: a name match silently drops a program the moment
     -- Airtable renames it or spells it differently in the linked-record
     -- lookup, and it double counts programs whose names differ only in
-    -- punctuation. The link table approved_projects__ysws holds the record ids
+    -- punctuation. The approved_projects.ysws link list holds the record ids
     -- of the programs each project was approved under, so the match is exact
     -- and deterministic.
     SELECT

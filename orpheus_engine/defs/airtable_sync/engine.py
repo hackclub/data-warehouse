@@ -2833,7 +2833,7 @@ def _seed_presence_from_raw_records(
     """Seed ``ops.airtable_sync_record_presence`` from pre-existing rows in
     ``base_airtable_raw_all_bases.records`` that were not seen in this full sweep.
 
-    This ensures records written by the legacy ``airtable_raw_all_bases_sync`` job
+    This ensures records written by the retired 6-hourly raw all-bases sync
     and deleted before cutover pass through the exact same grace period, 2-sweep /
     404 confirmation, and >5% (and >10 rows) delete circuit breaker.
     """
