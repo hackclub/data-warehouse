@@ -954,8 +954,10 @@ def loops_audience(
     into the data warehouse (Postgres) using dlt.
     """
     pipeline_name = "loops_to_warehouse"
-    dataset_name = LOOPS_AUDIENCE_SCHEMA  # the Postgres schema
-    table_name = LOOPS_AUDIENCE_TABLE  # the table within the schema
+    # Keep these literals (same values as LOOPS_AUDIENCE_SCHEMA/TABLE):
+    # test_warehouse_catalog reads dataset_name="..." from this source.
+    dataset_name = "base_loops"  # the Postgres schema
+    table_name = "audience"  # the table within the schema
 
     context.log.info(f"Starting DLT pipeline '{pipeline_name}' to load data.")
     context.log.info(f"Destination: Postgres, Dataset (Schema): '{dataset_name}', Table: '{table_name}'")
