@@ -102,8 +102,24 @@ def check_loaded_dataset(load_info: Any, dataset_name: str) -> None:
 
     Without this, a load into the wrong schema reports success and the freshness
     views call the asset fresh while its real tables stop changing.
+
+    dlt (1.9) takes ``LoadInfo.dataset_name`` from the packages it loaded. When a
+    run has nothing to load (no rows, no table dlt must replace, no state change),
+    it loads no package: ``loads_ids`` and ``load_packages`` are empty and
+    ``dataset_name`` is None. An Airtable table that has never had a record gives
+    this on every run after the first. That is not a wrong schema, so for such a
+    load check the dataset the pipeline was pointed at instead.
     """
-    loaded = getattr(load_info, "dataset_name", None)
+    if not load_info.loads_ids and not load_info.load_packages:
+        pipeline = getattr(load_info, "pipeline", None)
+        target = getattr(pipeline, "dataset_name", None)
+        if target != dataset_name:
+            raise DltDatasetMismatch(
+                f"dlt loaded nothing, and the pipeline points at dataset '{target}', "
+                f"expected '{dataset_name}'."
+            )
+        return
+    loaded = load_info.dataset_name
     if loaded != dataset_name:
         raise DltDatasetMismatch(
             f"dlt loaded into dataset '{loaded}', expected '{dataset_name}'."
