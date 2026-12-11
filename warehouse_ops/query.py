@@ -149,13 +149,43 @@ def _type_names(cur: Any, oids: list[int]) -> dict[int, str]:
     return dict(cur.fetchall())
 
 
+QUERY_CANCELED = "57014"
+
+
+def _timed_out(timeout_seconds: int) -> QueryError:
+    return QueryError(
+        f"the query ran past its {timeout_seconds} s timeout and was cancelled; "
+        "add a LIMIT or a narrower WHERE, or raise timeout_seconds (up to "
+        f"{MAX_TIMEOUT_SECONDS})", QUERY_CANCELED,
+    )
+
+
+class _Deadline:
+    """One time budget for the whole query, not per statement.
+
+    The rows come through several statements (DECLARE, then one FETCH per
+    batch), and statement_timeout starts again for each. So before each one
+    the remaining budget is set as that statement's timeout, in the same
+    transaction (SET LOCAL), and nothing runs once the budget is spent.
+    """
+
+    def __init__(self, conn: Any, timeout_seconds: int, started: float):
+        self.conn = conn
+        self.timeout_seconds = timeout_seconds
+        self.ends = started + timeout_seconds
+
+    def arm(self) -> None:
+        remaining_ms = int((self.ends - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            raise _timed_out(self.timeout_seconds)
+        with self.conn.cursor() as cur:
+            # An int from the clock, never caller input. 0 would mean no limit.
+            cur.execute(f"SET LOCAL statement_timeout = {max(1, remaining_ms)}")
+
+
 def _failure(exc: psycopg2.Error, timeout_seconds: int) -> Exception:
     if isinstance(exc, errors.QueryCanceled):
-        return QueryError(
-            f"the query ran past its {timeout_seconds} s timeout and was cancelled; "
-            "add a LIMIT or a narrower WHERE, or raise timeout_seconds (up to "
-            f"{MAX_TIMEOUT_SECONDS})", exc.pgcode,
-        )
+        return _timed_out(timeout_seconds)
     if exc.pgcode is None or exc.pgcode.startswith("08") or exc.pgcode in {"57P01", "57P02", "57P03"}:
         return QueryUnavailable("lost the connection to the warehouse; try again")
     diag = getattr(exc, "diag", None)
@@ -192,10 +222,13 @@ def run_query(
                 # The first statement of the transaction, so it applies to all of it.
                 cur.execute("SET TRANSACTION READ ONLY")
                 check_login(cur)
+            deadline = _Deadline(conn, timeout_seconds, started)
             with conn.cursor(name=CURSOR_NAME, withhold=False) as cur:
                 cur.itersize = FETCH_BATCH
+                deadline.arm()
                 cur.execute(sql)
                 while True:
+                    deadline.arm()
                     batch = cur.fetchmany(min(FETCH_BATCH, max_rows + 1 - len(rows)))
                     if description is None:
                         description = cur.description

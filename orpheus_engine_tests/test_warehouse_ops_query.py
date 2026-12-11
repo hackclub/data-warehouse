@@ -421,6 +421,34 @@ def test_a_slow_query_is_cancelled_at_its_timeout(client, pg, keys):
     assert last_audit(pg)["detail"]["sqlstate"] == "57014"
 
 
+def test_the_timeout_covers_the_whole_query_not_each_batch(client, pg, keys):
+    # Each batch of 500 rows takes well under a second, so only an overall
+    # deadline stops it: per-statement timeouts would let all 3000 rows through.
+    sql = ("SELECT g, (SELECT count(*) FROM generate_series(1, 20000 + g * 0)) "
+           "FROM generate_series(1, 3000) g")
+    resp = post(client, keys["query"], sql=sql, max_rows=10_000, timeout_seconds=1)
+    assert resp.status_code == 400, resp.text[:300]
+    assert "timeout" in resp.json()["error"]
+    assert last_audit(pg)["detail"]["sqlstate"] == "57014"
+
+
+def test_no_statement_runs_once_the_deadline_has_passed(pg):
+    started = wq.time.monotonic() - 5
+    conn = wq.connect(pg.query_url, "test-deadline", 30)
+    try:
+        with pytest.raises(wq.QueryError) as raised:
+            wq._Deadline(conn, 1, started).arm()
+        assert raised.value.sqlstate == "57014"
+        wq._Deadline(conn, 30, wq.time.monotonic()).arm()
+        with conn.cursor() as cur:
+            cur.execute("SHOW statement_timeout")
+            shown = cur.fetchone()[0]
+        assert shown.endswith("ms") or shown.endswith("s")
+    finally:
+        conn.rollback()
+        conn.close()
+
+
 def test_missing_tables_and_hidden_rows(client, keys):
     resp = post(client, keys["query"], sql="SELECT * FROM base_loops.nope")
     assert resp.status_code == 400 and "42P01" in resp.json()["error"]
