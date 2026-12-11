@@ -522,18 +522,6 @@ mcp = Server(
 session_manager = StreamableHTTPSessionManager(app=mcp, stateless=True)
 
 
-def format_rows_for_display(
-    rows: list[dict[str, Any]],
-    columns: list[str],
-    truncate_values: bool = False,
-) -> str:
-    """Rows as a text table; ``truncate_values`` cuts cells at the preview width."""
-    return render_rows(
-        rows, columns,
-        max_cell_chars=DEFAULT_PREVIEW_CELL_CHARS if truncate_values else 0,
-    ).text
-
-
 def _cell_args(arguments: dict[str, Any], default_cell_chars: int) -> tuple[int, str]:
     """(max_cell_chars, format) from a tool call's arguments."""
     max_cell_chars = _optional_int(arguments, "max_cell_chars", default_cell_chars)
