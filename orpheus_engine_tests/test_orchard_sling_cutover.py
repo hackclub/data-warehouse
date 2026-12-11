@@ -28,6 +28,7 @@ from orpheus_engine.defs.orchard_sync.catalog import (
     CatalogDatabaseInfo,
     apply_database_catalog_snapshot,
 )
+from orpheus_engine.defs.orchard_sync.cli import main as cli_main
 from orpheus_engine.defs.orchard_sync.cli import (
     _schemas_held_for_excluded_databases,
     build_target_from_orchard_payload,
@@ -279,6 +280,7 @@ def test_plan_for_an_excluded_enrolled_database():
     assert by_table["ariw__drafts"].action == "include"
     assert plan.missing_tables == ["public.gone"]
     assert plan.leftovers == ["draft_tmp", "drafts"]
+    assert plan.kept_tables == []
     spec = plan.approval_spec
     assert spec["target_schema"] == PIN and spec["db_action"] == "include"
     assert spec["approved_by"] == "sling-cutover"
@@ -292,6 +294,15 @@ def test_plan_for_an_excluded_enrolled_database():
     assert summary["renamed_tables"] == ["ariw.drafts -> ariw__drafts"]
     assert summary["secret_columns_excluded"] == ["users.api_key"]
     assert summary["tables_included"] == 3 and summary["tables_excluded"] == 1
+
+
+def test_a_listed_table_the_source_no_longer_has_is_kept():
+    """Sling copied a view (or the app dropped the table): its copy is never dropped."""
+    state = _state(warehouse_tables=("users", "projects", "drafts", "gone", "draft_tmp"))
+    plan = plan_database(schema=PIN, database_id=PINNED_DB, mirror=MIRROR, state=state)
+    assert plan.kept_tables == ["gone"]
+    assert "gone" not in plan.leftovers
+    assert plan.summary()["kept_tables"] == ["gone"]
 
 
 def test_plan_blockers():
@@ -387,6 +398,33 @@ def pg(tmp_path_factory):
         yield {"port": server.port, "password": pw, "admin_dsn": server.dsn(password=pw)}
 
 
+def test_cli_dry_run_reports_every_pin_and_writes_nothing(pg, capsys):
+    admin = psycopg2.connect(pg["admin_dsn"])
+    admin.autocommit = True
+    with admin.cursor() as cur:
+        cur.execute("CREATE DATABASE cutover_cli")
+    admin.close()
+    url = f"postgresql://postgres:{pg['password']}@127.0.0.1:{pg['port']}/cutover_cli"
+
+    assert cli_main(["--warehouse-url", url, "sling-cutover", "--drop-leftovers"]) == 2
+    assert "needs --apply" in capsys.readouterr().err
+
+    assert cli_main(["--warehouse-url", url, "sling-cutover", "--dry-run"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["mode"] == "dry-run" and payload["databases"] == 44
+    # Nothing is enrolled in an empty warehouse: every database is blocked.
+    assert payload["by_status"] == {"blocked": 44}
+    assert all("discover-targets" in r["blockers"][0] for r in payload["results"])
+
+    assert cli_main(["--warehouse-url", url, "sling-cutover", "--apply", "--lock-wait-s", "0"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["mode"] == "apply" and not any(r["applied"] for r in payload["results"])
+    conn = psycopg2.connect(url)
+    # The dry run and the no-op apply created nothing.
+    assert _rows(conn, "SELECT count(*) FROM pg_namespace WHERE nspname IN ('ops', 'private')") == [(0,)]
+    conn.close()
+
+
 def _rows(conn, query, args=()):
     with conn.cursor() as cur:
         cur.execute(query, args)
@@ -422,6 +460,7 @@ def test_end_to_end_cutover_on_real_postgres(pg, monkeypatch):
             CREATE SCHEMA ariw;
             CREATE TABLE ariw.drafts (id BIGINT PRIMARY KEY, body TEXT);
             INSERT INTO ariw.drafts VALUES (1, 'draft');
+            CREATE VIEW project_titles AS SELECT id, title FROM projects;
             """
         )
     src.commit()
@@ -442,6 +481,7 @@ def test_end_to_end_cutover_on_real_postgres(pg, monkeypatch):
             INSERT INTO {PIN}.projects VALUES ('10', 'first');
             CREATE TABLE {PIN}.drafts (id TEXT, body TEXT);
             CREATE TABLE {PIN}.draft_tmp (id TEXT);
+            CREATE TABLE {PIN}.project_titles (id TEXT, title TEXT);
             CREATE ROLE one_table_ro NOLOGIN;
             GRANT USAGE ON SCHEMA {PIN} TO one_table_ro;
             GRANT SELECT ON {PIN}.projects TO one_table_ro;
@@ -492,7 +532,12 @@ def test_end_to_end_cutover_on_real_postgres(pg, monkeypatch):
 
     mirror = SlingMirror(
         "flavortown",
-        {"public.users": exclude("email"), "public.projects": KEEP_ALL, "ariw.drafts": KEEP_ALL},
+        {
+            "public.users": exclude("email"),
+            "public.projects": KEEP_ALL,
+            "ariw.drafts": KEEP_ALL,
+            "public.project_titles": KEEP_ALL,  # a view in the source
+        },
     )
     monkeypatch.setattr(sling_cutover, "SLING_MIRRORS", {PIN: mirror})
     pins = {PINNED_DB: PIN}
@@ -504,6 +549,7 @@ def test_end_to_end_cutover_on_real_postgres(pg, monkeypatch):
     [plan] = sling_cutover.plan_all(wh, pins)
     assert plan.status == "ready" and plan.rekey
     assert plan.leftovers == ["draft_tmp", "drafts"]
+    assert plan.missing_tables == ["public.project_titles"] and plan.kept_tables == ["project_titles"]
     assert _target_schemas() == [(DERIVED,)]
 
     # 2. The data sync's lock is held elsewhere: nothing changes.
@@ -560,7 +606,8 @@ def test_end_to_end_cutover_on_real_postgres(pg, monkeypatch):
         "SELECT table_name FROM information_schema.tables WHERE table_schema = %s ORDER BY 1",
         (PIN,),
     )
-    assert tables == [("ariw__drafts",), ("projects",), ("users",)]
+    # The copy of the source view stays (frozen) for someone to decide about.
+    assert tables == [("ariw__drafts",), ("project_titles",), ("projects",), ("users",)]
     user_cols = [r[0] for r in _rows(
         wh,
         "SELECT column_name FROM information_schema.columns WHERE table_schema = %s AND table_name = 'users' "

@@ -926,8 +926,13 @@ def _cmd_status(args: argparse.Namespace) -> int:
 def _cmd_sling_cutover(args: argparse.Namespace) -> int:
     from .sling_cutover import apply_plans, plan_all
 
+    if args.drop_leftovers and not args.apply:
+        print("sling-cutover: --drop-leftovers needs --apply", file=sys.stderr)
+        return 2
     warehouse_url = resolve_warehouse_url(args.warehouse_url)
     conn = psycopg2.connect(warehouse_url, options=default_warehouse_session_options())
+    if not args.apply:
+        conn.set_session(readonly=True)  # a dry run cannot write, whatever it runs
     try:
         pins = load_pinned_orchard_schemas()
         plans = plan_all(conn, pins, database_ids=args.database_id or None)

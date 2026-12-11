@@ -10,7 +10,9 @@ Sling config copied. For each pinned database this module:
    schema the database must move to, and the Sling tables in that schema that no
    approved table will replace (``leftovers``: ``*_tmp`` copies, tables Sling
    kept after the app dropped them, ``ariw`` tables the native sync names
-   ``ariw__<table>``).
+   ``ariw__<table>``). A Sling table for a listed table the source no longer has
+   as a table (a view or materialized view, which the native sync does not copy)
+   is reported as ``kept_tables`` and never dropped.
 2. Applies (``--apply``), holding the data sync's advisory lock so no sync cycle
    runs in between: moves the database's rows in the sync's own tables to the
    pinned schema, records the approval (``apply_approval_spec``, which replaces a
@@ -118,6 +120,9 @@ class DatabasePlan:
     tables: list[TablePlan] = field(default_factory=list)
     missing_tables: list[str] = field(default_factory=list)  # in the Sling config, not in the source
     leftovers: list[str] = field(default_factory=list)
+    # Sling tables for a listed table the source no longer has as a table (a view,
+    # a materialized view, or dropped): never dropped by --drop-leftovers.
+    kept_tables: list[str] = field(default_factory=list)
     approval_spec: dict[str, Any] | None = None
 
     @property
@@ -159,6 +164,7 @@ class DatabasePlan:
                 f"{t.source_schema}.{t.table_name}.{c}" for t in self.tables for c in t.unknown_rule_columns
             ),
             "leftovers": list(self.leftovers),
+            "kept_tables": list(self.kept_tables),
         }
 
 
@@ -276,7 +282,10 @@ def plan_database(
         if changed:
             spec_tables[f"{src_schema}.{tbl}"] = spec_entry
 
-    plan.leftovers = sorted(t for t in state.warehouse_tables if t not in approved_names)
+    missing_names = {target_table_name(*key.split(".", 1)) for key in plan.missing_tables}
+    unreplaced = [t for t in state.warehouse_tables if t not in approved_names]
+    plan.kept_tables = sorted(t for t in unreplaced if t in missing_names)
+    plan.leftovers = sorted(t for t in unreplaced if t not in missing_names)
     if spec_tables or db_was_excluded:
         plan.approval_spec = {
             "schema_version": 1,
