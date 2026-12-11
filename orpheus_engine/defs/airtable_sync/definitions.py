@@ -38,7 +38,7 @@ instead of failing.
 
 Every job that calls Airtable is a separate process with its own rate limiter, so
 each takes a fixed slice of the token's 50 req/s (``AirtableSyncSettings.for_role``):
-hot 8, warm/cold 16, reconcile 16, catalog 3, permissions 3 = 46 req/s when all
+hot 5, warm/cold 16, reconcile 13, catalog 6, permissions 6 = 46 req/s when all
 overlap.
 
 The hot sensor and all schedules except ``airtable_permissions_schedule`` deploy
@@ -297,6 +297,7 @@ def airtable_catalog_sync(context: dg.AssetExecutionContext) -> dg.MaterializeRe
                 enterprise_account_id=settings.enterprise_account_id or None,
                 sweep_interval=timedelta(seconds=settings.catalog_full_sweep_interval_s),
                 secrets=settings.secrets,
+                introspect_budget_s=AIRTABLE_CATALOG_INTROSPECT_BUDGET_S,
             )
         try:
             statuses = _table_status_counts(conn)
@@ -321,6 +322,7 @@ def airtable_catalog_sync(context: dg.AssetExecutionContext) -> dg.MaterializeRe
         "component_library_bases": report.component_library_bases,
         "bases_removed": report.bases_removed,
         "bases_skipped_locked": report.bases_skipped_locked,
+        "bases_deferred": report.bases_deferred,
         "base_errors": len(report.base_errors),
         "duration_ms": report.duration_ms,
         "tables_syncing": statuses[STATUS_SYNCING],
@@ -604,6 +606,12 @@ def airtable_daily_reconcile(context: dg.AssetExecutionContext) -> dg.Materializ
 # Catalog only. A healthy run takes seconds; the limit stays under the 15-minute
 # cadence so a stuck run is killed before the next tick instead of skipping it.
 AIRTABLE_METADATA_MAX_RUNTIME_S = 14 * 60
+# The daily sweep re-reads every base's schema (about 1,400 bases). Measured serially
+# that took about 13.7 minutes, at about 1.7 req/s, under the catalog's 6 req/s slice
+# but just inside the 14-minute limit. No base starts introspection after 9 minutes;
+# the rest stay due and go first next run (15 minutes later), and the Component
+# Library classification after the loop always runs.
+AIRTABLE_CATALOG_INTROSPECT_BUDGET_S = 9 * 60
 AIRTABLE_METADATA_CRON = "*/15 * * * *"
 
 airtable_metadata_sync_job = dg.define_asset_job(

@@ -228,6 +228,15 @@ def test_job_rate_slices_fit_the_token_cap_and_for_role_applies_them():
     assert settings.reconcile_max_workers * settings.reconcile_per_base_rate_per_s <= settings.reconcile_rate_per_s
     # A full warm/cold sweep (~7,100 requests for ~1,400 bases) fits well inside 15 minutes.
     assert 7_100 / settings.warm_cold_rate_per_s < 10 * 60
+    # A full reconcile (~118k pages, one request each) fits inside its soft deadline.
+    assert 118_000 / settings.reconcile_rate_per_s < settings.reconcile_soft_deadline_s
+    # The daily catalog sweep (~1,400 schema reads) is not rate-bound at the catalog's
+    # slice, and its introspection budget leaves at least 4 minutes under the job limit.
+    from orpheus_engine.defs.airtable_sync import definitions as at_defs
+
+    assert 1_400 / settings.catalog_rate_per_s < at_defs.AIRTABLE_CATALOG_INTROSPECT_BUDGET_S
+    assert at_defs.AIRTABLE_CATALOG_INTROSPECT_BUDGET_S + 4 * 60 <= at_defs.AIRTABLE_METADATA_MAX_RUNTIME_S
+    assert int(at_defs.airtable_metadata_sync_job.tags["dagster/max_runtime"]) == at_defs.AIRTABLE_METADATA_MAX_RUNTIME_S
     with pytest.raises(ValueError, match="unknown Airtable rate role"):
         settings.for_role("everything")
 
@@ -597,4 +606,66 @@ def test_component_library_detection_without_enterprise_listing_real_postgres(ep
     conn.commit()
     assert component_library_workspaces(conn, None) == {WS_LIBRARY}
     assert component_library_workspaces(conn, [WS_LIBRARY]) == set()
+    conn.close()
+
+
+def test_catalog_introspection_budget_defers_bases_and_still_classifies_libraries_real_postgres(
+    ephemeral_pg, monkeypatch,  # noqa: F811
+):
+    """The daily sweep re-reads every base. Past its time budget no base starts, the
+    least recently introspected go first, leftovers go next run, and the Component
+    Library classification after the loop still runs."""
+    import types
+
+    from orpheus_engine.defs.airtable_sync import schema_history
+
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_catalog_budget"))
+    bases = [f"appBudgetCat0000{i}" for i in range(5)]
+    client = FakePatClient({b: _one_table(f"tblBudgetCat000{i}") for i, b in enumerate(bases)})
+    with conn.cursor() as cur:
+        cur.execute("CREATE SCHEMA base_airtable_audit_logs")
+        cur.execute(
+            "CREATE TABLE base_airtable_audit_logs.events (event_id TEXT PRIMARY KEY, timestamp TIMESTAMPTZ, "
+            "action TEXT, model_type TEXT, workspace_id TEXT, base_id TEXT)"
+        )
+        cur.execute(
+            "INSERT INTO base_airtable_audit_logs.events VALUES "
+            "('e1', NOW() - interval '1 day', 'viewBase', 'base', %s, %s), "
+            "('e2', NOW() - interval '2 days', 'publishComponent', 'component', %s, %s)",
+            (WS_LIBRARY, BASE_LIBRARY, WS_LIBRARY, BASE_LIBRARY),
+        )
+    conn.commit()
+    first = sync_airtable_catalog(client, conn, enterprise_client=_FakeEnterprise(), enterprise_account_id="entSynth01")
+    assert first.bases_introspected == 5 and first.bases_deferred == 0
+    # Every base is due for the daily sweep; base 3 is the most overdue, then 1, 4, 0, 2.
+    with conn.cursor() as cur:
+        for hours, base_id in ((30, bases[3]), (29, bases[1]), (28, bases[4]), (27, bases[0]), (26, bases[2])):
+            cur.execute("UPDATE ops.airtable_catalog_bases SET last_introspected_at = NOW() - %s * interval '1 hour' "
+                        "WHERE base_id = %s", (hours, base_id))
+    conn.commit()
+
+    # Each /tables read takes 100 s on a fake clock; the budget is 250 s.
+    clock = {"t": 0.0}
+    monkeypatch.setattr(schema_history, "time", types.SimpleNamespace(monotonic=lambda: clock["t"]))
+    real_read = client.get_base_tables
+
+    def _slow_read(base_id):
+        clock["t"] += 100.0
+        return real_read(base_id)
+
+    client.get_base_tables = _slow_read  # type: ignore[method-assign]
+    client.table_calls.clear()
+    report = sync_airtable_catalog(client, conn, enterprise_client=_FakeEnterprise(),
+                                   enterprise_account_id="entSynth01", introspect_budget_s=250)
+    assert client.table_calls == [bases[3], bases[1], bases[4]]
+    assert report.status == "ok" and report.bases_introspected == 3 and report.bases_deferred == 2
+    assert report.component_library_bases == 1
+    assert _q(conn, "SELECT inaccessible_reason FROM ops.airtable_catalog_bases WHERE base_id = %s",
+              (BASE_LIBRARY,)) == [("component_library",)]
+
+    # The next run takes the two left over, and only those.
+    client.table_calls.clear()
+    nxt = sync_airtable_catalog(client, conn, enterprise_client=_FakeEnterprise(),
+                                enterprise_account_id="entSynth01", introspect_budget_s=250)
+    assert client.table_calls == [bases[0], bases[2]] and nxt.bases_deferred == 0
     conn.close()

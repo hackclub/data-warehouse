@@ -4697,7 +4697,7 @@ def test_sweep_budget_soft_and_hard_deadlines_and_stop():
 
 def test_reconcile_settings_validate_workers_and_deadlines():
     s = AirtableSyncSettings()
-    assert (s.reconcile_max_workers, s.reconcile_soft_deadline_s, s.reconcile_hard_deadline_s) == (14, 10_800, 12_600)
+    assert (s.reconcile_max_workers, s.reconcile_soft_deadline_s, s.reconcile_hard_deadline_s) == (13, 10_800, 12_600)
     env = AirtableSyncSettings.from_env({"AIRTABLE_SYNC_RECONCILE_MAX_WORKERS": "12", "AIRTABLE_SYNC_RECONCILE_SOFT_DEADLINE_S": "600"})
     assert env.reconcile_max_workers == 12 and env.reconcile_soft_deadline_s == 600
     for bad in ({"reconcile_max_workers": 0}, {"reconcile_max_workers": 33}, {"reconcile_soft_deadline_s": 13_000}):

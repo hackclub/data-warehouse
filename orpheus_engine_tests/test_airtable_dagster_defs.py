@@ -643,7 +643,7 @@ def test_daily_reconcile_time_budget_ends_well_inside_the_job_max_runtime():
     max_runtime_s = int(at_defs.airtable_daily_reconcile_job.tags["dagster/max_runtime"])
     assert settings.reconcile_soft_deadline_s < settings.reconcile_hard_deadline_s
     assert settings.reconcile_hard_deadline_s + 1800 <= max_runtime_s
-    assert settings.reconcile_max_workers == 14
+    assert settings.reconcile_max_workers == 13
     # Every reconcile worker waits on a 1 req/s per-base bucket; all of them together
     # must fit the reconcile job's slice of the token budget.
     reconcile = settings.for_role("reconcile")

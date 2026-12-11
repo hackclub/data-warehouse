@@ -120,6 +120,7 @@ class CatalogSyncReport:
     component_library_bases: int = 0
     bases_removed: int = 0
     bases_skipped_locked: int = 0
+    bases_deferred: int = 0
     duration_ms: int = 0
     error: str | None = None
     base_errors: list[dict[str, Any]] = field(default_factory=list)
@@ -830,7 +831,12 @@ def select_bases_to_introspect(
     full: bool,
     sweep_interval: timedelta,
 ) -> tuple[list[str], str]:
-    """Which listed bases to read ``/tables`` for, and the mode (``full`` | ``incremental``)."""
+    """Which listed bases to read ``/tables`` for, and the mode (``full`` | ``incremental``).
+
+    In incremental mode new bases and audit-log schema changes come first, then bases
+    due for the periodic sweep, least recently introspected first, so a run that stops
+    at its time budget leaves the bases that can best wait.
+    """
     if full:
         return sorted(listed), "full"
     since = _last_ok_run_started(conn)
@@ -849,16 +855,18 @@ def select_bases_to_introspect(
         now = cur.fetchone()[0]
     conn.commit()
     changed = audit_ddl_bases_since(conn, since - AUDIT_OVERLAP)
-    chosen = []
+    urgent: list[str] = []
+    periodic: list[tuple[Any, str]] = []
     for base_id in sorted(listed):
         info = known.get(base_id)
         if info is None or info[0] is None or info[1] is not None:
-            chosen.append(base_id)  # new, never introspected, or back after removal
-        elif now - info[0] >= sweep_interval:
-            chosen.append(base_id)  # periodic sweep
+            urgent.append(base_id)  # new, never introspected, or back after removal
         elif base_id in changed and changed[base_id] >= info[0] - AUDIT_OVERLAP:
-            chosen.append(base_id)  # schema change in the audit log
-    return chosen, "incremental"
+            urgent.append(base_id)  # schema change in the audit log
+        elif now - info[0] >= sweep_interval:
+            periodic.append((info[0], base_id))  # periodic sweep
+    periodic.sort()
+    return urgent + [base_id for _, base_id in periodic], "incremental"
 
 
 def _record_base_error(conn: Any, base: BaseInfo, message: str) -> None:
@@ -885,8 +893,14 @@ def sync_airtable_catalog(
     full: bool = False,
     sweep_interval: timedelta = timedelta(days=1),
     secrets: Iterable[str] = (),
+    introspect_budget_s: float | None = None,
 ) -> CatalogSyncReport:
-    """List PAT bases, flag Enterprise bases the PAT cannot read, and introspect changed bases."""
+    """List PAT bases, flag Enterprise bases the PAT cannot read, and introspect changed bases.
+
+    With ``introspect_budget_s``, no base starts introspection after that many seconds
+    from the start of the run. Bases left over stay due, so the next run takes them;
+    the Component Library classification after the loop still runs.
+    """
     ensure_catalog_schema(conn)
     ensure_approvals_schema(conn)
     secret_list = tuple(s for s in secrets if s)
@@ -952,7 +966,12 @@ def sync_airtable_catalog(
                 report.base_errors.append({"base_id": b, "error": "not visible to AIRTABLE_PERSONAL_ACCESS_TOKEN"})
             targets = sorted(only & set(listed))
 
-        for base_id in targets:
+        for position, base_id in enumerate(targets):
+            if introspect_budget_s is not None and time.monotonic() - started >= introspect_budget_s:
+                report.bases_deferred = len(targets) - position
+                logger.info("Catalog introspection budget reached; %d bases deferred to the next run",
+                            report.bases_deferred)
+                break
             base = listed[base_id]
             try:
                 tables = client.get_base_tables(base_id)

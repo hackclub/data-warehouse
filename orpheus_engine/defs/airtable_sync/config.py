@@ -81,10 +81,11 @@ class AirtableSyncSettings:
     # Daily reconcile. Every request waits on its base's 1 req/s bucket, so the sweep
     # moves at about one request per second per worker. A full sweep is well over 100k
     # requests, so 8 workers needed more than 4 h and hit
-    # the job's 4 h max_runtime. 14 workers fill the reconcile job's 14 req/s slice
-    # (reconcile_rate_per_s): about 118k pages is about 2.3 h. With every other job at
-    # its slice too, the token peaks at 46 req/s, under Airtable's 50 req/s cap.
-    reconcile_max_workers: int = 14
+    # the job's 4 h max_runtime. 13 workers fill the reconcile job's 13 req/s slice
+    # (reconcile_rate_per_s): about 118k pages is about 2.5 h, inside the 3 h soft
+    # deadline. With every other job at its slice too, the token peaks at 46 req/s,
+    # under Airtable's 50 req/s cap.
+    reconcile_max_workers: int = 13
 
     # Enterprise permissions walk: two metadata reads per base (detail, then /shares),
     # about 2,800 requests for about 1,400 bases. Serially that took about 20 minutes,
@@ -109,14 +110,14 @@ class AirtableSyncSettings:
     # Per-job slices of the token's request budget (req/s). Every job that uses the
     # sync PAT can overlap the others; the sum must stay under TOKEN_RATE_CAP_PER_S.
     # permissions_global_rate_per_s (above) is the permissions job's slice.
-    hot_rate_per_s: float = 6.0
-    warm_cold_rate_per_s: float = 14.0
-    reconcile_rate_per_s: float = 14.0
+    hot_rate_per_s: float = 5.0
+    warm_cold_rate_per_s: float = 16.0
+    reconcile_rate_per_s: float = 13.0
     catalog_rate_per_s: float = 6.0
 
     # The warm/cold sweep covers every non-hot base each run, stalest first. It runs
     # every 5 minutes (skip-if-running); a full sweep of ~1,400 bases is ~7,000
-    # requests, about 8-9 minutes at 14 req/s. No base starts after the soft deadline
+    # requests, about 7-8 minutes at 16 req/s. No base starts after the soft deadline
     # (it goes first next run); in-flight tables roll back at the hard deadline.
     warm_cold_max_workers: int = 12
     warm_cold_soft_deadline_s: int = 1_200
@@ -132,8 +133,8 @@ class AirtableSyncSettings:
     hot_promote_bins: int = 2
     hot_idle_s: int = 7_200
     cold_idle_s: int = 604_800
-    # 20 hot bases at ~10 requests a cycle is ~200 requests every 2-3 minutes, ~25 s of
-    # the hot job's 8 req/s. The ops API allows 25 so a few manual promotions still fit.
+    # 20 hot bases at ~10 requests a cycle is ~200 requests every 2-3 minutes, ~40 s of
+    # the hot job's 5 req/s. The ops API allows 25 so a few manual promotions still fit.
     max_hot_bases: int = 20
     hot_max_rows_per_bin: int = 5_000
     change_log_retention_s: int = 691_200
