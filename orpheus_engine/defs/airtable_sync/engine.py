@@ -953,6 +953,14 @@ def coerce_pg_value(value: Any, pg_type: str) -> Any:
     norm = _normalize_pg_type_name(pg_type)
     if norm == "jsonb":
         return json.dumps(jsonb_safe(value), ensure_ascii=False, allow_nan=False)
+    # A formula or rollup typed as a number, date or checkbox can still return a
+    # one-element list (Unified YSWS "Hours Spent" does for about 1 project in 7).
+    # Store the element, as the old per-base loads did, instead of NULL. Text
+    # columns keep the list as JSON text, and longer lists stay unconverted.
+    if isinstance(value, (list, tuple)) and len(value) == 1 and norm not in ("text", "text[]"):
+        value = value[0]
+        if value is None:
+            return None
     if _is_airtable_error_or_special(value):
         return None
     if norm == "text":

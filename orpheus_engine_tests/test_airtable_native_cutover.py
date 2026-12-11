@@ -327,3 +327,19 @@ def test_cutover_refuses_a_stale_or_incomplete_backup(ephemeral_pg):  # noqa: F8
     _exec(conn, cutover.render_cutover_sql(selected, manifest({"_dlt_loads": 0, "event": 1})))
     assert _q(conn, "SELECT count(*) FROM base_airtable_campfire.event")[0][0] == 1
     assert _q(conn, "SELECT to_regclass('base_airtable_campfire._dlt_loads') IS NULL")[0][0]
+
+
+def test_one_element_lists_fill_scalar_columns():
+    """A formula typed as a number can return [x] (Unified YSWS "Hours Spent"):
+    keep x, as the old per-base loads did, instead of NULL."""
+    from orpheus_engine.defs.airtable_sync.engine import coerce_pg_value
+
+    assert coerce_pg_value([12.5], "DOUBLE PRECISION") == 12.5
+    assert coerce_pg_value([3], "BIGINT") == 3
+    assert coerce_pg_value([True], "BOOLEAN") is True
+    assert coerce_pg_value(["2026-01-02"], "DATE") == "2026-01-02"
+    assert coerce_pg_value([None], "DOUBLE PRECISION") is None
+    # Longer lists are not guessed at; text and jsonb keep the whole list.
+    assert coerce_pg_value([1, 2], "DOUBLE PRECISION") is None
+    assert coerce_pg_value(["Arcade"], "TEXT") == '["Arcade"]'
+    assert coerce_pg_value(["Arcade"], "JSONB") == '["Arcade"]'
