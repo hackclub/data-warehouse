@@ -13,16 +13,20 @@ Permissions (hourly at :35, ``airtable_permissions_sync_job``):
 - ``airtable_permissions_sync``: Airtable Enterprise workspace/base/group/interface
   access into ``ops.permission_*``. It walks every workspace and base through the
   Enterprise API (two reads per base, ``permissions_max_workers`` bases at a time,
-  capped at ``permissions_global_rate_per_s``; about 3 minutes). It used to share
+  capped at ``permissions_global_rate_per_s``; about 8 minutes). It used to share
   the 15-minute metadata job, which made that job overrun its cadence and skip
   ticks; it now has its own job, a longer runtime limit and an hourly schedule.
 
 Data (Option C single-fetch dual-writer into ``base_airtable_<slug>.*`` and
 ``base_airtable_raw_all_bases.{bases, records}``):
 
-- ``airtable_hot_sync``: incremental poll of hot bases (``AIRTABLE_SYNC_HOT_BASE_IDS``
-  or ``ops.airtable_sync_state.tier = 'hot'``), started by ``airtable_hot_sync_sensor``.
-- ``airtable_warm_cold_sync``: hourly incremental poll of all non-hot bases.
+- ``airtable_hot_sync``: incremental poll of hot bases (``ops.airtable_sync_state.tier =
+  'hot'``, plus any pinned in the optional ``AIRTABLE_SYNC_HOT_BASE_IDS``), started by
+  ``airtable_hot_sync_sensor`` every 2-3 minutes.
+- ``airtable_warm_cold_sync``: every 5 minutes (skip-if-running), first sets every
+  base's tier from its observed record changes (``tiering.py``: active bases become
+  hot, idle ones go back to warm, then cold), then polls every non-hot base, warm
+  before cold, stalest first, so each base is synced about every 10 minutes.
 - ``airtable_daily_reconcile``: daily full sweep with safe 2-sweep / 404 hard-delete
   detection and a >5% (and >10 rows) circuit breaker. It runs 16 bases at a time,
   most overdue then largest first, and stops starting bases after 3 h (in-flight
@@ -32,10 +36,16 @@ Missing configuration: when ``AIRTABLE_SYNC_PAT`` (or legacy PAT) / warehouse UR
 is unset, assets log a warning and return a materialization with ``skipped=True``
 instead of failing.
 
+Every job that calls Airtable is a separate process with its own rate limiter, so
+each takes a fixed slice of the token's 50 req/s (``AirtableSyncSettings.for_role``):
+hot 8, warm/cold 16, reconcile 16, catalog 3, permissions 3 = 46 req/s when all
+overlap.
+
 The hot sensor and all schedules except ``airtable_permissions_schedule`` deploy
 STOPPED. The permissions schedule deploys RUNNING because it takes over work the
 metadata schedule used to do; deploying it STOPPED would silently stop permission
-syncs wherever the metadata schedule was on. All five assets are listed in
+syncs wherever the metadata schedule was on. The hot sensor needs no configuration
+once on: tiering is automatic, and it does nothing until a base is hot. All five assets are listed in
 ``EXCLUDED_FROM_MAIN_JOB`` so the 6-hourly all-assets job never overlaps them.
 """
 
@@ -67,7 +77,6 @@ from .client import AirtableClient
 from .config import (
     ENTERPRISE_ACCOUNT_VAR,
     ENTERPRISE_PAT_VAR,
-    HOT_BASE_IDS_VAR,
     PAT_VAR,
     SYNC_PAT_VAR,
     AirtableSyncSettings,
@@ -85,6 +94,7 @@ from .engine import (
 from .permissions import sync_airtable_permissions
 from .redaction import redact_secrets
 from .schema_history import sync_airtable_catalog
+from .tiering import TieringPolicy, apply_auto_tiering
 
 GROUP_NAME = "airtable_sync"
 
@@ -242,6 +252,7 @@ def _cycle_metadata(report: Any) -> dict[str, Any]:
         "tables_synced": report.tables_synced,
         "tables_excluded": report.tables_excluded,
         "tables_errored": report.tables_errored,
+        "tables_skipped_locked": report.tables_skipped_locked,
         "bases_deferred": report.bases_deferred,
         "tables_deferred": report.tables_deferred,
         "rows_fetched": report.rows_fetched,
@@ -275,9 +286,10 @@ def airtable_catalog_sync(context: dg.AssetExecutionContext) -> dg.MaterializeRe
     conn = _connect_warehouse(settings.require_warehouse_url())
     enterprise_client = None
     try:
-        with AirtableClient(settings.require_pat(), settings) as client:
+        catalog_settings = settings.for_role("catalog")
+        with AirtableClient(settings.require_pat(), catalog_settings) as client:
             if settings.enterprise_pat and settings.enterprise_account_id:
-                enterprise_client = AirtableClient(settings.enterprise_pat, settings)
+                enterprise_client = AirtableClient(settings.enterprise_pat, catalog_settings)
             report = sync_airtable_catalog(
                 client,
                 conn,
@@ -306,6 +318,7 @@ def airtable_catalog_sync(context: dg.AssetExecutionContext) -> dg.MaterializeRe
         "fields_scanned": report.fields_scanned,
         "events_written": report.events_written,
         "pat_access_missing": report.pat_access_missing,
+        "component_library_bases": report.component_library_bases,
         "bases_removed": report.bases_removed,
         "bases_skipped_locked": report.bases_skipped_locked,
         "base_errors": len(report.base_errors),
@@ -408,7 +421,8 @@ def _legacy_raw_all_bases_in_flight(context: dg.AssetExecutionContext) -> str | 
     compute_kind="postgres",
     description=(
         "Incremental Option C dual-write poll over hot Airtable bases "
-        "(AIRTABLE_SYNC_HOT_BASE_IDS or ops.airtable_sync_state.tier = 'hot'). "
+        "(ops.airtable_sync_state.tier = 'hot', set automatically from record changes, "
+        "plus any pinned in AIRTABLE_SYNC_HOT_BASE_IDS). "
         "Holds a warehouse advisory lock so two runs never overlap."
     ),
 )
@@ -424,13 +438,14 @@ def airtable_hot_sync(context: dg.AssetExecutionContext) -> dg.MaterializeResult
             return _skipped(context, "another airtable_hot_sync cycle holds the warehouse advisory lock")
         conn = _connect_warehouse(wh_url)
         try:
-            with AirtableClient(settings.require_pat(), settings) as client:
+            with AirtableClient(settings.require_pat(), settings.for_role("hot")) as client:
                 report = run_hot_sync(
                     client,
                     conn,
                     max_workers=settings.max_workers,
                     conn_factory=lambda: _connect_warehouse(wh_url),
                     secrets=settings.secrets,
+                    lock_wait_s=settings.table_lock_wait_s,
                 )
         finally:
             conn.close()
@@ -446,13 +461,39 @@ def airtable_hot_sync(context: dg.AssetExecutionContext) -> dg.MaterializeResult
     return dg.MaterializeResult(metadata=metadata)
 
 
+def _run_auto_tiering(context: Any, conn: Any, settings: AirtableSyncSettings) -> dict[str, Any]:
+    """One automatic tiering pass; a failure is logged and never blocks the sweep."""
+    if not settings.auto_tier:
+        return {"auto_tier": False}
+    try:
+        report, _decisions = apply_auto_tiering(
+            conn, TieringPolicy.from_settings(settings), pinned=parse_hot_base_ids()
+        )
+    except Exception as exc:  # the sweep still runs with the tiers already stored
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        msg = redact_secrets(exc, settings.secrets, max_chars=300)
+        context.log.warning(f"Airtable automatic tiering failed; keeping current tiers: {msg}")
+        return {"auto_tier": True, "auto_tier_error": msg}
+    if report.promoted or report.demoted:
+        context.log.info(
+            f"Airtable tiering: promoted {len(report.promoted)} base(s) to hot, "
+            f"returned {len(report.demoted)} to warm"
+        )
+    return {"auto_tier": True, **report.as_metadata()}
+
+
 @dg.asset(
     key=AIRTABLE_WARM_COLD_SYNC_KEY,
     group_name=GROUP_NAME,
     compute_kind="postgres",
     description=(
-        "Hourly incremental Option C dual-write poll over all non-hot Airtable bases. "
-        "Holds a warehouse advisory lock so two runs never overlap."
+        "Sets every Airtable base's hot/warm/cold tier from its observed record changes, "
+        "then runs an incremental Option C dual-write poll over all non-hot bases, "
+        "stalest first, every 5 minutes. Holds a warehouse advisory lock so two runs "
+        "never overlap."
     ),
 )
 def airtable_warm_cold_sync(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
@@ -467,18 +508,26 @@ def airtable_warm_cold_sync(context: dg.AssetExecutionContext) -> dg.Materialize
             return _skipped(context, "another airtable_warm_cold_sync cycle holds the warehouse advisory lock")
         conn = _connect_warehouse(wh_url)
         try:
-            with AirtableClient(settings.require_pat(), settings) as client:
+            tier_metadata = _run_auto_tiering(context, conn, settings)
+            budget = SweepBudget(
+                soft_deadline_s=settings.warm_cold_soft_deadline_s,
+                hard_deadline_s=settings.warm_cold_hard_deadline_s,
+            )
+            with AirtableClient(settings.require_pat(), settings.for_role("warm_cold")) as client:
                 report = run_warm_cold_sync(
                     client,
                     conn,
-                    max_workers=settings.max_workers,
+                    max_workers=settings.warm_cold_max_workers,
                     conn_factory=lambda: _connect_warehouse(wh_url),
                     secrets=settings.secrets,
+                    budget=budget,
+                    lock_wait_s=settings.table_lock_wait_s,
+                    hot_stale_after_s=settings.hot_stale_after_s,
                 )
         finally:
             conn.close()
 
-    metadata = _cycle_metadata(report)
+    metadata = {**_cycle_metadata(report), **tier_metadata}
     context.log.info(f"Airtable warm/cold sync: {metadata}")
     if report.errors:
         metadata["error_details"] = dg.MetadataValue.json(report.errors)
@@ -516,7 +565,7 @@ def airtable_daily_reconcile(context: dg.AssetExecutionContext) -> dg.Materializ
         )
         conn = _connect_warehouse(wh_url)
         try:
-            with AirtableClient.for_reconcile(settings.require_pat(), settings) as client:
+            with AirtableClient.for_reconcile(settings.require_pat(), settings.for_role("reconcile")) as client:
                 report = run_reconcile(
                     client,
                     conn,
@@ -526,6 +575,8 @@ def airtable_daily_reconcile(context: dg.AssetExecutionContext) -> dg.Materializ
                     budget=budget,
                     reconcile_interval_s=settings.reconcile_interval_s,
                     progress_fn=_progress_logger(context, "Airtable daily reconcile"),
+                    lock_wait_s=settings.table_lock_wait_s,
+                    reconcile_chunk_pages=settings.reconcile_chunk_pages,
                 )
         finally:
             conn.close()
@@ -565,9 +616,9 @@ airtable_metadata_sync_job = dg.define_asset_job(
     },
 )
 
-# The Enterprise permissions walk reads about 1,400 bases in parallel (about 3
-# minutes; it took about 20 serially, and deploys kept cancelling it). Hourly at :35
-# keeps it off the :00/:15/:30/:45 metadata ticks and the warm/cold :15 tick. The
+# The Enterprise permissions walk reads about 1,400 bases in parallel (about 8
+# minutes at its 6 req/s slice; it took about 20 serially, and deploys kept
+# cancelling it). Hourly at :35 keeps it off the :00/:15/:30/:45 metadata ticks. The
 # limit stays under the hourly cadence so a stuck run ends before the next tick; the
 # skip-if-running schedule and the permission_sync:airtable advisory lock (held for
 # the whole run) still prevent overlap if a run is slow to cancel.
@@ -594,11 +645,18 @@ airtable_hot_sync_job = dg.define_asset_job(
     },
 )
 
+# Every 5 minutes, skip-if-running: a sweep takes ~7-8 minutes, so a new one starts
+# within 5 minutes of the last and each base is synced about every 10-13 minutes.
+# The sweep's own budget (warm_cold_soft/hard_deadline_s, 20/25 min) ends it before
+# this limit; deferred bases are the stalest and go first next run.
+AIRTABLE_WARM_COLD_CRON = "*/5 * * * *"
+AIRTABLE_WARM_COLD_MAX_RUNTIME_S = 30 * 60
+
 airtable_warm_cold_sync_job = dg.define_asset_job(
     name="airtable_warm_cold_sync_job",
     selection=dg.AssetSelection.assets(AIRTABLE_WARM_COLD_SYNC_KEY),
     tags={
-        "dagster/max_runtime": "3600",  # 60 min
+        "dagster/max_runtime": str(AIRTABLE_WARM_COLD_MAX_RUNTIME_S),  # 30 min
         "orpheus/serial-job": "airtable_warm_cold_sync_job",
         **NO_AUTO_RETRY_TAGS,
     },
@@ -634,7 +692,7 @@ airtable_permissions_schedule = _make_skip_if_running_schedule(
 airtable_warm_cold_schedule = _make_skip_if_running_schedule(
     name="airtable_warm_cold_schedule",
     job=airtable_warm_cold_sync_job,
-    cron_schedule="15 * * * *",
+    cron_schedule=AIRTABLE_WARM_COLD_CRON,
     default_status=dg.DefaultScheduleStatus.STOPPED,
 )
 
@@ -764,10 +822,14 @@ def compute_hot_sync_run_key(due: list[tuple[str, datetime | None]], last_run_id
     name="airtable_hot_sync_sensor",
     job=airtable_hot_sync_job,
     minimum_interval_seconds=120,
+    # STOPPED by default like the warm/cold schedule: any running airtable_sync
+    # instigator makes the legacy raw_all_bases job yield (schedules.py). Once turned
+    # on it needs no setup: tiering is automatic and with no hot base it skips.
     default_status=dg.DefaultSensorStatus.STOPPED,
     description=(
-        "Starts airtable_hot_sync_job when any configured hot Airtable base is due. "
-        "Skips while a run is in flight, during 600s post-failure backoff, or when no hot bases are configured."
+        "Starts airtable_hot_sync_job when any hot Airtable base (set automatically from "
+        "record changes, or pinned in AIRTABLE_SYNC_HOT_BASE_IDS) is due. Skips while a run "
+        "is in flight, during 600s post-failure backoff, or when no base is hot."
     ),
 )
 def airtable_hot_sync_sensor(context: dg.SensorEvaluationContext):
@@ -821,13 +883,12 @@ def airtable_hot_sync_sensor(context: dg.SensorEvaluationContext):
                     )
 
     try:
-        if HOT_BASE_IDS_VAR in os.environ:
-            env_hot = parse_hot_base_ids()
-            env_times = _query_last_synced_for_bases(settings.warehouse_url, env_hot) if env_hot else {}
-            hot_map: dict[str, datetime | None] = {bid: env_times.get(bid) for bid in env_hot}
-        else:
-            db_hot = _query_hot_base_sync_times(settings.warehouse_url)
-            hot_map = dict(db_hot) if db_hot else {}
+        db_hot = _query_hot_base_sync_times(settings.warehouse_url)
+        hot_map: dict[str, datetime | None] = dict(db_hot) if db_hot else {}
+        pinned = tuple(bid for bid in parse_hot_base_ids() if bid not in hot_map)
+        if pinned:
+            pin_times = _query_last_synced_for_bases(settings.warehouse_url, pinned)
+            hot_map.update({bid: pin_times.get(bid) for bid in pinned})
 
         all_hot_ids = tuple(sorted(hot_map.keys()))
         catalog_status = (
@@ -839,7 +900,7 @@ def airtable_hot_sync_sensor(context: dg.SensorEvaluationContext):
         return dg.SkipReason(f"Could not read Airtable sync state: {msg}")
 
     if not hot_map:
-        return dg.SkipReason("No hot Airtable bases configured (AIRTABLE_SYNC_HOT_BASE_IDS or tier='hot').")
+        return dg.SkipReason("No hot Airtable bases right now (none active enough, none pinned).")
 
     cutoff = now - timedelta(seconds=settings.hot_interval_s)
     due: list[tuple[str, datetime | None]] = []

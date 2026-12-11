@@ -2400,17 +2400,23 @@ def test_gate1_hot_demotion_dlt_duplicate_guard_missing_base_and_per_base_isolat
     assert r_dlt.rows_written_typed == 0
     assert r_dlt.rows_written_raw == 2
 
-    # 2) Hot base demotion: configure A and B hot, then remove B -> B demotes to warm and syncs in warm/cold!
+    # 2) Pins: AIRTABLE_SYNC_HOT_BASE_IDS pins A and B hot. Unpinning B hands it back to
+    #    automatic tiering, which demotes it once idle; pinned A is never demoted.
+    from orpheus_engine.defs.airtable_sync import TieringPolicy, apply_auto_tiering
+
     monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", f"{base_a},{base_b}")
     r_hot1 = run_hot_sync(client, conn)
     assert r_hot1.status == "ok" and r_hot1.bases_synced == 2
     tiers_1 = dict(_q(conn, "SELECT base_id, tier FROM ops.airtable_sync_state WHERE base_id = ANY(%s)", ([base_a, base_b],)))
     assert tiers_1 == {base_a: "hot", base_b: "hot"}
+    apply_auto_tiering(conn, TieringPolicy(), pinned=[base_a, base_b])
 
-    # Remove base_b from AIRTABLE_SYNC_HOT_BASE_IDS
     monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", base_a)
     r_hot2 = run_hot_sync(client, conn)
-    assert r_hot2.status == "ok" and r_hot2.bases_synced == 1
+    assert r_hot2.status == "ok" and r_hot2.bases_synced == 2  # B stays hot until tiering demotes it
+    later = datetime.now(timezone.utc) + timedelta(hours=3)
+    tier_report, _ = apply_auto_tiering(conn, TieringPolicy(), pinned=[base_a], now=later)
+    assert tier_report.demoted == [base_b]
     tiers_2 = dict(_q(conn, "SELECT base_id, tier FROM ops.airtable_sync_state WHERE base_id = ANY(%s)", ([base_a, base_b],)))
     assert tiers_2 == {base_a: "hot", base_b: "warm"}
 
@@ -2446,8 +2452,9 @@ def test_gate1_hot_demotion_dlt_duplicate_guard_missing_base_and_per_base_isolat
     assert any(b.base_id == base_b and b.status == "ok" for b in r_iso.base_results)
     monkeypatch.setattr(sync_engine, "_upsert_raw_base", real_upsert)
 
-    # 5) Emptying AIRTABLE_SYNC_HOT_BASE_IDS="" demotes ALL hot bases back to warm
+    # 5) With no pins left, automatic tiering demotes the idle base A too.
     monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", "")
+    apply_auto_tiering(conn, TieringPolicy(), pinned=[], now=later + timedelta(hours=3))
     r_empty_hot = run_hot_sync(client, conn)
     assert r_empty_hot.status == "ok" and r_empty_hot.bases_scanned == 0
     tiers_empty = dict(_q(conn, "SELECT base_id, tier FROM ops.airtable_sync_state WHERE base_id = ANY(%s)", ([base_a, base_b],)))
@@ -4690,7 +4697,7 @@ def test_sweep_budget_soft_and_hard_deadlines_and_stop():
 
 def test_reconcile_settings_validate_workers_and_deadlines():
     s = AirtableSyncSettings()
-    assert (s.reconcile_max_workers, s.reconcile_soft_deadline_s, s.reconcile_hard_deadline_s) == (16, 10_800, 12_600)
+    assert (s.reconcile_max_workers, s.reconcile_soft_deadline_s, s.reconcile_hard_deadline_s) == (14, 10_800, 12_600)
     env = AirtableSyncSettings.from_env({"AIRTABLE_SYNC_RECONCILE_MAX_WORKERS": "12", "AIRTABLE_SYNC_RECONCILE_SOFT_DEADLINE_S": "600"})
     assert env.reconcile_max_workers == 12 and env.reconcile_soft_deadline_s == 600
     for bad in ({"reconcile_max_workers": 0}, {"reconcile_max_workers": 33}, {"reconcile_soft_deadline_s": 13_000}):

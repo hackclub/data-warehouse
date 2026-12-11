@@ -27,6 +27,18 @@ AUDIT_LOG_EVENTS_TABLE = "base_airtable_audit_logs.events"
 
 _SECRET_FIELDS = ("pat", "enterprise_pat", "warehouse_url")
 
+# Airtable's per-token request cap, and the jobs that share it (each a separate process).
+TOKEN_RATE_CAP_PER_S = 50.0
+# Each role's settings field; the Enterprise permissions walk keeps its own field name.
+RATE_ROLE_FIELDS = {
+    "hot": "hot_rate_per_s",
+    "warm_cold": "warm_cold_rate_per_s",
+    "reconcile": "reconcile_rate_per_s",
+    "catalog": "catalog_rate_per_s",
+    "permissions": "permissions_global_rate_per_s",
+}
+RATE_ROLES = tuple(RATE_ROLE_FIELDS)
+
 
 @dataclass(frozen=True)
 class AirtableSyncSettings:
@@ -38,8 +50,11 @@ class AirtableSyncSettings:
     warehouse_url: str = field(default="", repr=False)
     api_root: str = API_ROOT
 
-    # Airtable allows 5 req/s per base; stay well under it, and under the
-    # account-wide 50 req/s cap for one token.
+    # Airtable allows 5 req/s per base and 50 req/s per token. ``global_rate_per_s``
+    # is the default in-process cap (CLI runs). Each Dagster job is a separate process
+    # with its own limiter, so each gets its own slice of the token (``*_rate_per_s``
+    # below) and the slices together stay under TOKEN_RATE_CAP_PER_S even when every
+    # job runs at once (see ``for_role``).
     global_rate_per_s: float = 20.0
     global_burst: int = 20
     per_base_rate_per_s: float = 2.0
@@ -66,21 +81,18 @@ class AirtableSyncSettings:
     # Daily reconcile. Every request waits on its base's 1 req/s bucket, so the sweep
     # moves at about one request per second per worker. A full sweep is well over 100k
     # requests, so 8 workers needed more than 4 h and hit
-    # the job's 4 h max_runtime. 16 workers stay under the 20 req/s global bucket.
-    # Each cycle has its own limiter, so with the hourly warm/cold cycle and the hot
-    # sync running at once (each 8 workers x 2 req/s = 16 req/s) the token peaks at
-    # about 48 req/s, under Airtable's 50 req/s per-token cap.
-    reconcile_max_workers: int = 16
+    # the job's 4 h max_runtime. 14 workers fill the reconcile job's 14 req/s slice
+    # (reconcile_rate_per_s): about 118k pages is about 2.3 h. With every other job at
+    # its slice too, the token peaks at 46 req/s, under Airtable's 50 req/s cap.
+    reconcile_max_workers: int = 14
 
     # Enterprise permissions walk: two metadata reads per base (detail, then /shares),
     # about 2,800 requests for about 1,400 bases. Serially that took about 20 minutes,
     # long enough for deploys to cancel it mid-run. Its own limiter caps the walk at
-    # 15 req/s (about 3 minutes); 8 workers are enough to keep that bucket full at
-    # Airtable's usual metadata latency. 15 req/s on its own is well under the 50 req/s
-    # per-token cap, and the client's 429 backoff covers the rare hour when every
-    # other cycle is at its peak too.
+    # its 6 req/s slice of the token budget (about 8 minutes); 8 workers are enough to
+    # keep that bucket full at Airtable's usual metadata latency.
     permissions_max_workers: int = 8
-    permissions_global_rate_per_s: float = 15.0
+    permissions_global_rate_per_s: float = 6.0
     # After the soft deadline no new base or table starts; bases left over go first
     # next run. At the hard deadline in-flight tables stop at the next page and roll
     # back (nothing is half-written and no delete is counted). Both are measured from
@@ -94,10 +106,51 @@ class AirtableSyncSettings:
     reconcile_interval_s: int = 86_400
     catalog_full_sweep_interval_s: int = 86_400
 
+    # Per-job slices of the token's request budget (req/s). Every job that uses the
+    # sync PAT can overlap the others; the sum must stay under TOKEN_RATE_CAP_PER_S.
+    # permissions_global_rate_per_s (above) is the permissions job's slice.
+    hot_rate_per_s: float = 6.0
+    warm_cold_rate_per_s: float = 14.0
+    reconcile_rate_per_s: float = 14.0
+    catalog_rate_per_s: float = 6.0
+
+    # The warm/cold sweep covers every non-hot base each run, stalest first. It runs
+    # every 5 minutes (skip-if-running); a full sweep of ~1,400 bases is ~7,000
+    # requests, about 8-9 minutes at 14 req/s. No base starts after the soft deadline
+    # (it goes first next run); in-flight tables roll back at the hard deadline.
+    warm_cold_max_workers: int = 12
+    warm_cold_soft_deadline_s: int = 1_200
+    warm_cold_hard_deadline_s: int = 1_500
+    # A hot base is left out of the warm/cold sweep only while the hot sync keeps it
+    # fresher than this; if the hot sensor is stopped or failing, the sweep covers it.
+    hot_stale_after_s: int = 600
+
+    # Automatic tiering from observed record changes (see tiering.py). 0 disables it.
+    auto_tier: int = 1
+    activity_bin_s: int = 600
+    hot_window_s: int = 3_600
+    hot_promote_bins: int = 2
+    hot_idle_s: int = 7_200
+    cold_idle_s: int = 604_800
+    max_hot_bases: int = 10
+    hot_max_rows_per_bin: int = 5_000
+    change_log_retention_s: int = 691_200
+
+    # Table locks. Incremental syncs wait up to table_lock_wait_s for a table another
+    # sync holds instead of skipping it. Reconcile commits its upserts every
+    # reconcile_chunk_pages pages and releases the table lock between chunks, so a
+    # large table being reconciled stays fresh through the incremental syncs.
+    table_lock_wait_s: int = 30
+    reconcile_chunk_pages: int = 25
+
     def __post_init__(self) -> None:
         for name in (
             "global_rate_per_s",
             "per_base_rate_per_s",
+            "hot_rate_per_s",
+            "warm_cold_rate_per_s",
+            "reconcile_rate_per_s",
+            "catalog_rate_per_s",
             "reconcile_per_base_rate_per_s",
             "permissions_global_rate_per_s",
             "throttle_floor_per_s",
@@ -121,12 +174,40 @@ class AirtableSyncSettings:
             "catalog_full_sweep_interval_s",
             "reconcile_soft_deadline_s",
             "reconcile_hard_deadline_s",
+            "warm_cold_soft_deadline_s",
+            "warm_cold_hard_deadline_s",
+            "hot_stale_after_s",
+            "activity_bin_s",
+            "hot_window_s",
+            "hot_promote_bins",
+            "hot_idle_s",
+            "cold_idle_s",
+            "hot_max_rows_per_bin",
+            "change_log_retention_s",
+            "table_lock_wait_s",
+            "reconcile_chunk_pages",
         ):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive")
         if self.max_retries < 0:
             raise ValueError("max_retries must be non-negative")
-        for name in ("max_workers", "reconcile_max_workers", "permissions_max_workers"):
+        if self.max_hot_bases < 0:
+            raise ValueError("max_hot_bases must be non-negative")
+        if self.auto_tier not in (0, 1):
+            raise ValueError("auto_tier must be 0 or 1")
+        if self.hot_idle_s < self.hot_window_s:
+            raise ValueError("hot_idle_s must be at least hot_window_s")
+        if self.change_log_retention_s < max(self.hot_idle_s, self.hot_window_s):
+            raise ValueError("change_log_retention_s must cover hot_idle_s and hot_window_s")
+        if self.warm_cold_soft_deadline_s > self.warm_cold_hard_deadline_s:
+            raise ValueError("warm_cold_soft_deadline_s must not exceed warm_cold_hard_deadline_s")
+        role_total = sum(getattr(self, field) for field in RATE_ROLE_FIELDS.values())
+        if role_total > TOKEN_RATE_CAP_PER_S:
+            raise ValueError(
+                f"the per-job Airtable rates add up to {role_total:g} req/s, over the token's "
+                f"{TOKEN_RATE_CAP_PER_S:g} req/s cap"
+            )
+        for name in ("max_workers", "reconcile_max_workers", "permissions_max_workers", "warm_cold_max_workers"):
             value = getattr(self, name)
             if isinstance(value, bool) or not (1 <= value <= 32):
                 raise ValueError(f"{name} must be between 1 and 32")
@@ -158,6 +239,24 @@ class AirtableSyncSettings:
                 values[name] = float(raw) if f.type == "float" else int(raw)
         values.update({k: v for k, v in overrides.items() if v is not None})
         return cls(**values)  # type: ignore[arg-type]
+
+    def for_role(self, role: str) -> "AirtableSyncSettings":
+        """These settings with the global bucket set to ``role``'s slice of the token budget.
+
+        ``role`` is one of ``RATE_ROLES``. The per-base rate is lowered to the slice if
+        the slice is smaller, so the settings stay valid.
+        """
+        if role not in RATE_ROLES:
+            raise ValueError(f"unknown Airtable rate role {role!r}; expected one of {RATE_ROLES}")
+        rate = float(getattr(self, RATE_ROLE_FIELDS[role]))
+        return replace(
+            self,
+            global_rate_per_s=rate,
+            global_burst=max(1, min(self.global_burst, int(rate))),
+            per_base_rate_per_s=min(self.per_base_rate_per_s, rate),
+            reconcile_per_base_rate_per_s=min(self.reconcile_per_base_rate_per_s, rate),
+            throttle_floor_per_s=min(self.throttle_floor_per_s, rate),
+        )
 
     def with_overrides(self, **overrides: object) -> "AirtableSyncSettings":
         return replace(self, **{k: v for k, v in overrides.items() if v is not None})

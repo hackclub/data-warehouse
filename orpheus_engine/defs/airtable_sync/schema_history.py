@@ -8,7 +8,11 @@ Tables (all in ``ops``, readable by ``pg_read_all_data``; names and types only):
 
 * ``airtable_catalog_bases`` — one row per base seen by the PAT, the audit log or
   the Enterprise API; ``pat_accessible`` is false for Enterprise bases the PAT
-  cannot read;
+  cannot read, and ``inaccessible_reason`` says why: ``pat_access_missing`` (a real
+  sync gap: share the base with the sync token) or ``component_library`` (an
+  Airtable Enterprise Component Library base, which the REST and Metadata APIs
+  never serve, so it is not a gap; see ``component_library_workspaces``). A base
+  the PAT can read has ``inaccessible_reason`` NULL;
 * ``airtable_catalog_tables`` — current tables, with ``is_synced_table`` and
   ``table_schema_fingerprint`` (field ids, types and semantic options, never names);
 * ``airtable_catalog_fields`` — current fields keyed by ``(base_id, table_id, field_id)``;
@@ -77,6 +81,19 @@ DDL_AUDIT_ACTIONS = (
 # Audit-log actions that remove or bring back a whole base.
 BASE_DELETED_AUDIT_ACTIONS = ("deleteBase", "trashBase", "permanentlyDeleteBase")
 BASE_RESTORED_AUDIT_ACTIONS = ("restoreBase", "restoreBaseFromTrash", "createBase", "duplicateBase")
+# Audit-log actions on Component Library components. Airtable keeps a Component
+# Library in a workspace of its own that is not among the Enterprise account's
+# ``workspaceIds``; its bases appear in the audit log but return 403 to the REST and
+# Metadata APIs even for an Enterprise admin who collaborates on them.
+COMPONENT_AUDIT_ACTIONS = (
+    "publishComponent", "createComponent", "deleteComponent", "updateComponent",
+    "unpublishComponent", "addComponentCollaborator", "removeComponentCollaborator",
+    "addComponentAudienceMember", "removeComponentAudienceMember",
+)
+COMPONENT_MODEL_TYPE = "component"
+INACCESSIBLE_PAT_MISSING = "pat_access_missing"
+INACCESSIBLE_COMPONENT_LIBRARY = "component_library"
+
 AUDIT_OVERLAP = timedelta(minutes=30)
 AUDIT_LOOKBACK = timedelta(days=30)
 MAX_AUDIT_BASES = 50_000
@@ -100,6 +117,7 @@ class CatalogSyncReport:
     fields_scanned: int = 0
     events_written: int = 0
     pat_access_missing: int = 0
+    component_library_bases: int = 0
     bases_removed: int = 0
     bases_skipped_locked: int = 0
     duration_ms: int = 0
@@ -114,7 +132,9 @@ def ensure_catalog_schema(conn: Any) -> None:
     with conn.cursor() as cur:
         cur.execute(
             "SELECT to_regclass(%s) IS NOT NULL AND to_regclass(%s) IS NOT NULL AND to_regclass(%s) IS NOT NULL "
-            "AND to_regclass(%s) IS NOT NULL AND to_regclass(%s) IS NOT NULL AND to_regclass(%s) IS NOT NULL",
+            "AND to_regclass(%s) IS NOT NULL AND to_regclass(%s) IS NOT NULL AND to_regclass(%s) IS NOT NULL "
+            "AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'ops' "
+            "            AND table_name = 'airtable_catalog_bases' AND column_name = 'inaccessible_reason')",
             (CATALOG_BASES_TABLE, CATALOG_TABLES_TABLE, CATALOG_FIELDS_TABLE, CATALOG_EVENTS_TABLE,
              CATALOG_HISTORY_TABLE, CATALOG_SYNC_RUNS_TABLE),
         )
@@ -147,6 +167,7 @@ def ensure_catalog_schema(conn: Any) -> None:
             );
             CREATE INDEX IF NOT EXISTS airtable_catalog_bases_access_idx
                 ON {CATALOG_BASES_TABLE} (pat_accessible, enterprise_seen);
+            ALTER TABLE {CATALOG_BASES_TABLE} ADD COLUMN IF NOT EXISTS inaccessible_reason TEXT;
 
             CREATE TABLE IF NOT EXISTS {CATALOG_TABLES_TABLE} (
                 base_id TEXT NOT NULL,
@@ -701,15 +722,93 @@ def audit_seen_bases(conn: Any, *, lookback: timedelta = AUDIT_LOOKBACK) -> dict
     return out
 
 
-def enterprise_seen_bases(enterprise_client: Any, account_id: str) -> dict[str, dict[str, Any]]:
-    """Every base in the Enterprise account's workspaces (``workspace.baseIds``)."""
+def enterprise_listing(enterprise_client: Any, account_id: str) -> tuple[dict[str, dict[str, Any]], set[str]]:
+    """Every base in the Enterprise account's workspaces, and the account's ``workspaceIds``."""
     account = enterprise_client.get_enterprise_account(account_id)
     out: dict[str, dict[str, Any]] = {}
+    workspace_ids = {str(w) for w in account.get("workspaceIds") or []}
     for ws_id in account.get("workspaceIds") or []:
         ws = enterprise_client.get_workspace(ws_id)
         for base_id in ws.get("baseIds") or []:
             out[str(base_id)] = {"workspace_id": ws_id, "seen_via": ["enterprise_workspace"]}
-    return out
+    return out, workspace_ids
+
+
+def enterprise_seen_bases(enterprise_client: Any, account_id: str) -> dict[str, dict[str, Any]]:
+    """Every base in the Enterprise account's workspaces (``workspace.baseIds``)."""
+    return enterprise_listing(enterprise_client, account_id)[0]
+
+
+def component_library_workspaces(conn: Any, enterprise_workspace_ids: Iterable[str] | None) -> set[str]:
+    """Workspaces that hold an Airtable Enterprise Component Library.
+
+    A workspace qualifies when the audit log shows component activity in it
+    (``model_type = 'component'`` or a ``COMPONENT_AUDIT_ACTIONS`` action, at any
+    time: libraries change rarely) and, when the Enterprise workspace listing is
+    known, it is not one of the account's ``workspaceIds``. A regular workspace
+    that only shares components stays a regular workspace.
+    """
+    if not audit_log_available(conn):
+        return set()
+    schema, table = AUDIT_LOG_EVENTS_TABLE.split(".", 1)
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
+            "WHERE table_schema = %s AND table_name = %s AND column_name = 'model_type')",
+            (schema, table),
+        )
+        has_model_type = bool(cur.fetchone()[0])
+        model_filter = "model_type = %s OR " if has_model_type else ""
+        params: list[Any] = [COMPONENT_MODEL_TYPE] if has_model_type else []
+        cur.execute(
+            f"""
+            SELECT DISTINCT workspace_id FROM {AUDIT_LOG_EVENTS_TABLE}
+            WHERE workspace_id IS NOT NULL
+              AND ({model_filter}action = ANY(%s))
+            LIMIT %s
+            """,
+            (*params, list(COMPONENT_AUDIT_ACTIONS), MAX_AUDIT_BASES),
+        )
+        found = {str(r[0]) for r in cur.fetchall()}
+    conn.commit()
+    if enterprise_workspace_ids is not None:
+        found -= {str(w) for w in enterprise_workspace_ids}
+    return found
+
+
+def classify_inaccessible_bases(conn: Any, component_workspaces: Iterable[str]) -> int:
+    """Set ``inaccessible_reason`` on every catalog base; returns the Component Library base count.
+
+    NULL for bases the PAT reads, ``component_library`` for unreadable bases in a
+    Component Library workspace, ``pat_access_missing`` for every other unreadable
+    base (a real gap).
+    """
+    workspaces = sorted({str(w) for w in component_workspaces})
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            UPDATE {CATALOG_BASES_TABLE}
+            SET inaccessible_reason = CASE
+                WHEN pat_accessible IS NOT FALSE THEN NULL
+                WHEN workspace_id = ANY(%s) THEN %s
+                ELSE %s
+            END
+            WHERE inaccessible_reason IS DISTINCT FROM CASE
+                WHEN pat_accessible IS NOT FALSE THEN NULL
+                WHEN workspace_id = ANY(%s) THEN %s
+                ELSE %s
+            END
+            """,
+            (workspaces, INACCESSIBLE_COMPONENT_LIBRARY, INACCESSIBLE_PAT_MISSING,
+             workspaces, INACCESSIBLE_COMPONENT_LIBRARY, INACCESSIBLE_PAT_MISSING),
+        )
+        cur.execute(
+            f"SELECT COUNT(*) FROM {CATALOG_BASES_TABLE} WHERE removed_at IS NULL AND inaccessible_reason = %s",
+            (INACCESSIBLE_COMPONENT_LIBRARY,),
+        )
+        count = int(cur.fetchone()[0])
+    conn.commit()
+    return count
 
 
 def _last_ok_run_started(conn: Any) -> datetime | None:
@@ -802,6 +901,7 @@ def sync_airtable_catalog(
         )
     conn.commit()
     mode = "targeted" if only else ("full" if full else "incremental")
+    library_workspaces: set[str] | None = None
     try:
         listed_raw = client.list_bases()
         listed = {
@@ -813,9 +913,13 @@ def sync_airtable_catalog(
         if not only:
             enterprise: dict[str, dict[str, Any]] = {}
             enterprise_complete = enterprise_client is not None and bool(enterprise_account_id)
-            for source in (audit_seen_bases(conn),
-                           enterprise_seen_bases(enterprise_client, enterprise_account_id)
-                           if enterprise_complete else {}):
+            enterprise_bases: dict[str, dict[str, Any]] = {}
+            enterprise_workspace_ids: set[str] | None = None
+            if enterprise_complete:
+                enterprise_bases, enterprise_workspace_ids = enterprise_listing(
+                    enterprise_client, enterprise_account_id
+                )
+            for source in (audit_seen_bases(conn), enterprise_bases):
                 for b, info in source.items():
                     merged = enterprise.setdefault(b, {"workspace_id": None, "seen_via": []})
                     merged["workspace_id"] = merged["workspace_id"] or info.get("workspace_id")
@@ -840,6 +944,7 @@ def sync_airtable_catalog(
             report.pat_access_missing = removed["pat_access_missing"]
             report.pat_access_missing += record_pat_access_missing(conn, enterprise, listed, sync_run_id=run_id)
             report.events_written += removed["base_removed"] + report.pat_access_missing
+            library_workspaces = component_library_workspaces(conn, enterprise_workspace_ids)
             targets, mode = select_bases_to_introspect(conn, listed, full=full, sweep_interval=sweep_interval)
         else:
             unknown = sorted(only - set(listed))
@@ -868,6 +973,9 @@ def sync_airtable_catalog(
             report.tables_scanned += int(result.get("tables", 0))
             report.fields_scanned += int(result.get("fields", 0))
             report.events_written += int(result.get("events_written", 0))
+        if library_workspaces is not None:
+            # After introspection, so a base the PAT just gained access to is not left flagged.
+            report.component_library_bases = classify_inaccessible_bases(conn, library_workspaces)
         if report.base_errors:
             report.status = "partial"
     except Exception as exc:

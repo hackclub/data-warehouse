@@ -191,8 +191,13 @@ def test_a_few_share_403s_never_stop_share_reads(caplog):
 
 
 def test_permissions_client_caps_the_whole_walk_at_its_own_rate():
-    settings = AirtableSyncSettings(permissions_global_rate_per_s=50.0, global_burst=10)
-    assert AirtableSyncSettings().permissions_global_rate_per_s == 15.0
+    # The other jobs' slices shrink so the permissions slice can be large and the
+    # per-job total still fits the token cap.
+    settings = AirtableSyncSettings(
+        permissions_global_rate_per_s=40.0, global_burst=10,
+        hot_rate_per_s=1.0, warm_cold_rate_per_s=1.0, reconcile_rate_per_s=1.0, catalog_rate_per_s=1.0,
+    )
+    assert AirtableSyncSettings().permissions_global_rate_per_s == 6.0
     assert AirtableSyncSettings().permissions_max_workers == 8
     with pytest.raises(ValueError, match="permissions_max_workers"):
         AirtableSyncSettings(permissions_max_workers=0)
@@ -205,7 +210,7 @@ def test_permissions_client_caps_the_whole_walk_at_its_own_rate():
             return FakeResponse(200, {"id": "x", "shares": []})
 
     client = AirtableClient.for_permissions(FAKE_PAT, settings, session=_Session())
-    assert client.limiter.global_bucket.rate == 50.0
+    assert client.limiter.global_bucket.rate == 40.0
     assert client.limiter.global_bucket.capacity == 10
     requests_made = 40
     started = time.monotonic()
@@ -221,7 +226,7 @@ def test_permissions_client_caps_the_whole_walk_at_its_own_rate():
         t.start()
     for t in threads:
         t.join()
-    # 10 burst tokens, then 50/s: at least 30 / 50 = 0.6 s however many threads ask.
+    # 10 burst tokens, then 40/s: at least 30 / 40 = 0.75 s however many threads ask.
     assert time.monotonic() - started >= 0.55
     assert client.stats["requests"] == requests_made
 

@@ -25,7 +25,6 @@ import hashlib
 import json
 import logging
 import math
-import os
 import re
 import threading
 import time
@@ -36,6 +35,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
+from psycopg2 import errors as pg_errors
 from psycopg2 import sql
 from psycopg2.extras import execute_values
 
@@ -60,7 +60,7 @@ from .approvals import (
     load_current_approvals,
 )
 from .client import AirtableApiError, AirtableClient, attachment_field_ids, sanitize_attachments
-from .config import HOT_BASE_IDS_VAR, AirtableSyncSettings, parse_hot_base_ids
+from .config import AirtableSyncSettings, parse_hot_base_ids
 from .fields import (
     CatalogField,
     _effective_field_type,
@@ -75,6 +75,7 @@ from .redaction import apply_redact_rules, redact_secrets
 logger = logging.getLogger(__name__)
 
 SYNC_STATE_TABLE = "ops.airtable_sync_state"
+CHANGE_LOG_TABLE = "ops.airtable_sync_change_log"
 RECORD_PRESENCE_TABLE = "ops.airtable_sync_record_presence"
 MISSING_OBJECTS_TABLE = "ops.airtable_sync_missing_objects"
 RAW_ALL_BASES_SCHEMA = "base_airtable_raw_all_bases"
@@ -96,6 +97,9 @@ DELETE_CIRCUIT_BREAKER_MIN_ROWS = 10
 CONFIRM_DELETE_MAX_CANDIDATES = 25
 MISSING_OBJECT_PURGE_SWEEPS = 2
 MAX_SYNC_WORKERS = 32
+# How long a chunked reconcile queues to re-take a table lock an incremental sync took
+# between its chunks. An incremental pass over one table takes seconds.
+RECONCILE_RELOCK_WAIT_S = 120
 
 _NON_IDENT_RE = re.compile(r"[^a-z0-9]+")
 _FIELD_ID_COMMENT_RE = re.compile(r"airtable_field_id=(fld[A-Za-z0-9]+)")
@@ -185,6 +189,8 @@ class SyncCycleReport:
     tables_synced: int = 0
     tables_excluded: int = 0
     tables_errored: int = 0
+    # Tables another sync held for longer than the lock wait; they go next cycle.
+    tables_skipped_locked: int = 0
     # Bases/tables a time budget or stop request left for the next cycle.
     bases_deferred: int = 0
     tables_deferred: int = 0
@@ -207,6 +213,7 @@ class SyncCycleReport:
             "tables_synced": self.tables_synced,
             "tables_excluded": self.tables_excluded,
             "tables_errored": self.tables_errored,
+            "tables_skipped_locked": self.tables_skipped_locked,
             "bases_deferred": self.bases_deferred,
             "tables_deferred": self.tables_deferred,
             "rows_fetched": self.rows_fetched,
@@ -277,14 +284,54 @@ def airtable_table_lock_key(base_id: str, table_id: str) -> int:
     return int.from_bytes(digest, byteorder="big", signed=True)
 
 
+def acquire_table_lock(conn: Any, lock_key: int, wait_s: float = 0) -> bool:
+    """Take the session-level advisory lock ``lock_key``; False if another session keeps it.
+
+    With ``wait_s <= 0`` this is one ``pg_try_advisory_lock``. Otherwise it queues
+    for the lock for up to ``wait_s`` seconds. Postgres grants a queued advisory lock
+    before a later request for it, so a sync waiting here gets the table when a
+    chunked reconcile releases it between chunks. Runs in its own short transaction
+    and commits it; the session lock outlives the commit.
+    """
+    with conn.cursor() as cur:
+        if wait_s <= 0:
+            cur.execute("SELECT pg_try_advisory_lock(%s)", (lock_key,))
+            acquired = bool(cur.fetchone()[0])
+            conn.commit()
+            return acquired
+        try:
+            cur.execute("SELECT set_config('lock_timeout', %s, true)", (f"{int(wait_s * 1000)}ms",))
+            cur.execute("SELECT pg_advisory_lock(%s)", (lock_key,))
+        except pg_errors.LockNotAvailable:
+            conn.rollback()
+            return False
+    conn.commit()
+    return True
+
+
+def release_table_lock(conn: Any, lock_key: int) -> None:
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
+    conn.commit()
+
+
 def ensure_sync_state_schema(conn: Any) -> None:
-    """Create ``ops.airtable_sync_state``, ``ops.airtable_sync_record_presence``, and ``ops.airtable_sync_missing_objects`` idempotently."""
+    """Create ``ops.airtable_sync_state``, ``ops.airtable_sync_record_presence``,
+    ``ops.airtable_sync_missing_objects`` and ``ops.airtable_sync_change_log`` idempotently.
+
+    Also adds the tiering columns (``last_changed_at``, ``tier_changed_at``,
+    ``auto_tier``) to a sync state table created before them.
+    """
     with conn.cursor() as cur:
         cur.execute(
             "SELECT to_regclass(%s) IS NOT NULL "
             "AND to_regclass(%s) IS NOT NULL "
-            "AND to_regclass(%s) IS NOT NULL",
-            (SYNC_STATE_TABLE, RECORD_PRESENCE_TABLE, MISSING_OBJECTS_TABLE),
+            "AND to_regclass(%s) IS NOT NULL "
+            "AND to_regclass(%s) IS NOT NULL "
+            "AND EXISTS (SELECT 1 FROM information_schema.columns "
+            "            WHERE table_schema = 'ops' AND table_name = 'airtable_sync_state' "
+            "              AND column_name = 'auto_tier')",
+            (SYNC_STATE_TABLE, RECORD_PRESENCE_TABLE, MISSING_OBJECTS_TABLE, CHANGE_LOG_TABLE),
         )
         if cur.fetchone()[0]:
             conn.commit()
@@ -337,6 +384,27 @@ def ensure_sync_state_schema(conn: Any) -> None:
                 last_missed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 PRIMARY KEY (object_type, base_id, table_id)
             );
+
+            -- Tiering signals. last_changed_at: the last incremental sync that wrote a
+            -- changed row. tier_changed_at / auto_tier: when the tier last changed, and
+            -- the tier automatic tiering last set (a different tier means someone else
+            -- set it, e.g. the ops API, and tiering holds it for a while).
+            ALTER TABLE {SYNC_STATE_TABLE}
+                ADD COLUMN IF NOT EXISTS last_changed_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS tier_changed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                ADD COLUMN IF NOT EXISTS auto_tier TEXT;
+
+            -- One row per incremental table sync that wrote changed rows (counts only,
+            -- never record values); automatic tiering reads it and prunes it.
+            CREATE TABLE IF NOT EXISTS {CHANGE_LOG_TABLE} (
+                base_id TEXT NOT NULL,
+                table_id TEXT NOT NULL,
+                synced_at TIMESTAMPTZ NOT NULL,
+                rows_changed INTEGER NOT NULL,
+                PRIMARY KEY (base_id, table_id, synced_at)
+            );
+            CREATE INDEX IF NOT EXISTS airtable_sync_change_log_synced_idx
+                ON {CHANGE_LOG_TABLE} (synced_at);
             """
         )
     conn.commit()
@@ -2098,12 +2166,25 @@ def sync_table(
     now_fn: Any = None,
     secrets: Iterable[str] = (),
     budget: SweepBudget | None = None,
+    lock_wait_s: float = 0,
+    reconcile_chunk_pages: int = 0,
 ) -> TableSyncResult:
     """Fetch, sanitize ONCE, and dual-write one Airtable table atomically.
 
     ``mode`` is ``"incremental"``, ``"full"``, or ``"reconcile"``. When ``budget``
     says to abort, the page loop stops and the table's data transaction rolls back
     (status ``"deferred"``): no rows, cursor, presence marks or deletes commit.
+
+    ``lock_wait_s`` is how long to queue for the per-table advisory lock another
+    sync holds (0: try once, then ``"skipped_locked"``).
+
+    With ``reconcile_chunk_pages > 0`` a reconcile commits its row upserts and
+    presence marks every that many pages and releases the table lock between
+    chunks, so incremental syncs keep a large table fresh while it is reconciled.
+    Each chunk's fetch and write happen under the lock, so an incremental write is
+    never overwritten by older reconcile data. Delete detection, the cursor and
+    ``last_reconciled_at`` still commit only in the last chunk; a deferred or
+    failed reconcile leaves only upserts of current rows and presence marks behind.
     """
     table_id = str(table_meta["id"])
     table_name = str(table_meta.get("name") or table_id)
@@ -2218,13 +2299,12 @@ def sync_table(
 
     lock_key = airtable_table_lock_key(base_id, table_id)
     lock_acquired = False
+    chunked = mode == "reconcile" and reconcile_chunk_pages > 0
     try:
+        # Per-table session advisory lock (held across short DDL tx + atomic data/cursor tx)
+        lock_acquired = acquire_table_lock(conn, lock_key, lock_wait_s)
         with conn.cursor() as cur:
-            # Per-table session advisory lock (held across short DDL tx + atomic data/cursor tx)
-            cur.execute("SELECT pg_try_advisory_lock(%s)", (lock_key,))
-            lock_acquired = bool(cur.fetchone()[0])
             if not lock_acquired:
-                conn.rollback()
                 return TableSyncResult(
                     base_id=base_id,
                     table_id=table_id,
@@ -2327,6 +2407,7 @@ def sync_table(
                     table_id,
                 )
             else:
+                pages_in_chunk = 0
                 while True:
                     if budget is not None and budget.must_abort():
                         raise SweepDeferred(f"{base_id}/{table_id}")
@@ -2369,6 +2450,19 @@ def sync_table(
                     offset = page.get("offset")
                     if not offset:
                         break
+                    pages_in_chunk += 1
+                    if chunked and pages_in_chunk >= reconcile_chunk_pages:
+                        # Commit this chunk and let a waiting incremental sync have the
+                        # table before the next one (it queues ahead of our re-lock).
+                        conn.commit()
+                        release_table_lock(conn, lock_key)
+                        lock_acquired = False
+                        lock_acquired = acquire_table_lock(
+                            conn, lock_key, max(lock_wait_s, RECONCILE_RELOCK_WAIT_S)
+                        )
+                        if not lock_acquired:
+                            raise SweepDeferred(f"{base_id}/{table_id}: could not re-take the table lock")
+                        pages_in_chunk = 0
 
             # Cursor comes strictly from Airtable's HTTP Date header minus 5-minute overlap.
             # Never fall back to the local clock if the header is missing.
@@ -2496,24 +2590,52 @@ def sync_table(
             )
             current_row_count = int(cur.fetchone()[0] or 0)
 
-            # Commit (rows, new_cursor) atomically in the SAME transaction
+            # Activity signal for automatic tiering: an incremental sync (not a first
+            # full backfill or a reconcile) that wrote rows whose content changed.
+            rows_changed = max(rows_written_raw, rows_written_typed)
+            changed_at_val = (
+                sweep_started_at if effective_mode == "incremental" and rows_changed > 0 else None
+            )
+            if changed_at_val is not None:
+                cur.execute(
+                    f"""
+                    INSERT INTO {CHANGE_LOG_TABLE} (base_id, table_id, synced_at, rows_changed)
+                    VALUES (%s, %s, %s::timestamptz, %s)
+                    ON CONFLICT (base_id, table_id, synced_at) DO UPDATE SET rows_changed = EXCLUDED.rows_changed
+                    """,
+                    (base_id, table_id, changed_at_val, min(rows_changed, 2_147_483_647)),
+                )
+
+            # Commit (rows, new_cursor) atomically in the SAME transaction. A reconcile
+            # never moves the cursor or last_synced_at back past an incremental sync
+            # that ran between its chunks into the same target.
             reconciled_at_val = sweep_started_at if effective_mode == "reconcile" else None
+            keep_newer = effective_mode == "reconcile"
             cur.execute(
                 f"""
-                INSERT INTO {SYNC_STATE_TABLE} (
+                INSERT INTO {SYNC_STATE_TABLE} AS s (
                     base_id, table_id, last_cursor_ts, last_synced_at, last_reconciled_at,
                     tier, consecutive_errors, last_error, row_count,
-                    target_schema, target_table, first_seen_at, updated_at
+                    target_schema, target_table, first_seen_at, updated_at, last_changed_at
                 )
                 VALUES (
                     %s, %s, %s::timestamptz, %s::timestamptz, %s::timestamptz,
                     %s, 0, NULL, %s,
-                    %s, %s, %s::timestamptz, NOW()
+                    %s, %s, %s::timestamptz, NOW(), %s::timestamptz
                 )
                 ON CONFLICT (base_id, table_id) DO UPDATE SET
-                    last_cursor_ts = EXCLUDED.last_cursor_ts,
-                    last_synced_at = EXCLUDED.last_synced_at,
-                    last_reconciled_at = COALESCE(EXCLUDED.last_reconciled_at, {SYNC_STATE_TABLE}.last_reconciled_at),
+                    last_cursor_ts = CASE
+                        WHEN %s AND s.target_schema IS NOT DISTINCT FROM EXCLUDED.target_schema
+                             AND s.target_table IS NOT DISTINCT FROM EXCLUDED.target_table
+                        THEN GREATEST(s.last_cursor_ts, EXCLUDED.last_cursor_ts)
+                        ELSE EXCLUDED.last_cursor_ts
+                    END,
+                    last_synced_at = CASE
+                        WHEN %s THEN GREATEST(s.last_synced_at, EXCLUDED.last_synced_at)
+                        ELSE EXCLUDED.last_synced_at
+                    END,
+                    last_changed_at = COALESCE(EXCLUDED.last_changed_at, s.last_changed_at),
+                    last_reconciled_at = COALESCE(EXCLUDED.last_reconciled_at, s.last_reconciled_at),
                     consecutive_errors = 0,
                     last_error = NULL,
                     row_count = EXCLUDED.row_count,
@@ -2532,6 +2654,9 @@ def sync_table(
                     target_schema if write_typed else None,
                     target_table if write_typed else None,
                     sweep_started_at,
+                    changed_at_val,
+                    keep_newer,
+                    keep_newer,
                 ),
             )
 
@@ -2608,9 +2733,8 @@ def sync_table(
     finally:
         if lock_acquired:
             try:
-                with conn.cursor() as unlock_cur:
-                    unlock_cur.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
-                conn.commit()
+                conn.rollback()
+                release_table_lock(conn, lock_key)
             except Exception:
                 try:
                     conn.rollback()
@@ -3084,6 +3208,8 @@ def sync_base(
     now_fn: Any = None,
     secrets: Iterable[str] = (),
     budget: SweepBudget | None = None,
+    lock_wait_s: float = 0,
+    reconcile_chunk_pages: int = 0,
 ) -> BaseSyncResult:
     """Sync all tables of one Airtable base.
 
@@ -3269,6 +3395,8 @@ def sync_base(
             now_fn=now_fn,
             secrets=secrets,
             budget=budget,
+            lock_wait_s=lock_wait_s,
+            reconcile_chunk_pages=reconcile_chunk_pages,
         )
         table_results.append(res)
 
@@ -3323,79 +3451,75 @@ def sync_base(
 
 
 def sync_hot_tier_from_env(conn: Any, env_hot_ids: Iterable[str] | None = None) -> int:
-    """Reconcile ``ops.airtable_sync_state.tier`` with ``AIRTABLE_SYNC_HOT_BASE_IDS`` when configured.
+    """Pin the bases listed in ``AIRTABLE_SYNC_HOT_BASE_IDS`` (or ``env_hot_ids``) to ``tier = 'hot'``.
 
-    When ``env_hot_ids`` is passed explicitly (even empty) OR ``AIRTABLE_SYNC_HOT_BASE_IDS``
-    is present in ``os.environ`` (even set to ``""``), promotes listed bases to ``tier = 'hot'``
-    and demotes any previously ``'hot'`` base no longer in the list back to ``'warm'`` so it
-    returns to the warm/cold pass cleanly. When ``env_hot_ids is None`` and the env var is not
-    set at all, leaves DB-managed ``tier = 'hot'`` rows untouched. Returns the number of demoted
-    table rows.
+    The list is optional: automatic tiering (``tiering.py``) promotes and demotes
+    every other base from observed record changes and never demotes a pinned one.
+    Listing a base only adds it; removing it from the list hands it back to
+    automatic tiering (which demotes it once idle). Returns the number of table
+    rows promoted.
     """
-    if env_hot_ids is None:
-        if HOT_BASE_IDS_VAR not in os.environ:
-            return 0
-        hot_list = list(parse_hot_base_ids())
-    else:
-        hot_list = list(dict.fromkeys(str(b).strip() for b in env_hot_ids if str(b).strip()))
-
+    pins = list(dict.fromkeys(str(b).strip() for b in env_hot_ids if str(b).strip())) if env_hot_ids is not None else list(parse_hot_base_ids())
+    if not pins:
+        return 0
     with conn.cursor() as cur:
         cur.execute("SELECT to_regclass(%s) IS NOT NULL", (SYNC_STATE_TABLE,))
         if not cur.fetchone()[0]:
+            conn.commit()
             return 0
-        if not hot_list:
-            cur.execute(
-                f"""
-                UPDATE {SYNC_STATE_TABLE}
-                SET tier = 'warm',
-                    updated_at = NOW()
-                WHERE tier = 'hot'
-                """
-            )
-            demoted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
-        else:
-            cur.execute(
-                f"""
-                UPDATE {SYNC_STATE_TABLE}
-                SET tier = 'warm',
-                    updated_at = NOW()
-                WHERE tier = 'hot'
-                  AND NOT (base_id = ANY(%s))
-                """,
-                (hot_list,),
-            )
-            demoted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
-            cur.execute(
-                f"""
-                UPDATE {SYNC_STATE_TABLE}
-                SET tier = 'hot',
-                    updated_at = NOW()
-                WHERE base_id = ANY(%s)
-                  AND tier <> 'hot'
-                """,
-                (hot_list,),
-            )
+        cur.execute(
+            f"""
+            UPDATE {SYNC_STATE_TABLE}
+            SET tier = 'hot', tier_changed_at = NOW(), updated_at = NOW()
+            WHERE base_id = ANY(%s) AND tier <> 'hot'
+            """,
+            (pins,),
+        )
+        promoted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
     conn.commit()
-    return demoted
+    return promoted
 
 
 def resolve_hot_base_ids(conn: Any, explicit_base_ids: Iterable[str] | None = None) -> list[str]:
-    """Hot bases from explicit args, else ``AIRTABLE_SYNC_HOT_BASE_IDS`` (if set in env), else DB ``tier = 'hot'``."""
+    """Hot bases: explicit args, else ``tier = 'hot'`` in the DB plus any pinned in ``AIRTABLE_SYNC_HOT_BASE_IDS``."""
     if explicit_base_ids is not None:
         explicit = list(dict.fromkeys(str(bid).strip() for bid in explicit_base_ids if str(bid).strip()))
         if explicit:
             return explicit
-    if HOT_BASE_IDS_VAR in os.environ:
-        return list(parse_hot_base_ids())
-    ids: list[str] = []
+    ids: set[str] = set(parse_hot_base_ids())
     with conn.cursor() as cur:
         cur.execute("SELECT to_regclass(%s) IS NOT NULL", (SYNC_STATE_TABLE,))
         if cur.fetchone()[0]:
-            cur.execute(f"SELECT DISTINCT base_id FROM {SYNC_STATE_TABLE} WHERE tier = 'hot' ORDER BY base_id")
-            for (bid,) in cur.fetchall():
-                if bid:
-                    ids.append(str(bid))
-    return ids
+            cur.execute(f"SELECT DISTINCT base_id FROM {SYNC_STATE_TABLE} WHERE tier = 'hot'")
+            ids.update(str(bid) for (bid,) in cur.fetchall() if bid)
+    conn.commit()
+    return sorted(ids)
+
+
+def hot_bases_kept_fresh(conn: Any, hot_ids: Iterable[str], *, stale_after_s: float, now: datetime) -> list[str]:
+    """The hot bases the hot sync is actually keeping fresh (every table synced within ``stale_after_s``).
+
+    The warm/cold sweep leaves only these out. A hot base whose hot sync is stopped,
+    failing or behind stays in the warm/cold sweep, so it is never left unsynced.
+    """
+    ids = sorted({str(b) for b in hot_ids if b})
+    if not ids:
+        return []
+    cutoff = now - timedelta(seconds=stale_after_s)
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT base_id
+            FROM {SYNC_STATE_TABLE}
+            WHERE base_id = ANY(%s)
+            GROUP BY base_id
+            HAVING bool_and(last_synced_at IS NOT NULL AND last_synced_at >= %s)
+            """,
+            (ids, cutoff),
+        )
+        fresh = sorted(str(r[0]) for r in cur.fetchall())
+    conn.commit()
+    return fresh
 
 
 def _load_reconcile_base_stats(conn: Any) -> dict[str, tuple[datetime | None, int]]:
@@ -3442,6 +3566,51 @@ def order_bases_for_reconcile(
     return sorted(bases, key=key)
 
 
+_TIER_ORDER = {"hot": 0, "warm": 1, "cold": 2}
+
+
+def _load_incremental_base_stats(conn: Any) -> dict[str, tuple[str, datetime | None]]:
+    """``{base_id: (tier, oldest last_synced_at)}`` from ``ops.airtable_sync_state``."""
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT base_id,
+                   CASE WHEN bool_or(tier = 'hot') THEN 'hot'
+                        WHEN bool_or(tier = 'warm') THEN 'warm'
+                        ELSE 'cold' END,
+                   MIN(last_synced_at)
+            FROM {SYNC_STATE_TABLE}
+            GROUP BY base_id
+            """
+        )
+        rows = cur.fetchall()
+    conn.commit()
+    return {str(bid): (str(tier), last) for bid, tier, last in rows if bid}
+
+
+def order_bases_for_incremental(
+    bases: Iterable[Mapping[str, Any]],
+    stats: Mapping[str, tuple[str, datetime | None]],
+) -> list[Mapping[str, Any]]:
+    """Never-synced bases first, then warm before cold, each by oldest ``last_synced_at``.
+
+    The warm/cold sweep runs every few minutes over every non-hot base; when a time
+    budget cuts a run short, the bases it left are the stalest and go first next run.
+    """
+    epoch = datetime.min.replace(tzinfo=timezone.utc)
+
+    def key(base: Mapping[str, Any]) -> tuple[int, int, datetime, str]:
+        bid = str(base.get("id") or "")
+        tier, last = stats.get(bid, ("warm", None))
+        if last is None:
+            return (0, 0, epoch, bid)
+        if last.tzinfo is None:
+            last = last.replace(tzinfo=timezone.utc)
+        return (1, _TIER_ORDER.get(tier, 1), last, bid)
+
+    return sorted(bases, key=key)
+
+
 def run_sync_cycle(
     client: AirtableClient,
     conn: Any,
@@ -3462,6 +3631,9 @@ def run_sync_cycle(
     budget: SweepBudget | None = None,
     reconcile_interval_s: float = 86_400,
     progress_fn: Callable[[BaseSyncResult, int, int], None] | None = None,
+    lock_wait_s: float = 0,
+    reconcile_chunk_pages: int = 0,
+    stalest_first: bool = False,
 ) -> SyncCycleReport:
     """Run one sync cycle across selected Airtable bases.
 
@@ -3477,7 +3649,9 @@ def run_sync_cycle(
     stop at their next page and roll back before the interrupt propagates.
     Reconcile cycles visit the most overdue, then largest, bases first
     (``order_bases_for_reconcile``). ``progress_fn(result, done, total)`` is called
-    on the calling thread after each base.
+    on the calling thread after each base. With ``stalest_first`` an incremental
+    cycle visits warm bases before cold ones, each stalest first
+    (``order_bases_for_incremental``), so bases a time budget defers go first next run.
     """
     t0 = time.monotonic()
     budget = budget if budget is not None else SweepBudget()
@@ -3527,6 +3701,9 @@ def run_sync_cycle(
             interval_s=reconcile_interval_s,
         )
 
+    elif stalest_first and len(selected) > 1:
+        selected = order_bases_for_incremental(selected, _load_incremental_base_stats(conn))
+
     report = SyncCycleReport(mode=mode, status="ok", bases_scanned=len(selected))
     for missing_bid in missing_requested:
         if require_requested_bases or not selected:
@@ -3575,6 +3752,8 @@ def run_sync_cycle(
                 now_fn=now_fn,
                 secrets=secrets,
                 budget=budget,
+                lock_wait_s=lock_wait_s,
+                reconcile_chunk_pages=reconcile_chunk_pages,
             )
         except Exception as exc:
             try:
@@ -3726,6 +3905,8 @@ def run_sync_cycle(
                 report.tables_excluded += 1
             elif tres.status == "deferred":
                 report.tables_deferred += 1
+            elif tres.status == "skipped_locked":
+                report.tables_skipped_locked += 1
             elif tres.status == "error":
                 report.tables_errored += 1
                 report.errors.append(
@@ -3789,11 +3970,11 @@ def run_hot_sync(
     secrets: Iterable[str] = (),
     max_workers: int = 1,
     conn_factory: Callable[[], Any] | None = None,
+    lock_wait_s: float = 0,
 ) -> SyncCycleReport:
-    """Run incremental sync over configured hot bases (or ad-hoc ``base_ids`` without locking them hot)."""
+    """Run incremental sync over hot bases (or ad-hoc ``base_ids`` without making them hot)."""
     ensure_sync_state_schema(conn)
-    if HOT_BASE_IDS_VAR in os.environ:
-        sync_hot_tier_from_env(conn)
+    sync_hot_tier_from_env(conn)
     explicit = [str(b).strip() for b in base_ids if str(b).strip()] if base_ids is not None else None
     hot_ids = resolve_hot_base_ids(conn, explicit)
     if not hot_ids:
@@ -3814,6 +3995,7 @@ def run_hot_sync(
         secrets=secrets,
         max_workers=max_workers,
         conn_factory=conn_factory,
+        lock_wait_s=lock_wait_s,
     )
     report.mode = "hot"
     return report
@@ -3831,12 +4013,23 @@ def run_warm_cold_sync(
     secrets: Iterable[str] = (),
     max_workers: int = 1,
     conn_factory: Callable[[], Any] | None = None,
+    budget: SweepBudget | None = None,
+    lock_wait_s: float = 0,
+    hot_stale_after_s: float = 600,
 ) -> SyncCycleReport:
-    """Run incremental sync over all non-hot bases (or explicit ``base_ids``)."""
+    """Run incremental sync over every non-hot base (or explicit ``base_ids``), stalest first.
+
+    Hot bases are left out only while the hot sync keeps them fresher than
+    ``hot_stale_after_s`` (``hot_bases_kept_fresh``).
+    """
     ensure_sync_state_schema(conn)
-    if HOT_BASE_IDS_VAR in os.environ:
-        sync_hot_tier_from_env(conn)
-    hot_ids = [] if base_ids is not None else resolve_hot_base_ids(conn)
+    sync_hot_tier_from_env(conn)
+    hot_ids: list[str] = []
+    if base_ids is None:
+        now = (now_fn or (lambda: datetime.now(timezone.utc)))()
+        hot_ids = hot_bases_kept_fresh(
+            conn, resolve_hot_base_ids(conn), stale_after_s=hot_stale_after_s, now=now
+        )
     report = run_sync_cycle(
         client,
         conn,
@@ -3851,6 +4044,9 @@ def run_warm_cold_sync(
         secrets=secrets,
         max_workers=max_workers,
         conn_factory=conn_factory,
+        budget=budget,
+        lock_wait_s=lock_wait_s,
+        stalest_first=True,
     )
     report.mode = "warm_cold"
     return report
@@ -3872,6 +4068,8 @@ def run_reconcile(
     budget: SweepBudget | None = None,
     reconcile_interval_s: float = 86_400,
     progress_fn: Callable[[BaseSyncResult, int, int], None] | None = None,
+    lock_wait_s: float = 0,
+    reconcile_chunk_pages: int = 0,
 ) -> SyncCycleReport:
     """Run daily full reconciliation + safe hard-delete detection.
 
@@ -3898,6 +4096,8 @@ def run_reconcile(
         budget=budget,
         reconcile_interval_s=reconcile_interval_s,
         progress_fn=progress_fn,
+        lock_wait_s=lock_wait_s,
+        reconcile_chunk_pages=reconcile_chunk_pages,
     )
 
 

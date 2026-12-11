@@ -96,9 +96,11 @@ def _cmd_sync_catalog(args: argparse.Namespace) -> int:
     conn = _connect(args)
     enterprise_client = None
     try:
-        with AirtableClient(settings.require_pat(), settings) as client:
+        # Same per-job slice of the token's rate budget as the Dagster job.
+        catalog_settings = settings.for_role("catalog")
+        with AirtableClient(settings.require_pat(), catalog_settings) as client:
             if not args.no_enterprise and settings.enterprise_pat and settings.enterprise_account_id:
-                enterprise_client = AirtableClient(settings.enterprise_pat, settings)
+                enterprise_client = AirtableClient(settings.enterprise_pat, catalog_settings)
             report = sync_airtable_catalog(
                 client,
                 conn,
@@ -144,7 +146,7 @@ def _cmd_run_hot(args: argparse.Namespace) -> int:
     settings = AirtableSyncSettings.from_env(max_workers=args.max_workers)
     conn = _connect(args)
     try:
-        with AirtableClient(settings.require_pat(), settings) as client:
+        with AirtableClient(settings.require_pat(), settings.for_role("hot")) as client:
             report = run_hot_sync(
                 client,
                 conn,
@@ -154,6 +156,7 @@ def _cmd_run_hot(args: argparse.Namespace) -> int:
                 secrets=settings.secrets,
                 max_workers=settings.max_workers,
                 conn_factory=lambda: _connect(args),
+                lock_wait_s=settings.table_lock_wait_s,
             )
     finally:
         conn.close()
@@ -165,7 +168,7 @@ def _cmd_run_warm_cold(args: argparse.Namespace) -> int:
     settings = AirtableSyncSettings.from_env(max_workers=args.max_workers)
     conn = _connect(args)
     try:
-        with AirtableClient(settings.require_pat(), settings) as client:
+        with AirtableClient(settings.require_pat(), settings.for_role("warm_cold")) as client:
             report = run_warm_cold_sync(
                 client,
                 conn,
@@ -175,6 +178,8 @@ def _cmd_run_warm_cold(args: argparse.Namespace) -> int:
                 secrets=settings.secrets,
                 max_workers=settings.max_workers,
                 conn_factory=lambda: _connect(args),
+                lock_wait_s=settings.table_lock_wait_s,
+                hot_stale_after_s=settings.hot_stale_after_s,
             )
     finally:
         conn.close()
@@ -186,7 +191,7 @@ def _cmd_reconcile(args: argparse.Namespace) -> int:
     settings = AirtableSyncSettings.from_env(reconcile_max_workers=args.max_workers)
     conn = _connect(args)
     try:
-        with AirtableClient.for_reconcile(settings.require_pat(), settings) as client:
+        with AirtableClient.for_reconcile(settings.require_pat(), settings.for_role("reconcile")) as client:
             report = run_reconcile(
                 client,
                 conn,
@@ -198,6 +203,8 @@ def _cmd_reconcile(args: argparse.Namespace) -> int:
                 max_workers=settings.reconcile_max_workers,
                 reconcile_interval_s=settings.reconcile_interval_s,
                 conn_factory=lambda: _connect(args),
+                lock_wait_s=settings.table_lock_wait_s,
+                reconcile_chunk_pages=settings.reconcile_chunk_pages,
             )
     finally:
         conn.close()
@@ -211,7 +218,8 @@ def _cmd_run_once(args: argparse.Namespace) -> int:
     conn = _connect(args)
     try:
         client_factory = AirtableClient.for_reconcile if mode == "reconcile" else AirtableClient
-        with client_factory(settings.require_pat(), settings) as client:
+        role = "reconcile" if mode == "reconcile" else "warm_cold"
+        with client_factory(settings.require_pat(), settings.for_role(role)) as client:
             report = run_sync_cycle(
                 client,
                 conn,
@@ -361,7 +369,7 @@ def build_parser() -> argparse.ArgumentParser:
             ),
         )
 
-    hot = sub.add_parser("run-hot", help="Run incremental sync over configured hot Airtable bases")
+    hot = sub.add_parser("run-hot", help="Run incremental sync over hot Airtable bases (automatic tiers plus any pinned)")
     _add_sync_flags(hot)
 
     warm_cold = sub.add_parser("run-warm-cold", help="Run incremental sync over non-hot Airtable bases")

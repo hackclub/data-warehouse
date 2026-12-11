@@ -185,7 +185,13 @@ invalid input.
 
 ### Hot-tier bases
 
-Hot bases (`ops.airtable_sync_state.tier = 'hot'`) sync every few minutes.
+Hot bases (`ops.airtable_sync_state.tier = 'hot'`) sync every 2-3 minutes; every
+other base syncs in the warm/cold sweep about every 10 minutes. Tiers are set
+automatically before each sweep from observed record changes: a base with changes
+in at least two separate 10-minute windows in the last hour becomes hot (at most 10
+hot bases, most active first; bases that rewrite thousands of rows per window stay
+warm), and goes back to warm after 2 hours without a change, then cold after 7
+days. You do not need these endpoints for normal work.
 
 - `GET /api/ops/airtable/hot-bases` (`airtable:read`): the hot bases, with table
   counts and oldest and newest sync times.
@@ -196,8 +202,9 @@ Hot bases (`ops.airtable_sync_state.tier = 'hot'`) sync every few minutes.
 - `DELETE /api/ops/airtable/hot-bases/{base_id}` (`airtable:write`): back to
   `warm`. Same body.
 
-If the sync's own `AIRTABLE_SYNC_HOT_BASE_IDS` setting is ever set, it overrides
-these changes on its next run.
+A change made here is held for 2 hours, then automatic tiering manages the base
+again. Bases listed in the sync's optional `AIRTABLE_SYNC_HOT_BASE_IDS` setting are
+always hot and cannot be demoted here for longer than that.
 
 ## Freshness
 

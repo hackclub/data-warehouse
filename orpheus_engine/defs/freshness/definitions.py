@@ -729,16 +729,17 @@ _NATIVE_STATUS_MEANING: dict[str, str] = {
 }
 
 # Airtable: hot bases sync from airtable_hot_sync_sensor (every 120 s, hot
-# interval 60 s); every other base from the hourly airtable_warm_cold_schedule
-# (15 * * * *). The daily reconcile covers all of them. A warm/cold base is
-# stale after three missed hourly cycles; a hot base after an hour, since the
-# hourly cycle skips hot bases.
+# interval 60 s); every other base from airtable_warm_cold_schedule (*/5, skip-if-
+# running; a sweep takes ~7-8 min, so each base syncs about every 10-13 minutes,
+# inside the 15-minute target). The daily reconcile covers all of them. Either kind
+# is stale at twice that target: the warm/cold sweep also takes back any hot base
+# the hot sync leaves unsynced for 10 minutes.
 AIRTABLE_HOT_SCHEDULE = "airtable_hot_sync_sensor"
 AIRTABLE_WARM_COLD_SCHEDULE = "airtable_warm_cold_schedule"
 _AIRTABLE_HOT_CADENCE_MINUTES = 2
-_AIRTABLE_HOT_STALE_MINUTES = 60
-_AIRTABLE_WARM_COLD_CADENCE_MINUTES = 60
-_AIRTABLE_WARM_COLD_STALE_MINUTES = 180
+_AIRTABLE_HOT_STALE_MINUTES = 30
+_AIRTABLE_WARM_COLD_CADENCE_MINUTES = 5
+_AIRTABLE_WARM_COLD_STALE_MINUTES = 30
 
 # Orchard: orchard_data_sync_sensor (every 120 s) syncs a database when its
 # activity tier is due (SyncSettings defaults: hot 60 s, warm 300 s, cold

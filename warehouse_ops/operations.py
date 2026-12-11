@@ -301,7 +301,8 @@ def airtable_set_tier(conn: Any, bid: str, hot: bool, *, max_hot_bases: int) -> 
     """Promote a base's tables to tier 'hot', or return them to 'warm'.
 
     Only bases the sync already tracks (rows in ops.airtable_sync_state) can change.
-    Dagster's AIRTABLE_SYNC_HOT_BASE_IDS, when set, overrides this on its next run.
+    Automatic tiering (orpheus_engine airtable_sync tiering.py) holds a change made here
+    for 2 hours, then manages the base again; bases pinned in AIRTABLE_SYNC_HOT_BASE_IDS stay hot.
     """
     new_tier = "hot" if hot else "warm"
     with conn.cursor() as cur:

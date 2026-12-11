@@ -269,7 +269,7 @@ def test_hot_sync_sensor_skips_when_no_hot_bases_configured(monkeypatch):
 
     res = _eval_hot_sensor(_FakeInstance())
     assert isinstance(res, dg.SkipReason)
-    assert "No hot Airtable bases configured" in res.skip_message
+    assert "No hot Airtable bases right now" in res.skip_message
 
 
 def test_hot_sync_sensor_triggers_when_hot_base_due(monkeypatch):
@@ -307,32 +307,36 @@ def test_hot_sync_sensor_skips_when_hot_base_recently_synced(monkeypatch):
     assert "No hot Airtable base is due" in res.skip_message
 
 
-def test_hot_sync_sensor_uses_env_over_stale_db_hot_and_skips_inaccessible_catalog_bases(monkeypatch):
+def test_hot_sync_sensor_unions_db_hot_with_pins_and_skips_inaccessible_catalog_bases(monkeypatch):
     monkeypatch.setenv("AIRTABLE_SYNC_PAT", "patSynthetic12345.0123456789abcdef" * 2)
     monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgres://user:pass@localhost/wh")
 
-    # 1) When AIRTABLE_SYNC_HOT_BASE_IDS is set, stale DB tier='hot' bases are NOT treated as hot
-    monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", "appHotCurrent001")
+    # 1) Automatic tiering (DB tier='hot') and pins in AIRTABLE_SYNC_HOT_BASE_IDS are both hot.
+    monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", "appHotPinned0001")
     monkeypatch.setattr(at_defs, "_query_catalog_base_status", lambda _url, _ids: None)
     monkeypatch.setattr(
         at_defs,
         "_query_hot_base_sync_times",
-        lambda _url: {"appStaleDemoted1": datetime.now(timezone.utc) - timedelta(hours=2)},
+        lambda _url: {"appHotAutoTier01": datetime.now(timezone.utc) - timedelta(minutes=5)},
     )
-    monkeypatch.setattr(
-        at_defs,
-        "_query_last_synced_for_bases",
-        lambda _url, _ids: {"appHotCurrent001": datetime.now(timezone.utc) - timedelta(seconds=5)},
-    )
-    res_demoted = _eval_hot_sensor(_FakeInstance())
-    assert isinstance(res_demoted, dg.SkipReason)
-    assert "No hot Airtable base is due" in res_demoted.skip_message
+    pin_lookups: list[tuple[str, ...]] = []
 
-    # 1b) When AIRTABLE_SYNC_HOT_BASE_IDS is explicitly emptied (""), do NOT fall back to DB tier='hot'
+    def _pin_times(_url, ids):
+        pin_lookups.append(tuple(ids))
+        return {"appHotPinned0001": datetime.now(timezone.utc) - timedelta(seconds=5)}
+
+    monkeypatch.setattr(at_defs, "_query_last_synced_for_bases", _pin_times)
+    res_union = _eval_hot_sensor(_FakeInstance())
+    assert isinstance(res_union, dg.RunRequest)
+    assert res_union.tags["airtable/due_hot_bases"] == "1"  # the auto-tiered base; the pin is fresh
+    assert pin_lookups == [("appHotPinned0001",)]
+
+    # 1b) No pins: the automatically tiered hot bases alone drive the sensor.
     monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", "")
-    res_empty_env = _eval_hot_sensor(_FakeInstance())
-    assert isinstance(res_empty_env, dg.SkipReason)
-    assert "No hot Airtable bases configured" in res_empty_env.skip_message
+    res_auto_only = _eval_hot_sensor(_FakeInstance())
+    assert isinstance(res_auto_only, dg.RunRequest)
+    assert res_auto_only.tags["airtable/due_hot_bases"] == "1"
+    monkeypatch.setattr(at_defs, "_query_hot_base_sync_times", lambda _url: {})
 
     # 2) Inaccessible or empty hot base IDs in a populated catalog do not trigger infinite empty runs
     monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", "appInaccessible1,appNoTables00001")
@@ -486,7 +490,7 @@ def test_legacy_airtable_raw_all_bases_and_dual_writer_are_mutually_exclusive(mo
     ("asset_fn", "runner_attr", "mode", "workers_var"),
     [
         (at_defs.airtable_hot_sync, "run_hot_sync", "hot", "AIRTABLE_SYNC_MAX_WORKERS"),
-        (at_defs.airtable_warm_cold_sync, "run_warm_cold_sync", "warm_cold", "AIRTABLE_SYNC_MAX_WORKERS"),
+        (at_defs.airtable_warm_cold_sync, "run_warm_cold_sync", "warm_cold", "AIRTABLE_SYNC_WARM_COLD_MAX_WORKERS"),
         (at_defs.airtable_daily_reconcile, "run_reconcile", "reconcile", "AIRTABLE_SYNC_RECONCILE_MAX_WORKERS"),
     ],
 )
@@ -542,6 +546,15 @@ def test_data_assets_wire_max_workers_and_conn_factory_under_advisory_lock(
         assert budget.may_start() and not budget.must_abort()
         assert callable(captured["progress_fn"])
         assert captured["reconcile_interval_s"] == 86_400
+        assert captured["reconcile_chunk_pages"] == 25
+    if mode == "warm_cold":
+        budget = captured["budget"]
+        assert isinstance(budget, SweepBudget)
+        assert budget.soft_deadline is not None and budget.hard_deadline is not None
+        assert captured["hot_stale_after_s"] == 600
+        # Tiering failed on the dummy connection; the sweep still ran and says why.
+        assert "auto_tier_error" in res.metadata
+    assert captured["lock_wait_s"] == 30
     # Main connection + worker connection opened inside lock and both closed before lock release
     assert len(conns) == 2 and all(c.closed for c in conns)
     assert events[0].startswith("lock_acquired:")
@@ -630,7 +643,8 @@ def test_daily_reconcile_time_budget_ends_well_inside_the_job_max_runtime():
     max_runtime_s = int(at_defs.airtable_daily_reconcile_job.tags["dagster/max_runtime"])
     assert settings.reconcile_soft_deadline_s < settings.reconcile_hard_deadline_s
     assert settings.reconcile_hard_deadline_s + 1800 <= max_runtime_s
-    assert settings.reconcile_max_workers == 16
+    assert settings.reconcile_max_workers == 14
     # Every reconcile worker waits on a 1 req/s per-base bucket; all of them together
-    # must fit the 20 req/s global bucket of the reconcile client.
-    assert settings.reconcile_max_workers * settings.reconcile_per_base_rate_per_s <= settings.global_rate_per_s
+    # must fit the reconcile job's slice of the token budget.
+    reconcile = settings.for_role("reconcile")
+    assert settings.reconcile_max_workers * settings.reconcile_per_base_rate_per_s <= reconcile.global_rate_per_s

@@ -644,7 +644,7 @@ def test_native_schema_spec_tracks_syncing_tables_and_reports_the_rest():
     )
     assert at == synced
     assert (spec.schedule_name, spec.expected_cadence_minutes, spec.stale_after_minutes) == (
-        "airtable_warm_cold_schedule", 60, 180,
+        "airtable_warm_cold_schedule", 5, 30,
     )
     # Ordered: syncing, the held statuses, excluded.
     assert spec.table_status_counts == (("syncing", 4), ("drift_paused", 1), ("excluded", 3))
@@ -705,7 +705,7 @@ def test_native_cadence_follows_tier_and_errors_show_in_the_note():
 
     hot, _ = native_schema_spec(_native_state(tier="hot"))
     assert (hot.schedule_name, hot.expected_cadence_minutes, hot.stale_after_minutes) == (
-        "airtable_hot_sync_sensor", 2, 60,
+        "airtable_hot_sync_sensor", 2, 30,
     )
     for tier, cadence in (("hot", 2), ("warm", 5), ("cold", 30), (None, 30), ("odd", 30)):
         spec, _ = native_schema_spec(
@@ -740,7 +740,7 @@ def test_native_constants_match_the_syncs():
     statuses = (fresh.NATIVE_STATUS_SYNCING, *fresh.NATIVE_HELD_STATUSES, fresh.NATIVE_STATUS_EXCLUDED)
     assert set(statuses) == set(airtable_approvals.STATUSES)
 
-    # Airtable: hourly warm/cold schedule; hot sensor every 120 s with a 60 s hot interval.
+    # Airtable: 5-minute warm/cold schedule; hot sensor every 120 s with a 60 s hot interval.
     warm_cold = airtable_defs.airtable_warm_cold_schedule
     assert warm_cold.name == fresh.AIRTABLE_WARM_COLD_SCHEDULE
     assert get_smallest_cron_interval(warm_cold.cron_schedule, warm_cold.execution_timezone) == timedelta(

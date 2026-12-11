@@ -39,6 +39,7 @@ from .client import (
 )
 from .config import AirtableSyncSettings, parse_hot_base_ids
 from .engine import (
+    CHANGE_LOG_TABLE,
     MISSING_OBJECTS_TABLE,
     RECORD_PRESENCE_TABLE,
     SYNC_STATE_TABLE,
@@ -46,6 +47,7 @@ from .engine import (
     SweepBudget,
     SyncCycleReport,
     TableSyncResult,
+    acquire_table_lock,
     build_incremental_formula,
     canonical_base_schema_name,
     compute_fields_hash,
@@ -53,7 +55,10 @@ from .engine import (
     ensure_sync_state_schema,
     handle_field_rename,
     load_dlt_managed_airtable_schemas,
+    hot_bases_kept_fresh,
+    order_bases_for_incremental,
     order_bases_for_reconcile,
+    release_table_lock,
     resolve_base_schema_names,
     resolve_column_names,
     resolve_hot_base_ids,
@@ -97,10 +102,20 @@ from .schema_history import (
     BaseInfo,
     CatalogSyncReport,
     apply_base_catalog_snapshot,
+    classify_inaccessible_bases,
+    component_library_workspaces,
     ensure_catalog_schema,
     record_pat_access_missing,
     record_removed_bases,
     sync_airtable_catalog,
+)
+from .tiering import (
+    BaseActivity,
+    TierDecision,
+    TieringPolicy,
+    TieringReport,
+    apply_auto_tiering,
+    decide_tiers,
 )
 
 __all__ = [
@@ -188,4 +203,17 @@ __all__ = [
     "sync_hot_tier_from_env",
     "sync_table",
     "validate_redact_rule",
+    "CHANGE_LOG_TABLE",
+    "acquire_table_lock",
+    "release_table_lock",
+    "BaseActivity",
+    "TierDecision",
+    "TieringPolicy",
+    "TieringReport",
+    "apply_auto_tiering",
+    "classify_inaccessible_bases",
+    "component_library_workspaces",
+    "decide_tiers",
+    "hot_bases_kept_fresh",
+    "order_bases_for_incremental",
 ]
