@@ -31,8 +31,8 @@ models:
       - name: member_ids
         description: >
           Airtable record ids (rec...) of those programs: the stable join key to
-          base_airtable_unified_ysws_projects_db.ysws_programs.id and
-          approved_projects__ysws.value. Empty for the marketing row.
+          base_airtable_unified_ysws_projects_db.ysws_programs.record_id and the
+          approved_projects.ysws JSONB list. Empty for the marketing row.
       - name: bucket
         description: &bucket "'program' for YSWS programs, 'marketing' for the HQ marketing tree."
       - name: is_ysws_program
