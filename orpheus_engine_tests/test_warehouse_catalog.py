@@ -380,7 +380,6 @@ def test_pinned_airtable_schemas():
     """Bases whose schema keeps the name a dlt load or Fivetran gave it before the
     native Airtable sync took it over (dynamic_schemas pinned_schemas)."""
     from orpheus_engine.defs.airtable_sync import engine
-    from orpheus_engine.defs.airtable_sync.config import ALWAYS_HOT_BASE_IDS
 
     family = next(f for f in wc.dynamic_schema_families() if f.prefix == engine.AIRTABLE_TARGET_PREFIX)
     pins = family.pinned_schemas
@@ -409,8 +408,6 @@ def test_pinned_airtable_schemas():
     # No pinned schema counts as dlt- or Fivetran-managed any more.
     assert not (engine.load_dlt_managed_airtable_schemas() & set(names))
     assert engine.load_dlt_managed_airtable_schemas() == {"base_airtable_program_engagements"}
-    # The always-hot bases are pinned bases (they used to load every 15 minutes).
-    assert set(ALWAYS_HOT_BASE_IDS) <= set(ids)
 
 
 def _dbt_schemas() -> set[str]:

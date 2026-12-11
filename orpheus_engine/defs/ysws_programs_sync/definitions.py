@@ -197,8 +197,8 @@ def _is_valid_number(value: Any) -> bool:
     name="unified_ysws_ysws_programs_weighted_referral_count",
     compute_kind="airtable_sync",
     group_name="unified_ysws_db_processing",
-    # The Unified YSWS base is in the Airtable sync's hot tier (ALWAYS_HOT_BASE_IDS).
-    deps=["airtable_hot_sync"],
+    # The native Airtable sync writes the Unified YSWS base (hot or warm/cold tier).
+    deps=["airtable_hot_sync", "airtable_warm_cold_sync"],
     description=(
         f"Computes weighted_referral_count (capped project hours / 10) per YSWS program "
         f"from approved project activity since {ACTIVITY_START_DATE} "

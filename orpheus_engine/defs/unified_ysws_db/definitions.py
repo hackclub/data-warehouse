@@ -2186,8 +2186,8 @@ ysws_refresh_airtable_assets = create_airtable_assets(
 )
 
 # The warehouse copy of this base (base_airtable_unified_ysws_projects_db) is
-# written by the native Airtable sync's hot tier (orpheus_engine/defs/airtable_sync,
-# ALWAYS_HOT_BASE_IDS), which picks up this processing's writes within minutes.
+# written by the native Airtable sync (orpheus_engine/defs/airtable_sync), which
+# polls the base every few minutes and picks up this processing's writes.
 # The refreshed fetch above feeds only the daily Parquet backup below.
 
 

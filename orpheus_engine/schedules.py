@@ -105,7 +105,8 @@ def _make_skip_if_running_schedule(
 # ---------------------------------------------------------------------------
 
 # Unified YSWS refresh and daily Parquet backup. The warehouse copy of the base
-# comes from the native Airtable sync's hot tier, not from this job.
+# comes from the native Airtable sync (orpheus_engine/defs/airtable_sync), not
+# from this job.
 UNIFIED_YSWS_SELECTION = (
     dg.AssetSelection.groups("ysws_true_spend_sync") |
     dg.AssetSelection.groups("airtable_unified_ysws_projects_db_refresh") |
@@ -126,7 +127,7 @@ FREQUENT_DBT_ASSETS: tuple[dg.AssetKey, ...] = (
 # Includes: Zenventory, the frequent dbt models, Stardance mirrors and the
 # freshness view. Airtable bases that used to load here (Slack NPS, Campfire,
 # Campfire Flagship, Sleepover, Daydream, Hack Club Videos DB) are kept fresh
-# by the native Airtable sync's hot tier (airtable_sync ALWAYS_HOT_BASE_IDS).
+# by the native Airtable sync, which polls active bases every few minutes.
 FREQUENT_SELECTION = (
     # Zenventory (AGH Fulfillment)
     dg.AssetSelection.assets("agh_fulfillment_zenventory_items") |

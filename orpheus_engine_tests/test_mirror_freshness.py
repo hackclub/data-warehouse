@@ -121,10 +121,13 @@ def test_derived_cadence_matches_actual_dagster_job_selection():
     # Zoom assets run on the dedicated daily 00:10 UTC schedule (24h cadence, 36h stale window).
     assert schedule_map["zoom_meetings"] == ("zoom_daily_schedule", 1440, 2160)
     assert schedule_map["zoom_daily_usage"] == ("zoom_daily_schedule", 1440, 2160)
-    # base_airtable_raw_all_bases follows the native Airtable sync's hourly warm/cold cycle.
+    # base_airtable_raw_all_bases follows the native Airtable sync's warm/cold cycle.
+    from orpheus_engine.defs.freshness import definitions as fd
+
     raw = next(s for s in specs if s.schema_name == "base_airtable_raw_all_bases")
     assert (raw.asset_key, raw.schedule_name, raw.expected_cadence_minutes, raw.stale_after_minutes) == (
-        "airtable_warm_cold_sync", "airtable_warm_cold_schedule", 60, 180
+        "airtable_warm_cold_sync", fd.AIRTABLE_WARM_COLD_SCHEDULE,
+        fd._AIRTABLE_WARM_COLD_CADENCE_MINUTES, fd._AIRTABLE_WARM_COLD_STALE_MINUTES,
     )
     # dbt models outside the frequent and DAU jobs follow the dbt job.
     assert schedule_map["hcb_ysws_true_spend_analytics/ysws_spend_ledger"] == (

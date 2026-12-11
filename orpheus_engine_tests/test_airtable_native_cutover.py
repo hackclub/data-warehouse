@@ -258,36 +258,6 @@ def test_resolve_base_schema_names_with_pins_and_unavailable_names():
     assert len(set(resolved.values())) == len(resolved)
 
 
-@pytest.mark.real_always_hot
-def test_always_hot_bases_are_hot_without_any_configuration(ephemeral_pg, monkeypatch):  # noqa: F811
-    from orpheus_engine.defs.airtable_sync import (
-        ALWAYS_HOT_BASE_IDS,
-        ensure_sync_state_schema,
-        resolve_hot_base_ids,
-        sync_hot_tier_from_env,
-    )
-
-    monkeypatch.delenv("AIRTABLE_SYNC_HOT_BASE_IDS", raising=False)
-    conn = psycopg2.connect(_wh(ephemeral_pg, "at_always_hot"))
-    ensure_sync_state_schema(conn)
-    _exec(conn, f"""
-        INSERT INTO ops.airtable_sync_state (base_id, table_id, tier) VALUES
-          ('{ALWAYS_HOT_BASE_IDS[0]}', 'tbl1', 'warm'),
-          ('appOperatorHot001', 'tbl1', 'hot'),
-          ('appPlainWarm00001', 'tbl1', 'warm');
-    """)
-    assert sync_hot_tier_from_env(conn) == 0  # nothing demoted without an env list
-    tiers = dict(_q(conn, "SELECT base_id, tier FROM ops.airtable_sync_state"))
-    assert tiers == {ALWAYS_HOT_BASE_IDS[0]: "hot", "appOperatorHot001": "hot", "appPlainWarm00001": "warm"}
-    hot = resolve_hot_base_ids(conn)
-    assert set(ALWAYS_HOT_BASE_IDS) <= set(hot) and "appOperatorHot001" in hot
-
-    # An explicit env list adds to the always-hot bases and demotes the rest.
-    monkeypatch.setenv("AIRTABLE_SYNC_HOT_BASE_IDS", "appPlainWarm00001")
-    sync_hot_tier_from_env(conn)
-    tiers = dict(_q(conn, "SELECT base_id, tier FROM ops.airtable_sync_state"))
-    assert tiers == {ALWAYS_HOT_BASE_IDS[0]: "hot", "appOperatorHot001": "warm", "appPlainWarm00001": "hot"}
-    assert set(resolve_hot_base_ids(conn)) == set(ALWAYS_HOT_BASE_IDS) | {"appPlainWarm00001"}
 
 
 def test_cutover_refuses_a_stale_or_incomplete_backup(ephemeral_pg):  # noqa: F811
