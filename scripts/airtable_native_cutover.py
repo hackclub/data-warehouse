@@ -27,16 +27,27 @@ swaps that schema in. For each pinned base, in one transaction:
 5. drops the old dlt load's empty staging tables in ``ops``.
 
 A base already swapped is skipped, so the script can run again. The dropped
-schemas are not kept: a dlt load is a full copy of the base, which the native
-schema already holds, and ``plan`` reports row counts first.
+schemas are kept outside Postgres, in a verified ``pg_dump`` (``backup``,
+``verify-backup``): the Fivetran snapshots hold records deleted from Airtable
+since they were paused, and nothing else could recreate them.
 
 Usage (from the repo root):
 
     # Read-only: what each base needs, and whether it is ready
     PYTHONPATH=. .venv/bin/python scripts/airtable_native_cutover.py plan --env-file <.env>
+    # Back up the old schemas the cutover drops (pg_dump in the warehouse
+    # container, streamed here), then prove the dump restores with every count
+    ... backup --env-file <.env> --reason "back up legacy Airtable schemas" --out-dir <private dir>
+    ... verify-backup --manifest <dir>/<dump>.manifest.json --restore-dsn <empty throwaway db>
     # The SQL (dry run), then send it through bin/warehouse-admin-psql
-    ... sql [--only base_airtable_x ...]
-    ... run --reason "airtable native cutover" [--only ...] [--execute]
+    ... sql --backup-manifest <manifest> [--only base_airtable_x ...]
+    ... run --reason "airtable native cutover" --backup-manifest <manifest> [--only ...] [--execute]
+
+The cutover drops an old schema only when the verified manifest holds it and
+each of its tables still has the dumped row count; --execute refuses without a
+manifest. Restore later into a separate database, never over the pinned names:
+``createdb airtable_legacy_restore`` then
+``pg_restore --no-owner --dbname airtable_legacy_restore <dump>``.
 
 Stop the Airtable hot sensor and warm/cold and reconcile schedules first, and
 wait for their runs to end: the SQL refuses while an ``airtable-sync`` session
@@ -89,16 +100,37 @@ def _array(values: Sequence[str]) -> str:
     return "ARRAY[" + ", ".join(_literal(v) for v in values) + "]::text[]"
 
 
-def render_cutover_sql(selected: Sequence[wc.PinnedSchema]) -> str:
-    """One transaction that swaps each pinned base's native schema in."""
+def render_cutover_sql(selected: Sequence[wc.PinnedSchema], backup: dict | None = None) -> str:
+    """One transaction that swaps each pinned base's native schema in.
+
+    ``backup`` is a verified backup manifest (``verify-backup``). The SQL drops an
+    old schema only if the manifest holds it and every one of its tables still has
+    the row count the dump has; otherwise it refuses and nothing changes. Without
+    a manifest it refuses to drop anything.
+    """
     if not selected:
         raise ValueError("no pinned schemas selected")
+    if backup is not None and not (backup.get("verified_restore") or {}).get("ok"):
+        raise ValueError("the backup manifest has not passed verify-backup")
+    counts = [
+        (schema, table, int(n))
+        for schema, tables in sorted(((backup or {}).get("schemas") or {}).items())
+        for table, n in sorted(tables.items())
+    ]
+    backup_rows = ",\n      ".join(f"({_literal(s)}, {_literal(t)}, {n})" for s, t, n in counts) or "(NULL, NULL, NULL)"
+    backup_label = _literal((backup or {}).get("dump") or "")
     rows = ",\n      ".join(
         f"({_literal(p.source_id)}, {_literal(p.schema)}, {_literal(staging_table_prefix(p.schema) if p.replaced == 'dlt' else '')})"
         for p in selected
     )
     return f"""BEGIN;
 SET LOCAL lock_timeout = {_literal(LOCK_TIMEOUT)};
+CREATE TEMP TABLE backup_counts ON COMMIT DROP AS
+SELECT v.schema_name::text AS schema_name, v.table_name::text AS table_name, v.row_count::bigint AS row_count
+FROM (VALUES
+      {backup_rows}
+    ) AS v(schema_name, table_name, row_count)
+WHERE v.schema_name IS NOT NULL;
 DO $cutover$
 DECLARE
   pin record;
@@ -108,6 +140,7 @@ DECLARE
   owner_role oid;
   g record;
   missing text;
+  live bigint;
 BEGIN
   IF EXISTS (
     SELECT 1 FROM pg_stat_activity
@@ -216,8 +249,28 @@ BEGIN
         );
       END LOOP;
 
+      -- Only drop what a verified dump holds, unchanged since it was taken.
+      IF NOT EXISTS (SELECT 1 FROM backup_counts b WHERE b.schema_name = pin.pinned) THEN
+        RAISE EXCEPTION 'schema % is not in a verified backup: run backup and verify-backup first', pin.pinned;
+      END IF;
+      SELECT string_agg(c.relname, ', ') INTO missing
+      FROM pg_class c
+      WHERE c.relnamespace = ns AND c.relkind IN ('r', 'p')
+        AND NOT EXISTS (SELECT 1 FROM backup_counts b WHERE b.schema_name = pin.pinned AND b.table_name = c.relname);
+      IF missing IS NOT NULL THEN
+        RAISE EXCEPTION 'tables of % are not in the backup: %', pin.pinned, missing;
+      END IF;
+      FOR g IN SELECT b.table_name, b.row_count FROM backup_counts b WHERE b.schema_name = pin.pinned LOOP
+        IF to_regclass(format('%I.%I', pin.pinned, g.table_name)) IS NULL THEN
+          RAISE EXCEPTION 'table %.% from the backup is gone', pin.pinned, g.table_name;
+        END IF;
+        EXECUTE format('SELECT count(*) FROM %I.%I', pin.pinned, g.table_name) INTO live;
+        IF live <> g.row_count THEN
+          RAISE EXCEPTION '%.% has % rows, the backup has %: take a new backup', pin.pinned, g.table_name, live, g.row_count;
+        END IF;
+      END LOOP;
       EXECUTE format('DROP SCHEMA %I CASCADE', pin.pinned);
-      RAISE NOTICE 'dropped the old loader''s schema %', pin.pinned;
+      RAISE NOTICE 'dropped % (backed up in %)', pin.pinned, {backup_label};
     END IF;
 
     EXECUTE format('ALTER SCHEMA %I RENAME TO %I', native, pin.pinned);
@@ -284,41 +337,217 @@ def plan(cur, selected: Sequence[wc.PinnedSchema]) -> list[dict]:
         out.append({
             "base_id": base_id, "pinned": pinned, "native_schemas": targets,
             "native_tables": state_tables, "native_rows": int(native_rows), "action": action, "ready": ready,
+            "pinned_is_old_loader": bool(exists and old),
         })
     return out
 
 
-def _connect_readonly(env_file: Path):
+def _connect(env_file: Path | None = None, dsn: str | None = None, *, read_only: bool = True):
     import psycopg2
 
-    from scripts.provision_warehouse_reader import _parse_env_text
+    if dsn is None:
+        from scripts.provision_warehouse_reader import _parse_env_text
 
-    url = _parse_env_text(env_file.read_text(encoding="utf-8")).get("WAREHOUSE_COOLIFY_URL")
-    if not url:
-        raise SystemExit(f"WAREHOUSE_COOLIFY_URL is not in {env_file}")
-    conn = psycopg2.connect(url, application_name="airtable-native-cutover-plan", connect_timeout=15)
+        dsn = _parse_env_text(env_file.read_text(encoding="utf-8")).get("WAREHOUSE_COOLIFY_URL")
+        if not dsn:
+            raise SystemExit(f"WAREHOUSE_COOLIFY_URL is not in {env_file}")
+    conn = psycopg2.connect(dsn, application_name="airtable-native-cutover", connect_timeout=15)
     conn.autocommit = True
-    with conn.cursor() as cur:
-        cur.execute("SET default_transaction_read_only = on")
+    if read_only:
+        with conn.cursor() as cur:
+            cur.execute("SET default_transaction_read_only = on")
     return conn
 
 
+# --- Backup of the old loaders' schemas before the drop ------------------------------
+#
+# The cutover drops each pinned name's old dlt or Fivetran schema. The dlt
+# schemas are copies of live bases; the Fivetran snapshots still hold records
+# deleted from Airtable since they were paused. So the old schemas are dumped
+# first, outside Postgres: one pg_dump --format=custom file of exactly the
+# schemas the cutover would drop, and a manifest of each table's row count and
+# the file's SHA-256. verify-backup restores the file into an empty database and
+# compares every table's count. The cutover SQL drops a schema only if the
+# verified manifest holds it and its live row counts still match.
+#
+# Restore (any time later): into a separate database, never over the pinned
+# names (the native sync owns them):
+#     createdb -U postgres airtable_legacy_restore
+#     pg_restore -U postgres --no-owner --dbname airtable_legacy_restore <dump>
+
+
+def legacy_schemas(cur, selected: Sequence[wc.PinnedSchema]) -> list[str]:
+    """Pinned names that now hold an old loader's schema (what the cutover would drop)."""
+    return [r["pinned"] for r in plan(cur, selected) if r.get("pinned_is_old_loader")]
+
+
+def table_counts(cur, schemas: Sequence[str]) -> dict[str, dict[str, int]]:
+    """Exact row count of every table in the schemas."""
+    from psycopg2 import sql as pgsql
+
+    cur.execute(
+        """
+        SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = ANY(%s) AND c.relkind IN ('r', 'p') ORDER BY 1, 2
+        """,
+        (list(schemas),),
+    )
+    out: dict[str, dict[str, int]] = {s: {} for s in schemas}
+    for schema, table in cur.fetchall():
+        cur.execute(pgsql.SQL("SELECT count(*) FROM {}.{}").format(pgsql.Identifier(schema), pgsql.Identifier(table)))
+        out[schema][table] = int(cur.fetchone()[0])
+    return out
+
+
+def dump_argv(schemas: Sequence[str], *, dsn: str | None = None, reason: str | None = None) -> list[str]:
+    """pg_dump of exactly these schemas to stdout: locally with --dsn, else in the warehouse container."""
+    if not schemas:
+        raise ValueError("no schemas to dump")
+    options = ["--format=custom", *(f"--schema={s}" for s in schemas)]
+    if dsn is not None:
+        return ["pg_dump", *options, "--dbname", dsn]
+    sys.path.insert(0, str(REPO_ROOT / "bin"))
+    from _warehouse_relay import POSTGRES_CONTAINER_VAR, clean_reason, container_exec_argv
+
+    return container_exec_argv(
+        POSTGRES_CONTAINER_VAR,
+        ["pg_dump", "-U", "postgres", *options, "postgres"],
+        exec_options=["-e", f"PGAPPNAME=elevated:{clean_reason(reason)}"],
+    )
+
+
+def _sha256(path: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def take_backup(
+    selected: Sequence[wc.PinnedSchema],
+    out_dir: Path,
+    *,
+    env_file: Path | None = None,
+    dsn: str | None = None,
+    reason: str | None = None,
+    stamp: str,
+) -> Path:
+    """Dump the old schemas the cutover would drop; return the manifest path."""
+    import json
+
+    conn = _connect(env_file, dsn)
+    try:
+        with conn.cursor() as cur:
+            schemas = legacy_schemas(cur, selected)
+            if not schemas:
+                raise SystemExit("no old loader schema left to back up")
+            counts = table_counts(cur, schemas)
+    finally:
+        conn.close()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dump = out_dir / f"airtable-legacy-schemas-{stamp}.pgdump"
+    with dump.open("wb") as f:
+        result = subprocess.run(dump_argv(schemas, dsn=dsn, reason=reason), stdout=f)
+    if result.returncode != 0:
+        raise SystemExit(f"pg_dump failed with exit code {result.returncode}")
+    manifest = {
+        "dump": dump.name,
+        "bytes": dump.stat().st_size,
+        "sha256": _sha256(dump),
+        "taken_at": stamp,
+        "schemas": counts,
+        "verified_restore": None,
+    }
+    path = out_dir / f"{dump.name}.manifest.json"
+    path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    return path
+
+
+def load_manifest(path: Path, *, check_file: bool = True) -> dict:
+    import json
+
+    manifest = json.loads(path.read_text())
+    if check_file:
+        dump = path.parent / manifest["dump"]
+        if not dump.exists() or _sha256(dump) != manifest["sha256"]:
+            raise SystemExit(f"{dump} is missing or does not match the manifest's SHA-256")
+    return manifest
+
+
+def verify_backup(manifest_path: Path, restore_dsn: str, *, stamp: str) -> dict:
+    """Restore the dump into an empty database and compare every table's row count."""
+    import json
+
+    manifest = load_manifest(manifest_path)
+    dump = manifest_path.parent / manifest["dump"]
+    conn = _connect(dsn=restore_dsn, read_only=False)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT nspname FROM pg_namespace WHERE nspname = ANY(%s)", (list(manifest["schemas"]),))
+            clash = [r[0] for r in cur.fetchall()]
+        if clash:
+            raise SystemExit(f"the restore database must not hold these schemas yet: {clash}")
+        listing = subprocess.run(["pg_restore", "--list", str(dump)], capture_output=True, text=True)
+        if listing.returncode != 0:
+            raise SystemExit(f"pg_restore --list failed: {listing.stderr.strip()[:300]}")
+        restored = subprocess.run(
+            ["pg_restore", "--no-owner", "--no-privileges", "--exit-on-error", "--dbname", restore_dsn, str(dump)],
+            capture_output=True,
+            text=True,
+        )
+        if restored.returncode != 0:
+            raise SystemExit(f"pg_restore failed: {restored.stderr.strip()[:300]}")
+        with conn.cursor() as cur:
+            got = table_counts(cur, list(manifest["schemas"]))
+    finally:
+        conn.close()
+    if got != manifest["schemas"]:
+        diff = sorted(
+            f"{s}.{t}: dump {manifest['schemas'].get(s, {}).get(t)} restored {got.get(s, {}).get(t)}"
+            for s in set(got) | set(manifest["schemas"])
+            for t in set(got.get(s, {})) | set(manifest["schemas"].get(s, {}))
+            if got.get(s, {}).get(t) != manifest["schemas"].get(s, {}).get(t)
+        )
+        raise SystemExit(f"restored row counts differ: {diff[:10]}")
+    tables = sum(len(t) for t in got.values())
+    manifest["verified_restore"] = {"ok": True, "at": stamp, "schemas": len(got), "tables": tables,
+                                    "rows": sum(sum(t.values()) for t in got.values())}
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    return manifest
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    from datetime import datetime, timezone
+
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("plan", "sql", "run"):
+    for name in ("plan", "backup", "verify-backup", "sql", "run"):
         p = sub.add_parser(name)
         p.add_argument("--only", nargs="+", help="pinned schema names (default: all 24)")
-        if name == "plan":
-            p.add_argument("--env-file", type=Path, required=True)
+        if name in ("plan", "backup"):
+            src = p.add_mutually_exclusive_group(required=True)
+            src.add_argument("--env-file", type=Path, help=".env with the read-only WAREHOUSE_COOLIFY_URL")
+            src.add_argument("--dsn", help="a database to read and dump directly (tests, local copies)")
+        if name == "backup":
+            p.add_argument("--out-dir", type=Path, required=True, help="private directory outside the repo")
+            p.add_argument("--reason", help="required to dump from the warehouse container")
+        if name == "verify-backup":
+            p.add_argument("--manifest", type=Path, required=True)
+            p.add_argument("--restore-dsn", required=True, help="an empty, throwaway database")
+        if name in ("sql", "run"):
+            p.add_argument("--backup-manifest", type=Path, help="verified manifest; without it nothing is dropped")
         if name == "run":
             p.add_argument("--reason", required=True)
             p.add_argument("--execute", action="store_true", help="really send it (default: dry run)")
     args = parser.parse_args(argv)
     selected = pins(args.only)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
     if args.command == "plan":
-        conn = _connect_readonly(args.env_file)
+        conn = _connect(args.env_file, args.dsn)
         try:
             with conn.cursor() as cur:
                 rows = plan(cur, selected)
@@ -331,12 +560,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         return 0 if all(r["ready"] for r in rows) else 1
 
-    sql = render_cutover_sql(selected)
+    if args.command == "backup":
+        if args.dsn is None and not args.reason:
+            raise SystemExit("--reason is required to dump from the warehouse container")
+        path = take_backup(selected, args.out_dir, env_file=args.env_file, dsn=args.dsn, reason=args.reason, stamp=stamp)
+        m = load_manifest(path)
+        print(f"wrote {m['dump']} ({m['bytes']} bytes, sha256 {m['sha256']}) and {path.name}: "
+              f"{len(m['schemas'])} schemas, {sum(len(t) for t in m['schemas'].values())} tables")
+        return 0
+
+    if args.command == "verify-backup":
+        m = verify_backup(args.manifest, args.restore_dsn, stamp=stamp)
+        v = m["verified_restore"]
+        print(f"verified: {v['schemas']} schemas, {v['tables']} tables, {v['rows']} rows restored with matching counts")
+        return 0
+
+    backup = load_manifest(args.backup_manifest) if args.backup_manifest else None
+    sql = render_cutover_sql(selected, backup)
     if args.command == "sql" or not args.execute:
         sys.stdout.write(sql)
         if args.command == "run":
             print(f"-- dry run: would send the cutover with {ADMIN_PSQL.name} --reason {args.reason!r}")
         return 0
+    if backup is None:
+        raise SystemExit("--execute needs --backup-manifest from a verified backup (backup, then verify-backup)")
     return subprocess.run([sys.executable, str(ADMIN_PSQL), "--reason", args.reason, "-c", sql]).returncode
 
 

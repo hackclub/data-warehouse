@@ -45,6 +45,15 @@ def _exec(conn, sql: str) -> None:
     conn.commit()
 
 
+def _backup(dsn: str, restore_dsn: str, out_dir, only=("base_airtable_campfire",)) -> dict:
+    """backup + verify-backup through the CLI, against local databases."""
+    only = list(only)
+    assert cutover.main(["backup", "--only", *only, "--dsn", dsn, "--out-dir", str(out_dir)]) == 0
+    (manifest,) = sorted(out_dir.glob("*.manifest.json"))
+    assert cutover.main(["verify-backup", "--only", *only, "--manifest", str(manifest), "--restore-dsn", restore_dsn]) == 0
+    return {"path": manifest, "manifest": cutover.load_manifest(manifest)}
+
+
 def test_pins_cover_the_catalog_and_only_filters():
     assert len(cutover.pins()) == 24
     assert [p.schema for p in cutover.pins(["base_airtable_campfire"])] == ["base_airtable_campfire"]
@@ -73,10 +82,12 @@ def test_rendered_sql_is_one_transaction_and_sends_only_with_execute(capsys):
     assert "dry run" in capsys.readouterr().out
 
 
-def test_cutover_swaps_the_native_schema_in_and_the_sync_keeps_its_cursor(ephemeral_pg):  # noqa: F811
+def test_cutover_swaps_the_native_schema_in_and_the_sync_keeps_its_cursor(ephemeral_pg, tmp_path):  # noqa: F811
     from orpheus_engine.defs.airtable_sync import run_sync_cycle
 
-    conn = psycopg2.connect(_wh(ephemeral_pg, "at_cutover_swap"))
+    dsn = _wh(ephemeral_pg, "at_cutover_swap")
+    restore_dsn = _wh(ephemeral_pg, "at_cutover_swap_restore")
+    conn = psycopg2.connect(dsn)
     _exec(conn, """
         CREATE ROLE cut_reader NOLOGIN;
         CREATE ROLE cut_dashboard NOLOGIN;
@@ -108,8 +119,21 @@ def test_cutover_swaps_the_native_schema_in_and_the_sync_keeps_its_cursor(epheme
     conn.commit()
     assert row["ready"] and row["action"].startswith("drop base_airtable_campfire")
 
-    # 2) The cutover.
-    sql = cutover.render_cutover_sql(cutover.pins(["base_airtable_campfire"]))
+    # Without a verified backup the old schema is never dropped.
+    with pytest.raises(psycopg2.Error, match="not in a verified backup"):
+        _exec(conn, cutover.render_cutover_sql(cutover.pins(["base_airtable_campfire"])))
+    conn.rollback()
+    with pytest.raises(SystemExit, match="--backup-manifest"):
+        cutover.main(["run", "--reason", "t", "--only", "base_airtable_campfire", "--execute"])
+
+    # 2) Back up the old schema (it alone: the native one is not dropped), prove
+    #    the dump restores with every count, then the cutover.
+    backup = _backup(dsn, restore_dsn, tmp_path)
+    assert backup["manifest"]["schemas"] == {
+        "base_airtable_campfire": {"_dlt_loads": 0, "event": 1, "event__tags": 0}
+    }
+    assert backup["manifest"]["verified_restore"]["ok"] is True
+    sql = cutover.render_cutover_sql(cutover.pins(["base_airtable_campfire"]), backup["manifest"])
     _exec(conn, sql)
     assert _q(conn, "SELECT count(*) FROM base_airtable_campfire.event")[0][0] == 1
     assert _q(conn, "SELECT title FROM base_airtable_campfire.event")[0][0] == "Jam"
@@ -133,6 +157,16 @@ def test_cutover_swaps_the_native_schema_in_and_the_sync_keeps_its_cursor(epheme
     # Only this base's dlt staging tables are dropped.
     assert _q(conn, "SELECT to_regclass('ops.dlt_stg__base_airtable_campfire__event') IS NULL")[0][0]
     assert _q(conn, "SELECT to_regclass('ops.dlt_stg__base_airtable_campfire_flagship__rsvps') IS NOT NULL")[0][0]
+
+    # The dropped schema comes back from the dump, into a separate database.
+    again_dsn = _wh(ephemeral_pg, "at_cutover_swap_again")
+    dump = backup["path"].parent / backup["manifest"]["dump"]
+    import subprocess
+
+    subprocess.run(["pg_restore", "--no-owner", "--no-privileges", "--dbname", again_dsn, str(dump)], check=True)
+    again = psycopg2.connect(again_dsn)
+    assert _q(again, "SELECT id, title, city FROM base_airtable_campfire.event") == [("recOld", "Old", "X")]
+    again.close()
 
     # 3) Running it again changes nothing.
     _exec(conn, sql)
@@ -254,3 +288,42 @@ def test_always_hot_bases_are_hot_without_any_configuration(ephemeral_pg, monkey
     tiers = dict(_q(conn, "SELECT base_id, tier FROM ops.airtable_sync_state"))
     assert tiers == {ALWAYS_HOT_BASE_IDS[0]: "hot", "appOperatorHot001": "warm", "appPlainWarm00001": "hot"}
     assert set(resolve_hot_base_ids(conn)) == set(ALWAYS_HOT_BASE_IDS) | {"appPlainWarm00001"}
+
+
+def test_cutover_refuses_a_stale_or_incomplete_backup(ephemeral_pg):  # noqa: F811
+    from orpheus_engine.defs.airtable_sync import run_sync_cycle
+
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_cutover_stale"))
+    _exec(conn, """
+        CREATE SCHEMA base_airtable_campfire;
+        CREATE TABLE base_airtable_campfire._dlt_loads (load_id text);
+        CREATE TABLE base_airtable_campfire.event (id text);
+    """)
+    assert run_sync_cycle(_client([{"id": "rec1", "fields": {"fldTitle": "Jam"}}]), conn, mode="incremental").status == "ok"
+    selected = cutover.pins(["base_airtable_campfire"])
+
+    def manifest(tables):
+        return {"dump": "x.pgdump", "verified_restore": {"ok": True}, "schemas": {"base_airtable_campfire": tables}}
+
+    with pytest.raises(ValueError, match="verify-backup"):
+        cutover.render_cutover_sql(selected, {**manifest({}), "verified_restore": None})
+
+    for tables, match in (
+        ({"_dlt_loads": 0}, "not in the backup: event"),  # a table the dump lacks
+        ({"_dlt_loads": 0, "event": 0, "gone": 3}, "from the backup is gone"),
+    ):
+        with pytest.raises(psycopg2.Error, match=match):
+            _exec(conn, cutover.render_cutover_sql(selected, manifest(tables)))
+        conn.rollback()
+
+    # Rows written after the dump: refuse, take a new backup.
+    _exec(conn, "INSERT INTO base_airtable_campfire.event VALUES ('recLate')")
+    with pytest.raises(psycopg2.Error, match="take a new backup"):
+        _exec(conn, cutover.render_cutover_sql(selected, manifest({"_dlt_loads": 0, "event": 0})))
+    conn.rollback()
+    assert _q(conn, "SELECT to_regclass('base_airtable_campfire.event') IS NOT NULL")[0][0]
+
+    # Matching counts: the swap goes through.
+    _exec(conn, cutover.render_cutover_sql(selected, manifest({"_dlt_loads": 0, "event": 1})))
+    assert _q(conn, "SELECT count(*) FROM base_airtable_campfire.event")[0][0] == 1
+    assert _q(conn, "SELECT to_regclass('base_airtable_campfire._dlt_loads') IS NULL")[0][0]
