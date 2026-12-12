@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any
 
-from .grading import FAILURE_MODES
+from .grading import FAILURE_MODES, is_measured
 
 
 def _by_id(doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -14,7 +14,18 @@ def _by_id(doc: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 def compare(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
     b, a = _by_id(before), _by_id(after)
-    common = [qid for qid in a if qid in b]
+    both = [qid for qid in a if qid in b]
+    # A question the runner could not answer on either side (an API outage, not
+    # the warehouse) is listed as not measured and compared on nothing.
+    not_measured = [
+        {"id": qid, "before": "measured" if _measured(b[qid]) else "not measured",
+         "after": "measured" if _measured(a[qid]) else "not measured",
+         "error": a[qid].get("runner_error") or b[qid].get("runner_error")}
+        for qid in both
+        if not (_measured(b[qid]) and _measured(a[qid]))
+    ]
+    skipped = {item["id"] for item in not_measured}
+    common = [qid for qid in both if qid not in skipped]
     regressions = [qid for qid in common if b[qid]["passed"] and not a[qid]["passed"]]
     improvements = [qid for qid in common if not b[qid]["passed"] and a[qid]["passed"]]
 
@@ -93,8 +104,15 @@ def compare(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
         "by_category": by_category,
         "failure_modes": mode_delta,
         "changed_questions": per_question,
+        "not_measured": not_measured,
         "warnings": warnings,
     }
+
+
+def _measured(row: dict[str, Any]) -> bool:
+    if "measured" in row:
+        return bool(row["measured"])
+    return is_measured(row.get("failure_modes", []))
 
 
 def _run_meta(doc: dict[str, Any]) -> dict[str, Any]:
@@ -120,6 +138,9 @@ def format_comparison(diff: dict[str, Any]) -> str:
         f"- Regressions ({len(diff['regressions'])}): {', '.join(diff['regressions']) or 'none'}",
         f"- Improvements ({len(diff['improvements'])}): {', '.join(diff['improvements']) or 'none'}",
     ]
+    not_measured = diff.get("not_measured") or []
+    lines.append(f"- Not measured ({len(not_measured)}; the runner failed on one side, left out "
+                 f"of every figure): {', '.join(i['id'] for i in not_measured) or 'none'}")
     for warning in diff["warnings"]:
         lines.append(f"- WARNING: {warning}")
     lines += ["", "| Category | Before | After | Delta |", "|---|---|---|---|"]

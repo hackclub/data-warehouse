@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from . import fixture
-from .grading import DEFAULT_TOOL_CALL_BUDGET, FAILURE_MODES, grade
+from .grading import DEFAULT_TOOL_CALL_BUDGET, FAILURE_MODES, grade, is_measured
 from .questions import CATEGORIES, Question, question_set_hash
 from .runners import Agent, AgentResult, Limits
 from .tools import ToolCall, ToolSession, tool_descriptions_hash
@@ -26,6 +26,7 @@ class QuestionResult:
     category: str
     tags: list[str]
     passed: bool
+    measured: bool  # False: only the runner failed (see grading.is_measured)
     score: float
     checks: dict[str, bool]
     failure_modes: list[str]
@@ -45,6 +46,7 @@ class QuestionResult:
     output_tokens: int
     stop_reason: str | None
     runner_error: str | None
+    api_retries: int
     final_text: str | None
     trace: list[dict[str, Any]]
 
@@ -98,6 +100,7 @@ async def run_question(
         category=question.category,
         tags=list(question.tags),
         passed=graded.passed,
+        measured=is_measured(graded.failure_modes),
         score=graded.score,
         checks=graded.checks,
         failure_modes=graded.failure_modes,
@@ -117,6 +120,7 @@ async def run_question(
         output_tokens=result.output_tokens,
         stop_reason=result.stop_reason,
         runner_error=result.error,
+        api_retries=result.retries,
         final_text=result.final_text,
         trace=[c.to_dict(include_response=include_responses) for c in calls],
     )
@@ -151,22 +155,27 @@ def summarize(results: list[QuestionResult]) -> dict[str, Any]:
             "output_tokens_total": sum(r.output_tokens for r in rows),
         }
 
-    overall = block(results)
+    # Questions the runner never got to answer say nothing about the warehouse:
+    # they are listed as not measured and left out of every figure below.
+    measured = [r for r in results if r.measured]
+    overall = block(measured)
     by_category = {
-        cat: block([r for r in results if r.category == cat])
+        cat: block([r for r in measured if r.category == cat])
         for cat in CATEGORIES
-        if any(r.category == cat for r in results)
+        if any(r.category == cat for r in measured)
     }
-    modes = Counter(m for r in results for m in r.failure_modes)
+    modes = Counter(m for r in measured for m in r.failure_modes)
     tools = Counter()
-    for r in results:
+    for r in measured:
         tools.update(r.tool_breakdown)
     return {
         "overall": overall,
         "by_category": by_category,
         "failure_modes": {m: modes[m] for m in FAILURE_MODES if modes[m]},
         "tool_breakdown": dict(sorted(tools.items())),
-        "failed_questions": [r.id for r in results if not r.passed],
+        "failed_questions": [r.id for r in measured if not r.passed],
+        "not_measured": [{"id": r.id, "error": r.runner_error} for r in results if not r.measured],
+        "api_retries_total": sum(r.api_retries for r in results),
     }
 
 
@@ -241,7 +250,8 @@ def format_summary(doc: dict[str, Any]) -> str:
         f"{o['tool_errors_total']} errors, {o['redundant_calls_total']} redundant",
         f"- Time: {o['duration_total_s']}s total, median {o['duration_median_s']}s, "
         f"p90 {o['duration_p90_s']}s",
-        f"- Tokens: {o['input_tokens_total']} in, {o['output_tokens_total']} out",
+        f"- Tokens: {o['input_tokens_total']} in, {o['output_tokens_total']} out; "
+        f"{s.get('api_retries_total', 0)} API retries",
         "",
         "| Category | Passed | Accuracy | Tool calls/q | Median s |",
         "|---|---|---|---|---|",
@@ -249,11 +259,16 @@ def format_summary(doc: dict[str, Any]) -> str:
     for cat, b in s["by_category"].items():
         lines.append(f"| {cat} | {b['passed']}/{b['questions']} | {b['accuracy']:.1%} | "
                      f"{b['tool_calls_mean']} | {b['duration_median_s']} |")
+    not_measured = s.get("not_measured") or []
+    lines += ["", f"Not measured (the runner failed before an answer, for example an API "
+                  f"outage; left out of every figure above): {len(not_measured)}"]
+    for item in not_measured:
+        lines.append(f"- `{item['id']}`: {item.get('error') or 'runner error'}")
     if s["failure_modes"]:
         lines += ["", "| Failure mode | Questions | Meaning |", "|---|---|---|"]
         for mode, n in s["failure_modes"].items():
             lines.append(f"| {mode} | {n} | {FAILURE_MODES[mode]} |")
-    failed = [r for r in doc["results"] if not r["passed"]]
+    failed = [r for r in doc["results"] if not r["passed"] and r.get("measured", True)]
     if failed:
         lines += ["", "## Failed questions", ""]
         for r in failed:

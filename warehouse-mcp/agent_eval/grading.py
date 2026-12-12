@@ -69,6 +69,16 @@ FAILING_MODES = frozenset({
 
 DEFAULT_TOOL_CALL_BUDGET = 12
 
+
+def is_measured(failure_modes: Iterable[str]) -> bool:
+    """False when the only failing mode is runner_error.
+
+    The runner failed (an API outage, exhausted retries) before the agent could
+    answer, so the run says nothing about the warehouse: such a question is
+    "not measured" and left out of accuracy and of regressions.
+    """
+    return set(failure_modes) & FAILING_MODES != {"runner_error"}
+
 _ABSTAIN_WORDS = re.compile(
     r"\b(unknown|cannot|can't|can not|unable|not available|unavailable|no data|n/?a|"
     r"insufficient|not possible|undetermined)\b",

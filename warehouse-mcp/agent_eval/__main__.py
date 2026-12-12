@@ -62,7 +62,10 @@ def cmd_run(args) -> int:
         return 2
 
     def progress(i, n, result):
-        status = "PASS" if result.passed else "FAIL " + ",".join(result.failure_modes)
+        if not result.measured:
+            status = f"NOT MEASURED ({result.runner_error})"
+        else:
+            status = "PASS" if result.passed else "FAIL " + ",".join(result.failure_modes)
         print(f"[{i}/{n}] {result.id}: {status} ({result.tool_calls} calls, "
               f"{result.duration_s:.1f}s)", flush=True)
 

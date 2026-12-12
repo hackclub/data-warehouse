@@ -23,6 +23,7 @@ from agent_eval.grading import (  # noqa: E402
     FAILING_MODES,
     FAILURE_MODES,
     grade,
+    is_measured,
     parse_final_answer,
     relations_read,
 )
@@ -236,6 +237,7 @@ def _result(qid, passed, modes=(), calls=2, duration=1.0, category=None):
         tool_time_s=0.1, model_time_s=0.5, tool_calls=calls, tool_breakdown={"query": calls},
         tool_errors=0, redundant_calls=0, turns=1, input_tokens=10, output_tokens=5,
         stop_reason=None, runner_error=None, final_text=None, trace=[],
+        measured=is_measured(modes), api_retries=0,
     )
 
 
@@ -370,14 +372,146 @@ def test_anthropic_agent_stops_at_max_turns():
     assert result.stop_reason == "max_turns" and result.turns == 2
 
 
-def test_anthropic_agent_reports_api_errors():
-    transport = httpx.MockTransport(lambda request: httpx.Response(529, text="overloaded"))
-    agent = AnthropicAgent("m", api_key="test-key", transport=transport)
-    result = asyncio.run(agent.answer(by_id()["ana-approved-in-2026"], FakeTools(), Limits()))
-    assert result.stop_reason == "error" and "529" in result.error
+class FakeClock:
+    """A clock that only moves when the agent sleeps."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def __call__(self):
+        return self.now
+
+    async def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def _flaky_api(failures, final):
+    """Replies with each (status, headers) or exception in ``failures``, then ``final``."""
+    count = {"n": 0}
+
+    def handler(request):
+        i = count["n"]
+        count["n"] += 1
+        if i < len(failures):
+            failure = failures[i]
+            if isinstance(failure, Exception):
+                raise failure
+            status, headers = failure
+            return httpx.Response(status, headers=headers, text="try later")
+        return httpx.Response(200, json=final)
+
+    return httpx.MockTransport(handler), count
+
+
+DONE = {"content": [{"type": "text", "text": _final(21)}], "stop_reason": "end_turn",
+        "usage": {"input_tokens": 1, "output_tokens": 1}}
+
+
+def _agent(transport, clock, **kw):
+    return AnthropicAgent("m", api_key="test-key", transport=transport, sleep=clock.sleep,
+                          clock=clock, backoff_s=1.0, **kw)
+
+
+def test_transient_api_errors_are_retried_with_backoff():
+    clock = FakeClock()
+    transport, count = _flaky_api(
+        [(529, {}), (429, {}), (503, {}), httpx.ConnectError("reset")], DONE)
+    result = asyncio.run(_agent(transport, clock).answer(
+        by_id()["ana-approved-in-2026"], FakeTools(), Limits()))
+    assert result.stop_reason is None and parse_final_answer(result.final_text).answer == 21
+    assert clock.sleeps == [1.0, 2.0, 4.0, 8.0] and result.retries == 4 and count["n"] == 5
+
+
+def test_retry_after_is_honoured():
+    clock = FakeClock()
+    transport, _ = _flaky_api([(429, {"retry-after": "7"})], DONE)
+    result = asyncio.run(_agent(transport, clock).answer(
+        by_id()["ana-approved-in-2026"], FakeTools(), Limits()))
+    assert result.stop_reason is None and clock.sleeps == [7.0]
+
+
+def test_retries_never_wait_past_the_question_timeout():
+    clock = FakeClock()
+    transport, count = _flaky_api([(429, {"retry-after": "100"})] * 3, DONE)
+    result = asyncio.run(_agent(transport, clock).answer(
+        by_id()["ana-approved-in-2026"], FakeTools(), Limits(timeout_s=30)))
+    assert result.stop_reason == "error" and "no time left" in result.error
+    assert clock.sleeps == [] and count["n"] == 1
+
+
+def test_exhausted_retries_become_a_runner_error():
+    clock = FakeClock()
+    transport, count = _flaky_api([(529, {})] * 10, DONE)
+    result = asyncio.run(_agent(transport, clock, max_retries=2).answer(
+        by_id()["ana-approved-in-2026"], FakeTools(), Limits()))
+    assert result.stop_reason == "error" and "529" in result.error and "gave up" in result.error
+    assert count["n"] == 3 and clock.sleeps == [1.0, 2.0]
+
+
+def test_client_errors_are_not_retried():
+    clock = FakeClock()
+    transport, count = _flaky_api([(400, {})], DONE)
+    result = asyncio.run(_agent(transport, clock).answer(
+        by_id()["ana-approved-in-2026"], FakeTools(), Limits()))
+    assert result.stop_reason == "error" and "400" in result.error
+    assert count["n"] == 1 and clock.sleeps == []
 
 
 def test_anthropic_agent_needs_a_key(monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
         AnthropicAgent("m")
+
+
+# Runner errors are not measured
+
+
+def test_is_measured():
+    assert not is_measured(["runner_error"])
+    assert not is_measured(["runner_error", "tool_errors"])
+    assert is_measured(["runner_error", "wrong_answer"])
+    assert is_measured([]) and is_measured(["wrong_answer"])
+
+
+def test_summary_leaves_runner_errors_out_and_lists_them():
+    outage = _result("ana-median-hours", False, ["runner_error"])
+    outage.runner_error = "RuntimeError: Messages API returned 529"
+    results = [_result("ana-approved-in-2026", True), outage]
+    s = summarize(results)
+    assert s["overall"]["questions"] == 1 and s["overall"]["accuracy"] == 1.0
+    assert s["failure_modes"] == {} and s["failed_questions"] == []
+    assert s["not_measured"] == [{"id": "ana-median-hours", "error": outage.runner_error}]
+    text = format_summary(_doc(results))
+    assert "Accuracy: 1/1" in text and "Not measured" in text and "`ana-median-hours`: Runtime" in text
+    assert "## Failed questions" not in text
+
+
+def test_compare_keeps_runner_errors_out_of_regressions_and_accuracy():
+    before = _doc([_result("ana-approved-in-2026", True), _result("ana-median-hours", True),
+                   _result("disc-freshness-view", False, ["runner_error"])])
+    after = _doc([_result("ana-approved-in-2026", True),
+                  _result("ana-median-hours", False, ["runner_error"]),
+                  _result("disc-freshness-view", True)])
+    diff = compare(before, after)
+    assert diff["regressions"] == [] and diff["improvements"] == []
+    assert diff["questions_compared"] == 1
+    assert diff["accuracy_before"] == diff["accuracy_after"] == 1.0 and diff["accuracy_delta"] == 0.0
+    assert diff["failure_modes"] == {} and diff["changed_questions"] == []
+    assert [(i["id"], i["before"], i["after"]) for i in diff["not_measured"]] == [
+        ("ana-median-hours", "measured", "not measured"),
+        ("disc-freshness-view", "not measured", "measured"),
+    ]
+    assert "Not measured (2" in format_comparison(diff)
+
+
+def test_compare_reads_old_results_without_the_measured_field():
+    from dataclasses import asdict
+
+    rows = [asdict(_result("ana-median-hours", False, ["runner_error"]))]
+    rows[0].pop("measured")
+    old = {"results": rows, "agent": "a"}
+    new = _doc([_result("ana-median-hours", False, ["wrong_answer"])])
+    diff = compare(old, new)
+    assert diff["regressions"] == [] and [i["id"] for i in diff["not_measured"]] == ["ana-median-hours"]

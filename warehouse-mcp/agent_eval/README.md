@@ -42,6 +42,14 @@ never read an expected table), `timeout`, `max_turns` and `runner_error`. These 
 recorded but do not fail it: `used_decoy`, `tool_errors`, `redundant_calls` and
 `excess_tool_calls`.
 
+A question that fails only with `runner_error` (the runner could not get an
+answer at all) is **not measured**: it says nothing about the warehouse, so it is
+left out of accuracy, failure-mode counts and `compare`'s regressions, and listed
+separately in `summary.md` and the comparison. The Anthropic runner first retries
+429, 408 and 5xx replies (529 is "overloaded") and network errors with
+exponential backoff, honouring `retry-after`, but never waits past the
+question's `--timeout`.
+
 ## Running
 
 From `warehouse-mcp/`, in the tool's own environment (needs `initdb` and `pg_ctl`):

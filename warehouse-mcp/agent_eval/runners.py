@@ -45,6 +45,7 @@ class AgentResult:
     output_tokens: int = 0
     error: str | None = None
     model_time_s: float = 0.0
+    retries: int = 0  # transient API failures retried
 
 
 class Agent(Protocol):
@@ -144,6 +145,8 @@ class ScriptedAgent:
 
 
 ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
+# Retried with backoff; so is every 5xx (529 is "overloaded").
+TRANSIENT_STATUSES = frozenset({408, 429})
 DEFAULT_MODEL = "claude-opus-5-5"
 
 
@@ -151,8 +154,15 @@ class AnthropicAgent:
     """A model answering in a tool-use loop over the Anthropic Messages API."""
 
     def __init__(self, model: str = DEFAULT_MODEL, *, api_key: str | None = None,
-                 max_tokens: int = 4096, transport: httpx.AsyncBaseTransport | None = None):
+                 max_tokens: int = 4096, transport: httpx.AsyncBaseTransport | None = None,
+                 max_retries: int = 5, backoff_s: float = 2.0, max_backoff_s: float = 60.0,
+                 sleep=asyncio.sleep, clock=time.monotonic):
         self.model = model
+        self.max_retries = max_retries
+        self.backoff_s = backoff_s
+        self.max_backoff_s = max_backoff_s
+        self._sleep = sleep
+        self._clock = clock
         self.name = f"anthropic:{model}"
         self.api_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
         if not self.api_key:
@@ -162,8 +172,10 @@ class AnthropicAgent:
 
     async def answer(self, question: Question, tools: ToolSession, limits: Limits) -> AgentResult:
         result = AgentResult(final_text=None)
+        deadline = self._clock() + limits.timeout_s
         try:
-            await asyncio.wait_for(self._loop(question, tools, limits, result), limits.timeout_s)
+            await asyncio.wait_for(self._loop(question, tools, limits, result, deadline),
+                                   limits.timeout_s)
         except TimeoutError:
             result.stop_reason = "timeout"
         except (httpx.HTTPError, RuntimeError, KeyError, ValueError) as exc:
@@ -172,7 +184,7 @@ class AnthropicAgent:
         return result
 
     async def _loop(self, question: Question, tools: ToolSession, limits: Limits,
-                    result: AgentResult) -> None:
+                    result: AgentResult, deadline: float) -> None:
         definitions = await tools.tool_definitions()
         messages: list[dict[str, Any]] = [{"role": "user", "content": question.prompt}]
         headers = {
@@ -187,17 +199,14 @@ class AnthropicAgent:
                     return
                 result.turns += 1
                 started = time.monotonic()
-                response = await client.post(ANTHROPIC_URL, headers=headers, json={
+                response = await self._post(client, headers, {
                     "model": self.model,
                     "max_tokens": self.max_tokens,
                     "system": system_prompt(),
                     "tools": definitions,
                     "messages": messages,
-                })
+                }, result, deadline)
                 result.model_time_s += time.monotonic() - started
-                if response.status_code != 200:
-                    raise RuntimeError(f"Messages API returned {response.status_code}: "
-                                       f"{response.text[:300]}")
                 body = response.json()
                 usage = body.get("usage") or {}
                 result.input_tokens += int(usage.get("input_tokens") or 0)
@@ -220,3 +229,46 @@ class AnthropicAgent:
                         **({"is_error": True} if not call.ok else {}),
                     })
                 messages.append({"role": "user", "content": replies})
+
+    def _retry_delay(self, attempt: int, response: httpx.Response | None) -> float:
+        """Seconds to wait before retry ``attempt`` (1-based): retry-after, else exponential."""
+        if response is not None:
+            header = response.headers.get("retry-after")
+            if header:
+                try:
+                    return max(0.0, float(header))
+                except ValueError:
+                    pass
+        return min(self.max_backoff_s, self.backoff_s * 2 ** (attempt - 1))
+
+    async def _post(self, client: httpx.AsyncClient, headers: dict[str, str],
+                    payload: dict[str, Any], result: AgentResult,
+                    deadline: float) -> httpx.Response:
+        """POST to the Messages API, retrying transient failures inside the time budget.
+
+        429, 408 and 5xx (529 is Anthropic's "overloaded") and transport errors are
+        retried up to ``max_retries`` times with exponential backoff, or after the
+        server's retry-after. A wait that would end past the question's deadline is
+        not started: the call fails at once instead. Any other status fails at once.
+        """
+        attempt = 0
+        while True:
+            response: httpx.Response | None = None
+            try:
+                response = await client.post(ANTHROPIC_URL, headers=headers, json=payload)
+            except httpx.TransportError as exc:
+                failure = f"{type(exc).__name__}: {exc}"
+            else:
+                if response.status_code == 200:
+                    return response
+                failure = f"Messages API returned {response.status_code}: {response.text[:300]}"
+                if response.status_code not in TRANSIENT_STATUSES and response.status_code < 500:
+                    raise RuntimeError(failure)
+            attempt += 1
+            if attempt > self.max_retries:
+                raise RuntimeError(f"{failure} (gave up after {self.max_retries} retries)")
+            delay = self._retry_delay(attempt, response)
+            if self._clock() + delay >= deadline:
+                raise RuntimeError(f"{failure} (no time left to retry)")
+            result.retries += 1
+            await self._sleep(delay)
