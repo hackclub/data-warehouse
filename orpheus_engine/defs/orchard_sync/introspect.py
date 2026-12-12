@@ -39,6 +39,11 @@ _INTERNAL_PG_SCHEMA_PREFIXES = (
 
 _STAGING_TABLE_PREFIX = "__orchard_stage_"
 
+# The relations the sync can mirror: ordinary and partitioned tables. Discovery
+# (``probe_source_stats``) and the column catalog (``introspect_database_columns``)
+# must agree on this, or a relation one of them sees is never approved or synced.
+BASE_TABLE_RELKINDS = ("r", "p")
+
 _TYPE_MOD_RE = re.compile(r"\([^)]*\)")
 
 # Built-in Postgres types that exist identically on every warehouse database.
@@ -172,6 +177,11 @@ class SourceProbeResult:
     tables: dict[tuple[str, str], TableStats]
     in_recovery: bool = False
     wal_lsn: str | None = None
+    # Relations ``pg_stat_user_tables`` lists that are not base tables (materialized
+    # views). They are left out of ``tables`` so the sync sees the same relations as
+    # the column catalog (``introspect_database_columns``); the engine uses this set
+    # to clear bookkeeping it recorded for them before, without dropping anything.
+    non_base_relations: frozenset[tuple[str, str]] = frozenset()
 
 
 def compute_table_schema_fingerprint(
@@ -279,7 +289,8 @@ def probe_source_stats(conn: Any) -> SourceProbeResult:
                 GREATEST(
                     COALESCE(s.n_live_tup, 0),
                     GREATEST(COALESCE(c.reltuples, 0)::bigint, 0)
-                )::bigint
+                )::bigint,
+                c.relkind::text
             FROM pg_stat_user_tables s
             LEFT JOIN pg_catalog.pg_class c ON c.oid = s.relid
             WHERE NOT COALESCE(c.relispartition, false)
@@ -287,8 +298,15 @@ def probe_source_stats(conn: Any) -> SourceProbeResult:
             """
         )
         tables: dict[tuple[str, str], TableStats] = {}
-        for schemaname, relname, ins, upd, dels, live in cur.fetchall():
+        non_base: set[tuple[str, str]] = set()
+        for schemaname, relname, ins, upd, dels, live, relkind in cur.fetchall():
             if is_internal_pg_schema(schemaname) or is_internal_staging_table(relname):
+                continue
+            # pg_stat_user_tables also lists materialized views. The column
+            # catalog and the approvals cover base tables only (relkind r/p), so
+            # anything else would sit in pending review forever.
+            if relkind not in BASE_TABLE_RELKINDS:
+                non_base.add((schemaname, relname))
                 continue
             tables[(schemaname, relname)] = TableStats(
                 schema_name=schemaname,
@@ -303,6 +321,7 @@ def probe_source_stats(conn: Any) -> SourceProbeResult:
         tables=tables,
         in_recovery=in_recovery,
         wal_lsn=wal_lsn,
+        non_base_relations=frozenset(non_base),
     )
 
 
@@ -321,13 +340,14 @@ def introspect_database_columns(conn: Any) -> list[CatalogColumn]:
             FROM pg_catalog.pg_class c
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
             JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
-            WHERE c.relkind IN ('r', 'p')
+            WHERE c.relkind::text = ANY(%s)
               AND NOT c.relispartition
               AND a.attnum > 0
               AND NOT a.attisdropped
               AND a.attgenerated IN ('', 's')
             ORDER BY n.nspname, c.relname, a.attnum
-            """
+            """,
+            (list(BASE_TABLE_RELKINDS),),
         )
         rows = cur.fetchall()
 

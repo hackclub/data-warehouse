@@ -2702,6 +2702,20 @@ def sync_target(
             if key in source_tables:
                 continue
             tgt_table = target_table_name(key[0], key[1])
+            if key in probe.non_base_relations:
+                # Still at source, but not a base table (a materialized view).
+                # Older runs left it in pending review; forget that bookkeeping.
+                # Never drop the warehouse table of the same name: the native
+                # sync never wrote it (it may be an older mirror's copy).
+                delete_table_state(wh_conn, target.database_id, key[0], key[1])
+                delete_table_status(wh_conn, target.database_id, key[0], key[1])
+                logger.info(
+                    "Cleared sync state for %s.%s in %s: not a base table at source",
+                    key[0],
+                    key[1],
+                    target.target_schema,
+                )
+                continue
             try:
                 _drop_warehouse_table_if_exists(wh_conn, target.target_schema, tgt_table)
                 delete_table_state(wh_conn, target.database_id, key[0], key[1])

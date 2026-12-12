@@ -1604,3 +1604,196 @@ def test_orchard_sync_preserves_ducklake_row_hash_columns_without_rebuild(epheme
     finally:
         src.close()
         wh.close()
+
+
+def test_materialized_views_stay_out_of_pending_review(ephemeral_pg):
+    """Real Postgres 18: discovery sees the same base tables as the column catalog.
+
+    ``pg_stat_user_tables`` also lists materialized views, which the column catalog
+    (and so approvals) never covers. Older runs filed them as pending review on every
+    pass. The sync must leave them out, clear the bookkeeping older runs left, keep a
+    real unapproved table in pending review, and never drop a warehouse table that
+    happens to share the view's name (an older mirror's copy).
+    """
+    from orpheus_engine.defs.orchard_sync.approvals import (
+        TableStatusRecord,
+        ensure_approvals_schema,
+        upsert_table_status,
+    )
+    from orpheus_engine.defs.orchard_sync.catalog import ensure_catalog_schema, load_pending_reviews
+    from orpheus_engine.defs.orchard_sync.introspect import probe_source_stats
+    from orpheus_engine.defs.orchard_sync.state import TableSyncState, save_table_state
+
+    port = ephemeral_pg["port"]
+    pw = ephemeral_pg["password"]
+    admin = psycopg2.connect(ephemeral_pg["admin_dsn"])
+    admin.autocommit = True
+    try:
+        with admin.cursor() as cur:
+            cur.execute("DROP DATABASE IF EXISTS matview_src")
+            cur.execute("DROP DATABASE IF EXISTS matview_wh")
+            cur.execute("CREATE DATABASE matview_src")
+            cur.execute("CREATE DATABASE matview_wh")
+    finally:
+        admin.close()
+
+    src_dsn = f"postgresql://postgres:{pw}@127.0.0.1:{port}/matview_src"
+    wh_dsn = f"postgresql://postgres:{pw}@127.0.0.1:{port}/matview_wh"
+    src = psycopg2.connect(src_dsn)
+    wh = psycopg2.connect(wh_dsn)
+    try:
+        with src.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE widgets (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL);
+                INSERT INTO widgets (name) VALUES ('alpha'), ('beta');
+                CREATE TABLE drafts (id BIGSERIAL PRIMARY KEY, body TEXT);
+                CREATE MATERIALIZED VIEW widget_metrics AS
+                    SELECT count(*)::bigint AS widget_count FROM widgets;
+                SELECT pg_stat_force_next_flush();
+                """
+            )
+        src.commit()
+
+        # Discovery and the column catalog agree: base tables only.
+        probe = probe_source_stats(src)
+        cols = introspect_database_columns(src)
+        catalog_keys = {(c.source_schema, c.table_name) for c in cols}
+        assert set(probe.tables) == catalog_keys == {("public", "widgets"), ("public", "drafts")}
+        assert probe.non_base_relations == frozenset({("public", "widget_metrics")})
+
+        enc_key = generate_encryption_key()
+        settings = SyncSettings(
+            warehouse_url=wh_dsn,
+            encryption_key=enc_key,
+            source_sslmode="disable",
+            max_concurrency=1,
+        )
+        ensure_orchard_sync_schema(wh)
+        ensure_catalog_schema(wh)
+        ensure_approvals_schema(wh)
+
+        target = OrchardSyncTarget(
+            database_id="db-matview",
+            project_id="proj-matview",
+            project_slug="matview-app",
+            db_name="matview_src",
+            target_schema="base_orchard_matview_app",
+            internal_host="127.0.0.1",
+            port=port,
+            reader_user="postgres",
+            password=pw,
+        )
+        upsert_sync_target(wh, target, enc_key)
+        apply_database_catalog_snapshot(
+            wh,
+            CatalogDatabaseInfo(
+                database_id=target.database_id,
+                project_id=target.project_id,
+                project_slug=target.project_slug,
+                db_name=target.db_name,
+                target_schema=target.target_schema,
+            ),
+            cols,
+        )
+        widget_cols = [c for c in cols if c.table_name == "widgets"]
+        apply_approval_spec(
+            wh,
+            {
+                "schema_version": 1,
+                "database_id": target.database_id,
+                "target_schema": target.target_schema,
+                "ops_run_ref": "runs/2026-12-12-matview-test.md@1111111",
+                "approved_by": "agent:test",
+                "db_action": "include",
+                "db_rationale": "Approved for sync",
+                "tables": {
+                    "public.widgets": {
+                        "table_action": "include",
+                        "table_schema_fingerprint": compute_table_schema_fingerprint(widget_cols),
+                        "rationale": "Approve widgets",
+                        "columns": {c.column_name: {"action": "include"} for c in widget_cols},
+                    }
+                },
+            },
+        )
+
+        # What older runs left behind for the materialized view, plus a warehouse
+        # table of the same name from an older mirror.
+        save_table_state(
+            wh,
+            TableSyncState(
+                database_id=target.database_id,
+                source_schema="public",
+                table_name="widget_metrics",
+                strategy=STRATEGY_SKIPPED,
+                pk_columns=(),
+                watermark_column=None,
+                last_watermark=None,
+                last_n_tup_ins=0,
+                last_n_tup_upd=0,
+                last_n_tup_del=0,
+                last_live_tup=1,
+                schema_hash=None,
+                excluded_columns={},
+                excluded_reason=STATUS_PENDING_INITIAL_REVIEW,
+                last_synced_at=None,
+                last_reconciled_at=None,
+                rows_synced_last_run=0,
+            ),
+        )
+        upsert_table_status(
+            wh,
+            TableStatusRecord(
+                database_id=target.database_id,
+                target_schema=target.target_schema,
+                source_schema="public",
+                table_name="widget_metrics",
+                warehouse_table_name="widget_metrics",
+                sync_status=STATUS_PENDING_INITIAL_REVIEW,
+                status_reason="Awaiting initial approval",
+                live_schema_fingerprint=None,
+                approved_schema_fingerprint=None,
+                drift_detected_at=None,
+                drift_diff_json=None,
+                excluded_columns=(),
+                redacted_columns=(),
+                last_synced_at=None,
+                approval_id=None,
+                approval_version=None,
+                ops_run_ref=None,
+            ),
+        )
+        with wh.cursor() as cur:
+            cur.execute("CREATE SCHEMA base_orchard_matview_app")
+            cur.execute("CREATE TABLE base_orchard_matview_app.widget_metrics (widget_count BIGINT)")
+            cur.execute("INSERT INTO base_orchard_matview_app.widget_metrics VALUES (2)")
+        wh.commit()
+
+        t0 = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+        for run_at in (t0, t0 + timedelta(hours=1)):
+            report = sync_target(target, settings, now=run_at)
+            assert report.status == "ok", report.error
+            assert {(r.source_schema, r.table_name) for r in report.table_results} >= {
+                ("public", "widgets"),
+                ("public", "drafts"),
+            }
+            assert all(r.table_name != "widget_metrics" for r in report.table_results)
+            assert report.tables_dropped == 0
+
+            statuses = load_table_statuses(wh, target.database_id)
+            assert ("public", "widget_metrics") not in statuses
+            assert statuses[("public", "drafts")].sync_status == STATUS_PENDING_INITIAL_REVIEW
+            assert statuses[("public", "widgets")].sync_status == STATUS_SYNCING
+            assert ("public", "widget_metrics") not in load_table_states(wh, target.database_id)
+            pending = load_pending_reviews(wh, database_ids=[target.database_id])
+            assert [(p["source_schema"], p["table_name"]) for p in pending] == [("public", "drafts")]
+
+            # The same-named warehouse table is left alone.
+            with wh.cursor() as cur:
+                cur.execute("SELECT widget_count FROM base_orchard_matview_app.widget_metrics")
+                assert cur.fetchall() == [(2,)]
+            wh.commit()
+    finally:
+        src.close()
+        wh.close()
