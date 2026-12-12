@@ -12,7 +12,9 @@ Tables (all in ``ops``, readable by ``pg_read_all_data``; names and types only):
   sync gap: share the base with the sync token) or ``component_library`` (an
   Airtable Enterprise Component Library base, which the REST and Metadata APIs
   never serve, so it is not a gap; see ``component_library_workspaces``). A base
-  the PAT can read has ``inaccessible_reason`` NULL. ``workspace_id`` comes from the
+  the PAT can read has ``inaccessible_reason`` NULL. Audit-log bases come from the
+  last 30 days, except bases in a Component Library workspace, which come from the
+  whole audit log (``audit_component_library_bases``). ``workspace_id`` comes from the
   Enterprise workspace listing (``workspace.baseIds``) for every base it lists,
   readable or not, else from the base's latest audit-log event; a base moved to
   another workspace is updated on the next run and writes a ``base_moved`` event.
@@ -801,6 +803,48 @@ def component_library_workspaces(conn: Any, enterprise_workspace_ids: Iterable[s
     return found
 
 
+def audit_component_library_bases(conn: Any, component_workspaces: Iterable[str]) -> dict[str, dict[str, Any]]:
+    """Bases in Component Library workspaces with an audit event at any time, minus deleted ones.
+
+    ``audit_seen_bases`` reads only the last 30 days, and a published component can
+    go months without activity, so its base would never reach the catalog and its
+    grants would point at a base the catalog does not know. Libraries are small and
+    change rarely, so these bases are read with no time limit. A base whose latest
+    delete or trash event is newer than any restore stays out, and so does a base
+    whose latest event names another workspace (it moved out of the library). Bases
+    in other workspaces are not read here: an unexplained base ID stays unexplained.
+    """
+    workspaces = sorted({str(w) for w in component_workspaces})
+    if not workspaces or not audit_log_available(conn):
+        return {}
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT base_id, latest_workspace_id FROM (
+                SELECT base_id,
+                       (ARRAY_AGG(workspace_id ORDER BY timestamp DESC)
+                            FILTER (WHERE workspace_id IS NOT NULL))[1] AS latest_workspace_id
+                FROM {AUDIT_LOG_EVENTS_TABLE}
+                WHERE base_id IN (
+                    SELECT base_id FROM {AUDIT_LOG_EVENTS_TABLE}
+                    WHERE workspace_id = ANY(%s) AND base_id IS NOT NULL
+                )
+                GROUP BY base_id
+                HAVING COALESCE(MAX(timestamp) FILTER (WHERE action = ANY(%s)), '-infinity'::timestamptz)
+                     <= COALESCE(MAX(timestamp) FILTER (WHERE action = ANY(%s)), '-infinity'::timestamptz)
+            ) latest
+            WHERE latest_workspace_id = ANY(%s)
+            LIMIT %s
+            """,
+            (workspaces, list(BASE_DELETED_AUDIT_ACTIONS), list(BASE_RESTORED_AUDIT_ACTIONS), workspaces,
+             MAX_AUDIT_BASES),
+        )
+        out = {r[0]: {"workspace_id": r[1], "seen_via": ["audit_log"]} for r in cur.fetchall()}
+    conn.commit()
+    _warn_if_audit_truncated("audit_component_library_bases", len(out))
+    return out
+
+
 def classify_inaccessible_bases(conn: Any, component_workspaces: Iterable[str]) -> int:
     """Set ``inaccessible_reason`` on every catalog base; returns the Component Library base count.
 
@@ -1074,8 +1118,11 @@ def sync_airtable_catalog(
                 enterprise_bases, enterprise_workspace_ids = enterprise_listing(
                     enterprise_client, enterprise_account_id
                 )
-            # The live Enterprise listing comes last so its workspace wins over the audit log's.
-            for source in (audit_seen_bases(conn), enterprise_bases):
+            library_workspaces = component_library_workspaces(conn, enterprise_workspace_ids)
+            library_bases = audit_component_library_bases(conn, library_workspaces)
+            # Later sources win the workspace: the whole-log library bases first, then the
+            # last 30 days of the audit log, then the live Enterprise listing.
+            for source in (library_bases, audit_seen_bases(conn), enterprise_bases):
                 for b, info in source.items():
                     merged = enterprise.setdefault(b, {"workspace_id": None, "seen_via": []})
                     merged["workspace_id"] = info.get("workspace_id") or merged["workspace_id"]
@@ -1107,7 +1154,6 @@ def sync_airtable_catalog(
             report.workspace_ids_filled = moved["filled"]
             report.bases_moved = moved["moved"]
             report.events_written += moved["moved"]
-            library_workspaces = component_library_workspaces(conn, enterprise_workspace_ids)
             targets, mode = select_bases_to_introspect(conn, listed, full=full, sweep_interval=sweep_interval)
         else:
             unknown = sorted(only - set(listed))

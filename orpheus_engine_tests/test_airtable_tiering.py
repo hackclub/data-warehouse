@@ -590,6 +590,68 @@ def test_component_library_bases_are_not_reported_as_access_gaps_real_postgres(e
     conn.close()
 
 
+def test_old_component_library_bases_outside_the_audit_window_are_classified_real_postgres(ephemeral_pg):  # noqa: F811
+    """A published component with no activity in the last 30 days still reaches the
+    catalog as ``component_library``. A deleted library base, an old base in a regular
+    workspace, a base moved out of the library and a base ID with no audit history
+    stay out."""
+    from orpheus_engine.defs.airtable_sync import audit_component_library_bases
+
+    base_old_library = "appOldLibrary001"
+    base_deleted_library = "appDeletedLib001"
+    base_restored_library = "appRestoredLib01"
+    base_old_regular = "appOldRegular001"
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_component_library_old"))
+    client = FakePatClient({BASE_READABLE: _one_table("tblReadable00001")})
+    with conn.cursor() as cur:
+        cur.execute("CREATE SCHEMA base_airtable_audit_logs")
+        cur.execute(
+            "CREATE TABLE base_airtable_audit_logs.events (event_id TEXT PRIMARY KEY, timestamp TIMESTAMPTZ, "
+            "action TEXT, model_type TEXT, workspace_id TEXT, base_id TEXT)"
+        )
+        cur.execute(
+            "INSERT INTO base_airtable_audit_logs.events VALUES "
+            # Published four months ago, last viewed 120 days ago: outside the 30-day window.
+            "('o1', NOW() - interval '160 days', 'createBase', 'base', %(lib)s, %(old)s), "
+            "('o2', NOW() - interval '160 days', 'publishComponent', 'component', %(lib)s, %(old)s), "
+            "('o3', NOW() - interval '120 days', 'viewBase', 'base', %(lib)s, %(old)s), "
+            # Published, then deleted 90 days ago (outside the window too).
+            "('d1', NOW() - interval '100 days', 'publishComponent', 'component', %(lib)s, %(del)s), "
+            "('d2', NOW() - interval '90 days', 'deleteBase', 'base', %(lib)s, %(del)s), "
+            # Trashed, then restored: still a library base.
+            "('r1', NOW() - interval '80 days', 'trashBase', 'base', %(lib)s, %(res)s), "
+            "('r2', NOW() - interval '70 days', 'restoreBaseFromTrash', 'base', %(lib)s, %(res)s), "
+            # An old base in a regular Enterprise workspace is not read here.
+            "('g1', NOW() - interval '120 days', 'viewBase', 'base', %(reg)s, %(oldreg)s), "
+            # Moved out of the library 60 days ago: its latest workspace is not a library.
+            "('m1', NOW() - interval '150 days', 'publishComponent', 'component', %(lib)s, %(moved)s), "
+            "('m2', NOW() - interval '60 days', 'moveBase', 'base', %(reg)s, %(moved)s)",
+            {"lib": WS_LIBRARY, "old": base_old_library, "del": base_deleted_library,
+             "res": base_restored_library, "reg": WS_REGULAR, "oldreg": base_old_regular,
+             "moved": "appMovedOutLib01"},
+        )
+    conn.commit()
+
+    assert audit_component_library_bases(conn, []) == {}
+    assert set(audit_component_library_bases(conn, [WS_LIBRARY])) == {base_old_library, base_restored_library}
+
+    report = sync_airtable_catalog(client, conn, enterprise_client=_FakeEnterprise(), enterprise_account_id="entSynth01")
+    assert report.status == "ok" and report.component_library_bases == 2
+    rows = {r[0]: r[1:] for r in _q(conn, "SELECT base_id, inaccessible_reason, workspace_id, seen_via "
+                                          "FROM ops.airtable_catalog_bases WHERE removed_at IS NULL")}
+    assert rows == {
+        BASE_READABLE: (None, None, ["pat"]),
+        BASE_GAP: ("pat_access_missing", WS_REGULAR, ["enterprise_workspace"]),
+        base_old_library: ("component_library", WS_LIBRARY, ["audit_log"]),
+        base_restored_library: ("component_library", WS_LIBRARY, ["audit_log"]),
+    }
+    # Unchanged on the next run: no duplicate pat_access_missing events, nothing removed.
+    again = sync_airtable_catalog(client, conn, enterprise_client=_FakeEnterprise(), enterprise_account_id="entSynth01")
+    assert again.status == "ok" and again.component_library_bases == 2
+    assert again.pat_access_missing == 0 and again.bases_removed == 0
+    conn.close()
+
+
 def test_component_library_detection_without_enterprise_listing_real_postgres(ephemeral_pg):  # noqa: F811
     from orpheus_engine.defs.airtable_sync import component_library_workspaces
 
