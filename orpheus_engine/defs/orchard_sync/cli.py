@@ -395,6 +395,7 @@ def _cmd_init_schema(args: argparse.Namespace) -> int:
                 "private.orchard_sync_targets",
                 "ops.orchard_sync_state",
                 "ops.orchard_table_sync_state",
+                "ops.orchard_chunked_copy_progress",
                 "ops.orchard_catalog_databases",
                 "ops.orchard_catalog_columns",
                 "ops.orchard_catalog_events",

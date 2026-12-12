@@ -2165,7 +2165,7 @@ def _sync_one_table(
             # updated_at can be below the copy's maximum. Re-read everything
             # changed since the source maximum taken before the first range
             # (an indexed range read) before trusting the watermark.
-            caught_up, _, new_watermark = _sync_incremental_updated_at(
+            catch_up_rows, _, new_watermark = _sync_incremental_updated_at(
                 read_conn,
                 wh_conn,
                 target.target_schema,
@@ -2177,7 +2177,7 @@ def _sync_one_table(
                 check_deletes=False,
                 copy_timeout_ms=copy_timeout_ms,
             )
-            rows_synced += caught_up
+            rows_synced += catch_up_rows
         elif plan.watermark_column:
             with wh_conn.cursor() as cur:
                 new_watermark = _fetch_max_watermark(
