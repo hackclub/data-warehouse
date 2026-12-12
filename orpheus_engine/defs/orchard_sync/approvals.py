@@ -668,7 +668,8 @@ def _status_is_steady(
     """True when the status row already reflects ``approval`` in its steady state.
 
     A row in ``error``, ``drift_paused`` or ``pending_initial_review``, a missing row, or one
-    that points at another approval or fingerprint is not steady: re-applying repairs it.
+    that points at another approval or fingerprint (as a ``syncing`` row withholding new
+    columns does) is not steady: re-applying repairs it.
     """
     return (
         status is not None

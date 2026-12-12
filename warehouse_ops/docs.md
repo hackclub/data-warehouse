@@ -164,8 +164,8 @@ version, and the sync does not copy it again, only when both are true:
   at the approved fingerprint.
 
 A table in `error`, `drift_paused` or `pending_initial_review`, one with new
-columns awaiting review, or one with no status row, gets a new version. So does any change, a new rationale included.
-So after one table drifts, apply the whole database's spec again: only that
+columns awaiting review, or one with no status row, gets a new version. So does
+any change, a new rationale included. So after one table drifts, apply the whole database's spec again: only that
 table gets a new version and a full copy. An `exclude_db` re-apply with the same
 `db_rationale`, when every table is already excluded, writes nothing either.
 The audit row records `approvals_count` and `unchanged_count`.
