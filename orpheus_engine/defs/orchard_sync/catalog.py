@@ -936,7 +936,7 @@ def sync_orchard_catalog(
     from the Orchard REST API. Falls back to API discovery when no enrolled
     targets exist or when ``encryption_key`` is not set.
     """
-    from .cli import build_target_from_orchard_payload
+    from .cli import build_target_from_orchard_payload, claim_target_schema, load_claimed_orchard_schemas
     from .engine import sanitize_error_message
     from .state import TARGETS_TABLE, load_enabled_targets
 
@@ -1031,6 +1031,10 @@ def sync_orchard_catalog(
                     slug = (proj.get("slug") or proj.get("name") or "").lower()
                     slug_counts[slug] = slug_counts.get(slug, 0) + 1
 
+            # Databases not enrolled yet get the same name discovery will give them:
+            # never one the sync's records tie to other databases (a copy a moved
+            # database left behind), nor one another database in this batch took.
+            claimed = dict(load_claimed_orchard_schemas(wh_conn)) if records else {}
             for payload, conn_payload in records:
                 db_id = str(payload.get("id") or "")
                 try:
@@ -1040,7 +1044,9 @@ def sync_orchard_catalog(
                         payload,
                         connection=conn_payload,
                         include_db_label=include_db_label or slug_counts.get(slug, 0) > 1,
+                        claimed=claimed,
                     )
+                    claim_target_schema(claimed, target.target_schema, target.database_id)
                     orchard_status = status_by_id.get(
                         target.database_id, str(payload.get("status") or "ready")
                     )

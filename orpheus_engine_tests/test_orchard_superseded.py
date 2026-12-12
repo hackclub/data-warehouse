@@ -11,6 +11,7 @@ Postgres and read them as the agents' read-only login.
 from __future__ import annotations
 
 import inspect
+from contextlib import closing
 import sys
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -23,10 +24,13 @@ from orpheus_engine.defs.freshness import definitions as fresh
 from orpheus_engine.defs.orchard_sync import superseded as sup
 from orpheus_engine.defs.orchard_sync.approvals import ensure_approvals_schema
 from orpheus_engine.defs.orchard_sync.catalog import ensure_catalog_schema
+from orpheus_engine.defs.orchard_sync.catalog import sync_orchard_catalog
 from orpheus_engine.defs.orchard_sync.cli import (
+    discover_and_upsert_targets,
     load_claimed_orchard_schemas,
     pinned_target_schema,
 )
+from orpheus_engine.defs.orchard_sync.config import generate_encryption_key
 from orpheus_engine.defs.orchard_sync.permissions import current_target_schemas, resolve_orchard_grants
 from orpheus_engine.defs.orchard_sync.state import ensure_orchard_sync_schema
 from orpheus_engine_tests.test_warehouse_agent_login import server  # noqa: F401  (fixture)
@@ -309,6 +313,90 @@ def test_claimed_names_are_empty_before_the_sync_ever_ran():
             pass
 
     assert load_claimed_orchard_schemas(Conn()) == {}
+
+
+def test_catalog_sync_then_discovery_keep_a_new_database_off_an_orphan(world, tmp_path):
+    """The catalog sync names databases before discovery enrols them; both must agree.
+
+    A new database whose name derives to an orphan's is catalogued under a suffixed
+    name, so the history never ties it to the orphan, discovery enrols it there, and
+    the orphan stays a superseded copy. Two new databases deriving one name in a
+    batch get distinct names, the same ones whatever order discovery sees them in.
+    """
+    base = world.admin_url().rsplit("/", 1)[0]
+    with closing(psycopg2.connect(f"{base}/postgres")) as conn:
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            for name in ("collide_wh", "collide_src"):
+                cur.execute(f"DROP DATABASE IF EXISTS {name}")
+                cur.execute(f"CREATE DATABASE {name}")
+    with closing(psycopg2.connect(f"{base}/collide_src")) as src:
+        src.autocommit = True
+        with src.cursor() as cur:
+            cur.execute("CREATE TABLE public.items (id int PRIMARY KEY, title text)")
+
+    moved = ("db-moved", "base_orchard_kilo_app", "base_orchard_kilo")
+    newcomer, twin_a, twin_b = "db-newcomer-01", "db-twin-a", "db-twin-b"
+    projects = {newcomer: "kilo", twin_a: "lima", twin_b: "lima"}
+
+    class Client:
+        def get_database(self, db_id, fast=True):
+            slug = projects[db_id]
+            return {"id": db_id, "projectId": f"p-{slug}", "project": {"slug": slug}, "name": "app",
+                    "internalHost": f"127.0.0.1:{world.port}", "dbName": "collide_src",
+                    "dbUser": "postgres", "status": "ready"}
+
+        def get_database_connection(self, db_id):
+            return {"password": "synthetic-password"}
+
+    catalog = tmp_path / "warehouse_catalog.json"
+    catalog.write_text('{"schemas": []}', encoding="utf-8")
+    wh = psycopg2.connect(f"{base}/collide_wh")
+    try:
+        wh.autocommit = True
+        ensure_orchard_sync_schema(wh)
+        ensure_approvals_schema(wh)
+        ensure_catalog_schema(wh)
+        _seed(wh, *moved)
+        assert pinned_target_schema(newcomer, moved[1], {}) == moved[1], "the names really collide"
+        wh.autocommit = False
+
+        report = sync_orchard_catalog(
+            Client(), wh, database_ids=[newcomer, twin_a, twin_b], include_db_label=True,
+            catalog_path=catalog, source_sslmode="disable",
+            connect_source_fn=lambda _target, **_kw: psycopg2.connect(f"{base}/collide_src"),
+        )
+        assert report.database_errors == [] and report.databases_scanned == 3
+        expected = {
+            newcomer: "base_orchard_kilo_app_dbnewcom",
+            twin_a: "base_orchard_lima_app",
+            twin_b: "base_orchard_lima_app_dbtwinb",
+        }
+        with wh.cursor() as cur:
+            cur.execute("SELECT database_id, target_schema FROM ops.orchard_catalog_databases "
+                        "WHERE database_id = ANY(%s)", (list(expected),))
+            assert dict(cur.fetchall()) == expected
+            cur.execute("SELECT DISTINCT target_schema FROM ops.orchard_catalog_history "
+                        "WHERE database_id = %s", (newcomer,))
+            assert [r[0] for r in cur.fetchall()] == [expected[newcomer]]
+        wh.commit()
+
+        # Discovery sees the twins in the other order and still agrees with the catalog.
+        summary = discover_and_upsert_targets(
+            Client(), wh, generate_encryption_key(), database_ids=[twin_b, twin_a, newcomer],
+            include_db_label=True, catalog_path=catalog,
+        )
+        assert {e["database_id"]: e["target_schema"] for e in summary["enrolled"]} == expected
+        with wh.cursor() as cur:
+            cur.execute("SELECT database_id, target_schema FROM private.orchard_sync_targets "
+                        "WHERE database_id = ANY(%s)", (list(expected),))
+            assert dict(cur.fetchall()) == expected
+            orphans = {o.schema_name: o for o in sup.find_orphan_schemas(cur)}
+        wh.commit()
+        assert orphans[moved[1]].superseded and orphans[moved[1]].database_ids == (moved[0],)
+        assert load_claimed_orchard_schemas(wh)[moved[1]] == frozenset({moved[0]})
+    finally:
+        wh.close()
 
 
 # --- Permission grants name the schema each database syncs into ------------------------
