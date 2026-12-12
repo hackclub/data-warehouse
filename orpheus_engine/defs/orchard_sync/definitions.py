@@ -396,6 +396,7 @@ def orchard_data_sync(context: dg.AssetExecutionContext) -> dg.MaterializeResult
         "targets_locked": sum(1 for r in reports if r.status == "skipped_locked"),
         "tables_synced": sum(r.tables_synced for r in reports),
         "tables_unchanged": sum(r.tables_unchanged for r in reports),
+        "tables_copy_in_progress": sum(1 for t in table_results if t.action == "copy_in_progress"),
         "rows_synced": sum(r.rows_synced for r in reports),
         "rows_deleted": sum(r.rows_deleted for r in reports),
         "drift_paused": sum(1 for t in table_results if t.action == "drift_paused"),

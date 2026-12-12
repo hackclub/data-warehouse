@@ -40,6 +40,16 @@ class SyncSettings:
     source_idle_in_tx_timeout_ms: int = 15_000
     warehouse_lock_timeout_ms: int = 10_000
     warehouse_statement_timeout_ms: int = 300_000
+    # Tables with a single integer primary key and at least this many live rows
+    # are copied in primary-key ranges of this many rows, one source COPY and one
+    # warehouse transaction per range, so no statement has to move the whole
+    # table inside source_copy_statement_timeout_ms / warehouse_statement_timeout_ms.
+    copy_chunk_rows: int = 250_000
+    # Wall-clock budget per database per run for chunked copies. A chunked copy
+    # that runs past it stops after the current range and resumes from there on
+    # the next run, so a table of any size never pushes a run past the job's
+    # dagster/max_runtime (30 min).
+    chunked_copy_budget_s: int = 900
     source_sslmode: str = "require"
 
     def __post_init__(self) -> None:
@@ -63,6 +73,8 @@ class SyncSettings:
             "source_idle_in_tx_timeout_ms",
             "warehouse_lock_timeout_ms",
             "warehouse_statement_timeout_ms",
+            "copy_chunk_rows",
+            "chunked_copy_budget_s",
         ):
             if getattr(self, field_name) <= 0:
                 raise ValueError(f"{field_name} must be positive")
@@ -113,6 +125,8 @@ class SyncSettings:
             max_concurrency=_env_int("ORCHARD_SYNC_MAX_CONCURRENCY", 12),
             source_statement_timeout_ms=_env_int("ORCHARD_SYNC_SOURCE_STATEMENT_TIMEOUT_MS", 30_000),
             source_copy_statement_timeout_ms=_env_int("ORCHARD_SYNC_SOURCE_COPY_STATEMENT_TIMEOUT_MS", 300_000),
+            copy_chunk_rows=_env_int("ORCHARD_SYNC_COPY_CHUNK_ROWS", 250_000),
+            chunked_copy_budget_s=_env_int("ORCHARD_SYNC_CHUNKED_COPY_BUDGET_S", 900),
             source_sslmode=source_sslmode or os.environ.get("ORCHARD_SYNC_SOURCE_SSLMODE", "require"),
         )
 

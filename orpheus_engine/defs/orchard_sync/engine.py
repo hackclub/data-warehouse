@@ -9,7 +9,7 @@ import secrets
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
@@ -45,6 +45,8 @@ from .config import (
     truncate_pg_identifier,
 )
 from .introspect import (
+    _INTEGER_PK_TYPES,
+    _STAGING_TABLE_PREFIX,
     STRATEGY_FULL_COPY,
     STRATEGY_INCREMENTAL_APPEND_ID,
     STRATEGY_INCREMENTAL_UPDATED_AT,
@@ -64,18 +66,22 @@ from .introspect import (
 from .state import (
     TABLE_STATE_TABLE,
     TARGETS_TABLE,
+    ChunkedCopyProgress,
     DbSyncState,
     TableSyncState,
+    delete_chunked_copy_progress,
     delete_table_state,
     ensure_orchard_sync_schema,
     load_all_db_states,
     load_db_state,
+    load_chunked_copy_progress,
     load_enabled_targets,
     load_table_states,
     release_advisory_lock_database,
     save_db_state,
     save_table_state,
     try_advisory_lock_database,
+    write_chunked_copy_progress,
 )
 from .tunnel import SshRelayTunnel
 
@@ -100,7 +106,9 @@ class TableSyncResult:
     source_schema: str
     table_name: str
     target_table: str
-    action: str  # "skipped_excluded", "skipped_unchanged", "synced", "dropped"
+    # "skipped_excluded", "skipped_unchanged", "synced", "dropped", "error", or
+    # "copy_in_progress" (a chunked copy used up the run's budget; resumes next run)
+    action: str
     strategy: str
     rows_synced: int = 0
     rows_deleted: int = 0
@@ -223,6 +231,23 @@ def is_reconcile_due(
     if stats_reset is not None and state.last_stats_reset != stats_reset:
         return True
     return (now - state.last_reconciled_at).total_seconds() >= settings.reconcile_interval_s
+
+
+def is_table_reconcile_due(
+    prev: TableSyncState | None,
+    now: datetime,
+    settings: SyncSettings,
+) -> bool:
+    """Return True when this table's own last full pass is older than the reconcile interval.
+
+    Each table keeps its own clock. The database-level ``last_reconciled_at``
+    only advances on a run with no table errors, so if the database clock
+    decided, one table that kept failing would send every other table of the
+    database through a full copy on every run.
+    """
+    if prev is None or prev.last_reconciled_at is None:
+        return True
+    return (now - prev.last_reconciled_at).total_seconds() >= settings.reconcile_interval_s
 
 
 def table_counters_changed(prev: TableSyncState | None, stats: TableStats) -> bool:
@@ -715,7 +740,12 @@ def _warehouse_table_exists(wh_conn: Any, target_schema: str, tgt_table: str) ->
 
 
 def _drop_warehouse_table_if_exists(wh_conn: Any, target_schema: str, tgt_table: str) -> bool:
-    """Drop ``target_schema.tgt_table`` if present; zero-DDL when already absent."""
+    """Drop ``target_schema.tgt_table`` if present; zero-DDL when already absent.
+
+    Also drops any unfinished ``ops`` staging copy of it, so excluding or
+    dropping a table half-way through a chunked rebuild leaves nothing behind.
+    """
+    _drop_stage_tables(wh_conn, target_schema, tgt_table)
     if not _warehouse_table_exists(wh_conn, target_schema, tgt_table):
         return False
     with wh_conn.cursor() as cur:
@@ -838,6 +868,92 @@ def _apply_grants(cur: Any, target_schema: str, tgt_table: str, grants: list[tup
         )
 
 
+def _stage_prefix(target_schema: str, tgt_table: str) -> str:
+    table_digest = hashlib.sha256(f"{target_schema}.{tgt_table}".encode("utf-8")).hexdigest()[:12]
+    return f"{_STAGING_TABLE_PREFIX}{table_digest}_"
+
+
+def _chunked_stage_name(target_schema: str, tgt_table: str, meta: TableMetadata) -> str:
+    """Deterministic ``ops`` staging name for a chunked rebuild, so a later run can resume it."""
+    schema_digest = hashlib.sha256(meta.schema_hash.encode("utf-8")).hexdigest()[:8]
+    return f"{_stage_prefix(target_schema, tgt_table)}c{schema_digest}"
+
+
+def _drop_stage_tables(wh_conn: Any, target_schema: str, tgt_table: str) -> list[str]:
+    """Drop ``ops`` staging tables left over for ``target_schema.tgt_table``."""
+    prefix = _stage_prefix(target_schema, tgt_table)
+    with wh_conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT c.relname
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'ops'
+              AND c.relkind = 'r'
+              AND left(c.relname, %s) = %s
+            ORDER BY c.relname
+            """,
+            (len(prefix), prefix),
+        )
+        names = [r[0] for r in cur.fetchall()]
+        for name in names:
+            cur.execute(sql.SQL("DROP TABLE IF EXISTS ops.{}").format(sql.Identifier(name)))
+    if names:
+        wh_conn.commit()
+        logger.info("Dropped leftover staging tables for %s.%s: %s", target_schema, tgt_table, names)
+    return names
+
+
+def _swap_stage_into_target(
+    cur: Any,
+    target_schema: str,
+    tgt_table: str,
+    stage_name: str,
+    meta: TableMetadata,
+) -> None:
+    """Replace ``target_schema.tgt_table`` with ``ops.stage_name`` (caller commits)."""
+    cur.execute(
+        "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = %s",
+        (target_schema,),
+    )
+    if cur.fetchone() is None:
+        cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(target_schema)))
+    grants = _grants_to_keep(cur, target_schema, tgt_table)
+    # Drop the old table BEFORE moving the staged table into target_schema
+    # (inside the same transaction, so atomic to readers) so PK index names
+    # never collide across repeated schema-change rebuilds.
+    cur.execute(
+        sql.SQL("DROP TABLE IF EXISTS {}.{}").format(
+            sql.Identifier(target_schema),
+            sql.Identifier(tgt_table),
+        )
+    )
+    cur.execute(
+        sql.SQL("ALTER TABLE ops.{} SET SCHEMA {}").format(
+            sql.Identifier(stage_name),
+            sql.Identifier(target_schema),
+        )
+    )
+    cur.execute(
+        sql.SQL("ALTER TABLE {}.{} RENAME TO {}").format(
+            sql.Identifier(target_schema),
+            sql.Identifier(stage_name),
+            sql.Identifier(tgt_table),
+        )
+    )
+    if meta.pk_columns:
+        desired_pkey = truncate_pg_identifier(tgt_table, suffix="_pkey")
+        cur.execute(
+            sql.SQL("ALTER TABLE {}.{} RENAME CONSTRAINT {} TO {}").format(
+                sql.Identifier(target_schema),
+                sql.Identifier(tgt_table),
+                sql.Identifier(f"{stage_name}_pkey"),
+                sql.Identifier(desired_pkey),
+            )
+        )
+    _apply_grants(cur, target_schema, tgt_table, grants)
+
+
 def _rebuild_via_ops_staging(
     src_conn: Any,
     wh_conn: Any,
@@ -848,8 +964,7 @@ def _rebuild_via_ops_staging(
     copy_timeout_ms: int | None = None,
 ) -> int:
     """Create a fresh table in ``ops``, populate via COPY, and atomically swap into target schema."""
-    table_digest = hashlib.sha256(f"{target_schema}.{tgt_table}".encode("utf-8")).hexdigest()[:12]
-    stage_name = f"__orchard_stage_{table_digest}_{secrets.token_hex(4)}"
+    stage_name = f"{_stage_prefix(target_schema, tgt_table)}{secrets.token_hex(4)}"
     src_select = sql.SQL("SELECT {} FROM {}.{}").format(
         sql.SQL(", ").join(_select_expr(c) for c in meta.columns),
         sql.Identifier(meta.schema_name),
@@ -861,15 +976,10 @@ def _rebuild_via_ops_staging(
     # idle_in_transaction_session_timeout.
     if not getattr(wh_conn, "autocommit", False):
         wh_conn.rollback()
+    _drop_stage_tables(wh_conn, target_schema, tgt_table)
     with tempfile.SpooledTemporaryFile(max_size=_SPOOLED_MAX_BYTES, mode="w+b") as buf:
         _spool_source_copy(src_conn, src_select, buf, copy_timeout_ms=copy_timeout_ms)
         with wh_conn.cursor() as cur:
-            cur.execute(
-                "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = %s",
-                (target_schema,),
-            )
-            if cur.fetchone() is None:
-                cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(target_schema)))
             cur.execute(_create_table_sql("ops", stage_name, meta, temp=False, include_pk=True))
             copied = _copy_buf_to_warehouse(
                 cur,
@@ -877,42 +987,376 @@ def _rebuild_via_ops_staging(
                 dest_cols,
                 buf,
             )
-            grants = _grants_to_keep(cur, target_schema, tgt_table)
-            # Drop the old table BEFORE moving the staged table into target_schema
-            # (inside the same transaction, so atomic to readers) so PK index names
-            # never collide across repeated schema-change rebuilds.
-            cur.execute(
-                sql.SQL("DROP TABLE IF EXISTS {}.{}").format(
-                    sql.Identifier(target_schema),
-                    sql.Identifier(tgt_table),
-                )
-            )
-            cur.execute(
-                sql.SQL("ALTER TABLE ops.{} SET SCHEMA {}").format(
-                    sql.Identifier(stage_name),
-                    sql.Identifier(target_schema),
-                )
-            )
-            cur.execute(
-                sql.SQL("ALTER TABLE {}.{} RENAME TO {}").format(
-                    sql.Identifier(target_schema),
-                    sql.Identifier(stage_name),
-                    sql.Identifier(tgt_table),
-                )
-            )
-            if meta.pk_columns:
-                desired_pkey = truncate_pg_identifier(tgt_table, suffix="_pkey")
-                cur.execute(
-                    sql.SQL("ALTER TABLE {}.{} RENAME CONSTRAINT {} TO {}").format(
-                        sql.Identifier(target_schema),
-                        sql.Identifier(tgt_table),
-                        sql.Identifier(f"{stage_name}_pkey"),
-                        sql.Identifier(desired_pkey),
-                    )
-                )
-            _apply_grants(cur, target_schema, tgt_table, grants)
+            _swap_stage_into_target(cur, target_schema, tgt_table, stage_name, meta)
     wh_conn.commit()
     return copied
+
+
+# --- Chunked copies of large tables -------------------------------------------
+#
+# A single COPY of a table with tens of millions of rows cannot finish inside
+# the source and warehouse statement timeouts (5 minutes each), and a run is
+# killed after 30 minutes. Tables with a single integer primary key and at
+# least ``copy_chunk_rows`` live rows are therefore copied in key order, one
+# range of ``copy_chunk_rows`` rows at a time:
+#
+#   SELECT ... WHERE pk > <last copied pk> ORDER BY pk LIMIT <chunk rows>
+#
+# Each range is its own source COPY and its own warehouse transaction, which
+# also records how far the copy got in ``ops.orchard_chunked_copy_progress``.
+# When the database's budget for the run (``chunked_copy_budget_s``) is used up
+# the copy stops after the current range and the next run resumes from the
+# recorded key. A rebuild fills a staging table in ``ops`` and swaps it in only
+# after the last range, so readers keep the old table until then. A reconcile
+# upserts each range into the live table and deletes the target rows in that
+# key range the source no longer has; the first range has no lower bound and
+# the last none above, so together the ranges cover every key.
+
+CHUNK_MODE_REBUILD = "rebuild"
+CHUNK_MODE_RECONCILE = "reconcile"
+
+
+@dataclass(frozen=True)
+class ChunkedCopyPlan:
+    database_id: str
+    source_schema: str
+    table_name: str
+    pk_column: str
+    chunk_rows: int
+    deadline: float | None  # time.monotonic() value; None means no budget
+    progress: ChunkedCopyProgress | None
+    # For incremental_updated_at tables: the column whose source maximum is
+    # read before the first range, so changes made during a copy that spans
+    # runs are picked up by the next incremental pass.
+    watermark_column: str | None = None
+
+
+@dataclass(frozen=True)
+class ChunkedCopyOutcome:
+    complete: bool
+    rows_copied: int
+    rows_deleted: int
+    last_pk: int | None
+    start_watermark: str | None
+
+
+def chunk_pk_column(meta: TableMetadata) -> str | None:
+    """Return the primary-key column a chunked copy can key on, if the table has one.
+
+    Only a single, unredacted integer primary key qualifies: integer order is
+    the same in the source and the warehouse, so key ranges line up exactly.
+    """
+    if len(meta.pk_columns) != 1:
+        return None
+    col = meta.column_map.get(meta.pk_columns[0])
+    if col is None or col.redact_rules or col.needs_text_cast:
+        return None
+    if normalize_pg_base_type(col.pg_type) not in _INTEGER_PK_TYPES:
+        return None
+    return col.name
+
+
+def plan_chunked_copy(
+    meta: TableMetadata,
+    stats: TableStats,
+    settings: SyncSettings,
+    *,
+    database_id: str,
+    progress: ChunkedCopyProgress | None,
+    deadline: float | None,
+    watermark_column: str | None = None,
+) -> ChunkedCopyPlan | None:
+    """Return a chunked-copy plan for a large keyed table (or one with a copy in progress)."""
+    pk_col = chunk_pk_column(meta)
+    if pk_col is None:
+        return None
+    if stats.n_live_tup < settings.copy_chunk_rows and progress is None:
+        return None
+    return ChunkedCopyPlan(
+        database_id=database_id,
+        source_schema=stats.schema_name,
+        table_name=stats.table_name,
+        pk_column=pk_col,
+        chunk_rows=settings.copy_chunk_rows,
+        deadline=deadline,
+        progress=progress,
+        watermark_column=watermark_column,
+    )
+
+
+def _chunk_select(meta: TableMetadata, pk_col: str, after_pk: int | None, limit: int) -> sql.Composable:
+    where = (
+        sql.SQL(" WHERE {} > {}").format(sql.Identifier(pk_col), sql.Literal(int(after_pk)))
+        if after_pk is not None
+        else sql.SQL("")
+    )
+    return sql.SQL("SELECT {} FROM {}.{}{} ORDER BY {} LIMIT {}").format(
+        sql.SQL(", ").join(_select_expr(c) for c in meta.columns),
+        sql.Identifier(meta.schema_name),
+        sql.Identifier(meta.table_name),
+        where,
+        sql.Identifier(pk_col),
+        sql.Literal(int(limit)),
+    )
+
+
+def _pk_range_condition(alias: str | None, pk_col: str, after_pk: int | None, upto_pk: int | None) -> sql.Composable:
+    ident = (
+        sql.SQL("{}.{}").format(sql.Identifier(alias), sql.Identifier(pk_col))
+        if alias
+        else sql.Identifier(pk_col)
+    )
+    parts: list[sql.Composable] = []
+    if after_pk is not None:
+        parts.append(sql.SQL("{} > {}").format(ident, sql.Literal(int(after_pk))))
+    if upto_pk is not None:
+        parts.append(sql.SQL("{} <= {}").format(ident, sql.Literal(int(upto_pk))))
+    if not parts:
+        return sql.SQL("TRUE")
+    return sql.SQL(" AND ").join(parts)
+
+
+def _count_and_max_pk(cur: Any, table: sql.Composable, pk_col: str, after_pk: int | None) -> tuple[int, int | None]:
+    cur.execute(
+        sql.SQL("SELECT count(*), max({}) FROM {} WHERE {}").format(
+            sql.Identifier(pk_col),
+            table,
+            _pk_range_condition(None, pk_col, after_pk, None),
+        )
+    )
+    row = cur.fetchone()
+    return int(row[0]), (int(row[1]) if row[1] is not None else None)
+
+
+def _source_max_text(src_conn: Any, meta: TableMetadata, col_name: str) -> str | None:
+    with src_conn.cursor() as cur:
+        cur.execute(
+            sql.SQL("SELECT MAX({})::text FROM {}.{}").format(
+                sql.Identifier(col_name),
+                sql.Identifier(meta.schema_name),
+                sql.Identifier(meta.table_name),
+            )
+        )
+        row = cur.fetchone()
+    return row[0] if row and row[0] is not None else None
+
+
+def _budget_spent(plan: ChunkedCopyPlan, chunks_done: int) -> bool:
+    # Always finish at least one range per run so every run makes progress.
+    return chunks_done > 0 and plan.deadline is not None and time.monotonic() >= plan.deadline
+
+
+def _rebuild_via_ops_staging_chunked(
+    src_conn: Any,
+    wh_conn: Any,
+    target_schema: str,
+    tgt_table: str,
+    meta: TableMetadata,
+    plan: ChunkedCopyPlan,
+    *,
+    copy_timeout_ms: int | None = None,
+) -> ChunkedCopyOutcome:
+    """Rebuild a large table range by range into ``ops``, resuming earlier runs' work."""
+    stage_name = _chunked_stage_name(target_schema, tgt_table, meta)
+    stage_ref = sql.SQL("ops.{}").format(sql.Identifier(stage_name))
+    dest_cols = tuple(c.name for c in meta.columns)
+    if not getattr(wh_conn, "autocommit", False):
+        wh_conn.rollback()
+
+    progress = plan.progress
+    resumable = (
+        progress is not None
+        and progress.mode == CHUNK_MODE_REBUILD
+        and progress.schema_hash == meta.schema_hash
+        and progress.stage_table == stage_name
+        and _warehouse_table_exists(wh_conn, "ops", stage_name)
+    )
+    if resumable:
+        assert progress is not None
+        logger.info(
+            "Resuming chunked rebuild of %s.%s after %s=%s (%d rows so far)",
+            target_schema,
+            tgt_table,
+            plan.pk_column,
+            progress.last_pk,
+            progress.rows_copied,
+        )
+    else:
+        _drop_stage_tables(wh_conn, target_schema, tgt_table)
+        start_wm = _source_max_text(src_conn, meta, plan.watermark_column) if plan.watermark_column else None
+        progress = ChunkedCopyProgress(
+            database_id=plan.database_id,
+            source_schema=plan.source_schema,
+            table_name=plan.table_name,
+            mode=CHUNK_MODE_REBUILD,
+            schema_hash=meta.schema_hash,
+            stage_table=stage_name,
+            last_pk=None,
+            rows_copied=0,
+            rows_deleted=0,
+            start_watermark=start_wm,
+        )
+        with wh_conn.cursor() as cur:
+            cur.execute(_create_table_sql("ops", stage_name, meta, temp=False, include_pk=True))
+            delete_chunked_copy_progress(cur, plan.database_id, plan.source_schema, plan.table_name)
+            write_chunked_copy_progress(cur, progress)
+        wh_conn.commit()
+    assert progress is not None
+
+    last_pk = progress.last_pk
+    rows = progress.rows_copied
+    chunks_done = 0
+    while True:
+        if _budget_spent(plan, chunks_done):
+            logger.info(
+                "Chunked rebuild of %s.%s paused at %s=%s (%d rows); resumes next run",
+                target_schema,
+                tgt_table,
+                plan.pk_column,
+                last_pk,
+                rows,
+            )
+            return ChunkedCopyOutcome(False, rows, 0, last_pk, progress.start_watermark)
+        with tempfile.SpooledTemporaryFile(max_size=_SPOOLED_MAX_BYTES, mode="w+b") as buf:
+            _spool_source_copy(
+                src_conn,
+                _chunk_select(meta, plan.pk_column, last_pk, plan.chunk_rows),
+                buf,
+                copy_timeout_ms=copy_timeout_ms,
+            )
+            with wh_conn.cursor() as cur:
+                _copy_buf_to_warehouse(cur, stage_ref, dest_cols, buf)
+                n, chunk_max = _count_and_max_pk(cur, stage_ref, plan.pk_column, last_pk)
+                if chunk_max is not None:
+                    last_pk = chunk_max
+                rows += n
+                progress = replace(progress, last_pk=last_pk, rows_copied=rows)
+                write_chunked_copy_progress(cur, progress)
+        wh_conn.commit()
+        chunks_done += 1
+        if n < plan.chunk_rows:
+            break
+
+    with wh_conn.cursor() as cur:
+        _swap_stage_into_target(cur, target_schema, tgt_table, stage_name, meta)
+        delete_chunked_copy_progress(cur, plan.database_id, plan.source_schema, plan.table_name)
+    wh_conn.commit()
+    return ChunkedCopyOutcome(True, rows, 0, last_pk, progress.start_watermark)
+
+
+def _sync_full_in_place_chunked(
+    src_conn: Any,
+    wh_conn: Any,
+    target_schema: str,
+    tgt_table: str,
+    meta: TableMetadata,
+    plan: ChunkedCopyPlan,
+    *,
+    copy_timeout_ms: int | None = None,
+) -> ChunkedCopyOutcome:
+    """Reconcile a large keyed table in place, one primary-key range per transaction."""
+    temp_name = f"__orchard_full_{hashlib.sha256(f'{target_schema}.{tgt_table}'.encode()).hexdigest()[:12]}"
+    temp_ref = sql.Identifier(temp_name)
+    dest_cols = tuple(c.name for c in meta.columns)
+    pk = sql.Identifier(plan.pk_column)
+    if not getattr(wh_conn, "autocommit", False):
+        wh_conn.rollback()
+
+    progress = plan.progress
+    resumable = (
+        progress is not None
+        and progress.mode == CHUNK_MODE_RECONCILE
+        and progress.schema_hash == meta.schema_hash
+    )
+    if resumable:
+        assert progress is not None
+        logger.info(
+            "Resuming chunked reconcile of %s.%s after %s=%s",
+            target_schema,
+            tgt_table,
+            plan.pk_column,
+            progress.last_pk,
+        )
+    else:
+        _drop_stage_tables(wh_conn, target_schema, tgt_table)
+        start_wm = _source_max_text(src_conn, meta, plan.watermark_column) if plan.watermark_column else None
+        progress = ChunkedCopyProgress(
+            database_id=plan.database_id,
+            source_schema=plan.source_schema,
+            table_name=plan.table_name,
+            mode=CHUNK_MODE_RECONCILE,
+            schema_hash=meta.schema_hash,
+            stage_table=None,
+            last_pk=None,
+            rows_copied=0,
+            rows_deleted=0,
+            start_watermark=start_wm,
+        )
+        with wh_conn.cursor() as cur:
+            delete_chunked_copy_progress(cur, plan.database_id, plan.source_schema, plan.table_name)
+            write_chunked_copy_progress(cur, progress)
+        wh_conn.commit()
+    assert progress is not None
+
+    last_pk = progress.last_pk
+    upserted_total = progress.rows_copied
+    deleted_total = progress.rows_deleted
+    chunks_done = 0
+    while True:
+        if _budget_spent(plan, chunks_done):
+            logger.info(
+                "Chunked reconcile of %s.%s paused at %s=%s; resumes next run",
+                target_schema,
+                tgt_table,
+                plan.pk_column,
+                last_pk,
+            )
+            return ChunkedCopyOutcome(False, upserted_total, deleted_total, last_pk, progress.start_watermark)
+        with tempfile.SpooledTemporaryFile(max_size=_SPOOLED_MAX_BYTES, mode="w+b") as buf:
+            _spool_source_copy(
+                src_conn,
+                _chunk_select(meta, plan.pk_column, last_pk, plan.chunk_rows),
+                buf,
+                copy_timeout_ms=copy_timeout_ms,
+            )
+            with wh_conn.cursor() as cur:
+                cur.execute(_create_table_sql(None, temp_name, meta, temp=True, include_pk=False))
+                _copy_buf_to_warehouse(cur, temp_ref, dest_cols, buf)
+                n, chunk_max = _count_and_max_pk(cur, temp_ref, plan.pk_column, None)
+                is_last = n < plan.chunk_rows
+                upserted_total += _upsert_from_temp(cur, target_schema, tgt_table, temp_name, meta)
+                cur.execute(sql.SQL("CREATE INDEX ON {} ({})").format(temp_ref, pk))
+                cur.execute(sql.SQL("ANALYZE {}").format(temp_ref))
+                # The range this chunk covers: (last_pk, chunk_max], open-ended
+                # above for the last chunk so rows past the source's end go too.
+                upto = None if is_last else chunk_max
+                cur.execute(
+                    sql.SQL(
+                        "DELETE FROM {}.{} AS t WHERE {} "
+                        "AND NOT EXISTS (SELECT 1 FROM {} AS s WHERE s.{} = t.{})"
+                    ).format(
+                        sql.Identifier(target_schema),
+                        sql.Identifier(tgt_table),
+                        _pk_range_condition("t", plan.pk_column, last_pk, upto),
+                        temp_ref,
+                        pk,
+                        pk,
+                    )
+                )
+                deleted_total += max(0, cur.rowcount)
+                if chunk_max is not None:
+                    last_pk = chunk_max
+                if is_last:
+                    delete_chunked_copy_progress(cur, plan.database_id, plan.source_schema, plan.table_name)
+                else:
+                    progress = replace(
+                        progress, last_pk=last_pk, rows_copied=upserted_total, rows_deleted=deleted_total
+                    )
+                    write_chunked_copy_progress(cur, progress)
+        wh_conn.commit()
+        chunks_done += 1
+        if is_last:
+            return ChunkedCopyOutcome(True, upserted_total, deleted_total, last_pk, progress.start_watermark)
 
 
 def _ensure_target_table_compatible(
@@ -923,16 +1367,30 @@ def _ensure_target_table_compatible(
     meta: TableMetadata,
     *,
     copy_timeout_ms: int | None = None,
-) -> tuple[bool, int]:
+    chunk_plan: ChunkedCopyPlan | None = None,
+) -> tuple[bool, int, ChunkedCopyOutcome | None]:
     """Ensure the target table exists with compatible columns & PK.
 
-    Returns ``(was_rebuilt, rows_copied_if_rebuilt)``. Additive safe columns
-    are applied in place via ``ALTER TABLE ADD COLUMN IF NOT EXISTS`` (preserving
-    OID, views, and grants). Missing tables or incompatible type/PK/column drops
-    trigger a clean atomic rebuild via ``ops`` staging.
+    Returns ``(was_rebuilt, rows_copied_if_rebuilt, chunked_outcome)``. Additive
+    safe columns are applied in place via ``ALTER TABLE ADD COLUMN IF NOT EXISTS``
+    (preserving OID, views, and grants). Missing tables or incompatible
+    type/PK/column drops trigger a clean atomic rebuild via ``ops`` staging;
+    with ``chunk_plan`` the rebuild is chunked and ``chunked_outcome`` says
+    whether it finished in this run (the old table stays until it does).
     """
-    existing = _existing_target_columns(wh_conn, target_schema, tgt_table)
-    if existing is None:
+
+    def _rebuild() -> tuple[bool, int, ChunkedCopyOutcome | None]:
+        if chunk_plan is not None:
+            outcome = _rebuild_via_ops_staging_chunked(
+                src_conn,
+                wh_conn,
+                target_schema,
+                tgt_table,
+                meta,
+                chunk_plan,
+                copy_timeout_ms=copy_timeout_ms,
+            )
+            return True, outcome.rows_copied, outcome
         copied = _rebuild_via_ops_staging(
             src_conn,
             wh_conn,
@@ -941,7 +1399,11 @@ def _ensure_target_table_compatible(
             meta,
             copy_timeout_ms=copy_timeout_ms,
         )
-        return True, copied
+        return True, copied, None
+
+    existing = _existing_target_columns(wh_conn, target_schema, tgt_table)
+    if existing is None:
+        return _rebuild()
 
     existing_pk = _existing_target_pk(wh_conn, target_schema, tgt_table)
     desired_map = meta.column_map
@@ -952,15 +1414,7 @@ def _ensure_target_table_compatible(
         if name in existing
     )
     if removed_cols or type_changed or existing_pk != meta.pk_columns:
-        copied = _rebuild_via_ops_staging(
-            src_conn,
-            wh_conn,
-            target_schema,
-            tgt_table,
-            meta,
-            copy_timeout_ms=copy_timeout_ms,
-        )
-        return True, copied
+        return _rebuild()
 
     added_cols = [col for col in meta.columns if col.name not in existing]
     if added_cols:
@@ -974,7 +1428,7 @@ def _ensure_target_table_compatible(
                     )
                 )
         wh_conn.commit()
-    return False, 0
+    return False, 0, None
 
 
 def _sync_full_in_place(
@@ -1109,42 +1563,81 @@ def _sync_incremental_append_id(
     last_watermark: str,
     *,
     copy_timeout_ms: int | None = None,
-) -> tuple[int, str | None]:
+    chunk_rows: int | None = None,
+    deadline: float | None = None,
+) -> tuple[int, str | None, bool]:
+    """Append rows with ``pk_col`` above the watermark.
+
+    Returns ``(rows_inserted, new_watermark, caught_up)``.
+
+    With ``chunk_rows`` the new rows are read in key order, ``chunk_rows`` at a
+    time, one warehouse transaction each, until a short range shows the source
+    is exhausted or ``deadline`` passes (after at least one range). Stopping
+    early is safe: the next run continues from the warehouse's new maximum key
+    (``caught_up`` is False then).
+    """
     temp_name = f"__orchard_app_{hashlib.sha256(f'{target_schema}.{tgt_table}'.encode()).hexdigest()[:12]}"
     dest_cols = tuple(c.name for c in meta.columns)
-    src_select = sql.SQL("SELECT {} FROM {}.{} WHERE {} > {}::bigint").format(
-        sql.SQL(", ").join(_select_expr(c) for c in meta.columns),
-        sql.Identifier(meta.schema_name),
-        sql.Identifier(meta.table_name),
-        sql.Identifier(pk_col),
-        sql.Literal(int(last_watermark)),
-    )
+    col_idents = sql.SQL(", ").join(sql.Identifier(c.name) for c in meta.columns)
+    after = int(last_watermark)
+    inserted_total = 0
+    chunks_done = 0
+    caught_up = False
+    while True:
+        if chunk_rows is not None and chunks_done > 0 and deadline is not None and time.monotonic() >= deadline:
+            logger.info(
+                "Append-only catch-up of %s.%s paused at %s=%s; resumes next run",
+                target_schema,
+                tgt_table,
+                pk_col,
+                after,
+            )
+            break
+        src_select = sql.SQL("SELECT {} FROM {}.{} WHERE {} > {}::bigint").format(
+            sql.SQL(", ").join(_select_expr(c) for c in meta.columns),
+            sql.Identifier(meta.schema_name),
+            sql.Identifier(meta.table_name),
+            sql.Identifier(pk_col),
+            sql.Literal(after),
+        )
+        if chunk_rows is not None:
+            src_select = sql.SQL("{} ORDER BY {} LIMIT {}").format(
+                src_select, sql.Identifier(pk_col), sql.Literal(int(chunk_rows))
+            )
+        with wh_conn.cursor() as cur:
+            cur.execute(_create_table_sql(None, temp_name, meta, temp=True, include_pk=False))
+            _stream_copy_query(
+                src_conn,
+                cur,
+                src_select,
+                sql.Identifier(temp_name),
+                dest_cols,
+                copy_timeout_ms=copy_timeout_ms,
+            )
+            n, chunk_max = _count_and_max_pk(cur, sql.Identifier(temp_name), pk_col, None)
+            cur.execute(
+                sql.SQL("INSERT INTO {}.{} ({}) SELECT {} FROM {} ON CONFLICT ({}) DO NOTHING").format(
+                    sql.Identifier(target_schema),
+                    sql.Identifier(tgt_table),
+                    col_idents,
+                    col_idents,
+                    sql.Identifier(temp_name),
+                    sql.Identifier(pk_col),
+                )
+            )
+            inserted_total += max(0, cur.rowcount)
+        wh_conn.commit()
+        chunks_done += 1
+        if chunk_max is not None:
+            after = max(after, chunk_max)
+        if chunk_rows is None or n < chunk_rows:
+            caught_up = True
+            break
 
     with wh_conn.cursor() as cur:
-        cur.execute(_create_table_sql(None, temp_name, meta, temp=True, include_pk=False))
-        _stream_copy_query(
-            src_conn,
-            cur,
-            src_select,
-            sql.Identifier(temp_name),
-            dest_cols,
-            copy_timeout_ms=copy_timeout_ms,
-        )
-        col_idents = sql.SQL(", ").join(sql.Identifier(c.name) for c in meta.columns)
-        cur.execute(
-            sql.SQL("INSERT INTO {}.{} ({}) SELECT {} FROM {} ON CONFLICT ({}) DO NOTHING").format(
-                sql.Identifier(target_schema),
-                sql.Identifier(tgt_table),
-                col_idents,
-                col_idents,
-                sql.Identifier(temp_name),
-                sql.Identifier(pk_col),
-            )
-        )
-        inserted = max(0, cur.rowcount)
         new_watermark = _fetch_max_watermark(cur, target_schema, tgt_table, pk_col)
     wh_conn.commit()
-    return inserted, new_watermark
+    return inserted_total, new_watermark, caught_up
 
 
 def _sync_one_table(
@@ -1164,6 +1657,8 @@ def _sync_one_table(
     approval: TableApproval | None = None,
     live_columns: dict[str, str] | None = None,
     existing_status: TableStatusRecord | None = None,
+    copy_deadline: float | None = None,
+    chunk_progress: ChunkedCopyProgress | None = None,
 ) -> TableSyncResult:
     tgt_table = target_table_name(stats.schema_name, stats.table_name)
     live_fp = (
@@ -1562,29 +2057,133 @@ def _sync_one_table(
 
     read_conn = copy_conn or src_conn
     copy_timeout_ms = settings.source_copy_statement_timeout_ms
-    rebuilt, rebuilt_rows = _ensure_target_table_compatible(
+    chunk_plan = plan_chunked_copy(
+        meta,
+        stats,
+        settings,
+        database_id=target.database_id,
+        progress=chunk_progress,
+        deadline=copy_deadline,
+        watermark_column=(
+            plan.watermark_column if plan.strategy == STRATEGY_INCREMENTAL_UPDATED_AT else None
+        ),
+    )
+    if chunk_progress is not None and chunk_plan is None:
+        # The table no longer qualifies for a chunked copy (its key changed):
+        # forget the unfinished one so it stops marking the table as due.
+        _drop_stage_tables(wh_conn, target.target_schema, tgt_table)
+        with wh_conn.cursor() as cur:
+            delete_chunked_copy_progress(cur, target.database_id, stats.schema_name, stats.table_name)
+        wh_conn.commit()
+        chunk_progress = None
+    rebuilt, rebuilt_rows, chunk_outcome = _ensure_target_table_compatible(
         read_conn,
         wh_conn,
         target.target_schema,
         tgt_table,
         meta,
         copy_timeout_ms=copy_timeout_ms,
+        chunk_plan=chunk_plan,
     )
 
     rows_synced = 0
     rows_deleted = 0
     new_watermark = prev.last_watermark if prev else None
     did_full_reconcile = False
+    counters = stats  # change counters recorded with this pass
+    updated_at_incremental_ok = (
+        plan.strategy == STRATEGY_INCREMENTAL_UPDATED_AT
+        and prev is not None
+        and prev.last_watermark is not None
+        and bool(plan.watermark_column)
+    )
+    append_id_incremental_ok = (
+        stats_reliable
+        and plan.strategy == STRATEGY_INCREMENTAL_APPEND_ID
+        and prev is not None
+        and prev.last_watermark is not None
+        and bool(plan.watermark_column)
+        and stats.n_tup_upd == prev.last_n_tup_upd
+        and stats.n_tup_del == prev.last_n_tup_del
+    )
+    needs_full_copy = (
+        reconcile_due
+        or stats_reset_changed
+        or prev is None
+        or prev.schema_hash != meta.schema_hash
+        or approval_changed
+        or (chunk_progress is not None and chunk_progress.mode == CHUNK_MODE_RECONCILE)
+        or not (updated_at_incremental_ok or append_id_incremental_ok)
+    )
 
-    if rebuilt:
-        rows_synced = rebuilt_rows
+    if not rebuilt and needs_full_copy and chunk_plan is not None:
+        chunk_outcome = _sync_full_in_place_chunked(
+            read_conn,
+            wh_conn,
+            target.target_schema,
+            tgt_table,
+            meta,
+            chunk_plan,
+            copy_timeout_ms=copy_timeout_ms,
+        )
+
+    if chunk_outcome is not None and not chunk_outcome.complete:
+        # The run's budget ran out part-way through a chunked copy. What is done
+        # is committed and the next run resumes it. Table state and status stay
+        # as they were until it finishes (for a rebuild, readers keep the old
+        # table until the swap).
+        return TableSyncResult(
+            source_schema=stats.schema_name,
+            table_name=stats.table_name,
+            target_table=tgt_table,
+            action="copy_in_progress",
+            strategy=plan.strategy,
+            rows_synced=chunk_outcome.rows_copied,
+            rows_deleted=chunk_outcome.rows_deleted,
+            excluded_columns=meta.excluded_columns,
+            reason=(
+                f"chunked_{CHUNK_MODE_REBUILD if rebuilt else CHUNK_MODE_RECONCILE}_in_progress: "
+                f"{chunk_outcome.rows_copied} rows through "
+                f"{chunk_plan.pk_column if chunk_plan else 'pk'}={chunk_outcome.last_pk}"
+            ),
+        )
+
+    if rebuilt or chunk_outcome is not None:
+        if chunk_outcome is not None:
+            rows_synced, rows_deleted = chunk_outcome.rows_copied, chunk_outcome.rows_deleted
+        else:
+            rows_synced = rebuilt_rows
         did_full_reconcile = True
-        if plan.watermark_column:
+        if (
+            chunk_outcome is not None
+            and chunk_outcome.start_watermark is not None
+            and plan.strategy == STRATEGY_INCREMENTAL_UPDATED_AT
+            and plan.watermark_column
+        ):
+            # A chunked copy that spans runs is not one snapshot: a row changed
+            # after its range was copied keeps its old values here, and its new
+            # updated_at can be below the copy's maximum. Re-read everything
+            # changed since the source maximum taken before the first range
+            # (an indexed range read) before trusting the watermark.
+            caught_up, _, new_watermark = _sync_incremental_updated_at(
+                read_conn,
+                wh_conn,
+                target.target_schema,
+                tgt_table,
+                meta,
+                plan.watermark_column,
+                chunk_outcome.start_watermark,
+                settings.watermark_overlap_s,
+                check_deletes=False,
+                copy_timeout_ms=copy_timeout_ms,
+            )
+            rows_synced += caught_up
+        elif plan.watermark_column:
             with wh_conn.cursor() as cur:
                 new_watermark = _fetch_max_watermark(
                     cur, target.target_schema, tgt_table, plan.watermark_column
                 )
-    elif reconcile_due or stats_reset_changed or prev is None or prev.schema_hash != meta.schema_hash or approval_changed:
+    elif needs_full_copy:
         rows_synced, rows_deleted = _sync_full_in_place(
             read_conn,
             wh_conn,
@@ -1599,7 +2198,8 @@ def _sync_one_table(
                 new_watermark = _fetch_max_watermark(
                     cur, target.target_schema, tgt_table, plan.watermark_column
                 )
-    elif plan.strategy == STRATEGY_INCREMENTAL_UPDATED_AT and prev.last_watermark is not None and plan.watermark_column:
+    elif updated_at_incremental_ok:
+        assert prev is not None and prev.last_watermark is not None and plan.watermark_column
         deletes_changed = (not stats_reliable) or (stats.n_tup_del != prev.last_n_tup_del)
         rows_synced, rows_deleted, new_watermark = _sync_incremental_updated_at(
             read_conn,
@@ -1613,15 +2213,9 @@ def _sync_one_table(
             check_deletes=deletes_changed,
             copy_timeout_ms=copy_timeout_ms,
         )
-    elif (
-        stats_reliable
-        and plan.strategy == STRATEGY_INCREMENTAL_APPEND_ID
-        and prev.last_watermark is not None
-        and plan.watermark_column
-        and stats.n_tup_upd == prev.last_n_tup_upd
-        and stats.n_tup_del == prev.last_n_tup_del
-    ):
-        rows_synced, new_watermark = _sync_incremental_append_id(
+    else:
+        assert prev is not None and prev.last_watermark is not None and plan.watermark_column
+        rows_synced, new_watermark, caught_up = _sync_incremental_append_id(
             read_conn,
             wh_conn,
             target.target_schema,
@@ -1630,22 +2224,20 @@ def _sync_one_table(
             plan.watermark_column,
             prev.last_watermark,
             copy_timeout_ms=copy_timeout_ms,
+            chunk_rows=settings.copy_chunk_rows,
+            deadline=copy_deadline,
         )
-    else:
-        rows_synced, rows_deleted = _sync_full_in_place(
-            read_conn,
-            wh_conn,
-            target.target_schema,
-            tgt_table,
-            meta,
-            copy_timeout_ms=copy_timeout_ms,
-        )
-        did_full_reconcile = True
-        if plan.watermark_column:
-            with wh_conn.cursor() as cur:
-                new_watermark = _fetch_max_watermark(
-                    cur, target.target_schema, tgt_table, plan.watermark_column
-                )
+        if not caught_up:
+            # Keep the counters of the last complete pass, so the next run sees
+            # a change and appends the rest even if nothing new arrives.
+            counters = TableStats(
+                stats.schema_name,
+                stats.table_name,
+                prev.last_n_tup_ins,
+                prev.last_n_tup_upd,
+                prev.last_n_tup_del,
+                prev.last_live_tup,
+            )
 
     _ensure_table_comment(
         wh_conn,
@@ -1669,10 +2261,10 @@ def _sync_one_table(
             pk_columns=meta.pk_columns,
             watermark_column=plan.watermark_column,
             last_watermark=new_watermark,
-            last_n_tup_ins=stats.n_tup_ins,
-            last_n_tup_upd=stats.n_tup_upd,
-            last_n_tup_del=stats.n_tup_del,
-            last_live_tup=stats.n_live_tup,
+            last_n_tup_ins=counters.n_tup_ins,
+            last_n_tup_upd=counters.n_tup_upd,
+            last_n_tup_del=counters.n_tup_del,
+            last_live_tup=counters.n_live_tup,
             schema_hash=meta.schema_hash,
             excluded_columns=meta.excluded_columns,
             excluded_reason=None,
@@ -1724,7 +2316,7 @@ def _needs_data_copy(
     *,
     db_approval: TableApproval | None,
     table_approvals: dict[tuple[str, str], TableApproval],
-    reconcile_due: bool,
+    reconcile_due_keys: set[tuple[str, str]],
     stats_reset_changed: bool,
     stats_reliable: bool,
 ) -> bool:
@@ -1739,7 +2331,7 @@ def _needs_data_copy(
             prev is None
             or prev.approval_id != approval.approval_id
             or prev.approval_version != approval.version
-            or reconcile_due
+            or key in reconcile_due_keys
             or stats_reset_changed
             or not stats_reliable
         ):
@@ -2046,6 +2638,17 @@ def sync_target(
         reconcile_due = force_reconcile or is_reconcile_due(
             prev_db_state, stats_reset, run_now, settings
         )
+        chunk_progress_by_table = load_chunked_copy_progress(wh_conn, target.database_id)
+        # Chunked copies of large tables stop for this run once this passes.
+        copy_deadline = started + settings.chunked_copy_budget_s
+        reconcile_due_keys = {
+            key
+            for key in source_tables
+            if force_reconcile
+            or stats_reset_changed
+            or key in chunk_progress_by_table
+            or is_table_reconcile_due(prev_tables.get(key), run_now, settings)
+        }
 
         # Offload bulk COPY to the -ro replica only when direct-connected and
         # verified caught up to the primary's WAL LSN captured during probe.
@@ -2057,7 +2660,7 @@ def sync_target(
                 prev_tables,
                 db_approval=db_approval,
                 table_approvals=table_approvals,
-                reconcile_due=reconcile_due,
+                reconcile_due_keys=reconcile_due_keys,
                 stats_reset_changed=stats_reset_changed,
                 stats_reliable=stats_reliable,
             )
@@ -2169,7 +2772,7 @@ def sync_target(
                     prev_state,
                     settings,
                     now=run_now,
-                    reconcile_due=reconcile_due,
+                    reconcile_due=key in reconcile_due_keys,
                     stats_reset_changed=stats_reset_changed,
                     stats_reliable=stats_reliable,
                     copy_conn=ro_conn,
@@ -2177,6 +2780,8 @@ def sync_target(
                     approval=table_app,
                     live_columns=live_cols,
                     existing_status=existing_st,
+                    copy_deadline=copy_deadline,
+                    chunk_progress=chunk_progress_by_table.get(key),
                 )
                 results.append(res)
             except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
@@ -2217,7 +2822,7 @@ def sync_target(
                             prev_state,
                             settings,
                             now=run_now,
-                            reconcile_due=reconcile_due,
+                            reconcile_due=key in reconcile_due_keys,
                             stats_reset_changed=stats_reset_changed,
                             stats_reliable=stats_reliable,
                             copy_conn=ro_conn,
@@ -2225,6 +2830,8 @@ def sync_target(
                             approval=table_app,
                             live_columns=live_cols,
                             existing_status=existing_st,
+                            copy_deadline=copy_deadline,
+                            chunk_progress=load_chunked_copy_progress(wh_conn, target.database_id).get(key),
                         )
                         results.append(res)
                         continue
@@ -2362,7 +2969,13 @@ def sync_target(
                     if (reconcile_due and not has_errors)
                     else (prev_db_state.last_reconciled_at if prev_db_state else (None if has_errors else run_now))
                 ),
-                last_stats_reset=stats_reset if not has_errors else (prev_db_state.last_stats_reset if prev_db_state else None),
+                # Record the new stats_reset even when a table failed: every table
+                # that synced this run already had its full pass, and a failed
+                # table keeps an error status, which sends it through a full pass
+                # on its next try. Holding the old value back would instead mark
+                # stats_reset_changed on every run and copy every table in full
+                # each time until the failing table recovered.
+                last_stats_reset=stats_reset,
                 table_count=active_table_count,
                 rows_synced_last_run=rows_synced,
                 last_duration_ms=duration_ms,

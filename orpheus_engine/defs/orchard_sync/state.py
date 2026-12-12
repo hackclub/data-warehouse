@@ -15,6 +15,27 @@ from .config import OrchardSyncTarget, decrypt_password, encrypt_password
 TARGETS_TABLE = "private.orchard_sync_targets"
 DB_STATE_TABLE = "ops.orchard_sync_state"
 TABLE_STATE_TABLE = "ops.orchard_table_sync_state"
+# Progress of a chunked copy (a large table copied in primary-key ranges, one
+# transaction per range) that may span several sync runs. See engine.py.
+CHUNK_PROGRESS_TABLE = "ops.orchard_chunked_copy_progress"
+
+_CHUNK_PROGRESS_DDL = f"""
+    CREATE TABLE IF NOT EXISTS {CHUNK_PROGRESS_TABLE} (
+        database_id TEXT NOT NULL,
+        source_schema TEXT NOT NULL,
+        table_name TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        schema_hash TEXT NOT NULL,
+        stage_table TEXT,
+        last_pk BIGINT,
+        rows_copied BIGINT NOT NULL DEFAULT 0,
+        rows_deleted BIGINT NOT NULL DEFAULT 0,
+        start_watermark TEXT,
+        started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (database_id, source_schema, table_name)
+    )
+"""
 
 
 @dataclass(frozen=True)
@@ -72,12 +93,15 @@ def ensure_orchard_sync_schema(conn: Any) -> None:
             SELECT
                 to_regclass(%s) IS NOT NULL,
                 to_regclass(%s) IS NOT NULL,
+                to_regclass(%s) IS NOT NULL,
                 to_regclass(%s) IS NOT NULL
             """,
-            (TARGETS_TABLE, DB_STATE_TABLE, TABLE_STATE_TABLE),
+            (TARGETS_TABLE, DB_STATE_TABLE, TABLE_STATE_TABLE, CHUNK_PROGRESS_TABLE),
         )
-        has_targets, has_db_state, has_tbl_state = cur.fetchone()
+        has_targets, has_db_state, has_tbl_state, has_progress = cur.fetchone()
         if has_targets and has_db_state and has_tbl_state:
+            if not has_progress:
+                cur.execute(_CHUNK_PROGRESS_DDL)
             # Read-only check unless RLS is somehow off; raises on FORCE or stray policy.
             ensure_row_security(cur, "private", "orchard_sync_targets")
             cur.execute(
@@ -179,6 +203,7 @@ def ensure_orchard_sync_schema(conn: Any) -> None:
             )
             """
         )
+        cur.execute(_CHUNK_PROGRESS_DDL)
     conn.commit()
 
 
@@ -549,3 +574,103 @@ def delete_table_state(conn: Any, database_id: str, source_schema: str, table_na
             (database_id, source_schema, table_name),
         )
     conn.commit()
+
+
+@dataclass(frozen=True)
+class ChunkedCopyProgress:
+    """Where an unfinished chunked copy of one table stopped.
+
+    ``mode`` is ``"rebuild"`` (rows go into ``stage_table`` in ``ops``, swapped
+    in at the end) or ``"reconcile"`` (rows are reconciled into the live target
+    table range by range). ``last_pk`` is the highest primary key already
+    copied; ``None`` means no range has finished yet.
+    """
+
+    database_id: str
+    source_schema: str
+    table_name: str
+    mode: str
+    schema_hash: str
+    stage_table: str | None
+    last_pk: int | None
+    rows_copied: int
+    rows_deleted: int
+    start_watermark: str | None
+    started_at: datetime | None = None
+
+
+def load_chunked_copy_progress(conn: Any, database_id: str) -> dict[tuple[str, str], ChunkedCopyProgress]:
+    """Unfinished chunked copies for one database, keyed by ``(source_schema, table_name)``."""
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT source_schema, table_name, mode, schema_hash, stage_table, last_pk,
+                   rows_copied, rows_deleted, start_watermark, started_at
+            FROM {CHUNK_PROGRESS_TABLE}
+            WHERE database_id = %s
+            """,
+            (database_id,),
+        )
+        rows = cur.fetchall()
+    return {
+        (row[0], row[1]): ChunkedCopyProgress(
+            database_id=database_id,
+            source_schema=row[0],
+            table_name=row[1],
+            mode=row[2],
+            schema_hash=row[3],
+            stage_table=row[4],
+            last_pk=int(row[5]) if row[5] is not None else None,
+            rows_copied=int(row[6]),
+            rows_deleted=int(row[7]),
+            start_watermark=row[8],
+            started_at=row[9],
+        )
+        for row in rows
+    }
+
+
+def write_chunked_copy_progress(cur: Any, progress: ChunkedCopyProgress) -> None:
+    """Upsert a progress row on ``cur`` without committing (callers commit it with the chunk).
+
+    ``started_at`` is set when the row is first written and kept on updates; a
+    fresh copy deletes the old row first.
+    """
+    cur.execute(
+        f"""
+        INSERT INTO {CHUNK_PROGRESS_TABLE} (
+            database_id, source_schema, table_name, mode, schema_hash, stage_table,
+            last_pk, rows_copied, rows_deleted, start_watermark, started_at, updated_at
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, COALESCE(%s, NOW()), NOW())
+        ON CONFLICT (database_id, source_schema, table_name) DO UPDATE SET
+            mode = EXCLUDED.mode,
+            schema_hash = EXCLUDED.schema_hash,
+            stage_table = EXCLUDED.stage_table,
+            last_pk = EXCLUDED.last_pk,
+            rows_copied = EXCLUDED.rows_copied,
+            rows_deleted = EXCLUDED.rows_deleted,
+            start_watermark = EXCLUDED.start_watermark,
+            updated_at = NOW()
+        """,
+        (
+            progress.database_id,
+            progress.source_schema,
+            progress.table_name,
+            progress.mode,
+            progress.schema_hash,
+            progress.stage_table,
+            progress.last_pk,
+            progress.rows_copied,
+            progress.rows_deleted,
+            progress.start_watermark,
+            progress.started_at,
+        ),
+    )
+
+
+def delete_chunked_copy_progress(cur: Any, database_id: str, source_schema: str, table_name: str) -> None:
+    """Delete a progress row on ``cur`` without committing."""
+    cur.execute(
+        f"DELETE FROM {CHUNK_PROGRESS_TABLE} WHERE database_id = %s AND source_schema = %s AND table_name = %s",
+        (database_id, source_schema, table_name),
+    )
