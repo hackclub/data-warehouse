@@ -200,7 +200,10 @@ def test_unified_hack_clubbers_semantics_and_single_pass_plan(server):
     assert a30["fuzzed_longitude"] is not None
     assert abs(a30["fuzzed_latitude"] - 44.38) < 0.05
     assert abs(a30["fuzzed_longitude"] - (-73.21)) < 0.05
-    assert a30["weighted_projects_count"] == 2.0
+    # The projects' own weights (2.0 + 0.5), not the staff-author share (1.5):
+    # ysws_weighted_project_contribution_per_author splits a project among the
+    # YSWS staff credited with it, not among its builders.
+    assert a30["weighted_projects_count"] == 2.5
 
     ov = rows["override@example.invalid"]
     assert ov["first_meaningful_event"] == "hcbSeenAt"

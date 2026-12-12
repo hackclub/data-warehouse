@@ -13,7 +13,13 @@ models:
       sessions of teenage users, Slack activity, and Hack Club Auth
       logins/account events. Program sign-ups are rows with
       source_system = 'loops' AND event LIKE '%SignUpAt'; ships are
-      event_type = 'ship'. Includes unsubscribed people: filter WHERE
+      event_type = 'ship'. A 'ship' row is a person's Loops
+      <program>_approved_at milestone, one date per person per program, not one
+      row per approved project: count ships and weighted projects from
+      base_airtable_unified_ysws_projects_db.approved_projects instead. Loops
+      rows cover only contacts in the 'Hack Clubber' user group. Event counts
+      are activity rows (e.g. one per coding hour), not people: count
+      DISTINCT email. Includes unsubscribed people: filter WHERE
       subscribed when you need only subscribed contacts. Join to people on
       email (already lower-cased; also strip +aliases with
       regexp_replace(email, '\+[^@]*@', '@') to match marts_unified.hack_clubbers
@@ -81,7 +87,12 @@ models:
       Unified YSWS approved projects. first_meaningful_event is the
       highest-priority event (marts_unified.event_priorities) within 24 hours of
       the person's first event (30 days when the first event is a Hack Club
-      Auth one).
+      Auth one). TRAP: user+tag@x and user@x are separate rows that share the
+      alias-stripped profile fields, weighted_projects_count included, so
+      SUM(weighted_projects_count) or COUNT(*) over this table counts such a
+      person more than once. For totals, group by the alias-stripped email
+      first, or sum base_airtable_unified_ysws_projects_db.approved_projects
+      directly.
     columns:
       - name: first_name
         description: "From Loops (alias-stripped email match); NULL when there is no Loops contact."
@@ -116,8 +127,8 @@ models:
         description: "Longitude fuzzed together with fuzzed_latitude (up to 1 mile). NULL without a valid geocode."
       - name: weighted_projects_count
         description: >
-          Sum of the person's approved Unified YSWS projects' weighted
-          contribution (per-author share where set, else the project's weight).
-          A fractional shared-author attribution, not a ship count; 0 with no
-          approved projects. Undercounts programs whose projects all link to the
-          same few author records.
+          Weighted projects this person shipped: sum of
+          ysws_weighted_project_contribution over their approved Unified YSWS
+          projects (approved_at set), matched on the alias-stripped email; 0
+          with none. A weight, not a ship count. Repeated on every +alias row
+          of the same person, so do not SUM it across this table for a total.

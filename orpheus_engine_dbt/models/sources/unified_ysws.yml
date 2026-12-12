@@ -1,5 +1,11 @@
 version: 2
 
+# These descriptions become Postgres comments on the base tables
+# (macros/warehouse_docs.sql), where agents read them through warehouse-mcp's
+# list_columns and describe_schema and search_catalog's snippets. Put the rule
+# first: search_catalog and list_tables show only the first ~110 characters.
+# Public: no names, counts or private data.
+
 sources:
   - name: unified_ysws
     schema: base_airtable_unified_ysws_projects_db
@@ -7,48 +13,99 @@ sources:
     meta: {warehouse_docs: true}
     tables:
       - name: ysws_programs
-        description: "YSWS program registry from Airtable; hcb column links programs to HCB org URLs."
+        description: >
+          One row per YSWS program (Airtable record), with Airtable rollups of
+          its approved projects. Several rows can be versions of one program
+          (V1/V2/V3) and share an HCB org: for money use
+          marts_hcb_ysws_true_spend.ysws_spend_by_program, which groups them.
+          weighted_total and unweighted_total are rollups of approved_projects
+          linked to the program; a project linked to two programs counts in
+          both, so summing programs can slightly exceed the project total.
         columns:
           - name: record_id
-            description: "Airtable record id (rec...): the stable program key; names get renamed."
+            description: "Airtable record id (rec...): the stable program key; names get renamed. approved_projects.ysws holds these ids."
           - name: name
-            description: "Program name."
+            description: "Program name. Renamed over time: join on record_id, not name."
           - name: hcb
             description: "URL of the program's HCB org; the only link from a program to its money (marts_hcb_ysws_true_spend)."
           - name: unweighted_total
-            description: "Approved projects (ships), unweighted."
+            description: "Approved projects (ships) linked to the program, unweighted: count(*) of its approved_projects rows."
           - name: weighted_total
-            description: "Weighted approved projects."
+            description: "Weighted projects: sum of ysws_weighted_project_contribution over the program's approved_projects."
+
       - name: ysws_authors
         description: >
-          The YSWS reviewer/staff roster ("YSWS Authors"). hcb_budget_fund is a
-          hand-typed URL to the person's personal HCB budget org and is the only
-          person -> budget link there is; ysws_budget_people parses it and
+          The YSWS reviewer/staff roster ("YSWS Authors"): the Hack Club staff
+          and volunteers credited with running programs and approving
+          projects, NOT the teenagers who built the projects. The
+          weighted_grants_* columns are rollups of
+          approved_projects.ysws_weighted_project_contribution_per_author for
+          the projects attributed to the person. hcb_budget_fund is a
+          hand-typed URL to the person's personal HCB budget org and is the
+          only person -> budget link there is; ysws_budget_people parses it and
           reports every way it is broken.
-      - name: approved_projects
-        description: "Unified YSWS approved projects with email and weighted project contribution fields."
         columns:
           - name: record_id
-            description: "Airtable record id (rec...). Join exports on this."
+            description: "Airtable record id (rec...). approved_projects.ysws_weighted_project_author_attribution lists these ids."
+          - name: weighted_grants_total
+            description: "Weighted projects credited to this staff author: sum of approved_projects.ysws_weighted_project_contribution_per_author over projects attributed to them."
+
+      - name: approved_projects
+        description: >
+          The Unified YSWS DB: one row per approved project (a "ship"), with
+          one author email per row. The source of truth for ships, weighted
+          projects, project URLs and stars. Ships = count(*); weighted
+          projects = sum(ysws_weighted_project_contribution). TRAP: the
+          "author" in ysws_weighted_project_contribution_per_author and
+          ysws_weighted_project_author_attribution is the YSWS staff author
+          (ysws_authors) credited with the project, not the teenager who built
+          it: use it only to credit staff, never to count a participant's or a
+          program's projects. Per person: group rows by normalized email and
+          sum ysws_weighted_project_contribution (as
+          marts_unified.hack_clubbers.weighted_projects_count does). Per
+          program: explode ysws (a JSONB list of program record ids); the few
+          projects linked to two programs then count in each. A repo URL can
+          appear on several rows (teammates, or one repo approved in several
+          programs); each row is its own approved project with its own weight.
+        columns:
+          - name: record_id
+            description: "Airtable record id (rec...): one per approved project. Join exports on this. (id is the primary field, a 'Program – Thing' label, not the record id.)"
           - name: email
-            description: "Author email as entered (not normalized): join on lower(trim(email))."
+            description: "Author email as entered (not normalized): join on lower(trim(email)), and strip +aliases when counting per person."
           - name: email_trimmed_lowercased
-            description: "Airtable's lower(trim(email)) of the author."
+            description: "Airtable's lower(trim(email)) of the author. Still keeps +aliases: strip them to count per person."
           - name: approved_at
-            description: "Approval time. Membership in this table is the approval; there is no status column."
+            description: "Approval date. Membership in this table is the approval; there is no status column. NULL on a few rows: filter approved_at IS NOT NULL for dated counts."
           - name: ysws
             description: "JSONB array of the Airtable record ids of the YSWS programs (ysws_programs.record_id) the project was approved under. The stable join key for attributing projects to a program; names get renamed."
           - name: ysws_name
             description: "Program name(s) the project was approved under (a JSON list). Renames break name matches; prefer ysws."
           - name: ysws_weighted_project_contribution
-            description: "The project's weight (a weighted project = 10 weighted hours)."
+            description: >
+              USE THIS for weighted projects (totals, per program, per person):
+              the project's weight, one value per approved project, so
+              sum() over rows never double counts. Not capped at 1: one
+              project can weigh several weighted projects, so count(*) (ships)
+              and sum() (weighted projects) differ. A weighted project = 10
+              weighted hours.
           - name: ysws_weighted_project_contribution_per_author
-            description: "The project's weight divided across its authors."
+            description: >
+              STAFF credit only: ysws_weighted_project_contribution divided by
+              ysws_weighted_project_author_attribution_count, the number of
+              YSWS staff authors (ysws_authors) credited with the project, not
+              the project's builders. Summing it per row undercounts projects;
+              summing it after exploding the attribution list gives each staff
+              author's share (ysws_authors.weighted_grants_total). NULL when no
+              staff author is attributed.
+          - name: ysws_weighted_project_author_attribution
+            description: "JSONB list of ysws_authors.record_id: the YSWS staff authors credited with the project (not its builders). Explode it with jsonb_array_elements_text to credit staff; one row per (project, staff author) after that, so do not sum project weights there."
+          - name: ysws_weighted_project_author_attribution_count
+            description: "Length of ysws_weighted_project_author_attribution (the number of staff authors sharing the credit)."
           - name: hours_spent
             description: "Hours the author reported."
           - name: override_hours_spent
             description: "Reviewer-set hours that replace hours_spent when present."
           - name: code_url
-            description: "Repository URL."
+            description: "Repository URL. Not unique: teammates and multi-program approvals share one repo, each on its own row."
           - name: playable_url
             description: "Demo / live URL."

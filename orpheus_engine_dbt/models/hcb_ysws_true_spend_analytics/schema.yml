@@ -401,7 +401,7 @@ models:
       - name: grant_card_count
         description: "Card grants with deposited funding in the tree."
       - name: weighted_projects
-        description: "Sum of approved projects' weighted contribution, matched by Airtable program record id. NULL when none."
+        description: "Sum of approved_projects.ysws_weighted_project_contribution (the project weight, not the per-author staff share) over the program's projects, matched by Airtable program record id. NULL when none."
       - name: weighted_hours
         description: "weighted_projects * 10 (a weighted project is 10 weighted hours)."
       - name: approved_project_count

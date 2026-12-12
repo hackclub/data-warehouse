@@ -216,7 +216,6 @@ approved_projects_normalized AS (
             ELSE split_part(lower(btrim(ap.email_trimmed_lowercased)), '+', 1)
         END AS email_join_key,
         ap.approved_at,
-        ap.ysws_weighted_project_contribution_per_author,
         ap.ysws_weighted_project_contribution,
         COALESCE(
             NULLIF(btrim(ap.geocoded_country), ''),
@@ -242,13 +241,10 @@ approved_project_profiles_ranked AS (
         country_code,
         latitude,
         longitude,
-        SUM(
-            COALESCE(
-                ysws_weighted_project_contribution_per_author,
-                ysws_weighted_project_contribution,
-                0
-            )
-        ) FILTER (WHERE approved_at IS NOT NULL) OVER (PARTITION BY email_join_key)::double precision AS weighted_projects_count,
+        -- The project's own weight. ysws_weighted_project_contribution_per_author
+        -- divides it among the YSWS staff authors credited with the project
+        -- (ysws_authors), not among its builders, so it undercounts people.
+        SUM(COALESCE(ysws_weighted_project_contribution, 0)) FILTER (WHERE approved_at IS NOT NULL) OVER (PARTITION BY email_join_key)::double precision AS weighted_projects_count,
         row_number() OVER (
             PARTITION BY email_join_key
             ORDER BY

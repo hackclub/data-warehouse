@@ -27,6 +27,10 @@ models:
       America/New_York calendar days. Contains dirty dates (1969, 2534):
       bound queries with activity_date <= current_date. The latest day is
       partial.
+      Every account is included, convicted and suspected ones too (no
+      trust_level filter): to leave them out, join base_hackatime.users on
+      id and filter trust_level (0 unscored, 1 convicted, 2 trusted, 3
+      suspected).
     columns:
       - name: hackatime_user_id
         description: "base_hackatime.users.id."
@@ -49,6 +53,13 @@ models:
       activity_time is the start of the hour in America/New_York clock time
       stored with a +00 offset (the hour label is Eastern, not UTC). Contains
       dirty far-future rows (2534): bound with activity_time < now().
+      Every account is included, convicted and suspected ones too (no
+      trust_level filter): to leave them out, join base_hackatime.users on
+      id and filter trust_level (0 unscored, 1 convicted, 2 trusted, 3
+      suspected).
+      A user's rows in one hour (one per project) sum to at most about an
+      hour: sum hackatime_hours across projects, but count people with
+      DISTINCT hackatime_user_id.
     columns:
       - name: hackatime_user_id
         description: "base_hackatime.users.id."
