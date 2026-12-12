@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import time
 from dataclasses import asdict, dataclass, field
@@ -58,10 +59,12 @@ class ToolSession:
     calls: list[ToolCall] = field(default_factory=list)
     _outcomes: list[dict[str, Any]] = field(default_factory=list)
     _original_audit: Any = None
+    _original_url: str | None = None
 
     async def open(self, database_url: str) -> None:
-        import os
-
+        # warehouse-mcp's Database reads its URL from the environment; close()
+        # puts the caller's value back.
+        self._original_url = os.environ.get("WAREHOUSE_COOLIFY_URL")
         os.environ["WAREHOUSE_COOLIFY_URL"] = database_url
         await warehouse_db.init_database()
         self._original_audit = mcp_server._emit_audit_log
@@ -80,6 +83,11 @@ class ToolSession:
             mcp_server._emit_audit_log = self._original_audit
             self._original_audit = None
         await warehouse_db.close_database()
+        if self._original_url is None:
+            os.environ.pop("WAREHOUSE_COOLIFY_URL", None)
+        else:
+            os.environ["WAREHOUSE_COOLIFY_URL"] = self._original_url
+        self._original_url = None
 
     def reset(self) -> list[ToolCall]:
         """Start a new question: return and forget the calls so far."""

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -40,8 +41,11 @@ def _run(agent, questions, url, **kw):
     return asyncio.run(run_eval(agent, questions, url, label="test", **kw))
 
 
-def test_reference_agent_answers_every_question(fixture_url):
+def test_reference_agent_answers_every_question(fixture_url, monkeypatch):
+    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgresql://caller-url")
     doc = _run(ReferenceAgent(), list(QUESTIONS), fixture_url)
+    # The run hands the environment back as it found it.
+    assert os.environ["WAREHOUSE_COOLIFY_URL"] == "postgresql://caller-url"
     failed = {r["id"]: (r["failure_modes"], r["answer"], r["expected"])
               for r in doc["results"] if not r["passed"]}
     assert not failed
