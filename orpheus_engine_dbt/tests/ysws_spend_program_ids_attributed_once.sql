@@ -12,7 +12,7 @@
 
 WITH linked AS (
     SELECT
-        p.id AS program_id,
+        p.record_id AS program_id,
         regexp_replace(p.hcb, '^https://hcb\.hackclub\.com/([^/?#]+).*$', '\1') AS root_slug
     FROM {{ source('unified_ysws', 'ysws_programs') }} p
     WHERE p.hcb ~ '^https://hcb\.hackclub\.com/'
