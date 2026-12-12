@@ -530,7 +530,8 @@ class SearchTerms:
     ``phrase``: the search has spaces, so it was typed as words, not an identifier.
     An identifier such as 'first_name' keeps its literal meaning and never matches
     'firstxname' word by word.
-    ``describe``: the search has no underscore, so comments are searched too. A
+    ``describe``: the search has no underscore, and each word a letter or digit,
+    so comments are searched too. A
     search with one ('_dlt', 'first_name') names an identifier and matches names
     alone, as search_catalog always has.
     """
@@ -550,6 +551,11 @@ def stem_word(word: str) -> str:
 
 
 def search_terms(search: str) -> SearchTerms:
+    """Read ``search`` as a name and as words (see SearchTerms).
+
+    Comments are not searched for a word with no letter or digit ('('), which
+    would match almost every comment.
+    """
     low = search.strip().lower()
     words = _search_words(low)
     kept = [w for w in words if w not in SEARCH_STOPWORDS] or words
@@ -558,7 +564,7 @@ def search_terms(search: str) -> SearchTerms:
         name=re.sub(r"\s+", "_", low),
         words=stems,
         phrase=bool(re.search(r"\s", low)),
-        describe="_" not in low,
+        describe="_" not in low and all(re.search(r"[0-9a-z]", w) for w in stems),
     )
 
 

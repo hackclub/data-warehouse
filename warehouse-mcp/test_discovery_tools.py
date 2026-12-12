@@ -466,6 +466,9 @@ def test_search_catalog_cuts_long_descriptions():
         ("of the", "of_the", ("of", "the"), True, True),  # only stopwords: keep them
         ("ids", "ids", ("ids",), False, True),  # too short to stem
         ("---", "---", (), False, True),
+        ("(", "(", ("(",), False, False),  # no letter or digit: names only
+        ("coding (", "coding_(", ("coding", "("), True, False),
+        ("c++ hours", "c++_hours", ("c++", "hour"), True, True),
     ],
 )
 def test_search_terms(search, name, words, phrase, describe):
