@@ -29,6 +29,7 @@ EXCLUDED_FROM_MAIN_JOB: set[dg.AssetKey] = {
     dg.AssetKey("airtable_hot_sync"),
     dg.AssetKey("airtable_warm_cold_sync"),
     dg.AssetKey("airtable_daily_reconcile"),
+    dg.AssetKey("airtable_permissions_audit"),
 }
 
 # Run statuses that count as "still in flight" for the skip-if-running schedules.

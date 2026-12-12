@@ -3,6 +3,7 @@
     python scripts/airtable_sync.py init-schema
     python scripts/airtable_sync.py sync-catalog [--base-id app…] [--full] [--no-enterprise]
     python scripts/airtable_sync.py sync-permissions [--workspace-id wsp…] [--allow-empty]
+    python scripts/airtable_sync.py audit-permissions [--workspace-id wsp…] [--dry-run] [--rate R] [--max-workers N]
     python scripts/airtable_sync.py run-hot [--base-id app…] [--max-workers N] [--include-dlt-managed] [--no-dual-write-raw-all-bases]
     python scripts/airtable_sync.py run-warm-cold [--base-id app…] [--max-workers N] [--include-dlt-managed] [--no-dual-write-raw-all-bases]
     python scripts/airtable_sync.py reconcile [--base-id app…] [--max-workers N] [--include-dlt-managed] [--no-dual-write-raw-all-bases]
@@ -136,6 +137,43 @@ def _cmd_sync_permissions(args: argparse.Namespace) -> int:
                 secrets=settings.secrets,
                 max_workers=settings.permissions_max_workers,
             )
+    finally:
+        conn.close()
+    _print(report.as_dict())
+    return 0 if report.status in {"ok", "skipped_locked"} else 1
+
+
+def _cmd_audit_permissions(args: argparse.Namespace) -> int:
+    """Read-only comparison of ops.permission_* with live Airtable access.
+
+    ``--dry-run`` writes nothing at all (no audit rows) and opens the warehouse session
+    read-only. The printed report holds counts and redacted examples only, no emails.
+    """
+    from .permission_audit import ReadOnlyAirtableClient, run_permission_audit
+
+    settings = AirtableSyncSettings.from_env()
+    if args.rate:
+        settings = settings.with_overrides(permissions_global_rate_per_s=float(args.rate))
+    token, account_id = settings.require_enterprise()
+    import psycopg2
+
+    options = warehouse_session_options()
+    if args.dry_run:
+        options = f"{options} -c default_transaction_read_only=on".strip()
+    conn = psycopg2.connect(resolve_warehouse_url(args.warehouse_url), options=options)
+    try:
+        with ReadOnlyAirtableClient.for_permissions(token, settings) as client:
+            report = run_permission_audit(
+                client,
+                conn,
+                account_id,
+                workspace_ids=args.workspace_id or None,
+                dry_run=args.dry_run,
+                take_lock=not args.dry_run,
+                secrets=settings.secrets,
+                max_workers=args.max_workers or settings.permissions_max_workers,
+            )
+            report.live_stats["airtable_requests"] = client.stats.get("requests", 0)
     finally:
         conn.close()
     _print(report.as_dict())
@@ -342,6 +380,17 @@ def build_parser() -> argparse.ArgumentParser:
     perms.add_argument("--workspace-id", action="append", help="Limit the sync (and revocations) to workspace id(s)")
     perms.add_argument("--allow-empty", action="store_true", help="Allow an empty snapshot to revoke every grant")
 
+    audit = sub.add_parser(
+        "audit-permissions",
+        help="Read-only: compare ops.permission_* with live Airtable access (never changes access)",
+    )
+    audit.add_argument("--workspace-id", action="append", help="Limit the comparison to workspace id(s)")
+    audit.add_argument("--dry-run", action="store_true",
+                       help="Write nothing (no audit rows); read-only warehouse session; no lock")
+    audit.add_argument("--rate", type=float, default=None,
+                       help="Airtable requests per second (default: the permissions slice)")
+    audit.add_argument("--max-workers", type=int, default=None, help="Bases read concurrently")
+
     def _add_sync_flags(p: argparse.ArgumentParser, *, require_base_id: bool = False) -> None:
         p.add_argument(
             "--base-id",
@@ -409,6 +458,7 @@ def main(argv: list[str] | None = None) -> int:
         "init-schema": _cmd_init_schema,
         "sync-catalog": _cmd_sync_catalog,
         "sync-permissions": _cmd_sync_permissions,
+        "audit-permissions": _cmd_audit_permissions,
         "run-hot": _cmd_run_hot,
         "run-warm-cold": _cmd_run_warm_cold,
         "reconcile": _cmd_reconcile,

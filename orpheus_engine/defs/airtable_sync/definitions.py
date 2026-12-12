@@ -1,6 +1,6 @@
 """Dagster definitions for the polling-based near-realtime Airtable sync.
 
-Five assets, five jobs, four schedules and one sensor. Everything runs natively
+Six assets, six jobs, five schedules and one sensor. Everything runs natively
 inside the Dagster app — no standalone daemon container.
 
 Metadata (every 15 minutes, ``airtable_metadata_sync_job``):
@@ -16,6 +16,16 @@ Permissions (hourly at :35, ``airtable_permissions_sync_job``):
   capped at ``permissions_global_rate_per_s``; about 8 minutes). It used to share
   the 15-minute metadata job, which made that job overrun its cadence and skip
   ticks; it now has its own job, a longer runtime limit and an hourly schedule.
+
+Permission audit (every 6 hours at :05, ``airtable_permissions_audit_job``):
+
+- ``airtable_permissions_audit``: read-only comparison of ``ops.permission_*`` with
+  live Airtable access (grants, group memberships and effective access; direct,
+  inherited, group, external and revoked) into ``ops.airtable_permission_audit_*``
+  (``permission_audit.py``). Its asset check fails on discrepancies that a
+  successful sync has since had a chance to fix. It holds the sync's
+  ``permission_sync:airtable`` lock, so it never overlaps the sync or exceeds the
+  permissions slice of the token's rate budget, and never changes anyone's access.
 
 Data (Option C single-fetch dual-writer into ``base_airtable_<slug>.*`` and
 ``base_airtable_raw_all_bases.{bases, records}``):
@@ -45,11 +55,11 @@ each takes a fixed slice of the token's 50 req/s (``AirtableSyncSettings.for_rol
 hot 5, warm/cold 16, reconcile 13, catalog 6, permissions 6 = 46 req/s when all
 overlap.
 
-The hot sensor and all schedules except ``airtable_permissions_schedule`` deploy
-STOPPED. The permissions schedule deploys RUNNING because it takes over work the
+The hot sensor and all schedules except ``airtable_permissions_schedule`` and
+``airtable_permissions_audit_schedule`` (read-only) deploy STOPPED. The permissions schedule deploys RUNNING because it takes over work the
 metadata schedule used to do; deploying it STOPPED would silently stop permission
 syncs wherever the metadata schedule was on. The hot sensor needs no configuration
-once on: tiering is automatic, and it does nothing until a base is hot. All five assets are listed in
+once on: tiering is automatic, and it does nothing until a base is hot. All six assets are listed in
 ``EXCLUDED_FROM_MAIN_JOB`` so the 6-hourly all-assets job never overlaps them.
 """
 
@@ -95,6 +105,7 @@ from .engine import (
     run_reconcile,
     run_warm_cold_sync,
 )
+from .permission_audit import AUDIT_FINDINGS_TABLE, ReadOnlyAirtableClient, run_permission_audit
 from .permissions import sync_airtable_permissions
 from .redaction import redact_secrets
 from .schema_history import sync_airtable_catalog
@@ -107,6 +118,8 @@ AIRTABLE_PERMISSIONS_SYNC_KEY = dg.AssetKey("airtable_permissions_sync")
 AIRTABLE_HOT_SYNC_KEY = dg.AssetKey("airtable_hot_sync")
 AIRTABLE_WARM_COLD_SYNC_KEY = dg.AssetKey("airtable_warm_cold_sync")
 AIRTABLE_DAILY_RECONCILE_KEY = dg.AssetKey("airtable_daily_reconcile")
+AIRTABLE_PERMISSIONS_AUDIT_KEY = dg.AssetKey("airtable_permissions_audit")
+AIRTABLE_PERMISSIONS_AUDIT_CHECK = "no_persistent_permission_discrepancies"
 
 # The permissions sync is deliberately NOT a metadata asset: it is much slower than
 # the catalog snapshot and runs on its own hourly job (airtable_permissions_sync_job).
@@ -117,6 +130,7 @@ AIRTABLE_ASSET_KEYS: tuple[dg.AssetKey, ...] = (
     AIRTABLE_HOT_SYNC_KEY,
     AIRTABLE_WARM_COLD_SYNC_KEY,
     AIRTABLE_DAILY_RECONCILE_KEY,
+    AIRTABLE_PERMISSIONS_AUDIT_KEY,
 )
 
 HOT_SYNC_LOCK_NAME = "airtable_hot_sync"
@@ -416,6 +430,105 @@ def airtable_permissions_sync(context: dg.AssetExecutionContext) -> dg.Materiali
     return dg.MaterializeResult(metadata=metadata)
 
 
+def _audit_check_result(passed: bool, description: str, metadata: dict[str, Any]) -> dg.AssetCheckResult:
+    return dg.AssetCheckResult(
+        check_name=AIRTABLE_PERMISSIONS_AUDIT_CHECK,
+        passed=passed,
+        severity=dg.AssetCheckSeverity.ERROR,
+        description=description,
+        metadata=metadata,
+    )
+
+
+@dg.asset(
+    key=AIRTABLE_PERMISSIONS_AUDIT_KEY,
+    group_name=GROUP_NAME,
+    compute_kind="postgres",
+    description=(
+        "Read-only comparison of the warehouse's Airtable permissions (ops.permission_grants, "
+        "group members and ops.permission_effective_grants) with live Airtable access, into "
+        f"{AUDIT_FINDINGS_TABLE}. Never changes anyone's access."
+    ),
+    check_specs=[
+        dg.AssetCheckSpec(
+            name=AIRTABLE_PERMISSIONS_AUDIT_CHECK,
+            asset=AIRTABLE_PERMISSIONS_AUDIT_KEY,
+            description=(
+                "Fails when the warehouse still disagrees with live Airtable access after a "
+                "successful permissions sync has had a chance to catch up (missing, revoked, "
+                f"role or membership discrepancies). Rows: {AUDIT_FINDINGS_TABLE} WHERE persistent."
+            ),
+        )
+    ],
+)
+def airtable_permissions_audit(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
+    reason = _missing_config(enterprise=True)
+    if reason:
+        context.log.warning(f"Skipping airtable_permissions_audit: {reason}")
+        return dg.MaterializeResult(
+            metadata={"skipped": True, "reason": reason},
+            check_results=[_audit_check_result(True, f"Not run: {reason}", {"skipped": True})],
+        )
+    settings = AirtableSyncSettings.from_env()
+    token, account_id = settings.require_enterprise()
+    conn = _connect_warehouse(settings.require_warehouse_url())
+    try:
+        # GET-only client on the permissions slice of the rate budget.
+        with ReadOnlyAirtableClient.for_permissions(token, settings) as client:
+            report = run_permission_audit(
+                client,
+                conn,
+                account_id,
+                secrets=settings.secrets,
+                max_workers=settings.permissions_max_workers,
+            )
+    finally:
+        conn.close()
+
+    metadata: dict[str, Any] = {
+        "audit_run_id": report.audit_run_id,
+        "status": report.status,
+        "discrepancies": report.discrepancies,
+        "failing_discrepancies": report.failing_discrepancies,
+        "persistent_discrepancies": report.persistent_discrepancies,
+        "findings_stored": report.findings_stored,
+        "findings_not_stored": report.findings_not_stored,
+        "duration_ms": report.duration_ms,
+        "live_read_ms": report.live_read_ms,
+        "compared": dg.MetadataValue.json(report.compared),
+        "not_compared": dg.MetadataValue.json(report.not_compared),
+        "counts": dg.MetadataValue.json(report.counts),
+        "by_principal_class": dg.MetadataValue.json(report.by_principal_class),
+        "warehouse_last_sync_started_at": report.warehouse_last_sync_started_at or "",
+    }
+    context.log.info(f"Airtable permissions audit: {metadata}")
+    if report.status == "skipped_locked":
+        return dg.MaterializeResult(
+            metadata=metadata,
+            check_results=[_audit_check_result(
+                True, "Not run: the permissions sync holds the permission_sync:airtable lock", {"skipped": True},
+            )],
+        )
+    check_metadata: dict[str, Any] = {
+        "persistent_discrepancies": report.persistent_discrepancies,
+        "persistent_by_kind": dg.MetadataValue.json(report.persistent_by_kind),
+        "failing_discrepancies": report.failing_discrepancies,
+        # Redacted (no emails, truncated ids); full rows are in the findings table.
+        "examples": dg.MetadataValue.json(report.examples),
+        "findings_table": AUDIT_FINDINGS_TABLE,
+    }
+    passed = report.persistent_discrepancies == 0
+    description = (
+        "Warehouse Airtable permissions match live access"
+        if passed
+        else f"{report.persistent_discrepancies} persistent discrepancies between warehouse and live Airtable access"
+    )
+    return dg.MaterializeResult(
+        metadata=metadata,
+        check_results=[_audit_check_result(passed, description, check_metadata)],
+    )
+
+
 @dg.asset(
     key=AIRTABLE_HOT_SYNC_KEY,
     group_name=GROUP_NAME,
@@ -669,6 +782,24 @@ airtable_permissions_sync_job = dg.define_asset_job(
     },
 )
 
+# The audit re-reads live access with the same walk as the sync (about 8.5 minutes)
+# while holding the sync's lock, so the two never overlap and together stay inside
+# the permissions slice of the token's rate budget. Every 6 hours at :05 keeps it
+# clear of the sync at :35; the limit ends a stuck audit before :35 so the sync
+# never has to skip a tick for it.
+AIRTABLE_PERMISSIONS_AUDIT_MAX_RUNTIME_S = 25 * 60
+AIRTABLE_PERMISSIONS_AUDIT_CRON = "5 */6 * * *"
+
+airtable_permissions_audit_job = dg.define_asset_job(
+    name="airtable_permissions_audit_job",
+    selection=dg.AssetSelection.assets(AIRTABLE_PERMISSIONS_AUDIT_KEY),
+    tags={
+        "dagster/max_runtime": str(AIRTABLE_PERMISSIONS_AUDIT_MAX_RUNTIME_S),  # 25 min
+        "orpheus/serial-job": "airtable_permissions_audit_job",
+        **NO_AUTO_RETRY_TAGS,
+    },
+)
+
 airtable_hot_sync_job = dg.define_asset_job(
     name="airtable_hot_sync_job",
     selection=dg.AssetSelection.assets(AIRTABLE_HOT_SYNC_KEY),
@@ -730,6 +861,14 @@ airtable_permissions_schedule = _make_skip_if_running_schedule(
     # Takes over the permissions sync that airtable_metadata_schedule used to run, so
     # it starts on deploy; a new schedule has no stored state, so this default applies.
     # Turning it off in the Dagster UI stores STOPPED, which this default never overrides.
+    default_status=dg.DefaultScheduleStatus.RUNNING,
+)
+
+airtable_permissions_audit_schedule = _make_skip_if_running_schedule(
+    name="airtable_permissions_audit_schedule",
+    job=airtable_permissions_audit_job,
+    cron_schedule=AIRTABLE_PERMISSIONS_AUDIT_CRON,
+    # Read-only towards Airtable and ops.permission_*, so it is safe to start on deploy.
     default_status=dg.DefaultScheduleStatus.RUNNING,
 )
 
@@ -987,6 +1126,7 @@ defs = dg.Definitions(
         airtable_hot_sync,
         airtable_warm_cold_sync,
         airtable_daily_reconcile,
+        airtable_permissions_audit,
     ],
     jobs=[
         airtable_metadata_sync_job,
@@ -994,12 +1134,14 @@ defs = dg.Definitions(
         airtable_hot_sync_job,
         airtable_warm_cold_sync_job,
         airtable_daily_reconcile_job,
+        airtable_permissions_audit_job,
     ],
     schedules=[
         airtable_metadata_schedule,
         airtable_permissions_schedule,
         airtable_warm_cold_schedule,
         airtable_daily_reconcile_schedule,
+        airtable_permissions_audit_schedule,
     ],
     sensors=[airtable_hot_sync_sensor],
 )

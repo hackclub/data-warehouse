@@ -115,6 +115,9 @@ class CollectedAirtablePermissions:
     groups_read: list[str]
     preserve_resources: set[tuple[str, str]] = field(default_factory=set)
     stats: dict[str, int] = field(default_factory=dict)
+    # ``principal -> 'enterprise_user' | 'deactivated_user'`` for every Enterprise user,
+    # by email and by ``user:<id>``; a principal not listed here is an external collaborator.
+    enterprise_principals: dict[str, str] = field(default_factory=dict)
 
 
 class _Builder:
@@ -175,6 +178,20 @@ class _Builder:
                 details_json=canonical_details(details),
             )
         return out
+
+
+def enterprise_principal_classes(users: Iterable[Mapping[str, Any]]) -> dict[str, str]:
+    """``principal -> 'enterprise_user' | 'deactivated_user'`` (by email and ``user:<id>``)."""
+    out: dict[str, str] = {}
+    for user in users:
+        state = str(user.get("state") or "").lower()
+        cls = "deactivated_user" if state in _INACTIVE_USER_STATES else "enterprise_user"
+        if user.get("id"):
+            out[f"{USER_ID_PREFIX}{user['id']}"] = cls
+        email = normalize_email(user.get("email"))
+        if email:
+            out[email] = cls
+    return out
 
 
 def _user_principal(email: Any, user_id: Any) -> str:
@@ -718,6 +735,7 @@ def collect_airtable_permissions(
     collected = CollectedAirtablePermissions(
         grants=grants, memberships=memberships, groups_read=sorted(groups),
         preserve_resources=preserve, stats=stats,
+        enterprise_principals=enterprise_principal_classes(users),
     )
     collected.stats["unreadable_bases"] = unreadable  # type: ignore[assignment]
     collected.stats["share_unreadable_bases"] = shares_unreadable  # type: ignore[assignment]

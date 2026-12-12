@@ -23,11 +23,13 @@ def test_airtable_sync_assets_excluded_from_main_job_and_default_stopped():
         dg.AssetKey("airtable_hot_sync"),
         dg.AssetKey("airtable_warm_cold_sync"),
         dg.AssetKey("airtable_daily_reconcile"),
+        dg.AssetKey("airtable_permissions_audit"),
     }
     assert expected_keys <= EXCLUDED_FROM_MAIN_JOB
 
     # All schedules and sensors deploy STOPPED, except the permissions schedule,
-    # which takes over work the metadata schedule used to do (see its comment).
+    # which takes over work the metadata schedule used to do (see its comment), and
+    # the read-only permissions audit.
     for sched in (
         at_defs.airtable_metadata_schedule,
         at_defs.airtable_warm_cold_schedule,
@@ -35,6 +37,7 @@ def test_airtable_sync_assets_excluded_from_main_job_and_default_stopped():
     ):
         assert sched.default_status == dg.DefaultScheduleStatus.STOPPED
     assert at_defs.airtable_permissions_schedule.default_status == dg.DefaultScheduleStatus.RUNNING
+    assert at_defs.airtable_permissions_audit_schedule.default_status == dg.DefaultScheduleStatus.RUNNING
 
     assert at_defs.airtable_hot_sync_sensor.default_status == dg.DefaultSensorStatus.STOPPED
     assert at_defs.airtable_hot_sync_sensor.minimum_interval_seconds == 120
@@ -46,12 +49,13 @@ def test_airtable_sync_assets_excluded_from_main_job_and_default_stopped():
         at_defs.airtable_hot_sync_job,
         at_defs.airtable_warm_cold_sync_job,
         at_defs.airtable_daily_reconcile_job,
+        at_defs.airtable_permissions_audit_job,
     ):
         assert job.tags.get("dagster/max_retries") == "0"
         assert job.tags.get("orpheus/serial-job") == job.name
         assert int(job.tags["dagster/max_runtime"]) > 0
 
-    # Definitions object loads cleanly with all 5 assets
+    # Definitions object loads cleanly with all 6 assets
     asset_keys = {a.key for a in at_defs.defs.assets}
     assert asset_keys == expected_keys
     assert materialize_all_assets_job is not None
