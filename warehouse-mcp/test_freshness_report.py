@@ -249,6 +249,22 @@ def test_lookup_survives_a_missing_native_status_table():
     assert [(s.status, s.basis) for s in report.sources] == [("partially_paused", "schema")]
 
 
+def test_lookup_reports_a_native_status_timeout_instead_of_hiding_it():
+    """Only a missing or unreadable status table is ignored; a timeout is not."""
+    plan = [{"Plan": _scan("base_orchard_a", "users")}]
+    fake = MagicMock()
+    fake.explain_plan = AsyncMock(return_value=plan)
+
+    async def params_query(sql, params):
+        if sql is freshness.SCHEMA_FRESHNESS_SQL:
+            return [_schema_row("base_orchard_a", "users", **ORCHARD)], []
+        raise warehouse_db.QueryTimeout("the warehouse did not answer")
+
+    fake.execute_query_with_params = params_query
+    with pytest.raises(warehouse_db.QueryTimeout):
+        asyncio.run(freshness.lookup_freshness(fake, "SELECT 1"))
+
+
 def test_lookup_returns_none_without_a_plan_or_tables():
     fake = MagicMock()
     fake.explain_plan = AsyncMock(return_value=None)

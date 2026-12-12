@@ -29,10 +29,11 @@ the reply says freshness could not be checked rather than failing the query.
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
+
+import psycopg
 
 from db import is_hidden_schema
 
@@ -324,15 +325,22 @@ def _pairs(relations: list[tuple[str, str]]) -> tuple[list[str], list[str]]:
 
 
 async def _native_rows(db: Any, sql: str, relations: list[tuple[str, str]]) -> list[dict[str, Any]]:
-    """A native status lookup, or nothing if its tables are missing or unreadable."""
+    """A native status lookup, or nothing if its tables are missing or unreadable.
+
+    Like Database's own native status lookups, only a missing or unreadable
+    status table is ignored; anything else (a timeout, a full pool) reaches the
+    caller, which says freshness could not be checked.
+    """
     if not relations:
         return []
     try:
         rows, _ = await db.execute_query_with_params(sql, _pairs(relations))
         return rows
-    except asyncio.CancelledError:
-        raise
-    except Exception:
+    except (
+        psycopg.errors.UndefinedTable,
+        psycopg.errors.InvalidSchemaName,
+        psycopg.errors.InsufficientPrivilege,
+    ):
         return []
 
 
@@ -354,12 +362,11 @@ async def lookup_freshness(
         return None
     airtable = [r for r in relations if r[0].startswith(AIRTABLE_PREFIX)]
     orchard = [r for r in relations if r[0].startswith(ORCHARD_PREFIX)]
-    schema_result, airtable_rows, orchard_rows = await asyncio.gather(
-        db.execute_query_with_params(SCHEMA_FRESHNESS_SQL, _pairs(relations)),
-        _native_rows(db, AIRTABLE_TABLES_SQL, airtable),
-        _native_rows(db, ORCHARD_TABLES_SQL, orchard),
-    )
-    schema_rows, _ = schema_result
+    # One after another, not gathered: the pool has five connections, shared
+    # with every other caller's queries.
+    schema_rows, _ = await db.execute_query_with_params(SCHEMA_FRESHNESS_SQL, _pairs(relations))
+    airtable_rows = await _native_rows(db, AIRTABLE_TABLES_SQL, airtable)
+    orchard_rows = await _native_rows(db, ORCHARD_TABLES_SQL, orchard)
     sources, checked_at = resolve_sources(relations, schema_rows, [*airtable_rows, *orchard_rows])
     return FreshnessReport(sources, checked_at)
 
