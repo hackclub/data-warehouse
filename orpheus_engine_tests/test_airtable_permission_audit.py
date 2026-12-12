@@ -238,6 +238,22 @@ def test_persistence_needs_a_successful_sync_after_first_seen():
     assert audit.is_persistent(seen, seen + timedelta(minutes=1))
 
 
+def test_persistence_age_fallback_when_no_sync_succeeds():
+    from datetime import datetime, timedelta, timezone
+
+    seen = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
+    stale_sync = seen - timedelta(hours=30)  # the sync has failed ever since
+    # Normal lag: seen again soon after, no newer sync -> not persistent.
+    assert not audit.is_persistent(seen, stale_sync, seen)
+    assert not audit.is_persistent(seen, None, seen + timedelta(hours=1))
+    assert not audit.is_persistent(seen, stale_sync, seen + audit.PERSISTENT_AFTER - timedelta(seconds=1))
+    # Seen again at the next 6-hourly audit with no successful sync -> persistent.
+    assert audit.is_persistent(seen, stale_sync, seen + audit.PERSISTENT_AFTER)
+    assert audit.is_persistent(seen, None, seen + timedelta(hours=6))
+    # The window sits between the hourly sync's lag and the audit cadence.
+    assert timedelta(hours=1) < audit.PERSISTENT_AFTER < timedelta(hours=6)
+
+
 # --- Read-only enforcement towards Airtable --------------------------------------------------------
 
 class WorldSession:
@@ -446,6 +462,54 @@ def test_findings_become_persistent_after_a_later_successful_sync(synced):
     assert _at_sync(FakeEnterpriseClient(live), conn).status == "ok"
     third = _audit(conn, live)
     assert third.discrepancies == 0 and third.persistent_discrepancies == 0
+
+
+def _failed_sync_run(conn) -> None:
+    _q(conn, "INSERT INTO ops.permission_sync_runs (sync_run_id, source_system, status, started_at, finished_at, error) "
+             "VALUES (gen_random_uuid(), 'airtable', 'error', NOW(), NOW(), 'synthetic failure') RETURNING 1")
+
+
+def test_findings_become_persistent_by_age_while_the_sync_keeps_failing(synced, monkeypatch):
+    conn, world, dsn = synced
+    live = copy.deepcopy(world)
+    live["bases"][BASE2]["individualCollaborators"]["baseCollaborators"].append(
+        _ws_collab("usrNew", "new@external.example.test", "comment"))
+    first = _audit(conn, live)
+    assert first.failing_discrepancies > 0 and first.persistent_discrepancies == 0
+
+    # The sync fails from now on. An audit soon after (normal lag) stays non-persistent.
+    _failed_sync_run(conn)
+    soon = _audit(conn, live)
+    assert soon.failing_discrepancies == first.failing_discrepancies and soon.persistent_discrepancies == 0
+
+    # Six hours later (the next scheduled audit), still failing: persistent by age.
+    _q(conn, f"UPDATE {AUDIT_FINDINGS_TABLE} SET first_seen_at = first_seen_at - interval '6 hours' RETURNING 1")
+    _failed_sync_run(conn)
+    last_ok = _q(conn, "SELECT max(started_at) FROM ops.permission_sync_runs WHERE status = 'ok'")[0][0]
+    assert last_ok < _q(conn, f"SELECT min(first_seen_at) + interval '6 hours' FROM {AUDIT_FINDINGS_TABLE}")[0][0]
+
+    # Through the real Dagster asset and check, against this warehouse.
+    monkeypatch.setenv("AIRTABLE_SYNC_PAT", FAKE_PAT)
+    monkeypatch.setenv("AIRTABLE_ENTERPRISE_ACCOUNT_ID", ACCOUNT_ID)
+    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", dsn)
+
+    class FakeReadOnly(FakeEnterpriseClient):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return None
+
+    monkeypatch.setattr(at_defs.ReadOnlyAirtableClient, "for_permissions",
+                        classmethod(lambda cls, token, settings: FakeReadOnly(live)))
+    result = at_defs.airtable_permissions_audit(dg.build_asset_context())
+    (check,) = result.check_results
+    assert not check.passed and check.severity == dg.AssetCheckSeverity.ERROR
+    assert result.metadata["persistent_discrepancies"] == first.failing_discrepancies
+    latest = _q(conn, f"SELECT audit_run_id FROM {AUDIT_RUNS_TABLE} ORDER BY started_at DESC LIMIT 1")[0][0]
+    rows = _q(conn, f"SELECT persistent FROM {AUDIT_FINDINGS_TABLE} WHERE audit_run_id = %s AND severity = 'error'",
+              (latest,))
+    assert rows and all(p for (p,) in rows)
 
 
 def test_unreadable_base_is_left_out_not_reported(synced):

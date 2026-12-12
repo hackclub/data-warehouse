@@ -23,7 +23,8 @@ Permission audit (every 6 hours at :05, ``airtable_permissions_audit_job``):
   live Airtable access (grants, group memberships and effective access; direct,
   inherited, group, external and revoked) into ``ops.airtable_permission_audit_*``
   (``permission_audit.py``). Its asset check fails on discrepancies that a
-  successful sync has since had a chance to fix. It holds the sync's
+  successful sync has since had a chance to fix, or that have lasted 5 hours even
+  with no successful sync (so a failing sync cannot keep it green). It holds the sync's
   ``permission_sync:airtable`` lock, so it never overlaps the sync or exceeds the
   permissions slice of the token's rate budget, and never changes anyone's access.
 
@@ -455,8 +456,9 @@ def _audit_check_result(passed: bool, description: str, metadata: dict[str, Any]
             asset=AIRTABLE_PERMISSIONS_AUDIT_KEY,
             description=(
                 "Fails when the warehouse still disagrees with live Airtable access after a "
-                "successful permissions sync has had a chance to catch up (missing, revoked, "
-                f"role or membership discrepancies). Rows: {AUDIT_FINDINGS_TABLE} WHERE persistent."
+                "successful permissions sync has had a chance to catch up, or for 5 hours or "
+                "more even if no sync has succeeded since (missing, revoked, role or "
+                f"membership discrepancies). Rows: {AUDIT_FINDINGS_TABLE} WHERE persistent."
             ),
         )
     ],

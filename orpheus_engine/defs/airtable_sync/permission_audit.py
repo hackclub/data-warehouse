@@ -37,9 +37,11 @@ counted under ``not_compared`` (bases whose detail was unreadable, share links o
 whose ``/shares`` was unreadable, effective access through groups that could not be read).
 
 A discrepancy is ``persistent`` once a successful permissions sync has started after the
-audit first saw it and the warehouse still disagrees: the sync had a chance to fix it.
-New ones are usually the normal lag between the hourly sync and the audit, so only
-persistent failing discrepancies fail the Dagster asset check.
+audit first saw it and the warehouse still disagrees (the sync had a chance to fix it),
+or once it has been seen for ``PERSISTENT_AFTER`` (5 hours) whether or not any sync has
+succeeded since, so a sync that keeps failing or being skipped cannot keep the check
+green. New ones are usually the normal lag between the hourly sync and the audit, so
+only persistent failing discrepancies fail the Dagster asset check.
 
 The walk holds the sync's ``permission_sync:airtable`` advisory lock, so the audit never
 runs alongside the sync and both share the permissions slice of the token's rate budget.
@@ -53,7 +55,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Mapping
 
 from orpheus_engine.permission_grants import (
@@ -117,6 +119,10 @@ CLASS_USER_ID_ONLY = "user_id_only"
 # Stored findings per run; past this the rest are counted, logged and not stored.
 MAX_STORED_FINDINGS = 20_000
 RETENTION_DAYS = 90
+# Age at which a discrepancy counts as persistent even with no successful sync since it
+# was first seen. Longer than the normal lag (hourly sync, about 9 minutes per walk),
+# shorter than the 6-hour audit cadence, so the next audit after a finding flags it.
+PERSISTENT_AFTER = timedelta(hours=5)
 
 
 class ReadOnlyViolation(RuntimeError):
@@ -656,9 +662,21 @@ def _previous_first_seen(cur: Any, org_scope: str | None) -> dict[str, datetime]
     return {k: v for k, v in cur.fetchall()}
 
 
-def is_persistent(first_seen_at: datetime, last_ok_sync_started_at: datetime | None) -> bool:
-    """A successful sync started after the audit first saw this, and it is still there."""
-    return last_ok_sync_started_at is not None and last_ok_sync_started_at >= first_seen_at
+def is_persistent(
+    first_seen_at: datetime,
+    last_ok_sync_started_at: datetime | None,
+    observed_at: datetime | None = None,
+    *,
+    persistent_after: timedelta = PERSISTENT_AFTER,
+) -> bool:
+    """Still there after a successful sync started since it was first seen, or seen for ``persistent_after``.
+
+    The age rule covers a sync that keeps failing or being skipped: with no successful
+    sync, the first rule never fires.
+    """
+    if last_ok_sync_started_at is not None and last_ok_sync_started_at >= first_seen_at:
+        return True
+    return observed_at is not None and observed_at - first_seen_at >= persistent_after
 
 
 # --- Run ---------------------------------------------------------------------------------------------
@@ -799,7 +817,9 @@ def _record(conn: Any, report: AuditReport, comparison: AuditComparison, live: L
         persistent_by_kind: dict[str, int] = {}
         for f in comparison.findings:
             first_seen = previous.get(f.finding_key, observed)
-            persistent = f.kind in FAILING_KINDS and is_persistent(first_seen, warehouse.last_ok_sync_started_at)
+            persistent = f.kind in FAILING_KINDS and is_persistent(
+                first_seen, warehouse.last_ok_sync_started_at, observed,
+            )
             if persistent:
                 persistent_by_kind[f.kind] = persistent_by_kind.get(f.kind, 0) + 1
             rows.append((
