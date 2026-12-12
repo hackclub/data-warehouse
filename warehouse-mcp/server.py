@@ -895,11 +895,12 @@ async def list_tools() -> list[Tool]:
                 "search_catalog(search='approved projects') (spaces match underscores) "
                 "or search_catalog(search='coding hours') (also matches the words in "
                 "table and column descriptions). Returns matching tables (row and column "
-                "counts) and columns (type), best first: name matches (exact names first) "
-                "before description matches; marts and core sources before per-base "
-                "syncs and copies. Superseded copies of Orchard databases are left out unless "
-                "include_superseded=true. Use this instead of querying "
-                "information_schema.columns."
+                "counts) and columns (type), each with the start of its comment (the "
+                "warehouse's docs: grain, which column to sum, traps), best first: name "
+                "matches (exact names first) before description matches; marts and core "
+                "sources before per-base syncs and copies. Superseded copies of Orchard "
+                "databases are left out unless include_superseded=true. Use this instead "
+                "of querying information_schema.columns."
             ),
             inputSchema={
                 "type": "object",

@@ -1124,6 +1124,8 @@ async def _discovery_answers(database):
         "search_underscore": await database.search_catalog("first_name", schema_name="base_disco_dlt"),
         "search_prefix": await database.search_catalog("signup", prefix="base_airtable_disco_s"),
         "search_hidden": await database.search_catalog("secret", schema_name="private"),
+        "search_title": await database.search_catalog("title", schema_name="base_disco_dlt"),
+        "search_projects": await database.search_catalog("projects", schema_name="base_disco_dlt"),
     }
 
 
@@ -1172,6 +1174,17 @@ def test_discovery_reads_the_catalog_the_same_as_a_superuser(server, monkeypatch
         ("base_airtable_disco_sync", "signups", "signup_email")
     )
     assert search["column_total"] >= len(found) >= 4
+    # Each match carries its own comment, read with the login's grants.
+    comments = {(r["schema_name"], r["table_name"], r["column_name"]): r["description"] for r in search["columns"]}
+    assert comments[("base_disco_dlt", "projects", "author_email")] is None
+    title = as_login["search_title"]
+    assert {(r["table_name"], r["column_name"]): r["description"] for r in title["columns"]} == {
+        ("projects", "title"): "Project title | as shipped",
+        ("project_titles", "title"): None,
+    }
+    assert {r["table_name"]: r["description"] for r in as_login["search_projects"]["tables"]}["projects"] == (
+        "Approved projects, one row each."
+    )
     assert all(r["schema_name"] not in warehouse_db.HIDDEN_SCHEMAS for r in search["tables"])
 
     dlt_tables = {(r["schema_name"], r["table_name"]) for r in as_login["search_dlt"]["tables"]}

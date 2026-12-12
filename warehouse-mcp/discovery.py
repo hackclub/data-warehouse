@@ -645,6 +645,16 @@ def _schema_tag(row: dict, orphans: Optional[dict] = None) -> str:
     return f" [{label}]"
 
 
+def _comment_snippet(row: dict) -> str:
+    """': <start of the table or column comment>', or '' without one.
+
+    The comments carry the business rules (which column to sum, what double
+    counts), so a search shows where they are instead of bare names.
+    """
+    description = short_description(row.get("description"))
+    return f": {description}" if description else ""
+
+
 def format_search_reply(
     search: str,
     result: dict,
@@ -674,10 +684,10 @@ def format_search_reply(
         return f"{kind.capitalize()}{where} matching {search!r} ({total}):"
 
     def matched_by(row: dict) -> str:
-        """Why a description match is listed: the start of its comment."""
-        if row.get("quality", MATCH_CONTAINS) < MATCH_DESCRIPTION:
-            return ""
-        return f" (description): {short_description(row.get('description'), SEARCH_DESCRIPTION_CHARS)}"
+        """The start of the table or column comment (tagged if matched by description)."""
+        if row.get("quality", MATCH_CONTAINS) >= MATCH_DESCRIPTION:
+            return f" (description): {short_description(row.get('description'), SEARCH_DESCRIPTION_CHARS)}"
+        return _comment_snippet(row)
 
     lines = [header("tables", len(tables), table_total)]
     for row in tables:
@@ -697,6 +707,11 @@ def format_search_reply(
         )
 
     notes = []
+    if any(row.get("description") for row in tables + columns):
+        notes.append(
+            "Comments are cut to their first words: list_columns(schema_name, table_name) "
+            "shows them in full, with the table's own comment."
+        )
     if len(tables) < table_total or len(columns) < column_total:
         narrow = "a longer search" if scope else "schema_name='...' or prefix='...', or a longer search"
         notes.append(f"Narrow with {narrow}, or raise limit (max {SEARCH_MAX_LIMIT}).")

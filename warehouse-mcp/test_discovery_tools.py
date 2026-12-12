@@ -341,6 +341,48 @@ def test_search_catalog_ranks_marts_and_core_sources_first(monkeypatch):
     assert "pass include_dlt=true" in text
 
 
+def test_search_catalog_shows_the_start_of_each_comment(monkeypatch):
+    """The comments carry the business rules, so a search shows them next to the names."""
+    rule = (
+        "USE THIS for weighted projects (totals, per program, per person): the project's weight, "
+        "one value per approved project, so sum() over rows never double counts."
+    )
+    result = {
+        "tables": [
+            {"schema_name": "base_ysws", "table_name": "approved_projects", "kind": "r",
+             "approx_rows": 10.0, "column_count": 3, "schema_description": None, "quality": 1,
+             "description": "One row per approved project (a ship).\nMore detail."},
+        ],
+        "table_total": 1,
+        "columns": [
+            {"schema_name": "base_ysws", "table_name": "approved_projects",
+             "column_name": "weighted_contribution", "data_type": "double precision",
+             "schema_description": None, "quality": 1, "description": rule},
+            {"schema_name": "base_ysws", "table_name": "approved_projects",
+             "column_name": "weighted_note", "data_type": "text",
+             "schema_description": None, "quality": 1, "description": None},
+        ],
+        "column_total": 2,
+    }
+    text = _call(monkeypatch, "search_catalog", {"search": "weighted"}, _search_db(result))
+    lines = text.splitlines()
+    assert lines[1] == (
+        "  - base_ysws.approved_projects (table, ~10 rows, 3 cols) [core source]: "
+        "One row per approved project (a ship). More detail."
+    )
+    column = next(line for line in lines if ".weighted_contribution " in line)
+    snippet = column.split("[core source]: ", 1)[1]
+    assert snippet.startswith("USE THIS for weighted projects")
+    assert len(snippet) == discovery.DESCRIPTION_MAX_CHARS and snippet.endswith("…")
+    assert next(line for line in lines if ".weighted_note " in line).endswith("text [core source]")
+    assert "list_columns(schema_name, table_name) shows them in full" in text
+
+
+def test_search_catalog_without_comments_adds_no_note(monkeypatch):
+    text = _call(monkeypatch, "search_catalog", {"search": "email"}, _search_db(SEARCH_RESULT))
+    assert "shows them in full" not in text
+
+
 def test_search_catalog_limit_applies_to_each_section(monkeypatch):
     text = _call(monkeypatch, "search_catalog", {"search": "email", "limit": 1}, _search_db(SEARCH_RESULT))
     assert "Tables matching 'email' (showing 1 of 5, best first):" in text
@@ -404,7 +446,7 @@ PHRASE_RESULT = {
          "description": None},
         {"schema_name": "base_app", "table_name": "coding_hours", "kind": "r", "approx_rows": 5.0,
          "column_count": 2, "schema_description": "App mirror.", "quality": discovery.MATCH_EXACT,
-         "description": "A comment that is not shown for a name match."},
+         "description": "Hourly coding totals."},
         {"schema_name": "base_airtable_x", "table_name": "sessions", "kind": "r", "approx_rows": 5.0,
          "column_count": 2, "schema_description": AIRTABLE_COMMENT, "quality": discovery.MATCH_DESCRIPTION,
          "description": "Coding sessions and their hours."},
@@ -428,7 +470,7 @@ def test_search_catalog_ranks_name_matches_before_description_matches(monkeypatc
         "Tables matching 'coding hours' (5):",
         # exact name first, then a word match, then all words in any order; a
         # description match after every name match, even from a better tier
-        "  - base_app.coding_hours (table, ~5 rows, 2 cols) [core source]",
+        "  - base_app.coding_hours (table, ~5 rows, 2 cols) [core source]: Hourly coding totals.",
         "  - base_app.HoursCoding (table, ~5 rows, 2 cols) [core source]",
         "  - base_airtable_x.coding_hours_log (table, ~5 rows, 2 cols) [per-base sync]",
         "  - marts_hackatime.daily_activity (view, ~1.8M rows, 6 cols) [mart] (description): "
