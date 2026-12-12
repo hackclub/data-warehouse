@@ -616,7 +616,9 @@ def native_sync_history(instance: dg.DagsterInstance, key: dg.AssetKey) -> Nativ
     runs (skipped=True: lock held, config missing) and empty runs (a hot cycle
     with no hot base reports status ok and bases_synced 0) are not syncs. Nor is
     a run whose time budget left bases or tables for the next run
-    (bases_deferred or tables_deferred > 0): it did not cover every base.
+    (bases_deferred or tables_deferred > 0), or a reconcile that swept only the
+    bases and tables due (bases_not_due or tables_fresh > 0): it did not cover
+    every base.
     """
     records = instance.fetch_materializations(key, limit=_NATIVE_MATERIALIZATION_LOOKBACK).records
     last_synced = None
@@ -630,9 +632,10 @@ def native_sync_history(instance: dg.DagsterInstance, key: dg.AssetKey) -> Nativ
             scanned = _metadata_value(metadata, "bases_scanned")
             synced = _metadata_value(metadata, "bases_synced")
             tier_has_bases = bool((scanned or 0) > 0 or (synced or 0) > 0)
-        if (_metadata_value(metadata, "bases_deferred") or 0) > 0 or (
-            _metadata_value(metadata, "tables_deferred") or 0
-        ) > 0:
+        if any(
+            (_metadata_value(metadata, name) or 0) > 0
+            for name in ("bases_deferred", "tables_deferred", "bases_not_due", "tables_fresh")
+        ):
             continue
         if (_metadata_value(metadata, "bases_synced") or 0) > 0:
             last_synced = datetime.fromtimestamp(record.timestamp, tz=timezone.utc)

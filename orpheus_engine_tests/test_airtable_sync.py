@@ -4876,3 +4876,168 @@ def test_interrupted_reconcile_cancels_queued_bases_and_stops_in_flight_tables_r
     assert all(c.closed for c in opened)
     assert _n(conn, "SELECT COUNT(DISTINCT base_id) FROM ops.airtable_sync_state") <= len(started)
     conn.close()
+
+
+# =========================================================================================
+# 2-hourly due-window reconcile (a once-a-day run spent its 3 h budget on the largest
+# bases, deferred the rest to the next day's run and still reported success)
+# =========================================================================================
+
+DUE_AFTER_S = 64_800  # 18 h
+MAX_AGE_S = 100_800  # 28 h
+
+
+def _reconcile_due(client, conn, at: datetime, **kw):
+    from orpheus_engine.defs.airtable_sync import run_reconcile
+
+    return run_reconcile(
+        client, conn, confirm_deletes_via_api=False, now_fn=lambda: at,
+        due_after_s=DUE_AFTER_S, max_age_s=MAX_AGE_S, **kw,
+    )
+
+
+def _budget_past_soft_after_first_page(client):
+    """A budget whose soft deadline passes during the first page read (that table finishes)."""
+    from orpheus_engine.defs.airtable_sync import SweepBudget
+
+    clock = [0.0]
+    budget = SweepBudget(soft_deadline_s=10, hard_deadline_s=20, clock=lambda: clock[0])
+    real_list = client.list_records_page_with_meta
+
+    def _list_then_advance(*a, **kw):
+        out = real_list(*a, **kw)
+        clock[0] = 15.0
+        return out
+
+    client.list_records_page_with_meta = _list_then_advance
+    return budget, real_list
+
+
+def test_due_window_reconcile_takes_up_deferred_bases_two_hours_later_real_postgres(ephemeral_pg):  # noqa: F811
+    from orpheus_engine.defs.airtable_sync import SweepBudget
+
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_reconcile_due_bases"))
+    t0 = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)
+    client = _budget_bases({"appDueBaseA00001": 3, "appDueBaseB00001": 1, "appDueBaseC00001": 2}, t0)
+    r0 = _reconcile_due(client, conn, t0)
+    assert (r0.bases_synced, r0.bases_not_due, r0.bases_deferred) == (3, 0, 0)
+    assert r0.coverage_checked and r0.tables_overdue == 0 and r0.oldest_reconciled_at == t0
+
+    # Two hours later nothing is due: the run reads no records and ends at once.
+    client.list_calls.clear()
+    r = _reconcile_due(client, conn, t0 + timedelta(hours=2))
+    assert (r.bases_scanned, r.bases_synced, r.bases_not_due) == (0, 0, 3)
+    assert client.list_calls == [] and r.tables_overdue == 0
+
+    # Next day the budget runs out during the largest base; two bases are deferred.
+    t1 = t0 + timedelta(days=1)
+    budget, real_list = _budget_past_soft_after_first_page(client)
+    r1 = _reconcile_due(client, conn, t1, budget=budget)
+    assert (r1.bases_synced, r1.bases_deferred, r1.bases_not_due) == (1, 2, 0)
+    assert r1.coverage_checked and r1.tables_overdue == 0  # deferred, but within the coverage limit
+
+    # The next 2-hourly run sweeps only the two deferred bases, largest first.
+    client.list_records_page_with_meta = real_list
+    client.list_calls.clear()
+    t2 = t1 + timedelta(hours=2)
+    r2 = _reconcile_due(client, conn, t2)
+    assert (r2.bases_synced, r2.bases_deferred, r2.bases_not_due) == (2, 0, 1)
+    assert [c["base_id"] for c in client.list_calls] == ["appDueBaseC00001", "appDueBaseB00001"]
+    assert dict(_q(conn, "SELECT base_id, last_reconciled_at FROM ops.airtable_sync_state")) == {
+        "appDueBaseA00001": t1, "appDueBaseB00001": t2, "appDueBaseC00001": t2,
+    }
+
+    # If the sweeps stop finishing, coverage says so: no table reconciled for over 28 h.
+    t3 = t2 + timedelta(hours=30)
+    stalled = SweepBudget(soft_deadline_s=0, hard_deadline_s=0)
+    r3 = _reconcile_due(client, conn, t3, budget=stalled)
+    assert r3.bases_deferred == 3 and r3.bases_synced == 0
+    assert (r3.tables_overdue, r3.bases_overdue, r3.oldest_reconciled_at) == (3, 3, t1)
+    conn.close()
+
+
+def test_due_window_skips_fresh_tables_and_keeps_two_sweep_deletes_a_window_apart_real_postgres(ephemeral_pg):  # noqa: F811
+    """A base whose budget ran out mid-base is visited again 2 hours later for its
+    deferred table only. The table swept the day before is not re-read, so a record
+    missing from it is not counted missing twice within hours."""
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_reconcile_due_tables"))
+    base_id, t_a, t_b = "appDueTables0001", "tblDueTablesA001", "tblDueTablesB001"
+    fields = [{"id": "fldVal", "name": "Val", "type": "singleLineText"}]
+    recs_a = [{"id": f"recA{i:02d}", "fields": {"fldVal": f"a{i}"}} for i in range(5)]
+    recs_b = [{"id": f"recB{i:02d}", "fields": {"fldVal": f"b{i}"}} for i in range(3)]
+    t0 = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)
+    client = FakeDualWriteClient(
+        bases=[{"id": base_id, "name": "Due Tables"}],
+        tables_by_base={base_id: [{"id": t_a, "name": "Alpha", "fields": fields}, {"id": t_b, "name": "Beta", "fields": fields}]},
+        pages_by_table={(base_id, t_a): [({"records": recs_a}, t0)], (base_id, t_b): [({"records": recs_b}, t0)]},
+    )
+    assert _reconcile_due(client, conn, t0).bases_synced == 1
+
+    # Next day recA04 is gone. Alpha is swept (first miss); the budget defers Beta.
+    t1 = t0 + timedelta(days=1)
+    client.pages_by_table[(base_id, t_a)] = [({"records": recs_a[:4]}, t1)]
+    client.pages_by_table[(base_id, t_b)] = [({"records": recs_b}, t1)]
+    budget, real_list = _budget_past_soft_after_first_page(client)
+    r1 = _reconcile_due(client, conn, t1, budget=budget)
+    assert (r1.tables_synced, r1.tables_deferred, r1.bases_deferred, r1.rows_deleted) == (1, 1, 1, 0)
+    miss = "SELECT missed_sweep_count FROM ops.airtable_sync_record_presence WHERE record_id = 'recA04'"
+    assert _n(conn, miss) == 1
+
+    # Two hours later only Beta is read; Alpha is fresh, so recA04 gets no second miss.
+    client.list_records_page_with_meta = real_list
+    client.list_calls.clear()
+    t2 = t1 + timedelta(hours=2)
+    r2 = _reconcile_due(client, conn, t2)
+    assert (r2.bases_synced, r2.tables_synced, r2.tables_fresh, r2.rows_deleted) == (1, 1, 1, 0)
+    assert [c["table_id"] for c in client.list_calls] == [t_b]
+    assert _n(conn, miss) == 1
+    assert _n(conn, "SELECT COUNT(*) FROM base_airtable_due_tables.alpha") == 5
+
+    # Once Alpha is due again (18 h after its sweep) the second miss deletes recA04;
+    # Beta, swept 18 h ago at t2, is still fresh and is not read.
+    client.list_calls.clear()
+    t3 = t1 + timedelta(hours=20)
+    r3 = _reconcile_due(client, conn, t3)
+    assert (r3.tables_synced, r3.tables_fresh, r3.rows_deleted) == (1, 1, 1)
+    assert [c["table_id"] for c in client.list_calls] == [t_a]
+    assert _n(conn, "SELECT COUNT(*) FROM base_airtable_due_tables.alpha") == 4
+    assert r3.tables_overdue == 0
+    conn.close()
+
+
+def test_due_window_counts_one_missing_base_or_table_miss_per_window_real_postgres(ephemeral_pg):  # noqa: F811
+    """Runs every 2 hours must not purge a base or table Airtable stopped listing
+    two hours ago: two misses must be a due window apart, as with the daily run."""
+    conn = psycopg2.connect(_wh(ephemeral_pg, "at_reconcile_due_missing"))
+    t0 = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)
+    keep, gone = "appDueKeepBase01", "appDueGoneBase01"
+    client = _budget_bases({keep: 2, gone: 2}, t0)
+    extra = {"id": "tblDueExtraTbl01", "name": "Extra", "fields": [{"id": "fldVal", "name": "Val", "type": "singleLineText"}]}
+    client.tables_by_base[keep].append(extra)
+    client.pages_by_table[(keep, extra["id"])] = [({"records": [{"id": "recX1", "fields": {"fldVal": "x"}}]}, t0)]
+    assert _reconcile_due(client, conn, t0).bases_synced == 2
+
+    # Next day one base and one table of the other base are gone from Airtable.
+    client.bases = [b for b in client.bases if b["id"] != gone]
+    client.tables_by_base[keep] = [t for t in client.tables_by_base[keep] if t["id"] != extra["id"]]
+    t1 = t0 + timedelta(days=1)
+    r1 = _reconcile_due(client, conn, t1)
+    assert r1.bases_synced == 1 and r1.rows_deleted == 0
+    counts = "SELECT object_type, missed_sweep_count FROM ops.airtable_sync_missing_objects ORDER BY 1"
+    assert _q(conn, counts) == [("base", 1), ("table", 1)]
+    # Neither is overdue while it waits for its second miss.
+    assert r1.tables_overdue == 0
+
+    for hours in (2, 4, 16):
+        r = _reconcile_due(client, conn, t1 + timedelta(hours=hours))
+        assert r.rows_deleted == 0 and r.tables_overdue == 0, hours
+        assert _q(conn, counts) == [("base", 1), ("table", 1)], hours
+    assert _n(conn, "SELECT COUNT(*) FROM ops.airtable_sync_state WHERE base_id = %s", (gone,)) == 1
+
+    # A due window after the first miss, the second one purges both.
+    r = _reconcile_due(client, conn, t1 + timedelta(hours=19))
+    assert _q(conn, counts) == []
+    assert _n(conn, "SELECT COUNT(*) FROM ops.airtable_sync_state WHERE base_id = %s", (gone,)) == 0
+    assert _n(conn, "SELECT COUNT(*) FROM ops.airtable_sync_state WHERE table_id = %s", (extra["id"],)) == 0
+    assert r.tables_overdue == 0
+    conn.close()

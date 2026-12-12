@@ -228,8 +228,12 @@ def test_job_rate_slices_fit_the_token_cap_and_for_role_applies_them():
     assert settings.reconcile_max_workers * settings.reconcile_per_base_rate_per_s <= settings.reconcile_rate_per_s
     # A full warm/cold sweep (~7,100 requests for ~1,400 bases) fits well inside 15 minutes.
     assert 7_100 / settings.warm_cold_rate_per_s < 10 * 60
-    # A full reconcile (~118k pages, one request each) fits inside its soft deadline.
-    assert 118_000 / settings.reconcile_rate_per_s < settings.reconcile_soft_deadline_s
+    # A full reconcile (~120k pages) at ~9 pages/s takes about 3.7 h: more
+    # than one run's soft deadline, but well inside the hours between a table coming
+    # due and it counting as overdue, which the 2-hourly runs fill.
+    full_sweep_s = 120_000 / 9
+    assert full_sweep_s > settings.reconcile_soft_deadline_s
+    assert full_sweep_s < settings.reconcile_max_age_s - settings.reconcile_due_after_s
     # The daily catalog sweep (~1,400 schema reads) is not rate-bound at the catalog's
     # slice, and its introspection budget leaves at least 4 minutes under the job limit.
     from orpheus_engine.defs.airtable_sync import definitions as at_defs

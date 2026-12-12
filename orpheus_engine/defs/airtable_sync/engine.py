@@ -137,7 +137,8 @@ class TableSyncResult:
     table_name: str
     target_schema: str | None
     target_table: str | None
-    status: str  # "ok", "skipped_excluded", "skipped_locked", "deferred", "error"
+    # "ok", "skipped_excluded", "skipped_locked", "skipped_fresh", "deferred", "error"
+    status: str
     mode: str  # "incremental", "full", "reconcile"
     rows_fetched: int = 0
     rows_written_typed: int = 0
@@ -194,6 +195,16 @@ class SyncCycleReport:
     # Bases/tables a time budget or stop request left for the next cycle.
     bases_deferred: int = 0
     tables_deferred: int = 0
+    # Reconcile with a due window: bases whose every table was swept recently were
+    # left out of the run, and tables swept recently inside a visited base.
+    bases_not_due: int = 0
+    tables_fresh: int = 0
+    # Reconcile coverage after the run (``reconcile_max_age_s``): tables, and the
+    # bases holding them, whose last completed deletion check is older than that.
+    coverage_checked: bool = False
+    tables_overdue: int = 0
+    bases_overdue: int = 0
+    oldest_reconciled_at: datetime | None = None
     rows_fetched: int = 0
     rows_written_typed: int = 0
     rows_written_raw: int = 0
@@ -216,6 +227,12 @@ class SyncCycleReport:
             "tables_skipped_locked": self.tables_skipped_locked,
             "bases_deferred": self.bases_deferred,
             "tables_deferred": self.tables_deferred,
+            "bases_not_due": self.bases_not_due,
+            "tables_fresh": self.tables_fresh,
+            "coverage_checked": self.coverage_checked,
+            "tables_overdue": self.tables_overdue,
+            "bases_overdue": self.bases_overdue,
+            "oldest_reconciled_at": self.oldest_reconciled_at.isoformat() if self.oldest_reconciled_at else None,
             "rows_fetched": self.rows_fetched,
             "rows_written_typed": self.rows_written_typed,
             "rows_written_raw": self.rows_written_raw,
@@ -3006,9 +3023,14 @@ def _reconcile_missing_tables(
     dlt_managed_schemas: frozenset[str],
     dual_write_raw_all_bases: bool,
     now_fn: Any = None,
+    min_miss_gap_s: float | None = None,
 ) -> tuple[int, int, bool]:
     """Prune tables no longer returned by ``get_base_tables(base_id)`` after
     ``MISSING_OBJECT_PURGE_SWEEPS`` consecutive reconcile sweeps.
+
+    With ``min_miss_gap_s`` a sweep counts as another miss only if the last
+    counted miss is at least that old, so a reconcile that visits a base several
+    times a day still needs misses about a day apart before it purges.
 
     Returns ``(tables_purged, rows_deleted, circuit_breaker_tripped)``.
     """
@@ -3016,6 +3038,7 @@ def _reconcile_missing_tables(
         return 0, 0, False
 
     now = (now_fn or (lambda: datetime.now(timezone.utc)))()
+    miss_cutoff = now - timedelta(seconds=min_miss_gap_s) if min_miss_gap_s else None
     with conn.cursor() as cur:
         cur.execute("SELECT to_regclass(%s) IS NOT NULL", (MISSING_OBJECTS_TABLE,))
         has_missing_table = bool(cur.fetchone()[0])
@@ -3096,11 +3119,16 @@ def _reconcile_missing_tables(
                     ON CONFLICT (object_type, base_id, table_id) DO UPDATE SET
                         missed_sweep_count = {MISSING_OBJECTS_TABLE}.missed_sweep_count + 1,
                         last_missed_at = EXCLUDED.last_missed_at
+                    WHERE %s::timestamptz IS NULL
+                       OR {MISSING_OBJECTS_TABLE}.last_missed_at <= %s::timestamptz
                     RETURNING missed_sweep_count
                     """,
-                    (base_id, tid, now, now),
+                    (base_id, tid, now, now, miss_cutoff, miss_cutoff),
                 )
-                missed_count = int(cur.fetchone()[0] or 0)
+                # No row back: the last miss was less than min_miss_gap_s ago, so
+                # this sweep does not count as another miss (and purges nothing).
+                returned = cur.fetchone()
+                missed_count = int(returned[0] or 0) if returned else 0
                 if missed_count >= MISSING_OBJECT_PURGE_SWEEPS:
                     st_schema, st_table = state_targets.get(tid, (None, None))
                     if (
@@ -3172,9 +3200,13 @@ def _reconcile_missing_bases(
     include_dlt_managed: bool,
     dual_write_raw_all_bases: bool,
     now_fn: Any = None,
+    min_miss_gap_s: float | None = None,
 ) -> tuple[int, int, bool]:
     """Prune bases missing from ``list_bases()`` after ``MISSING_OBJECT_PURGE_SWEEPS``
     consecutive full-account reconcile sweeps, guarded by a >5% (and >10 bases) circuit breaker.
+
+    With ``min_miss_gap_s`` a sweep counts as another miss only if the last counted
+    miss is at least that old (see ``_reconcile_missing_tables``).
 
     Returns ``(bases_purged, rows_deleted, circuit_breaker_tripped)``.
     """
@@ -3182,6 +3214,7 @@ def _reconcile_missing_bases(
         return 0, 0, False
 
     now = (now_fn or (lambda: datetime.now(timezone.utc)))()
+    miss_cutoff = now - timedelta(seconds=min_miss_gap_s) if min_miss_gap_s else None
     known_base_ids: set[str] = set()
     schemas_by_base: dict[str, set[str]] = {}
     with conn.cursor() as cur:
@@ -3249,11 +3282,16 @@ def _reconcile_missing_bases(
                     ON CONFLICT (object_type, base_id, table_id) DO UPDATE SET
                         missed_sweep_count = {MISSING_OBJECTS_TABLE}.missed_sweep_count + 1,
                         last_missed_at = EXCLUDED.last_missed_at
+                    WHERE %s::timestamptz IS NULL
+                       OR {MISSING_OBJECTS_TABLE}.last_missed_at <= %s::timestamptz
                     RETURNING missed_sweep_count
                     """,
-                    (bid, now, now),
+                    (bid, now, now, miss_cutoff, miss_cutoff),
                 )
-                missed_count = int(cur.fetchone()[0] or 0)
+                # No row back: the last miss was less than min_miss_gap_s ago, so
+                # this sweep does not count as another miss (and purges nothing).
+                returned = cur.fetchone()
+                missed_count = int(returned[0] or 0) if returned else 0
                 if missed_count >= MISSING_OBJECT_PURGE_SWEEPS:
                     for sch in sorted(schemas_by_base.get(bid, ())):
                         if (
@@ -3337,13 +3375,17 @@ def sync_base(
     budget: SweepBudget | None = None,
     lock_wait_s: float = 0,
     reconcile_chunk_pages: int = 0,
+    skip_table_ids: Iterable[str] = (),
+    min_miss_gap_s: float | None = None,
 ) -> BaseSyncResult:
     """Sync all tables of one Airtable base.
 
     Past ``budget``'s soft deadline no further table starts; those tables are
     reported ``"deferred"`` and the base's status is ``"deferred"`` (unless a table
-    errored).
+    errored). Tables in ``skip_table_ids`` (a reconcile's tables already swept
+    recently) are not read and are reported ``"skipped_fresh"``.
     """
+    skip_tables = frozenset(str(t) for t in skip_table_ids)
     # resolve_base_schema_names never hands out a schema that still holds dlt or
     # Fivetran tables, so this only trips when a caller passes such a target.
     is_dlt_managed = target_schema in dlt_managed_schemas
@@ -3487,6 +3529,20 @@ def sync_base(
         tid = str(tbl.get("id") or "")
         if not tid:
             continue
+        if tid in skip_tables:
+            table_results.append(
+                TableSyncResult(
+                    base_id=base_id,
+                    table_id=tid,
+                    table_name=str(tbl.get("name") or tid),
+                    target_schema=target_schema if write_typed else None,
+                    target_table=table_names[tid] if write_typed else None,
+                    status="skipped_fresh",
+                    mode=mode,
+                    typed_skipped_dlt_managed=not write_typed,
+                )
+            )
+            continue
         if budget is not None and not budget.may_start():
             table_results.append(
                 TableSyncResult(
@@ -3546,6 +3602,7 @@ def sync_base(
                 dlt_managed_schemas=dlt_managed_schemas,
                 dual_write_raw_all_bases=dual_write_raw_all_bases,
                 now_fn=now_fn,
+                min_miss_gap_s=min_miss_gap_s,
             )
         except Exception as exc:
             try:
@@ -3653,17 +3710,105 @@ def hot_bases_kept_fresh(conn: Any, hot_ids: Iterable[str], *, stale_after_s: fl
     return fresh
 
 
+def _reconcilable_tables_sql(cur: Any) -> str:
+    """FROM/WHERE over ``ops.airtable_sync_state`` rows (alias ``s``) a reconcile sweeps.
+
+    Tables the sync does not read (excluded, waiting for a review, paused by drift)
+    keep their old ``last_reconciled_at``; they are not part of reconcile coverage.
+    Nor are tables or bases Airtable no longer lists (already counted as missing,
+    waiting for the second miss that purges them). A table with no status row yet
+    counts.
+    """
+    not_missing = (
+        f"NOT EXISTS (SELECT 1 FROM {MISSING_OBJECTS_TABLE} m WHERE m.base_id = s.base_id "
+        "AND ((m.object_type = 'table' AND m.table_id = s.table_id) OR m.object_type = 'base'))"
+    )
+    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (TABLE_STATUS_TABLE,))
+    if not cur.fetchone()[0]:
+        return f"FROM {SYNC_STATE_TABLE} s WHERE {not_missing}"
+    return (
+        f"FROM {SYNC_STATE_TABLE} s LEFT JOIN {TABLE_STATUS_TABLE} ts "
+        "ON ts.base_id = s.base_id AND ts.table_id = s.table_id "
+        f"WHERE (ts.sync_status IS NULL OR ts.sync_status = '{STATUS_SYNCING}') AND {not_missing}"
+    )
+
+
+def _load_reconcile_table_state(conn: Any) -> dict[str, dict[str, tuple[datetime | None, int]]]:
+    """``{base_id: {table_id: (last_reconciled_at, row_count)}}`` for every table a reconcile sweeps."""
+    with conn.cursor() as cur:
+        cur.execute(f"SELECT s.base_id, s.table_id, s.last_reconciled_at, s.row_count {_reconcilable_tables_sql(cur)}")
+        rows = cur.fetchall()
+    conn.commit()
+    out: dict[str, dict[str, tuple[datetime | None, int]]] = {}
+    for bid, tid, last, count in rows:
+        if bid and tid:
+            if last is not None and last.tzinfo is None:
+                last = last.replace(tzinfo=timezone.utc)
+            out.setdefault(str(bid), {})[str(tid)] = (last, int(count or 0))
+    return out
+
+
+def _base_reconcile_stats(
+    table_state: Mapping[str, Mapping[str, tuple[datetime | None, int]]],
+) -> dict[str, tuple[datetime | None, int]]:
+    """``{base_id: (oldest last_reconciled_at, total row_count)}``; None if any table was never reconciled."""
+    stats: dict[str, tuple[datetime | None, int]] = {}
+    for bid, tables in table_state.items():
+        stamps = [last for last, _ in tables.values()]
+        oldest = None if any(t is None for t in stamps) else min(stamps, default=None)
+        stats[bid] = (oldest, sum(rows for _, rows in tables.values()))
+    return stats
+
+
 def _load_reconcile_base_stats(conn: Any) -> dict[str, tuple[datetime | None, int]]:
     """``{base_id: (oldest last_reconciled_at, total row_count)}`` from ``ops.airtable_sync_state``."""
+    return _base_reconcile_stats(_load_reconcile_table_state(conn))
+
+
+@dataclass(frozen=True)
+class ReconcileCoverage:
+    """How many swept tables have gone longer than ``max_age_s`` without a completed reconcile."""
+
+    tables_total: int
+    tables_overdue: int
+    bases_overdue: int
+    oldest_reconciled_at: datetime | None  # oldest COALESCE(last_reconciled_at, first_seen_at)
+
+
+def reconcile_coverage(
+    conn: Any,
+    *,
+    base_ids: Iterable[str],
+    now: datetime,
+    max_age_s: float,
+) -> ReconcileCoverage:
+    """Reconcile coverage of ``base_ids``: tables whose last full sweep (the only pass
+    that detects hard deletes) finished more than ``max_age_s`` before ``now``.
+
+    A table never reconciled counts from when the sync first saw it, so a table
+    added since the last sweep is not overdue at once.
+    """
+    ids = sorted({str(b) for b in base_ids if b})
+    if not ids:
+        return ReconcileCoverage(0, 0, 0, None)
+    cutoff = now - timedelta(seconds=max_age_s)
     with conn.cursor() as cur:
+        where = _reconcilable_tables_sql(cur)
         cur.execute(
             f"""
-            SELECT base_id, MIN(last_reconciled_at), COALESCE(SUM(row_count), 0)
-            FROM {SYNC_STATE_TABLE}
-            GROUP BY base_id
-            """
+            SELECT COUNT(*),
+                   COUNT(*) FILTER (WHERE COALESCE(s.last_reconciled_at, s.first_seen_at) < %s),
+                   COUNT(DISTINCT s.base_id) FILTER (WHERE COALESCE(s.last_reconciled_at, s.first_seen_at) < %s),
+                   MIN(COALESCE(s.last_reconciled_at, s.first_seen_at))
+            {where} AND s.base_id = ANY(%s)
+            """,
+            (cutoff, cutoff, ids),
         )
-        return {str(bid): (last, int(rows or 0)) for bid, last, rows in cur.fetchall() if bid}
+        total, overdue, bases_overdue, oldest = cur.fetchone()
+    conn.commit()
+    if oldest is not None and oldest.tzinfo is None:
+        oldest = oldest.replace(tzinfo=timezone.utc)
+    return ReconcileCoverage(int(total or 0), int(overdue or 0), int(bases_overdue or 0), oldest)
 
 
 def order_bases_for_reconcile(
@@ -3765,6 +3910,8 @@ def run_sync_cycle(
     lock_wait_s: float = 0,
     reconcile_chunk_pages: int = 0,
     stalest_first: bool = False,
+    reconcile_due_after_s: float | None = None,
+    reconcile_max_age_s: float | None = None,
 ) -> SyncCycleReport:
     """Run one sync cycle across selected Airtable bases.
 
@@ -3783,6 +3930,16 @@ def run_sync_cycle(
     on the calling thread after each base. With ``stalest_first`` an incremental
     cycle visits warm bases before cold ones, each stalest first
     (``order_bases_for_incremental``), so bases a time budget defers go first next run.
+
+    With ``reconcile_due_after_s`` a reconcile only sweeps what is due: a base is
+    visited when one of its tables was last reconciled more than that long ago (or
+    never), and inside it tables reconciled within the window are skipped
+    (``"skipped_fresh"``). The reconcile can then run several times a day, each run
+    taking up what the last one deferred, while every table is still swept at most
+    once per window; missing tables and bases also count only one miss per window,
+    so the two-sweep delete rules keep their spacing. With ``reconcile_max_age_s``
+    the report says how many tables of the cycle's bases have gone longer than
+    that without a completed reconcile (``reconcile_coverage``).
     """
     t0 = time.monotonic()
     budget = budget if budget is not None else SweepBudget()
@@ -3830,18 +3987,38 @@ def run_sync_cycle(
             seen_selected_ids.add(bid)
             selected.append(b)
 
-    if mode == "reconcile" and len(selected) > 1:
-        selected = order_bases_for_reconcile(
-            selected,
-            _load_reconcile_base_stats(conn),
-            now=(now_fn or (lambda: datetime.now(timezone.utc)))(),
-            interval_s=reconcile_interval_s,
-        )
+    cycle_now = (now_fn or (lambda: datetime.now(timezone.utc)))()
+    cycle_base_ids = [str(b["id"]) for b in selected]
+    fresh_tables_by_base: dict[str, frozenset[str]] = {}
+    bases_not_due = 0
+    due_window = mode == "reconcile" and bool(reconcile_due_after_s)
+    if mode == "reconcile" and (len(selected) > 1 or due_window):
+        table_state = _load_reconcile_table_state(conn)
+        if len(selected) > 1:
+            selected = order_bases_for_reconcile(
+                selected,
+                _base_reconcile_stats(table_state),
+                now=cycle_now,
+                interval_s=reconcile_interval_s,
+            )
+        if due_window:
+            due_cutoff = cycle_now - timedelta(seconds=float(reconcile_due_after_s or 0))
+            due: list[Mapping[str, Any]] = []
+            for b in selected:
+                known = table_state.get(str(b["id"]), {})
+                fresh = frozenset(tid for tid, (last, _) in known.items() if last is not None and last >= due_cutoff)
+                if known and len(fresh) == len(known):
+                    bases_not_due += 1
+                    continue
+                fresh_tables_by_base[str(b["id"])] = fresh
+                due.append(b)
+            selected = due
 
     elif stalest_first and len(selected) > 1:
         selected = order_bases_for_incremental(selected, _load_incremental_base_stats(conn))
 
-    report = SyncCycleReport(mode=mode, status="ok", bases_scanned=len(selected))
+    miss_gap_s = float(reconcile_due_after_s) if due_window else None
+    report = SyncCycleReport(mode=mode, status="ok", bases_scanned=len(selected), bases_not_due=bases_not_due)
     for missing_bid in missing_requested:
         if require_requested_bases or not selected:
             report.errors.append(
@@ -3889,6 +4066,8 @@ def run_sync_cycle(
                 budget=budget,
                 lock_wait_s=lock_wait_s,
                 reconcile_chunk_pages=reconcile_chunk_pages,
+                skip_table_ids=fresh_tables_by_base.get(bid, frozenset()),
+                min_miss_gap_s=miss_gap_s,
             )
         except Exception as exc:
             try:
@@ -4040,6 +4219,8 @@ def run_sync_cycle(
                 report.tables_excluded += 1
             elif tres.status == "deferred":
                 report.tables_deferred += 1
+            elif tres.status == "skipped_fresh":
+                report.tables_fresh += 1
             elif tres.status == "skipped_locked":
                 report.tables_skipped_locked += 1
             elif tres.status == "error":
@@ -4064,6 +4245,7 @@ def run_sync_cycle(
                 include_dlt_managed=include_dlt_managed,
                 dual_write_raw_all_bases=dual_write_raw_all_bases,
                 now_fn=now_fn,
+                min_miss_gap_s=miss_gap_s,
             )
             report.rows_deleted += missing_base_rows_deleted
             if base_prune_cb:
@@ -4087,6 +4269,30 @@ def run_sync_cycle(
             report.bases_deferred,
             report.tables_deferred,
         )
+    if mode == "reconcile" and reconcile_max_age_s:
+        try:
+            coverage = reconcile_coverage(
+                conn,
+                base_ids=cycle_base_ids,
+                now=(now_fn or (lambda: datetime.now(timezone.utc)))(),
+                max_age_s=float(reconcile_max_age_s),
+            )
+            report.coverage_checked = True
+            report.tables_overdue = coverage.tables_overdue
+            report.bases_overdue = coverage.bases_overdue
+            report.oldest_reconciled_at = coverage.oldest_reconciled_at
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            report.errors.append(
+                {
+                    "base_id": "*",
+                    "error": "reconcile coverage check failed: "
+                    + redact_secrets(f"{type(exc).__name__}: {exc}", secrets, max_chars=500),
+                }
+            )
     report.duration_ms = int((time.monotonic() - t0) * 1000)
     if report.errors:
         report.status = "error" if report.tables_synced == 0 and report.bases_synced == 0 else "partial_error"
@@ -4205,8 +4411,14 @@ def run_reconcile(
     progress_fn: Callable[[BaseSyncResult, int, int], None] | None = None,
     lock_wait_s: float = 0,
     reconcile_chunk_pages: int = 0,
+    due_after_s: float | None = None,
+    max_age_s: float | None = None,
 ) -> SyncCycleReport:
     """Run daily full reconciliation + safe hard-delete detection.
+
+    With ``due_after_s`` only bases and tables not reconciled within that window are
+    swept, so the job can run every few hours and take up whatever the last run
+    deferred; ``max_age_s`` fills the report's coverage counts (see ``run_sync_cycle``).
 
     With a ``budget``, bases the budget leaves unswept are reported as deferred and
     go first next time (most overdue first). Hard-delete safety is per table and
@@ -4233,6 +4445,8 @@ def run_reconcile(
         progress_fn=progress_fn,
         lock_wait_s=lock_wait_s,
         reconcile_chunk_pages=reconcile_chunk_pages,
+        reconcile_due_after_s=due_after_s,
+        reconcile_max_age_s=max_age_s,
     )
 
 

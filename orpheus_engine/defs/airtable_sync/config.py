@@ -82,9 +82,11 @@ class AirtableSyncSettings:
     # moves at about one request per second per worker. A full sweep is well over 100k
     # requests, so 8 workers needed more than 4 h and hit
     # the job's 4 h max_runtime. 13 workers fill the reconcile job's 13 req/s slice
-    # (reconcile_rate_per_s): about 118k pages is about 2.5 h, inside the 3 h soft
-    # deadline. With every other job at its slice too, the token peaks at 46 req/s,
-    # under Airtable's 50 req/s cap.
+    # (reconcile_rate_per_s). In practice a 3 h run reads fewer pages than a full
+    # sweep needs (plus a schema read per base), so a full sweep spans two or more
+    # runs (reconcile_due_after_s below). With every
+    # other job at its slice too, the token peaks at 46 req/s, under Airtable's
+    # 50 req/s cap.
     reconcile_max_workers: int = 13
 
     # Enterprise permissions walk: two metadata reads per base (detail, then /shares),
@@ -105,6 +107,15 @@ class AirtableSyncSettings:
     warm_interval_s: int = 300
     cold_interval_s: int = 1800
     reconcile_interval_s: int = 86_400
+    # The reconcile job runs every 2 hours and sweeps only what is due: a table last
+    # reconciled more than reconcile_due_after_s ago (or never). A full sweep needs
+    # more than one run's 3 h budget, so each run takes up what the last one
+    # deferred and every table is swept about once a day. 18 h leaves room for a
+    # table to wait for a running sweep (up to 3.5 h) and the next 2-hourly tick.
+    # A run fails when any table's last completed reconcile (its last deletion
+    # check) is older than reconcile_max_age_s, so missed daily coverage is visible.
+    reconcile_due_after_s: int = 64_800
+    reconcile_max_age_s: int = 100_800
     catalog_full_sweep_interval_s: int = 86_400
 
     # Per-job slices of the token's request budget (req/s). Every job that uses the
@@ -174,6 +185,8 @@ class AirtableSyncSettings:
             "warm_interval_s",
             "cold_interval_s",
             "reconcile_interval_s",
+            "reconcile_due_after_s",
+            "reconcile_max_age_s",
             "catalog_full_sweep_interval_s",
             "reconcile_soft_deadline_s",
             "reconcile_hard_deadline_s",
@@ -216,6 +229,11 @@ class AirtableSyncSettings:
                 raise ValueError(f"{name} must be between 1 and 32")
         if self.reconcile_soft_deadline_s > self.reconcile_hard_deadline_s:
             raise ValueError("reconcile_soft_deadline_s must not exceed reconcile_hard_deadline_s")
+        if not (self.reconcile_due_after_s <= self.reconcile_interval_s < self.reconcile_max_age_s):
+            raise ValueError(
+                "reconcile_due_after_s must not exceed reconcile_interval_s, "
+                "and reconcile_max_age_s must exceed it"
+            )
         if self.throttle_floor_per_s > self.per_base_rate_per_s:
             raise ValueError("throttle_floor_per_s must not exceed per_base_rate_per_s")
         if self.per_base_rate_per_s > self.global_rate_per_s:

@@ -544,6 +544,10 @@ def test_raw_all_bases_hot_cycles_never_hide_a_stalled_warm_cold_cycle():
         assert dg.materialize([reconcile], instance=instance).success
         times: dict = {}
         assert apply_raw_all_bases_coverage(instance, [spec], times) is None
+        # Nor did a 2-hourly reconcile that swept only the bases and tables that were due.
+        reconcile_meta["meta"] = {**_cycle(5, 5), "bases_not_due": 35, "tables_fresh": 4}
+        assert dg.materialize([reconcile], instance=instance).success
+        assert apply_raw_all_bases_coverage(instance, [spec], {}) is None
         reconcile_meta["meta"] = {**_cycle(40, 40), "bases_deferred": 0, "tables_deferred": 0}
 
         # (a) An empty hot cycle (no hot base) does not count.

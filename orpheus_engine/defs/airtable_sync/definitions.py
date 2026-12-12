@@ -27,10 +27,14 @@ Data (Option C single-fetch dual-writer into ``base_airtable_<slug>.*`` and
   base's tier from its observed record changes (``tiering.py``: active bases become
   hot, idle ones go back to warm, then cold), then polls every non-hot base, warm
   before cold, stalest first, so each base is synced about every 10 minutes.
-- ``airtable_daily_reconcile``: daily full sweep with safe 2-sweep / 404 hard-delete
-  detection and a >5% (and >10 rows) circuit breaker. It runs 16 bases at a time,
-  most overdue then largest first, and stops starting bases after 3 h (in-flight
-  tables roll back at 3.5 h) so it always ends inside the job's 4 h max_runtime.
+- ``airtable_daily_reconcile``: full sweep of every table about once a day, with
+  safe 2-sweep / 404 hard-delete detection and a >5% (and >10 rows) circuit
+  breaker. It runs every 2 hours (skip-if-running) and sweeps only tables not
+  reconciled in the last 18 hours, 13 bases at a time, most overdue then largest
+  first. It stops starting bases after 3 h (in-flight tables roll back at 3.5 h)
+  so it always ends inside the job's 4 h max_runtime; the next run takes up what
+  it deferred. A run fails when any table has had no completed reconcile (deletion
+  check) for 28 hours, so incomplete coverage is never reported as success.
 
 Missing configuration: when ``AIRTABLE_SYNC_PAT`` (or legacy PAT) / warehouse URL
 is unset, assets log a warning and return a materialization with ``skipped=True``
@@ -255,6 +259,8 @@ def _cycle_metadata(report: Any) -> dict[str, Any]:
         "tables_skipped_locked": report.tables_skipped_locked,
         "bases_deferred": report.bases_deferred,
         "tables_deferred": report.tables_deferred,
+        "bases_not_due": report.bases_not_due,
+        "tables_fresh": report.tables_fresh,
         "rows_fetched": report.rows_fetched,
         "rows_written_typed": report.rows_written_typed,
         "rows_written_raw": report.rows_written_raw,
@@ -538,10 +544,11 @@ def airtable_warm_cold_sync(context: dg.AssetExecutionContext) -> dg.Materialize
     group_name=GROUP_NAME,
     compute_kind="postgres",
     description=(
-        "Daily full reconciliation sweep across Airtable bases with 2-sweep / 404 "
+        "Daily full reconciliation of every Airtable base with 2-sweep / 404 "
         "hard-delete detection, 10-minute grace period, and >5% delete circuit breaker. "
-        "Most overdue, then largest, bases first; a time budget well inside the job's "
-        "max_runtime defers any leftover bases to the next run."
+        "Runs every 2 hours and sweeps only tables not reconciled in the last 18 hours, "
+        "most overdue then largest first, so each run takes up what the last one "
+        "deferred. Fails when any table has had no completed deletion check for 28 hours."
     ),
 )
 def airtable_daily_reconcile(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
@@ -572,24 +579,50 @@ def airtable_daily_reconcile(context: dg.AssetExecutionContext) -> dg.Materializ
                     progress_fn=_progress_logger(context, "Airtable daily reconcile"),
                     lock_wait_s=settings.table_lock_wait_s,
                     reconcile_chunk_pages=settings.reconcile_chunk_pages,
+                    due_after_s=settings.reconcile_due_after_s,
+                    max_age_s=settings.reconcile_max_age_s,
                 )
         finally:
             conn.close()
 
-    metadata = _cycle_metadata(report)
+    metadata = {**_cycle_metadata(report), **_reconcile_coverage_metadata(report, settings)}
     context.log.info(f"Airtable daily reconcile: {metadata}")
     if report.bases_deferred or report.tables_deferred:
         context.log.warning(
             f"Airtable daily reconcile reached its time budget: {report.bases_deferred} base(s) and "
-            f"{report.tables_deferred} table(s) were left for the next run, which takes them first."
+            f"{report.tables_deferred} table(s) were left for the next run (within "
+            f"{AIRTABLE_RECONCILE_INTERVAL_H} h), which takes them first."
         )
+    failures: list[str] = []
     if report.errors:
         metadata["error_details"] = dg.MetadataValue.json(report.errors)
+        failures.append(f"encountered {len(report.errors)} error(s)")
+    if report.coverage_checked and report.tables_overdue:
+        failures.append(
+            f"left {report.tables_overdue} table(s) in {report.bases_overdue} base(s) without a "
+            f"completed deletion check for more than {metadata['coverage_max_age_h']} h"
+        )
+    if failures:
         raise dg.Failure(
-            description=f"Airtable daily reconcile encountered {len(report.errors)} error(s).",
+            description=f"Airtable daily reconcile {' and '.join(failures)}.",
             metadata=metadata,
         )
     return dg.MaterializeResult(metadata=metadata)
+
+
+def _reconcile_coverage_metadata(report: Any, settings: AirtableSyncSettings) -> dict[str, Any]:
+    """Whether every table has had a completed reconcile (deletion check) within the max age."""
+    oldest = report.oldest_reconciled_at
+    oldest_age_h = (
+        round((datetime.now(timezone.utc) - oldest).total_seconds() / 3600, 1) if oldest is not None else None
+    )
+    return {
+        "coverage_complete": bool(report.coverage_checked and report.tables_overdue == 0),
+        "coverage_max_age_h": round(settings.reconcile_max_age_s / 3600, 1),
+        "tables_overdue": report.tables_overdue,
+        "bases_overdue": report.bases_overdue,
+        "oldest_reconcile_age_h": oldest_age_h,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -663,6 +696,16 @@ airtable_warm_cold_sync_job = dg.define_asset_job(
     },
 )
 
+# Daily coverage needs more than one run's 3 h budget (a run that spent it on the
+# largest bases left most of the others for the next run). Once a day,
+# deferred bases waited a whole day and each base was reconciled about every other
+# day. Every 2 hours (skip-if-running), each run sweeps only what is due
+# (reconcile_due_after_s) and takes up what the last one deferred; a run with
+# nothing due ends in seconds. The name keeps "daily": every table is still swept
+# about once a day, and the schedule keeps its stored on/off state.
+AIRTABLE_RECONCILE_INTERVAL_H = 2
+AIRTABLE_RECONCILE_CRON = f"0 */{AIRTABLE_RECONCILE_INTERVAL_H} * * *"
+
 airtable_daily_reconcile_job = dg.define_asset_job(
     name="airtable_daily_reconcile_job",
     selection=dg.AssetSelection.assets(AIRTABLE_DAILY_RECONCILE_KEY),
@@ -700,7 +743,7 @@ airtable_warm_cold_schedule = _make_skip_if_running_schedule(
 airtable_daily_reconcile_schedule = _make_skip_if_running_schedule(
     name="airtable_daily_reconcile_schedule",
     job=airtable_daily_reconcile_job,
-    cron_schedule="0 4 * * *",
+    cron_schedule=AIRTABLE_RECONCILE_CRON,
     default_status=dg.DefaultScheduleStatus.STOPPED,
 )
 

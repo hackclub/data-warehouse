@@ -477,6 +477,8 @@ def test_data_assets_wire_max_workers_and_conn_factory_under_advisory_lock(
         assert callable(captured["progress_fn"])
         assert captured["reconcile_interval_s"] == 86_400
         assert captured["reconcile_chunk_pages"] == 25
+        assert captured["due_after_s"] == 64_800
+        assert captured["max_age_s"] == 100_800
     if mode == "warm_cold":
         budget = captured["budget"]
         assert isinstance(budget, SweepBudget)
@@ -564,6 +566,74 @@ def test_metadata_assets_accept_real_report_dataclasses(monkeypatch):
     (client, kw), = perm_calls
     assert kw["max_workers"] == AirtableSyncSettings().permissions_max_workers
     assert client.limiter.global_bucket.rate == AirtableSyncSettings().permissions_global_rate_per_s
+
+
+def _run_reconcile_asset_with_report(monkeypatch, report: SyncCycleReport) -> Any:
+    monkeypatch.setenv("AIRTABLE_SYNC_PAT", "patSynthetic12345.0123456789abcdef" * 2)
+    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgres://user:pass@localhost/wh")
+
+    @contextmanager
+    def _lock(_url: str, _name: str):
+        yield True
+
+    class _DummyConn:
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(at_defs, "_try_warehouse_lock", _lock)
+    monkeypatch.setattr(at_defs, "_connect_warehouse", lambda _url: _DummyConn())
+    monkeypatch.setattr(at_defs, "run_reconcile", lambda *_a, **_kw: report)
+    return at_defs.airtable_daily_reconcile(dg.build_asset_context())
+
+
+def test_daily_reconcile_fails_when_a_table_goes_without_a_deletion_check_too_long(monkeypatch):
+    """A once-a-day run swept a small share of the bases, deferred the rest and still
+    reported success. Deferring is normal now (the next 2-hourly run takes it up), but a
+    table that has had no completed reconcile for reconcile_max_age_s fails the run."""
+    oldest = datetime.now(timezone.utc) - timedelta(hours=47)
+    report = SyncCycleReport(
+        mode="reconcile", status="ok", bases_scanned=100, bases_synced=6, bases_deferred=94,
+        tables_deferred=5, coverage_checked=True, tables_overdue=300, bases_overdue=94,
+        oldest_reconciled_at=oldest,
+    )
+    with pytest.raises(dg.Failure) as exc:
+        _run_reconcile_asset_with_report(monkeypatch, report)
+    assert "300 table(s) in 94 base(s)" in exc.value.description
+    assert "28.0 h" in exc.value.description
+    meta = exc.value.metadata
+    assert meta["coverage_complete"].value is False
+    assert meta["bases_deferred"].value == 94
+    assert 46.9 < meta["oldest_reconcile_age_h"].value < 47.1
+
+
+def test_daily_reconcile_deferral_within_coverage_succeeds_and_says_so(monkeypatch):
+    oldest = datetime.now(timezone.utc) - timedelta(hours=20)
+    report = SyncCycleReport(
+        mode="reconcile", status="ok", bases_scanned=300, bases_synced=250, bases_deferred=50,
+        bases_not_due=1097, tables_fresh=12, coverage_checked=True, oldest_reconciled_at=oldest,
+    )
+    res = _run_reconcile_asset_with_report(monkeypatch, report)
+    assert isinstance(res, dg.MaterializeResult)
+    meta = res.metadata
+    assert meta["coverage_complete"] is True
+    assert (meta["tables_overdue"], meta["bases_not_due"], meta["tables_fresh"]) == (0, 1097, 12)
+    assert meta["coverage_max_age_h"] == 28.0
+
+
+def test_daily_reconcile_runs_often_enough_to_take_up_deferred_work():
+    """The job runs every 2 hours and each run needs at most its 4 h max_runtime, so a
+    table that becomes due is swept well inside the coverage limit: it waits for at
+    most one running sweep and the next tick, then the sweep's own budget."""
+    settings = AirtableSyncSettings()
+    assert at_defs.airtable_daily_reconcile_schedule.cron_schedule == "0 */2 * * *"
+    tick_s = at_defs.AIRTABLE_RECONCILE_INTERVAL_H * 3600
+    worst_start_s = settings.reconcile_due_after_s + settings.reconcile_hard_deadline_s + tick_s
+    assert worst_start_s + settings.reconcile_soft_deadline_s <= settings.reconcile_max_age_s
+    assert settings.reconcile_due_after_s <= settings.reconcile_interval_s < settings.reconcile_max_age_s
+    with pytest.raises(ValueError):
+        AirtableSyncSettings(reconcile_due_after_s=90_000)
+    with pytest.raises(ValueError):
+        AirtableSyncSettings(reconcile_max_age_s=86_400)
 
 
 def test_daily_reconcile_time_budget_ends_well_inside_the_job_max_runtime():
