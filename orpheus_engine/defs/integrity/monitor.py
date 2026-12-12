@@ -14,7 +14,7 @@ from typing import Any, Callable
 
 import dagster as dg
 
-from orpheus_engine.defs.integrity import checks, collect
+from orpheus_engine.defs.integrity import alerts, checks, collect
 from orpheus_engine.defs.integrity.checks import DEFAULT_THRESHOLDS, Thresholds
 from orpheus_engine.defs.integrity.findings import (
     AREA_JOB_FAILURES,
@@ -43,7 +43,7 @@ class MonitorResult:
 def _check_error(area: str, exc: BaseException) -> Finding:
     # Only the exception type: driver messages can carry hosts and logins.
     return Finding(
-        check=f"{area}.check_error",
+        check=f"{area}.{alerts.CHECK_ERROR}",
         subject=area,
         severity=CRITICAL,
         summary=f"The {area} integrity check could not run ({type(exc).__name__})",

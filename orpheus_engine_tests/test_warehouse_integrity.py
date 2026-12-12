@@ -481,6 +481,84 @@ def test_plan_flicker_inside_the_grace_is_silent_and_a_real_reopen_is_new():
     assert kinds(alerts.plan({f.fingerprint: reopened}, [f], now=NOW)) == [("new", f.fingerprint)]
 
 
+def check_error(area: str) -> Finding:
+    return Finding(f"{area}.check_error", area, CRITICAL, f"The {area} integrity check could not run", "read the log")
+
+
+def test_plan_leaves_an_errored_areas_open_alerts_untouched_and_resolves_healthy_areas():
+    job = finding(CRITICAL, "materialize_frequent_job")  # job_failures
+    stale = finding(WARNING, "marts_fin", check="stale_models.dbt")
+    existing = {
+        job.fingerprint: state(job, notified=ago(hours=3)),
+        stale.fingerprint: state(stale, notified=ago(hours=3)),
+    }
+    # job_failures timed out; stale_models ran and no longer sees its alert.
+    p = alerts.plan(existing, [check_error("job_failures")], now=NOW)
+    assert p.resolve == [stale.fingerprint]
+    assert p.held == [job.fingerprint]
+    assert job.fingerprint not in {f.fingerprint for f in p.upserts}  # untouched, not refreshed
+    assert kinds(p) == [("new", "job_failures.check_error:job_failures")]
+
+
+def test_plan_holds_a_pending_resolution_while_its_area_errors_then_announces_it():
+    job = finding(CRITICAL, "materialize_frequent_job")
+    resolved = {job.fingerprint: state(job, notified=ago(hours=5), resolved=ago(hours=3))}
+    assert kinds(alerts.plan(resolved, [check_error("job_failures")], now=NOW)) == [
+        ("new", "job_failures.check_error:job_failures")
+    ]
+    assert kinds(alerts.plan(resolved, [], now=NOW)) == [("resolved", job.fingerprint)]
+
+
+def test_plan_an_error_in_one_area_never_holds_another_areas_alerts():
+    unmapped = finding(WARNING, "warehouse_catalog.json", check="source_coverage.unmapped_schema")
+    p = alerts.plan({unmapped.fingerprint: state(unmapped, notified=ago(hours=1))}, [check_error("reconciliation")], now=NOW)
+    assert p.resolve == [unmapped.fingerprint] and p.held == []
+
+
+def test_errored_area_across_the_grace_period_on_real_postgres(pg):
+    dsn = _create_database(pg, "wh_held")
+    conn = psycopg2.connect(dsn)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("CREATE SCHEMA ops")
+        conn.commit()
+        alerts.ensure_table(conn)
+        job = finding(CRITICAL, "materialize_frequent_job")
+        stale = finding(WARNING, "marts_fin", check="stale_models.dbt")
+
+        def run(at, found):
+            p = alerts.plan(alerts.load_states(conn), found, now=at)
+            alerts.apply(conn, p, now=at, notified=[n.fingerprint for n in p.notifications])
+            return p
+
+        run(NOW, [job, stale])
+        before = alerts.load_states(conn)[job.fingerprint]
+        # job_failures errors for 4 hours (8 runs, well past the 2 h grace); stale_models
+        # is fixed in the first of them.
+        held_runs = [run(NOW + timedelta(minutes=30 * i), [check_error("job_failures")]) for i in range(1, 9)]
+        assert all(job.fingerprint in p.held for p in held_runs)
+        assert all(("resolved", job.fingerprint) not in kinds(p) for p in held_runs)
+        assert any(("resolved", stale.fingerprint) in kinds(p) for p in held_runs)
+        after = alerts.load_states(conn)[job.fingerprint]
+        assert after == before  # open and untouched
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT last_seen_at, occurrences FROM {alerts.ALERTS_TABLE} WHERE fingerprint = %s", (job.fingerprint,))
+            assert cur.fetchone() == (NOW, 1)
+        conn.commit()
+        assert alerts.load_states(conn)[stale.fingerprint].resolution_notified_at is not None
+
+        # The area runs again and the problem is gone: resolve quietly, announce after the grace.
+        back = NOW + timedelta(hours=5)
+        p = run(back, [])
+        assert set(p.resolve) == {job.fingerprint, "job_failures.check_error:job_failures"} and p.held == []
+        assert kinds(p) == []
+        later = run(back + timedelta(hours=2, minutes=5), [])
+        assert ("resolved", job.fingerprint) in kinds(later)
+        assert alerts.load_states(conn)[job.fingerprint].resolved_at == back
+    finally:
+        conn.close()
+
+
 def test_slack_message_orders_criticals_first_and_never_echoes_the_webhook():
     notes = [
         alerts.Notification("resolved", "a", WARNING, "a fixed", check_name="stale_models.dbt"),
@@ -787,6 +865,22 @@ def test_monitor_job_sends_one_slack_message_and_retries_when_it_fails(pg, monke
     sent: list[dict] = []
     assert _run_monitor(monkeypatch, dsn, [warn], webhook="https://hooks.example.test/x", sent=sent).success
     assert len(sent) == 1 and "airtable broke" in sent[0]["text"]  # the failed announcement was retried
+
+
+def test_monitor_job_keeps_alerts_of_an_area_that_could_not_run(pg, monkeypatch):
+    dsn = _create_database(pg, "wh_job_held")
+    with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("CREATE SCHEMA ops")
+    warn = finding(WARNING, "materialize_dbt_job", check="job_failures.flapping")
+    other = finding(WARNING, "marts_fin", check="stale_models.dbt")
+    assert _run_monitor(monkeypatch, dsn, [warn, other]).success
+    result = _run_monitor(monkeypatch, dsn, [monitor._check_error("job_failures", TimeoutError())])
+    assert not result.success  # the check_error itself is a new critical
+    with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute(f"SELECT fingerprint, resolved_at IS NULL FROM {alerts.ALERTS_TABLE} ORDER BY 1")
+        open_by_fp = dict(cur.fetchall())
+    assert open_by_fp[warn.fingerprint] is True
+    assert open_by_fp[other.fingerprint] is False
 
 
 def test_job_and_schedule_are_registered_running_and_ignore_themselves():

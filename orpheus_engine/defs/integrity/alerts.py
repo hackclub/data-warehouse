@@ -13,6 +13,10 @@ alerts to announce:
   (2 h). Waiting out the grace means a check that flickers off for one run and
   back on neither announces a resolution nor announces itself again.
 
+An area whose check errored in a run (``<area>.check_error``) re-checked
+nothing, so its alerts are neither resolved nor announced as resolved in that
+run; they resolve normally once the area runs again without them.
+
 Announcements go to a Slack incoming webhook when
 ``WAREHOUSE_INTEGRITY_SLACK_WEBHOOK_URL`` is set; they are always written to the
 run log and recorded on the row. The table is in the hidden ``ops`` schema and
@@ -114,6 +118,16 @@ class Plan:
     upserts: list[Finding] = field(default_factory=list)
     resolve: list[str] = field(default_factory=list)
     notifications: list[Notification] = field(default_factory=list)
+    # Alerts not seen this run but left untouched because their area's check errored.
+    held: list[str] = field(default_factory=list)
+
+
+# The check name suffix monitor.evaluate gives an area that could not run.
+CHECK_ERROR = "check_error"
+
+
+def _area_of(state: AlertState) -> str:
+    return (state.check_name or state.fingerprint).split(".", 1)[0].split(":", 1)[0]
 
 
 def plan(
@@ -143,8 +157,15 @@ def plan(
             out.notifications.append(
                 Notification(kind, fp, finding.severity, finding.summary, finding.remediation, finding.check)
             )
+    # An area whose check could not run this time (``<area>.check_error``) did
+    # not re-check its alerts: their absence says nothing, so leave them as they
+    # are (open stays open, a pending resolution waits) until the area runs.
+    unchecked = {f.area for f in findings if f.check == f"{f.area}.{CHECK_ERROR}"}
     for fp, state in existing.items():
         if fp in seen:
+            continue
+        if _area_of(state) in unchecked:
+            out.held.append(fp)
             continue
         if state.resolved_at is None:
             out.resolve.append(fp)

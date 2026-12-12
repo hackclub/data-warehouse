@@ -73,6 +73,10 @@ def check_warehouse_integrity(context: dg.OpExecutionContext) -> None:
                     "for critical alerts) only."
                 )
                 announced = [n.fingerprint for n in decided.notifications]
+        if decided.held:
+            context.log.warning(
+                f"Left {len(decided.held)} alert(s) as they were: their area's check could not run this time."
+            )
         alerts.apply(write_conn, decided, now=now, notified=announced)
     finally:
         write_conn.close()
@@ -90,6 +94,7 @@ def check_warehouse_integrity(context: dg.OpExecutionContext) -> None:
             "warning": counts["warning"],
             "announced": len(decided.notifications),
             "resolved": len(decided.resolve),
+            "held": len(decided.held),
             **{f"scanned_{k}": v for k, v in result.scanned.items()},
         }
     )
