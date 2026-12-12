@@ -16,7 +16,9 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
-from discovery import CATALOG_SCHEMAS, DLT_COLUMNS, MATCH_DESCRIPTION, SchemaEntry, search_terms
+from discovery import (
+    CATALOG_SCHEMAS, DLT_COLUMNS, MATCH_DESCRIPTION, SchemaEntry, search_terms, word_start_regex,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1780,9 +1782,10 @@ class Database:
         name is the search, has a word starting with it or contains it, spaces read
         as underscores ('approved projects' finds approved_projects); for a search
         with spaces, when its name contains each word in any order or case
-        (ApprovedProject); or when its comment (the table's for a table, the
-        column's for a column) contains each word ('coding hours'). Words are
-        stemmed and stopwords dropped (discovery.search_terms). Returns
+        (ApprovedProject); or, for a search with no underscore, when a word of its
+        comment (the table's for a table, the column's for a column) starts with
+        each word ('coding hours'). Words are stemmed and stopwords dropped
+        (discovery.search_terms). Returns
         ``{"tables": rows, "table_total": n, "columns": rows, "column_total": n}``;
         each row carries its ``description`` (the comment). Rows come roughly best
         first (name matches before description matches, then marts, then curated
@@ -1813,9 +1816,13 @@ class Database:
             "exact": terms.name,
             "word": like_pattern(terms.name, contains=False),
             "word_inside": "%\\_" + like_pattern(terms.name, contains=False),
-            # Each word as a LIKE pattern; an empty array (a search of only '_' or '-')
-            # turns word matching off, since ILIKE ALL of nothing is true.
+            # Each word as a LIKE pattern (names) and a word-start regex (comments); an
+            # empty array (a search of only '-', or an identifier for comments) turns
+            # that matching off, since ILIKE ALL or ~* ALL of nothing is true.
             "words": [like_pattern(word) for word in terms.words],
+            "description_words": (
+                [word_start_regex(word) for word in terms.words] if terms.describe else []
+            ),
             "phrase": terms.phrase,
             "description_quality": MATCH_DESCRIPTION,
             "include_dlt": include_dlt,
@@ -1859,6 +1866,7 @@ class Database:
         """
 
         has_words = "cardinality(%(words)s::text[]) > 0"
+        has_description_words = "cardinality(%(description_words)s::text[]) > 0"
 
         def quality(column: str, description: str) -> str:
             """The discovery.MATCH_* a row matched by; NULL if it does not match."""
@@ -1868,7 +1876,7 @@ class Database:
                     WHEN {column} ILIKE %(word)s OR {column} ILIKE %(word_inside)s THEN 1
                     WHEN {column} ILIKE %(pattern)s THEN 2
                     WHEN %(phrase)s AND {has_words} AND {column} ILIKE ALL(%(words)s::text[]) THEN 3
-                    WHEN {has_words} AND {description} ILIKE ALL(%(words)s::text[])
+                    WHEN {has_description_words} AND {description} ~* ALL(%(description_words)s::text[])
                     THEN %(description_quality)s
                 END
             """

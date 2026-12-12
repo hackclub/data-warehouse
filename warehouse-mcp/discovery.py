@@ -506,7 +506,7 @@ MATCH_EXACT = 0        # the name is the search (spaces read as underscores)
 MATCH_WORD_START = 1   # a word of the name starts with it
 MATCH_CONTAINS = 2     # the name contains it
 MATCH_ALL_WORDS = 3    # a phrase search: the name contains each word, in any order or case
-MATCH_DESCRIPTION = 4  # the table or column comment contains each word; the name does not match
+MATCH_DESCRIPTION = 4  # a word of the table or column comment starts with each word; the name does not match
 
 # Words a phrase search ignores when matching words one by one ("hours per day").
 SEARCH_STOPWORDS = frozenset({
@@ -525,16 +525,20 @@ class SearchTerms:
     ``name``: the search lowercased, each run of spaces an underscore; matched as a
     substring of table and column names, the way search_catalog always has.
     ``words``: its words, stemmed, stopwords left out (unless that leaves none);
-    each must appear in a comment for a description match, and, when ``phrase``,
-    in a name for an all-words match.
+    when ``describe``, a word of a comment must start with each for a description
+    match, and, when ``phrase``, a name must contain each for an all-words match.
     ``phrase``: the search has spaces, so it was typed as words, not an identifier.
     An identifier such as 'first_name' keeps its literal meaning and never matches
     'firstxname' word by word.
+    ``describe``: the search has no underscore, so comments are searched too. A
+    search with one ('_dlt', 'first_name') names an identifier and matches names
+    alone, as search_catalog always has.
     """
 
     name: str
     words: tuple[str, ...]
     phrase: bool
+    describe: bool
 
 
 def stem_word(word: str) -> str:
@@ -554,7 +558,18 @@ def search_terms(search: str) -> SearchTerms:
         name=re.sub(r"\s+", "_", low),
         words=stems,
         phrase=bool(re.search(r"\s", low)),
+        describe="_" not in low,
     )
+
+
+def word_start_regex(word: str) -> str:
+    """A PostgreSQL regular expression for ``word`` at the start of a word of a comment.
+
+    Anything but a letter or digit begins a word, so 'hours' matches 'hackatime_hours'
+    and 'Coding hours', but 'dlt' does not match inside an Airtable id such as
+    'airtable_field_id=fldTestDlt0000000'.
+    """
+    return "(^|[^[:alnum:]])" + re.sub(r"([^0-9A-Za-z])", r"\\\1", word)
 
 
 def _rank_catalog_rows(rows: list[dict]) -> list[dict]:

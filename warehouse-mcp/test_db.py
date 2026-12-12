@@ -1342,6 +1342,15 @@ def _seed_phrase_search(server) -> None:
         for schema in PHRASE_SCHEMAS[:3]:
             cur.execute(f"CREATE TABLE {schema}.approved_projects (record_id text, email text)")
         cur.execute('CREATE TABLE base_orchard_phrase."ApprovedProject" (id int)')
+        # An Airtable id in a comment must not match a word inside it.
+        cur.execute(
+            "COMMENT ON COLUMN base_airtable_phrase_sync.approved_projects.email IS "
+            "'Author email. airtable_field_id=fldlTxyz0000000'"
+        )
+        cur.execute(
+            "COMMENT ON COLUMN base_airtable_phrase_sync.approved_projects.record_id IS "
+            "'Airtable record id, loaded by dlt.'"
+        )
         cur.execute(
             "CREATE TABLE derived_phrase_hackatime.daily_activity "
             "(hackatime_user_id int, activity_date date, hackatime_hours numeric)"
@@ -1380,6 +1389,9 @@ def test_search_catalog_finds_phrases_and_descriptions(server, monkeypatch):
         return {
             search: await database.search_catalog(search)
             for search in ("Approved projects", "approved_projects", "coding hours", "hours coding")
+        } | {
+            "dlt": await database.search_catalog("dlt", schema_name="base_airtable_phrase_sync"),
+            "_dlt": await database.search_catalog("_dlt", schema_name="base_airtable_phrase_sync"),
         }
 
     as_login = _on_database(server.mcp_url(), monkeypatch, use)
@@ -1422,6 +1434,10 @@ def test_search_catalog_finds_phrases_and_descriptions(server, monkeypatch):
         ("marts_phrase_hackatime", "hackatime_hours", "Coding hours that day, rounded to 0.01."),
         ("derived_phrase_hackatime", "hackatime_hours", "Coding hours that day, rounded to 0.01."),
     ]
+    # A word matches the start of a comment word, never the inside of an Airtable id.
+    assert ours(as_login["dlt"]["columns"], "column_name", "quality") == [("record_id", 4)]
+    # A search with an underscore is an identifier: names only, no comments.
+    assert as_login["_dlt"]["column_total"] == 0 and as_login["_dlt"]["table_total"] == 0
     # Word order does not matter for a description match.
     assert ours(as_login["hours coding"]["tables"], "table_name") == ours(coding["tables"], "table_name")
 

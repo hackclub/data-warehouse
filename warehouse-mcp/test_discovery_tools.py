@@ -8,6 +8,7 @@ tests use a stand-in database; test_db.py runs the SQL on a real Postgres.
 from __future__ import annotations
 
 import asyncio
+import re
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -451,22 +452,44 @@ def test_search_catalog_cuts_long_descriptions():
 
 
 @pytest.mark.parametrize(
-    "search, name, words, phrase",
+    "search, name, words, phrase, describe",
     [
-        ("Approved projects", "approved_projects", ("approv", "project"), True),
-        ("approved_projects", "approved_projects", ("approv", "project"), False),
-        ("  coding   hours ", "coding_hours", ("coding", "hour"), True),
-        ("hours per day", "hours_per_day", ("hour", "day"), True),
-        ("first_name", "first_name", ("first", "name"), False),
-        ("users__emails", "users__emails", ("user", "email"), False),
-        ("countries", "countries", ("countr",), False),
-        ("of the", "of_the", ("of", "the"), True),  # only stopwords: keep them
-        ("ids", "ids", ("ids",), False),  # too short to stem
-        ("___", "___", (), False),
+        ("Approved projects", "approved_projects", ("approv", "project"), True, True),
+        ("approved_projects", "approved_projects", ("approv", "project"), False, False),
+        ("  coding   hours ", "coding_hours", ("coding", "hour"), True, True),
+        ("hours per day", "hours_per_day", ("hour", "day"), True, True),
+        ("first_name", "first_name", ("first", "name"), False, False),
+        ("users__emails", "users__emails", ("user", "email"), False, False),
+        ("_dlt", "_dlt", ("dlt",), False, False),  # an identifier prefix: names only
+        ("email", "email", ("email",), False, True),
+        ("countries", "countries", ("countr",), False, True),
+        ("of the", "of_the", ("of", "the"), True, True),  # only stopwords: keep them
+        ("ids", "ids", ("ids",), False, True),  # too short to stem
+        ("---", "---", (), False, True),
     ],
 )
-def test_search_terms(search, name, words, phrase):
-    assert discovery.search_terms(search) == discovery.SearchTerms(name, words, phrase)
+def test_search_terms(search, name, words, phrase, describe):
+    assert discovery.search_terms(search) == discovery.SearchTerms(name, words, phrase, describe)
+
+
+@pytest.mark.parametrize(
+    "word, text, matches",
+    [
+        ("hour", "Coding hours that day", True),
+        ("hour", "Sum of hackatime_hours", True),
+        ("coding", "(coding) heartbeats", True),
+        ("dlt", "How the data arrives: sling, dlt, api", True),
+        ("dlt", "Name. airtable_field_id=fldTestDlt0000000", False),
+        ("dlt", "airtable_table_id=tblTestDLT0000000", False),
+        ("our", "Coding hours", False),
+        ("a.b", "see a.b here", True),
+        ("a.b", "see axb here", False),
+    ],
+)
+def test_word_start_regex(word, text, matches):
+    # Python's re reads this subset of PostgreSQL's syntax the same way.
+    pattern = discovery.word_start_regex(word).replace("[:alnum:]", "0-9A-Za-z")
+    assert bool(re.search(pattern, text, re.IGNORECASE)) is matches
 
 
 # Search helpers in db.py
