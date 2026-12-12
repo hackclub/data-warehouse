@@ -323,6 +323,8 @@ def airtable_catalog_sync(context: dg.AssetExecutionContext) -> dg.MaterializeRe
         "bases_removed": report.bases_removed,
         "bases_skipped_locked": report.bases_skipped_locked,
         "bases_deferred": report.bases_deferred,
+        "workspace_ids_filled": report.workspace_ids_filled,
+        "bases_moved": report.bases_moved,
         "base_errors": len(report.base_errors),
         "duration_ms": report.duration_ms,
         "tables_syncing": statuses[STATUS_SYNCING],
@@ -331,7 +333,21 @@ def airtable_catalog_sync(context: dg.AssetExecutionContext) -> dg.MaterializeRe
         "tables_excluded": statuses[STATUS_EXCLUDED],
         "tables_error": statuses[STATUS_ERROR],
     }
+    agreement = report.workspace_agreement or {}
+    for key in ("compared", "agree", "disagree", "catalog_missing", "permissions_ambiguous"):
+        if key in agreement:
+            metadata[f"workspace_permissions_{key}"] = agreement[key]
     context.log.info(f"Airtable catalog sync: {metadata}")
+    if agreement.get("disagree") or agreement.get("catalog_missing") or agreement.get("permissions_ambiguous"):
+        metadata["workspace_permissions_disagreeing_base_ids"] = dg.MetadataValue.json(
+            agreement.get("disagreeing_base_ids") or []
+        )
+        context.log.warning(
+            "Airtable catalog workspaces disagree with the permission records "
+            f"(disagree={agreement.get('disagree')}, catalog_missing={agreement.get('catalog_missing')}, "
+            f"permissions_ambiguous={agreement.get('permissions_ambiguous')}); "
+            "a base moved since the last airtable_permissions_sync clears on its next run"
+        )
     if report.status != "ok":
         if report.base_errors:
             metadata["base_error_details"] = dg.MetadataValue.json(report.base_errors)

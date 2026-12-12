@@ -12,7 +12,12 @@ Tables (all in ``ops``, readable by ``pg_read_all_data``; names and types only):
   sync gap: share the base with the sync token) or ``component_library`` (an
   Airtable Enterprise Component Library base, which the REST and Metadata APIs
   never serve, so it is not a gap; see ``component_library_workspaces``). A base
-  the PAT can read has ``inaccessible_reason`` NULL;
+  the PAT can read has ``inaccessible_reason`` NULL. ``workspace_id`` comes from the
+  Enterprise workspace listing (``workspace.baseIds``) for every base it lists,
+  readable or not, else from the base's latest audit-log event; a base moved to
+  another workspace is updated on the next run and writes a ``base_moved`` event.
+  Each run compares it with the ``org_id`` of the base's Airtable grants in
+  ``ops.permission_grants`` (``workspace_agreement_with_permissions``);
 * ``airtable_catalog_tables`` — current tables, with ``is_synced_table`` and
   ``table_schema_fingerprint`` (field ids, types and semantic options, never names);
 * ``airtable_catalog_fields`` — current fields keyed by ``(base_id, table_id, field_id)``;
@@ -28,7 +33,7 @@ import json
 import logging
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, Iterable, Mapping
 
@@ -62,8 +67,11 @@ CATALOG_SYNC_RUNS_TABLE = "ops.airtable_catalog_sync_runs"
 EVENT_TYPES = (
     "base_added", "base_removed", "table_added", "table_removed", "table_renamed",
     "field_added", "field_removed", "field_renamed", "field_type_changed",
-    "field_formula_changed", "pat_access_missing",
+    "field_formula_changed", "pat_access_missing", "base_moved",
 )
+# The name Postgres gave the inline CHECK on ``event_type``; widened in place when
+# ``EVENT_TYPES`` grows.
+EVENT_TYPE_CHECK = "airtable_catalog_events_event_type_check"
 # Audit-log actions that change a base's schema. The first groups are action
 # names observed in ``base_airtable_audit_logs.events``; the rest are documented or
 # older spellings kept as a harmless superset.
@@ -121,6 +129,9 @@ class CatalogSyncReport:
     bases_removed: int = 0
     bases_skipped_locked: int = 0
     bases_deferred: int = 0
+    workspace_ids_filled: int = 0
+    bases_moved: int = 0
+    workspace_agreement: dict[str, Any] | None = None
     duration_ms: int = 0
     error: str | None = None
     base_errors: list[dict[str, Any]] = field(default_factory=list)
@@ -135,9 +146,12 @@ def ensure_catalog_schema(conn: Any) -> None:
             "SELECT to_regclass(%s) IS NOT NULL AND to_regclass(%s) IS NOT NULL AND to_regclass(%s) IS NOT NULL "
             "AND to_regclass(%s) IS NOT NULL AND to_regclass(%s) IS NOT NULL AND to_regclass(%s) IS NOT NULL "
             "AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'ops' "
-            "            AND table_name = 'airtable_catalog_bases' AND column_name = 'inaccessible_reason')",
+            "            AND table_name = 'airtable_catalog_bases' AND column_name = 'inaccessible_reason') "
+            "AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = to_regclass(%s) AND conname = %s "
+            "            AND pg_get_constraintdef(oid) LIKE %s)",
             (CATALOG_BASES_TABLE, CATALOG_TABLES_TABLE, CATALOG_FIELDS_TABLE, CATALOG_EVENTS_TABLE,
-             CATALOG_HISTORY_TABLE, CATALOG_SYNC_RUNS_TABLE),
+             CATALOG_HISTORY_TABLE, CATALOG_SYNC_RUNS_TABLE,
+             CATALOG_EVENTS_TABLE, EVENT_TYPE_CHECK, f"%'{EVENT_TYPES[-1]}'%"),
         )
         if cur.fetchone()[0]:
             conn.commit()
@@ -227,6 +241,10 @@ def ensure_catalog_schema(conn: Any) -> None:
                 close_run_id UUID,
                 CHECK (valid_to IS NULL OR valid_to >= valid_from)
             );
+            -- Widen the event_type CHECK on tables created before the newest event type.
+            ALTER TABLE {CATALOG_EVENTS_TABLE} DROP CONSTRAINT IF EXISTS {EVENT_TYPE_CHECK};
+            ALTER TABLE {CATALOG_EVENTS_TABLE} ADD CONSTRAINT {EVENT_TYPE_CHECK}
+                CHECK (event_type IN ({event_types}));
             CREATE UNIQUE INDEX IF NOT EXISTS airtable_catalog_history_open_uidx
                 ON {CATALOG_HISTORY_TABLE} (base_id, table_id, field_id) WHERE valid_to IS NULL;
             CREATE INDEX IF NOT EXISTS airtable_catalog_history_field_idx
@@ -705,13 +723,19 @@ def audit_deleted_bases(conn: Any, *, lookback: timedelta = AUDIT_LOOKBACK) -> s
 
 
 def audit_seen_bases(conn: Any, *, lookback: timedelta = AUDIT_LOOKBACK) -> dict[str, dict[str, Any]]:
-    """Bases with any audit event in the lookback window (``{}`` without the audit table)."""
+    """Bases with any audit event in the lookback window (``{}`` without the audit table).
+
+    ``workspace_id`` is the one on the base's latest event that names a workspace, so
+    a base moved inside the window reports where it is now.
+    """
     if not audit_log_available(conn):
         return {}
     with conn.cursor() as cur:
         cur.execute(
             f"""
-            SELECT base_id, MAX(workspace_id) FROM {AUDIT_LOG_EVENTS_TABLE}
+            SELECT base_id,
+                   (ARRAY_AGG(workspace_id ORDER BY timestamp DESC) FILTER (WHERE workspace_id IS NOT NULL))[1]
+            FROM {AUDIT_LOG_EVENTS_TABLE}
             WHERE timestamp > NOW() - %s AND base_id IS NOT NULL
             GROUP BY base_id LIMIT %s
             """,
@@ -810,6 +834,122 @@ def classify_inaccessible_bases(conn: Any, component_workspaces: Iterable[str]) 
         count = int(cur.fetchone()[0])
     conn.commit()
     return count
+
+
+def apply_base_workspaces(conn: Any, workspaces: Mapping[str, str | None], *, sync_run_id: str) -> dict[str, int]:
+    """Set ``workspace_id`` on catalog bases from ``{base_id: workspace_id}``.
+
+    The caller passes the current Enterprise workspace listing (merged with the audit
+    log's latest workspace for bases the listing does not show). A NULL
+    ``workspace_id`` is filled in silently; a different one is a move and writes one
+    ``base_moved`` event. Bases missing from ``workspaces``, or mapped to ``None``,
+    keep the workspace they have. Returns ``{"filled": n, "moved": n}``.
+    """
+    wanted = {str(b): str(w) for b, w in workspaces.items() if b and w}
+    out = {"filled": 0, "moved": 0}
+    if not wanted:
+        return out
+    from psycopg2.extras import execute_values
+
+    with conn.cursor() as cur:
+        cur.execute("SELECT NOW()")
+        now = cur.fetchone()[0]
+        cur.execute(
+            f"SELECT base_id, workspace_id FROM {CATALOG_BASES_TABLE} WHERE base_id = ANY(%s) FOR UPDATE",
+            (sorted(wanted),),
+        )
+        changes: list[tuple[str, str]] = []
+        events: list[tuple[Any, ...]] = []
+        for base_id, current in sorted(cur.fetchall()):
+            new = wanted[base_id]
+            if current == new:
+                continue
+            changes.append((base_id, new))
+            if current is None:
+                out["filled"] += 1
+            else:
+                out["moved"] += 1
+                events.append(_event(sync_run_id, now, base_id, None, None, "base_moved",
+                                     {"workspace_id": current}, {"workspace_id": new}))
+        if changes:
+            execute_values(
+                cur,
+                f"""
+                UPDATE {CATALOG_BASES_TABLE} AS b SET workspace_id = v.workspace_id
+                FROM (VALUES %s) AS v(base_id, workspace_id) WHERE b.base_id = v.base_id
+                """,
+                changes,
+            )
+        _insert_events(cur, events)
+    conn.commit()
+    return out
+
+
+@dataclass
+class WorkspaceAgreement:
+    """Catalog ``workspace_id`` against the workspaces in the Airtable permission records."""
+
+    compared: int = 0
+    agree: int = 0
+    disagree: int = 0
+    catalog_missing: int = 0
+    permissions_ambiguous: int = 0
+    disagreeing_base_ids: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, Any]:
+        return dict(self.__dict__)
+
+
+def workspace_agreement_with_permissions(conn: Any, *, sample: int = 20) -> WorkspaceAgreement | None:
+    """Compare each live catalog base's ``workspace_id`` with ``ops.permission_grants``.
+
+    The permission sync records every Airtable base grant with ``org_id`` set to the
+    base's workspace. For every live catalog base that has base grants with an
+    ``org_id``: ``agree`` when that one workspace equals ``workspace_id``,
+    ``disagree`` when they differ, ``catalog_missing`` when the catalog has no
+    ``workspace_id``, and ``permissions_ambiguous`` when the grants name more than one
+    workspace. Right after a move the two syncs can disagree until the permission
+    sync runs again. Returns ``None`` when ``ops.permission_grants`` does not exist.
+    """
+    from orpheus_engine.permission_grants import GRANTS_TABLE
+
+    from .permissions import RESOURCE_BASE, SOURCE_SYSTEM_AIRTABLE
+
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (GRANTS_TABLE,))
+        if not cur.fetchone()[0]:
+            conn.commit()
+            return None
+        cur.execute(
+            f"""
+            WITH perm AS (
+                SELECT resource_id AS base_id, MIN(org_id) AS org_id, COUNT(DISTINCT org_id) AS n
+                FROM {GRANTS_TABLE}
+                WHERE source_system = %s AND resource_type = %s AND org_id IS NOT NULL
+                GROUP BY resource_id
+            )
+            SELECT b.base_id, b.workspace_id, p.org_id, p.n
+            FROM {CATALOG_BASES_TABLE} b JOIN perm p USING (base_id)
+            WHERE b.removed_at IS NULL
+            ORDER BY b.base_id
+            """,
+            (SOURCE_SYSTEM_AIRTABLE, RESOURCE_BASE),
+        )
+        rows = cur.fetchall()
+    conn.commit()
+    out = WorkspaceAgreement(compared=len(rows))
+    for base_id, workspace_id, org_id, n in rows:
+        if n > 1:
+            out.permissions_ambiguous += 1
+        elif workspace_id is None:
+            out.catalog_missing += 1
+        elif workspace_id == org_id:
+            out.agree += 1
+        else:
+            out.disagree += 1
+            if len(out.disagreeing_base_ids) < sample:
+                out.disagreeing_base_ids.append(base_id)
+    return out
 
 
 def _last_ok_run_started(conn: Any) -> datetime | None:
@@ -916,6 +1056,7 @@ def sync_airtable_catalog(
     conn.commit()
     mode = "targeted" if only else ("full" if full else "incremental")
     library_workspaces: set[str] | None = None
+    workspace_map: dict[str, str | None] = {}
     try:
         listed_raw = client.list_bases()
         listed = {
@@ -933,10 +1074,11 @@ def sync_airtable_catalog(
                 enterprise_bases, enterprise_workspace_ids = enterprise_listing(
                     enterprise_client, enterprise_account_id
                 )
+            # The live Enterprise listing comes last so its workspace wins over the audit log's.
             for source in (audit_seen_bases(conn), enterprise_bases):
                 for b, info in source.items():
                     merged = enterprise.setdefault(b, {"workspace_id": None, "seen_via": []})
-                    merged["workspace_id"] = merged["workspace_id"] or info.get("workspace_id")
+                    merged["workspace_id"] = info.get("workspace_id") or merged["workspace_id"]
                     merged["seen_via"] = sorted(set(merged["seen_via"]) | set(info.get("seen_via") or []))
             # A base deleted or trashed in the audit log is gone, even though its
             # deletion event keeps it in the audit window; the live Enterprise
@@ -958,6 +1100,13 @@ def sync_airtable_catalog(
             report.pat_access_missing = removed["pat_access_missing"]
             report.pat_access_missing += record_pat_access_missing(conn, enterprise, listed, sync_run_id=run_id)
             report.events_written += removed["base_removed"] + report.pat_access_missing
+            # Workspaces for every known base, readable or not, before introspection so a
+            # base added below carries its workspace and the classification sees moves.
+            workspace_map = {b: info.get("workspace_id") for b, info in enterprise.items()}
+            moved = apply_base_workspaces(conn, workspace_map, sync_run_id=run_id)
+            report.workspace_ids_filled = moved["filled"]
+            report.bases_moved = moved["moved"]
+            report.events_written += moved["moved"]
             library_workspaces = component_library_workspaces(conn, enterprise_workspace_ids)
             targets, mode = select_bases_to_introspect(conn, listed, full=full, sweep_interval=sweep_interval)
         else:
@@ -973,6 +1122,8 @@ def sync_airtable_catalog(
                             report.bases_deferred)
                 break
             base = listed[base_id]
+            if workspace_map.get(base_id):
+                base = replace(base, workspace_id=workspace_map[base_id])
             try:
                 tables = client.get_base_tables(base_id)
                 result = apply_base_catalog_snapshot(conn, base, tables, sync_run_id=run_id)
@@ -995,6 +1146,7 @@ def sync_airtable_catalog(
         if library_workspaces is not None:
             # After introspection, so a base the PAT just gained access to is not left flagged.
             report.component_library_bases = classify_inaccessible_bases(conn, library_workspaces)
+            _check_workspace_agreement(conn, report)
         if report.base_errors:
             report.status = "partial"
     except Exception as exc:
@@ -1008,6 +1160,29 @@ def sync_airtable_catalog(
         raise
     _finish_catalog_run(conn, report, mode, started)
     return report
+
+
+def _check_workspace_agreement(conn: Any, report: CatalogSyncReport) -> None:
+    """Record how the catalog's workspaces agree with the permission records; warn on disagreement.
+
+    Informational: the two syncs run on separate schedules, so a base moved between
+    them disagrees until the permission sync catches up. Never fails the run.
+    """
+    try:
+        agreement = workspace_agreement_with_permissions(conn)
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        logger.warning("Could not compare catalog workspaces with permission records: %s", type(exc).__name__)
+        return
+    if agreement is None:
+        return
+    report.workspace_agreement = agreement.as_dict()
+    if agreement.disagree or agreement.catalog_missing or agreement.permissions_ambiguous:
+        logger.warning(json.dumps({"event": "airtable_catalog_workspace_disagreement",
+                                   **agreement.as_dict()}, sort_keys=True))
 
 
 def _finish_catalog_run(conn: Any, report: CatalogSyncReport, mode: str, started: float) -> None:

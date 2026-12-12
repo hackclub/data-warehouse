@@ -104,12 +104,15 @@ from .redaction import (
 from .schema_history import (
     BaseInfo,
     CatalogSyncReport,
+    WorkspaceAgreement,
     apply_base_catalog_snapshot,
+    apply_base_workspaces,
     classify_inaccessible_bases,
     component_library_workspaces,
     ensure_catalog_schema,
     record_pat_access_missing,
     record_removed_bases,
+    workspace_agreement_with_permissions,
     sync_airtable_catalog,
 )
 from .tiering import (
@@ -204,6 +207,9 @@ __all__ = [
     "run_warm_cold_sync",
     "sanitize_attachments",
     "sync_airtable_catalog",
+    "apply_base_workspaces",
+    "workspace_agreement_with_permissions",
+    "WorkspaceAgreement",
     "sync_airtable_permissions",
     "sync_base",
     "sync_hot_tier_from_env",
