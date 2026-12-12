@@ -2,7 +2,7 @@
 HTTP MCP server for read-only data warehouse queries.
 
 Provides tools for:
-- query: Execute SQL and cache results
+- query: Execute SQL, cache results, and report the freshness of the tables it read
 - get_rows: Paginate cached results
 - grep_rows: Search within cached results
 - list_schemas: List database schemas, ranked, with their descriptions
@@ -51,6 +51,7 @@ from db import (
     group_schemas,
     init_database,
     query_deadline,
+    query_time_left,
 )
 from discovery import (
     SEARCH_DEFAULT_LIMIT,
@@ -62,6 +63,7 @@ from discovery import (
     rank_schemas,
 )
 from cache import get_cache
+import freshness
 from results import (
     DEFAULT_PREVIEW_CELL_CHARS,
     FORMATS,
@@ -187,14 +189,17 @@ async def _emit_audit_log(
             raise RuntimeError("Request audit is temporarily unavailable") from None
 
 
-# There is no freshness tool: agents read the freshness views with SQL. This
-# text goes in the server instructions, the query tool description and the
-# list_schemas reply, because some clients drop server instructions.
+# There is no freshness tool: each query reply reports the freshness of the
+# tables it read (freshness.py), and agents can read the freshness views with
+# SQL. This text goes in the server instructions, the query tool description
+# and the list_schemas reply, because some clients drop server instructions.
 FRESHNESS_HINT = (
-    "Before trusting recent data, query marts_ops.mirror_freshness "
-    "(one row per schema: status, last_synced_at, age_hours, is_stale) or "
-    "marts_ops.asset_freshness (one row per asset). It shows sync "
-    "time only: incremental mirrors may keep rows deleted at the source."
+    "Every query reply has a 'Data freshness' section: when each table the query "
+    "read last synced, flagging stale, paused or unknown ones even when the query "
+    "succeeds. Pass that on when you report results. For more, query "
+    "marts_ops.mirror_freshness (one row per schema: status, last_synced_at, "
+    "age_hours, is_stale) or marts_ops.asset_freshness (one row per asset). It shows "
+    "sync time only: incremental mirrors may keep rows deleted at the source."
 )
 
 # Agents used to read information_schema with the query tool to find tables and
@@ -561,6 +566,36 @@ def _cells_cut_notice(cells_cut: int, max_cell_chars: int, how: str) -> str:
         f"the per-cell limit (a reply still stops at {MAX_RESPONSE_CHARS} characters), "
         "and format='json' keeps newlines and quotes exact. No need for left()/substr()."
     )
+
+
+async def _freshness_section(db: Any, sql: str, user_info: tuple[str, str] | None) -> str:
+    """The query reply's "Data freshness" section, within what is left of the call's time.
+
+    Best-effort: the query already succeeded, so a failed or slow lookup only
+    says freshness was not checked.
+    """
+    left = query_time_left()
+    seconds = freshness.LOOKUP_SECONDS if left is None else min(freshness.LOOKUP_SECONDS, left)
+    if seconds < freshness.MIN_LOOKUP_SECONDS:
+        report = freshness.FreshnessReport(
+            [], None, unavailable="the query used up this call's time"
+        )
+        return freshness.format_freshness(report)
+    try:
+        # PostgreSQL cancels the lookup at the deadline; the timeout is a backstop.
+        async with asyncio.timeout(seconds + 1.0):
+            with query_deadline(seconds):
+                report = await freshness.lookup_freshness(db, sql, user_info=user_info)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:  # noqa: BLE001 - never fail a query that worked
+        logger.warning("Freshness lookup failed: %s: %s", type(e).__name__, e)
+        report = freshness.FreshnessReport(
+            [], None, unavailable="the freshness lookup failed"
+        )
+    if report is None:
+        return ""
+    return freshness.format_freshness(report)
 
 
 def _truncation_warning(row_limit: int) -> str:
@@ -1103,10 +1138,14 @@ async def _dispatch(name: str, arguments: dict[str, Any], state: _CallState) -> 
             )
         else:
             total = f"Total rows: {entry.row_count}"
-        parts = [
-            f"Query ID: {entry.query_id}\n{total}\nColumns: {', '.join(columns)}",
-            f"Preview ({rendered.rows_shown} of {entry.row_count} rows):\n{rendered.text}",
-        ]
+        parts = [f"Query ID: {entry.query_id}\n{total}\nColumns: {', '.join(columns)}"]
+        # Before the preview, so a long preview cannot push it out of view.
+        freshness_text = await _freshness_section(db, sql, user_info)
+        if freshness_text:
+            parts.append(freshness_text)
+        parts.append(
+            f"Preview ({rendered.rows_shown} of {entry.row_count} rows):\n{rendered.text}"
+        )
         if rendered.size_limited:
             parts.append(
                 f"Reply size limit ({MAX_RESPONSE_CHARS} characters) reached after "

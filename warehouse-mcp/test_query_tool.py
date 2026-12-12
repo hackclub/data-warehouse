@@ -37,6 +37,8 @@ def fresh_cache(monkeypatch):
 def _db(result=None, side_effect=None):
     fake = MagicMock()
     fake.execute_query = AsyncMock(return_value=result, side_effect=side_effect)
+    # No plan, so no freshness section (test_freshness_report.py covers it).
+    fake.explain_plan = AsyncMock(return_value=None)
     return fake
 
 

@@ -5,6 +5,7 @@ PostgreSQL connection handling with read-only enforcement and SQL validation.
 import asyncio
 import contextlib
 import contextvars
+import json
 import logging
 import os
 import re
@@ -84,6 +85,14 @@ def query_deadline(seconds: float):
         yield
     finally:
         _query_deadline.reset(token)
+
+
+def query_time_left() -> Optional[float]:
+    """Seconds left before the current query_deadline(), or None outside one."""
+    deadline = _query_deadline.get()
+    if deadline is None:
+        return None
+    return deadline - asyncio.get_running_loop().time()
 
 
 class QueryTimeout(TimeoutError):
@@ -585,6 +594,19 @@ def validate_sql(sql: str) -> None:
         _check_statement(_STATEMENT_TOKEN.findall(statement))
 
 
+def leading_statement_keyword(sql: str) -> Optional[str]:
+    """The upper-case word a query starts with (SELECT, WITH, ...), after any "(".
+
+    Comments and strings are skipped the way PostgreSQL's lexer skips them.
+    None for an empty query.
+    """
+    cleaned = _normalize_unicode(''.join(_lex(sql).code)).upper()
+    for token in _STATEMENT_TOKEN.findall(cleaned):
+        if token != '(':
+            return token
+    return None
+
+
 def _forbidden_statement(word: str) -> SQLValidationError:
     if word in PROCEDURAL_BLOCK_STATEMENTS:
         return SQLValidationError(
@@ -1000,6 +1022,33 @@ class Database:
             QueryRows: (rows as list of dicts, column names), with ``truncated``
         """
         return await self._run(sql, params, max_rows)
+
+    async def explain_plan(
+        self,
+        sql: str,
+        user_info: Optional[tuple[str, str]] = None,
+    ) -> Any:
+        """PostgreSQL's plan for ``sql`` (EXPLAIN (VERBOSE, FORMAT JSON)), parsed.
+
+        EXPLAIN without ANALYZE plans the query but never runs it. The plan names
+        every table the query reads, with views and CTEs expanded, which is how
+        the query tool finds the sources to report freshness for. ``sql`` is
+        validated as execute_query validates it; queries that are themselves
+        EXPLAIN or SHOW have no plan to read, so they return None.
+        """
+        validate_sql(sql)
+        if leading_statement_keyword(sql) not in ('SELECT', 'WITH', 'VALUES', 'TABLE'):
+            return None
+        explain = f"EXPLAIN (VERBOSE, FORMAT JSON) {sql}"
+        if user_info:
+            firstname, lastname = user_info
+            explain = f"{_format_attribution_comment(firstname, lastname)} {explain}"
+        validate_sql(explain)
+        rows, columns = await self._run(explain, None, 1)
+        if not rows or not columns:
+            return None
+        plan = rows[0][columns[0]]
+        return json.loads(plan) if isinstance(plan, str) else plan
 
     async def _run(
         self,

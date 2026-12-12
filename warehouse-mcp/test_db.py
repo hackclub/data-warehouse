@@ -1477,3 +1477,169 @@ def test_list_columns_and_describe_schema_return_the_warehouse_documentation(ser
     assert all(c["column_comment"] is None for c in plain[0])
     assert "One row per order. Join on id." in described
     assert "- amount_cents: Signed cents; divide by 100." in described
+
+
+def _seed_freshness_sources(server) -> None:
+    """Tables of every kind a query can read, and freshness rows for them.
+
+    - base_orchard_demo.users syncs (its own time is old, its database's cycle is
+      recent); base_orchard_demo.orders is drift_paused (_seed_orchard_sync_table_status).
+    - base_airtable_beta.members syncs but last synced two hours ago: stale.
+    - derived_demo.model_a is a dbt model, read through the marts_demo.model_a view.
+    - reports.paused_orders is a plain view over the paused Orchard table.
+    - synced.with_default has no freshness row: unknown.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from orpheus_engine.defs.freshness.definitions import AssetFreshnessSpec, write_mirror_freshness
+
+    _seed_orchard_sync_table_status(server)
+    now = datetime.now(timezone.utc)
+    with server.admin() as conn, conn.cursor() as cur:
+        cur.execute("CREATE SCHEMA IF NOT EXISTS base_airtable_beta")
+        cur.execute("CREATE TABLE IF NOT EXISTS base_airtable_beta.members (id int)")
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS ops.airtable_sync_table_status ("
+            "base_id TEXT NOT NULL, table_id TEXT NOT NULL, base_name TEXT, table_name TEXT, "
+            "sync_status TEXT NOT NULL, status_reason TEXT, drift_detected_at TIMESTAMPTZ, "
+            "excluded_fields TEXT[] NOT NULL DEFAULT '{}', redacted_fields TEXT[] NOT NULL DEFAULT '{}', "
+            "last_synced_at TIMESTAMPTZ, PRIMARY KEY (base_id, table_id))"
+        )
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS ops.airtable_sync_state ("
+            "base_id TEXT NOT NULL, table_id TEXT NOT NULL, target_schema TEXT, target_table TEXT, "
+            "last_synced_at TIMESTAMPTZ, PRIMARY KEY (base_id, table_id))"
+        )
+        cur.execute("DELETE FROM ops.airtable_sync_state WHERE base_id = 'appBeta000001'")
+        cur.execute("DELETE FROM ops.airtable_sync_table_status WHERE base_id = 'appBeta000001'")
+        cur.execute(
+            "INSERT INTO ops.airtable_sync_state (base_id, table_id, target_schema, target_table, last_synced_at) "
+            "VALUES ('appBeta000001', 'tblMembers02', 'base_airtable_beta', 'members', %s)",
+            (now - timedelta(hours=2),),
+        )
+        cur.execute(
+            "INSERT INTO ops.airtable_sync_table_status (base_id, table_id, sync_status) "
+            "VALUES ('appBeta000001', 'tblMembers02', 'syncing')"
+        )
+        cur.execute("CREATE SCHEMA IF NOT EXISTS derived_demo")
+        cur.execute("CREATE SCHEMA IF NOT EXISTS marts_demo")
+        cur.execute("CREATE TABLE IF NOT EXISTS derived_demo.model_a (id int)")
+        cur.execute(
+            "CREATE OR REPLACE VIEW marts_demo.model_a WITH (security_invoker = true) "
+            "AS SELECT * FROM derived_demo.model_a"
+        )
+        cur.execute("CREATE SCHEMA IF NOT EXISTS reports")
+        cur.execute(
+            "CREATE OR REPLACE VIEW reports.paused_orders WITH (security_invoker = true) "
+            "AS SELECT * FROM base_orchard_demo.orders"
+        )
+    specs = [
+        AssetFreshnessSpec(
+            "base_orchard_demo", "orchard_sync/base_orchard_demo", "orchard_sync",
+            "orchard_data_sync_sensor", 5, 120,
+            table_status_counts=(("syncing", 1), ("drift_paused", 1)),
+        ),
+        AssetFreshnessSpec(
+            "base_airtable_beta", "airtable_sync/base_airtable_beta", "airtable_sync",
+            "airtable_warm_cold_schedule", 5, 30,
+        ),
+        AssetFreshnessSpec("derived_demo", "demo_analytics/model_a", "dbt", "dbt_6h_schedule", 360, 720),
+        AssetFreshnessSpec("marts_demo", "demo_analytics/model_a", "dbt", "dbt_6h_schedule", 360, 720),
+    ]
+    with server.admin() as conn:
+        write_mirror_freshness(
+            conn,
+            specs,
+            {
+                "orchard_sync/base_orchard_demo": now - timedelta(minutes=10),
+                "airtable_sync/base_airtable_beta": now - timedelta(hours=2),
+                "demo_analytics/model_a": now - timedelta(hours=1),
+            },
+            recorded_at=now,
+        )
+
+
+FRESHNESS_SOURCES_SQL = """
+    -- every kind of source at once
+    WITH m AS (SELECT count(*) AS n FROM marts_demo.model_a)
+    SELECT m.n, (SELECT count(*) FROM reports.paused_orders) AS orders,
+           count(u.id) AS users, count(b.id) AS members, count(w.id) AS defaults
+    FROM m
+    CROSS JOIN base_orchard_demo.users u
+    LEFT JOIN base_airtable_beta.members b ON b.id = u.id
+    LEFT JOIN synced.with_default w ON w.id = u.id
+    GROUP BY m.n
+"""
+
+
+def test_query_freshness_reads_every_source_through_the_tools_login(server, monkeypatch):
+    """The plan names the tables behind views and CTEs; the tool's own login reads
+    their freshness from marts_ops and the native syncs' ops status tables."""
+    from datetime import timedelta
+
+    import freshness
+
+    _seed_freshness_sources(server)
+
+    async def use(database):
+        return await freshness.lookup_freshness(database, FRESHNESS_SOURCES_SQL)
+
+    report = _on_database(server.mcp_url(), monkeypatch, use)
+    by_name = {source.name: source for source in report.sources}
+    assert set(by_name) == {
+        "derived_demo.model_a",
+        "base_orchard_demo.orders",
+        "base_orchard_demo.users",
+        "base_airtable_beta.members",
+        "synced.with_default",
+    }
+    assert (by_name["base_orchard_demo.orders"].status, by_name["base_orchard_demo.orders"].basis) == ("paused", "table")
+    assert "drift_paused" in by_name["base_orchard_demo.orders"].note
+    # Judged by its database's last clean cycle, not its own old timestamp.
+    users = by_name["base_orchard_demo.users"]
+    assert (users.status, users.basis) == ("fresh", "table")
+    assert report.checked_at - users.last_synced_at < timedelta(hours=1)
+    assert by_name["base_airtable_beta.members"].status == "stale"
+    assert (by_name["derived_demo.model_a"].status, by_name["derived_demo.model_a"].basis) == ("fresh", "model")
+    assert by_name["synced.with_default"].status == "unknown"
+    assert report.checked_at is not None
+
+    text = freshness.format_freshness(report)
+    assert text.startswith("Data freshness (checked ")
+    assert "WARNING: 3 of 5 source tables this query read are not known to be current" in text
+    assert "- base_orchard_demo.orders: PAUSED, last synced " in text
+    assert "- base_airtable_beta.members: STALE, last synced " in text
+    assert "- synced.with_default: UNKNOWN, last sync time unknown." in text
+    assert "- derived_demo.model_a: fresh, last built " in text
+
+
+def test_query_reply_reports_freshness_end_to_end(server, monkeypatch):
+    """Through the server: a query that succeeds still warns that a table it read is paused."""
+    try:
+        import server as mcp_server
+    except ImportError:
+        pytest.skip("needs the tool's environment (mcp)")
+    _seed_freshness_sources(server)
+
+    async def use(database):
+        monkeypatch.setattr(mcp_server, "get_database", lambda: database)
+        paused = await mcp_server.call_tool(
+            "query", {"sql": "SELECT count(*) AS n FROM reports.paused_orders"}
+        )
+        fresh = await mcp_server.call_tool(
+            "query", {"sql": "SELECT count(*) AS n FROM marts_demo.model_a"}
+        )
+        nothing = await mcp_server.call_tool("query", {"sql": "SELECT 1 AS one"})
+        explained = await mcp_server.call_tool(
+            "query", {"sql": "EXPLAIN SELECT * FROM base_orchard_demo.orders"}
+        )
+        return paused[0].text, fresh[0].text, nothing[0].text, explained[0].text
+
+    paused, fresh, nothing, explained = _on_database(server.mcp_url(), monkeypatch, use)
+    assert "Total rows: 1" in paused
+    assert "WARNING: 1 of 1 source table" in paused
+    assert "base_orchard_demo.orders: PAUSED" in paused
+    assert paused.index("Data freshness") < paused.index("Preview (")
+    assert "derived_demo.model_a: fresh, last built" in fresh and "WARNING" not in fresh
+    assert "Data freshness" not in nothing
+    assert "Data freshness" not in explained
