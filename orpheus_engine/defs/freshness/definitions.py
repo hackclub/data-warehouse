@@ -31,6 +31,7 @@ selections in ``orpheus_engine.schedules`` rather than hand-maintained.
 import hashlib
 import importlib
 import json
+import logging
 import os
 import pkgutil
 from dataclasses import dataclass
@@ -43,6 +44,8 @@ from dagster import AssetExecutionContext, Nothing
 import psycopg2
 
 from orpheus_engine.defs.sling import programs as sling_programs_pkg
+
+logger = logging.getLogger(__name__)
 
 # The table is sync bookkeeping (hidden ops schema); the views agents query are
 # the marts_ops interface (warehouse_catalog.json).
@@ -953,6 +956,31 @@ def fetch_native_schema_states(cur: Any) -> list[NativeSchemaState]:
     return states
 
 
+def orchard_orphan_reasons(cur: Any) -> dict[str, str]:
+    """Schema -> untracked reason for orphan ``base_orchard_*`` schemas (read-only).
+
+    A superseded copy of an Orchard database names the schema the database syncs
+    into now; one that needs review says why (orchard_sync/superseded.py). Inside
+    a savepoint: if the check fails, the reasons stay generic and the rest of the
+    freshness run carries on.
+    """
+    from orpheus_engine.defs.orchard_sync.superseded import find_orphan_schemas
+
+    in_transaction = not getattr(cur.connection, "autocommit", False)
+    if in_transaction:
+        cur.execute("SAVEPOINT orchard_orphans")
+    try:
+        orphans = find_orphan_schemas(cur)
+    except Exception:  # noqa: BLE001 - a reason string is not worth failing freshness
+        if in_transaction:
+            cur.execute("ROLLBACK TO SAVEPOINT orchard_orphans")
+        logger.warning("Could not classify orphan Orchard schemas", exc_info=True)
+        return {}
+    if in_transaction:
+        cur.execute("RELEASE SAVEPOINT orchard_orphans")
+    return {o.schema_name: o.describe() for o in orphans}
+
+
 def discover_warehouse_extra_specs(
     conn: Any,
     tracked_schemas: set[str],
@@ -1014,6 +1042,7 @@ def discover_warehouse_extra_specs(
         fivetran_synced_schemas = {row[0] for row in cur.fetchall()}
 
         native_states = fetch_native_schema_states(cur)
+        orphan_reasons = orchard_orphan_reasons(cur)
 
     # Native schemas that hold tables get a row even if a Dagster asset also
     # writes there, so the rollup sees both writers.
@@ -1075,7 +1104,7 @@ def discover_warehouse_extra_specs(
             )
             seen.add(schema_name)
         else:
-            reason = _KNOWN_UNTRACKED_REASONS.get(
+            reason = _KNOWN_UNTRACKED_REASONS.get(schema_name) or orphan_reasons.get(
                 schema_name,
                 "Not tracked by a scheduled Dagster mirror or Fivetran connector (freshness unknown)",
             )

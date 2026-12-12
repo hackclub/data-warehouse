@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 import json
 import logging
 import os
+import re
 from pathlib import Path
 import time
 from dataclasses import dataclass
@@ -58,6 +59,7 @@ from discovery import (
     SEARCH_MAX_LIMIT,
     SchemaEntry,
     format_schema_line,
+    orphan_warning,
     format_search_reply,
     format_tables_reply,
     rank_schemas,
@@ -100,7 +102,7 @@ AUDIT_SQL_MAX_CHARS = 4000
 # Discovery arguments recorded in the audit log, so schema and table searches show
 # up in audit analytics. Strings are cut to 500 characters.
 AUDITED_FILTER_ARGUMENTS = ("prefix", "search")
-AUDITED_FLAG_ARGUMENTS = ("include_excluded", "include_dlt")
+AUDITED_FLAG_ARGUMENTS = ("include_excluded", "include_dlt", "include_superseded")
 
 
 def _token_fingerprint(token: str) -> str:
@@ -356,7 +358,9 @@ def with_list_tables_hint(message: str) -> str:
     return message
 
 
-def format_schema_overview(schemas: list[str], hidden_excluded: int = 0) -> str:
+def format_schema_overview(
+    schemas: list[str], hidden_excluded: int = 0, hidden_superseded: int = 0
+) -> str:
     """Unfiltered list_schemas reply: core schemas in full, per-base namespaces counted."""
     groups = group_schemas(schemas)
     orchard = groups["base_orchard_"]
@@ -410,6 +414,13 @@ def format_schema_overview(schemas: list[str], hidden_excluded: int = 0) -> str:
             f"  Not counted: {hidden_excluded} unsynced Orchard targets whose tables are all "
             "excluded (list_schemas(search='...', include_excluded=true) shows them)."
         )
+    if hidden_superseded:
+        lines.append(
+            f"  Not counted: {hidden_superseded} superseded "
+            f"cop{'ies' if hidden_superseded != 1 else 'y'} of Orchard databases that "
+            "now sync into another schema (frozen; list_schemas(prefix='base_orchard_', "
+            "include_superseded=true) lists them with the schema to use)."
+        )
 
     lines.append("")
     lines.append(
@@ -428,8 +439,13 @@ def format_schema_matches(
     limit: int,
     limit_capped: bool,
     hidden_excluded: int = 0,
+    hidden_superseded: list[SchemaEntry] | None = None,
 ) -> str:
-    """Filtered list_schemas reply: ranked matches with labels and descriptions."""
+    """Filtered list_schemas reply: ranked matches with labels and descriptions.
+
+    ``hidden_superseded`` are the superseded Orchard copies the filter matched but
+    the reply leaves out; it names the schema each one's database syncs into now.
+    """
     total = len(matches)
     shown = matches[:limit]
     filters = _describe_filters(prefix, search)
@@ -440,6 +456,16 @@ def format_schema_matches(
         f"{'are' if hidden_excluded != 1 else 'is'} hidden; pass include_excluded=true to list "
         f"{'them' if hidden_excluded != 1 else 'it'}."
     ) if hidden_excluded else ""
+    superseded = hidden_superseded or []
+    if superseded:
+        replacements = sorted({e.orphan.replacement for e in superseded if e.orphan.replacement})
+        shown_repl = ", ".join(replacements[:5]) + (", ..." if len(replacements) > 5 else "")
+        superseded_note = (
+            f"{len(superseded)} superseded cop{'ies' if len(superseded) != 1 else 'y'} of "
+            f"Orchard databases left out (frozen; use {shown_repl}). Pass "
+            "include_superseded=true to list them."
+        )
+        hidden_note = f"{hidden_note} {superseded_note}".strip()
 
     if total == 0:
         lines = [f"No schemas{where}."]
@@ -764,7 +790,9 @@ async def list_tools() -> list[Tool]:
                 "[core source] (the curated schema for a source), then "
                 "per-base and per-program syncs, then [secondary] dated, temp and copy "
                 "schemas. Orchard targets with every table excluded from sync are "
-                "hidden unless include_excluded=true. "
+                "hidden unless include_excluded=true, and superseded copies of Orchard "
+                "databases (frozen; the database now syncs into another schema) unless "
+                "include_superseded=true. "
                 f"Filtered calls return up to {LIST_SCHEMAS_DEFAULT_LIMIT} schemas "
                 f"(limit raises this, up to {LIST_SCHEMAS_MAX_LIMIT}) and say "
                 "'showing N of M' when there are more.\n\n"
@@ -802,6 +830,13 @@ async def list_tools() -> list[Tool]:
                         "description": (
                             "Also list Orchard target schemas that have no tables because every "
                             "source table is excluded from sync (default false)"
+                        )
+                    },
+                    "include_superseded": {
+                        "type": "boolean",
+                        "description": (
+                            "Also list superseded copies of Orchard databases: frozen schemas "
+                            "left behind when a database moved to another schema (default false)"
                         )
                     }
                 },
@@ -862,7 +897,9 @@ async def list_tools() -> list[Tool]:
                 "table and column descriptions). Returns matching tables (row and column "
                 "counts) and columns (type), best first: name matches (exact names first) "
                 "before description matches; marts and core sources before per-base "
-                "syncs and copies. Use this instead of querying information_schema.columns."
+                "syncs and copies. Superseded copies of Orchard databases are left out unless "
+                "include_superseded=true. Use this instead of querying "
+                "information_schema.columns."
             ),
             inputSchema={
                 "type": "object",
@@ -882,6 +919,13 @@ async def list_tools() -> list[Tool]:
                     "include_dlt": {
                         "type": "boolean",
                         "description": "Include _dlt_* tables and dlt bookkeeping columns (default false)"
+                    },
+                    "include_superseded": {
+                        "type": "boolean",
+                        "description": (
+                            "Also search superseded copies of Orchard databases (frozen; "
+                            "default false)"
+                        )
                     },
                     "limit": {
                         "type": "integer",
@@ -1106,7 +1150,54 @@ async def _finish_call(
         raise RuntimeError(session_error)
 
 
+# Tools whose reply gets a warning when they name an orphaned Orchard copy.
+ORPHAN_WARNING_TOOLS = ("list_tables", "describe_schema", "list_columns", "search_catalog", "query")
+
+
+def orphans_named(name: str, arguments: dict[str, Any], orphans: dict) -> list[str]:
+    """The orphaned Orchard copies a tool call names, in order.
+
+    The schema_name argument, or for query any orphan's name as a word in the SQL
+    (the names are long and specific, so a plain word match is enough).
+    """
+    if not orphans or name not in ORPHAN_WARNING_TOOLS:
+        return []
+    if name == "query":
+        sql = arguments.get("sql")
+        if not isinstance(sql, str):
+            return []
+        words = set(re.findall(r"[a-z0-9_]+", sql.lower()))
+        return sorted(schema for schema in orphans if schema in words)
+    schema_name = arguments.get("schema_name")
+    if isinstance(schema_name, str) and schema_name.lower() in orphans:
+        return [schema_name.lower()]
+    return []
+
+
+async def _orphan_schemas(db: Any) -> dict:
+    """The orphaned Orchard copies (db.orphan_orchard_schemas), or {} if they cannot be read."""
+    try:
+        orphans = await db.orphan_orchard_schemas()
+    except Exception:  # noqa: BLE001 - replies stand without the labels
+        return {}
+    return orphans if isinstance(orphans, dict) else {}
+
+
 async def _dispatch(name: str, arguments: dict[str, Any], state: _CallState) -> list[TextContent]:
+    """Run one tool; warn when it reads an orphaned Orchard copy (superseded.py)."""
+    result = await _dispatch_tool(name, arguments, state)
+    if name not in ORPHAN_WARNING_TOOLS or not result or state.outcome != "ok":
+        return result
+    orphans = await _orphan_schemas(get_database())
+    named = orphans_named(name, arguments, orphans)
+    if not named:
+        return result
+    warning = "\n".join(orphan_warning(schema, orphans[schema]) for schema in named)
+    first = result[0]
+    return [TextContent(type="text", text=f"{warning}\n\n{first.text}"), *result[1:]]
+
+
+async def _dispatch_tool(name: str, arguments: dict[str, Any], state: _CallState) -> list[TextContent]:
     """Run one tool."""
     db = get_database()
     cache = get_cache()
@@ -1244,17 +1335,23 @@ async def _dispatch(name: str, arguments: dict[str, Any], state: _CallState) -> 
         ):
             raise ValueError("limit must be a non-negative integer")
         include_excluded = _optional_bool(arguments, "include_excluded")
+        include_superseded = _optional_bool(arguments, "include_superseded")
 
         entries = await db.list_schema_entries()
-        if prefix is None and search is None and limit is None:
-            visible = [entry.name for entry in entries if not entry.all_excluded]
+        if prefix is None and search is None and limit is None and not include_superseded:
+            visible = [entry.name for entry in entries if not (entry.all_excluded or entry.superseded)]
             state.row_count = len(visible)
-            hidden = len(entries) - len(visible)
-            return [TextContent(type="text", text=format_schema_overview(visible, hidden))]
+            hidden_excluded = sum(1 for entry in entries if entry.all_excluded)
+            hidden_superseded = sum(1 for entry in entries if entry.superseded)
+            return [TextContent(
+                type="text",
+                text=format_schema_overview(visible, hidden_excluded, hidden_superseded),
+            )]
 
         # Rank every match so the reply can say how many were cut.
         matches, hidden = rank_schemas(
-            entries, prefix=prefix, search=search, include_excluded=include_excluded
+            entries, prefix=prefix, search=search, include_excluded=include_excluded,
+            include_superseded=include_superseded,
         )
         if limit is None:
             effective_limit, limit_capped = LIST_SCHEMAS_DEFAULT_LIMIT, False
@@ -1263,7 +1360,9 @@ async def _dispatch(name: str, arguments: dict[str, Any], state: _CallState) -> 
             limit_capped = limit > LIST_SCHEMAS_MAX_LIMIT
         state.row_count = min(len(matches), effective_limit)
         response = format_schema_matches(
-            matches, prefix, search, effective_limit, limit_capped, len(hidden)
+            matches, prefix, search, effective_limit, limit_capped,
+            sum(1 for entry in hidden if entry.all_excluded),
+            [entry for entry in hidden if entry.superseded and not entry.all_excluded],
         )
         return [TextContent(type="text", text=response)]
 
@@ -1315,10 +1414,18 @@ async def _dispatch(name: str, arguments: dict[str, Any], state: _CallState) -> 
         schema_name = _optional_str(arguments, "schema_name")
         prefix = _optional_str(arguments, "prefix")
         include_dlt = _optional_bool(arguments, "include_dlt")
+        include_superseded = _optional_bool(arguments, "include_superseded")
         limit = _optional_int(arguments, "limit", SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT)
 
+        orphans = await _orphan_schemas(db)
+        # A schema named outright is searched even if superseded (with a warning).
+        skip = [] if include_superseded or schema_name else sorted(
+            schema for schema, orphan in orphans.items()
+            if orphan.superseded and (not prefix or schema.startswith(prefix.lower()))
+        )
         result = await db.search_catalog(
-            search, schema_name=schema_name, prefix=prefix, include_dlt=include_dlt
+            search, schema_name=schema_name, prefix=prefix, include_dlt=include_dlt,
+            skip_schemas=skip,
         )
         if schema_name:
             scope = schema_name
@@ -1327,7 +1434,8 @@ async def _dispatch(name: str, arguments: dict[str, Any], state: _CallState) -> 
         else:
             scope = ""
         text, state.row_count = format_search_reply(
-            search, result, limit=limit, scope=scope, include_dlt=include_dlt
+            search, result, limit=limit, scope=scope, include_dlt=include_dlt,
+            orphans=orphans, superseded_left_out=len(skip),
         )
         return [TextContent(type="text", text=text)]
 

@@ -171,6 +171,7 @@ def _discover(monkeypatch, tmp_path, held, pins=None):
     monkeypatch.setattr(
         "orpheus_engine.defs.orchard_sync.cli._schemas_held_for_excluded_databases", lambda _c: held
     )
+    monkeypatch.setattr("orpheus_engine.defs.orchard_sync.cli.load_claimed_orchard_schemas", lambda _conn: {})
     monkeypatch.setattr(
         "orpheus_engine.defs.orchard_sync.cli.upsert_sync_target",
         lambda _c, target, _k: upserted.append(target),

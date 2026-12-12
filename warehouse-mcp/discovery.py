@@ -21,15 +21,19 @@ name matches:
    comment: the syncs write a fixed comment (AUTO_SYNC_COMMENT_MARKERS); any
    other comment counts as curated.
 3. per-base / per-program sync, or another schema
-4. secondary: a dated, temp, copy, test, demo, staging or deprecated schema, by name
+4. secondary: a dated, temp, copy, test, demo, staging or deprecated schema, by
+   name, or an orphaned Orchard copy that needs review (superseded.py)
 5. not synced: an Orchard target schema with no tables in the warehouse
+6. superseded: a frozen copy of an Orchard database that now syncs into another
+   schema (superseded.py). list_schemas and search_catalog leave these out
+   unless asked, and name the schema to use instead.
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Iterable, Optional
+from typing import Any, Iterable, Optional
 
 # The schema comments airtable_sync and orchard_sync write on schemas they create
 # (orpheus_engine/defs/airtable_sync/engine.py, orpheus_engine/defs/orchard_sync/engine.py).
@@ -148,6 +152,7 @@ TIER_CORE = 2
 TIER_SYNCED = 3
 TIER_SECONDARY = 4
 TIER_NOT_SYNCED = 5
+TIER_SUPERSEDED = 6
 
 # Name words that mark a schema as a secondary copy, and the label each gets.
 SECONDARY_WORDS = {
@@ -187,11 +192,18 @@ class SchemaEntry:
     # For an Orchard target schema with no tables in the warehouse: table count per
     # sync_status from ops.orchard_sync_table_status. None for a real schema.
     unmaterialized: Optional[dict] = field(default=None, compare=False)
+    # For an orphaned Orchard copy: its superseded.OrphanSchema verdict.
+    orphan: Optional[Any] = field(default=None, compare=False)
 
     @property
     def all_excluded(self) -> bool:
         """An unmaterialized schema whose every source table is excluded from sync."""
         return bool(self.unmaterialized) and set(self.unmaterialized) == {"excluded"}
+
+    @property
+    def superseded(self) -> bool:
+        """A frozen copy of an Orchard database that now syncs into another schema."""
+        return bool(self.orphan is not None and self.orphan.superseded)
 
 
 def _tokens(name: str) -> list[str]:
@@ -237,6 +249,10 @@ def classify_schema(entry: SchemaEntry) -> tuple[int, str]:
     """(tier, label) for a schema; a lower tier ranks first."""
     if entry.unmaterialized is not None:
         return TIER_NOT_SYNCED, f"not synced: {_status_summary(entry.unmaterialized)}"
+    if entry.orphan is not None:
+        if entry.superseded:
+            return TIER_SUPERSEDED, f"superseded: use {entry.orphan.replacement}"
+        return TIER_SECONDARY, "secondary: orphaned Orchard copy, needs review"
     tier, label = _base_tier(entry)
     if label == CANONICAL_LABEL:
         # The catalog declares it: never a copy, whatever its name says.
@@ -304,12 +320,14 @@ def rank_schemas(
     prefix: Optional[str] = None,
     search: Optional[str] = None,
     include_excluded: bool = False,
+    include_superseded: bool = False,
 ) -> tuple[list[SchemaEntry], list[SchemaEntry]]:
-    """Filter and rank schemas: (ranked matches, matches hidden as all-excluded).
+    """Filter and rank schemas: (ranked matches, hidden matches).
 
     ``prefix`` filters names, ``search`` names and comments (case-insensitive).
     Unmaterialized schemas whose every table is excluded are hidden unless
-    ``include_excluded``; they are returned second so the reply can count them.
+    ``include_excluded``, and superseded Orchard copies unless
+    ``include_superseded``; they are returned second so the reply can count them.
     """
     keyed = []
     hidden = []
@@ -320,7 +338,9 @@ def rank_schemas(
         quality = match_quality(entry, search)
         if quality is None:
             continue
-        if entry.all_excluded and not include_excluded:
+        if (entry.all_excluded and not include_excluded) or (
+            entry.superseded and not include_superseded
+        ):
             hidden.append(entry)
             continue
         tier, _ = classify_schema(entry)
@@ -354,6 +374,9 @@ def compact_description(description: Optional[str]) -> str:
 def format_schema_line(entry: SchemaEntry) -> str:
     _, label = classify_schema(entry)
     line = f"  - {entry.name} [{label}]"
+    if entry.orphan is not None and not entry.superseded:
+        line += ": " + short_description("; ".join(entry.orphan.reasons), DESCRIPTION_MAX_CHARS)
+        return line
     description = compact_description(entry.description)
     if description:
         line += f": {description}"
@@ -578,12 +601,34 @@ def word_start_regex(word: str) -> str:
     return "(^|[^[:alnum:]])" + re.sub(r"([^0-9A-Za-z])", r"\\\1", word)
 
 
-def _rank_catalog_rows(rows: list[dict]) -> list[dict]:
+def orphan_warning(schema_name: str, orphan: Any) -> str:
+    """The line the catalog and query tools add when a reply involves an orphaned Orchard copy."""
+    if orphan.superseded:
+        return (
+            f"Warning: {schema_name} is a superseded copy of an Orchard database. No sync "
+            f"updates it since the database moved to {orphan.replacement}, so its data is "
+            f"frozen and will be dropped. Use {orphan.replacement}."
+        )
+    return (
+        f"Warning: no sync updates {schema_name} (an orphaned Orchard copy, kept for "
+        f"review: {'; '.join(orphan.reasons)})."
+    )
+
+
+def _catalog_entry(row: dict, orphans: Optional[dict]) -> SchemaEntry:
+    return SchemaEntry(
+        row["schema_name"],
+        row.get("schema_description"),
+        orphan=(orphans or {}).get(row["schema_name"]),
+    )
+
+
+def _rank_catalog_rows(rows: list[dict], orphans: Optional[dict] = None) -> list[dict]:
     """Best first: name matches before description matches, then by schema tier, then
     how well the name matches, root tables before dlt child tables, then schema and table."""
     def key(item):
         index, row = item
-        tier, _ = classify_schema(SchemaEntry(row["schema_name"], row.get("schema_description")))
+        tier, _ = classify_schema(_catalog_entry(row, orphans))
         quality = row.get("quality", MATCH_CONTAINS)
         # A dlt child table (parent__child) after the root tables.
         is_child = "__" in row["table_name"]
@@ -595,8 +640,8 @@ def _rank_catalog_rows(rows: list[dict]) -> list[dict]:
     return [row for _, row in sorted(enumerate(rows), key=key)]
 
 
-def _schema_tag(row: dict) -> str:
-    _, label = classify_schema(SchemaEntry(row["schema_name"], row.get("schema_description")))
+def _schema_tag(row: dict, orphans: Optional[dict] = None) -> str:
+    _, label = classify_schema(_catalog_entry(row, orphans))
     return f" [{label}]"
 
 
@@ -607,10 +652,16 @@ def format_search_reply(
     limit: int,
     scope: str,
     include_dlt: bool,
+    orphans: Optional[dict] = None,
+    superseded_left_out: int = 0,
 ) -> tuple[str, int]:
-    """The search_catalog reply and the number of rows it shows."""
-    tables = _rank_catalog_rows(result["tables"])[:limit]
-    columns = _rank_catalog_rows(result["columns"])[:limit]
+    """The search_catalog reply and the number of rows it shows.
+
+    ``orphans`` (schema -> superseded.OrphanSchema) labels orphaned Orchard copies;
+    ``superseded_left_out`` is how many superseded schemas the search skipped.
+    """
+    tables = _rank_catalog_rows(result["tables"], orphans)[:limit]
+    columns = _rank_catalog_rows(result["columns"], orphans)[:limit]
     table_total = result["table_total"]
     column_total = result["column_total"]
     where = f" in {scope}" if scope else ""
@@ -635,14 +686,14 @@ def format_search_reply(
             parts.append(f"{format_count(row['approx_rows'])} rows")
         parts.append(f"{row['column_count']} cols")
         lines.append(
-            f"  - {row['schema_name']}.{row['table_name']} ({', '.join(parts)}){_schema_tag(row)}{matched_by(row)}"
+            f"  - {row['schema_name']}.{row['table_name']} ({', '.join(parts)}){_schema_tag(row, orphans)}{matched_by(row)}"
         )
     lines.append("")
     lines.append(header("columns", len(columns), column_total))
     for row in columns:
         lines.append(
             f"  - {row['schema_name']}.{row['table_name']}.{row['column_name']} "
-            f"{row['data_type']}{_schema_tag(row)}{matched_by(row)}"
+            f"{row['data_type']}{_schema_tag(row, orphans)}{matched_by(row)}"
         )
 
     notes = []
@@ -651,6 +702,12 @@ def format_search_reply(
         notes.append(f"Narrow with {narrow}, or raise limit (max {SEARCH_MAX_LIMIT}).")
     if not include_dlt:
         notes.append("dlt bookkeeping tables (_dlt_*) and columns (_dlt_id, _dlt_load_id, ...) are left out; pass include_dlt=true.")
+    if superseded_left_out:
+        notes.append(
+            f"Left out: {superseded_left_out} superseded Orchard cop"
+            f"{'ies' if superseded_left_out != 1 else 'y'} (frozen; each database now syncs "
+            "into another schema). Pass include_superseded=true to search them."
+        )
     notes.append(
         "Ranked: name matches (exact names first), then (description) matches on the table or column "
         "comment; within each, [mart], then [canonical source] and [core source], then "

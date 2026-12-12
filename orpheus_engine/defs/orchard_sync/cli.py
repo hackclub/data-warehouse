@@ -27,6 +27,7 @@ from .approvals import (
     ensure_approvals_schema,
 )
 from .catalog import (
+    CATALOG_HISTORY_TABLE,
     ensure_catalog_schema,
     load_pending_reviews,
     sync_orchard_catalog,
@@ -49,6 +50,7 @@ from .introspect import introspect_table, is_internal_pg_schema
 from .orchard_api import OrchardApiClient
 from .permissions import sync_orchard_permissions
 from .state import (
+    DB_STATE_TABLE,
     TARGETS_TABLE,
     ensure_orchard_sync_schema,
     load_all_db_states,
@@ -103,19 +105,49 @@ def pinned_target_schema(
     database_id: str,
     derived_schema: str,
     pins: Mapping[str, str],
+    claimed: Mapping[str, frozenset[str]] | None = None,
 ) -> str:
     """The schema a database syncs into: its pin, else the derived name.
 
-    A database never takes another database's pinned name: if its derived name is
-    pinned to someone else, it gets that name plus its own ID's first 8 characters.
+    A database never takes another database's pinned name, nor a name the sync's
+    records tie to other databases only (``claimed``: schema -> database IDs, from
+    ``load_claimed_orchard_schemas``), such as a superseded copy a moved database
+    left behind. In either case it gets the derived name plus its own ID's first
+    8 characters.
     """
     pinned = pins.get(database_id)
     if pinned:
         return pinned
-    if derived_schema in set(pins.values()):
+    owners = (claimed or {}).get(derived_schema)
+    taken_by_other = bool(owners) and database_id not in owners
+    if derived_schema in set(pins.values()) or taken_by_other:
         suffix = re.sub(r"[^a-z0-9]+", "", database_id.lower())[:8] or "db"
         return truncate_pg_identifier(f"{derived_schema}_{suffix}")
     return derived_schema
+
+
+def load_claimed_orchard_schemas(conn: Any) -> dict[str, frozenset[str]]:
+    """``base_orchard_*`` schema -> the databases the sync has written there (read-only).
+
+    From ``ops.orchard_sync_state`` (where each database syncs now) and
+    ``ops.orchard_catalog_history`` (every schema a database was catalogued under,
+    including copies left behind when it moved). Empty if neither table exists.
+    """
+    claimed: dict[str, set[str]] = {}
+    with conn.cursor() as cur:
+        for table in (DB_STATE_TABLE, CATALOG_HISTORY_TABLE):
+            cur.execute("SELECT to_regclass(%s) IS NOT NULL", (table,))
+            if not cur.fetchone()[0]:
+                continue
+            cur.execute(
+                f"SELECT DISTINCT target_schema, database_id FROM {table} "
+                "WHERE target_schema LIKE %s",
+                (ORCHARD_TARGET_PREFIX.replace("_", "\\_") + "%",),
+            )
+            for schema, database_id in cur.fetchall():
+                claimed.setdefault(str(schema), set()).add(str(database_id))
+    conn.commit()
+    return {schema: frozenset(ids) for schema, ids in claimed.items()}
 
 
 def _schemas_held_for_excluded_databases(conn: Any) -> dict[str, str]:
@@ -172,6 +204,7 @@ def discover_and_upsert_targets(
     )
     ensure_orchard_sync_schema(conn)
     pins = load_pinned_orchard_schemas(catalog_path)
+    claimed = load_claimed_orchard_schemas(conn)
     held_schemas = _schemas_held_for_excluded_databases(conn)
     skipped_sling_managed = 0
     held_back = 0
@@ -226,6 +259,7 @@ def discover_and_upsert_targets(
                 connection=conn_payload,
                 include_db_label=include_db_label or slug_counts.get(slug, 0) > 1,
                 pins=pins,
+                claimed=claimed,
             )
             held = held_schemas.get(target.database_id) if target.database_id in pins else None
             if held is not None and held != target.target_schema:
@@ -287,10 +321,13 @@ def build_target_from_orchard_payload(
     connection: dict[str, Any] | None = None,
     include_db_label: bool = False,
     pins: Mapping[str, str] | None = None,
+    claimed: Mapping[str, frozenset[str]] | None = None,
 ) -> OrchardSyncTarget:
     """Convert Orchard ``get_database`` (+ optional ``get_database_connection``) payloads into an ``OrchardSyncTarget``.
 
     ``pins`` (database ID -> schema) defaults to ``warehouse_catalog.json``'s pinned Orchard schemas.
+    ``claimed`` (schema -> database IDs, ``load_claimed_orchard_schemas``) keeps a
+    database off a name the sync's records tie to other databases.
     """
     conn = connection or {}
     project = payload.get("project") or {}
@@ -358,6 +395,7 @@ def build_target_from_orchard_payload(
             include_db_label=include_db_label,
         ),
         load_pinned_orchard_schemas() if pins is None else pins,
+        claimed,
     )
     return OrchardSyncTarget(
         database_id=str(payload["id"]),

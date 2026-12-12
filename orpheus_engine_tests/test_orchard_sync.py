@@ -317,6 +317,7 @@ def test_discover_and_upsert_targets_filters_stopped_and_disambiguates(monkeypat
     monkeypatch.setattr(
         "orpheus_engine.defs.orchard_sync.cli._schemas_held_for_excluded_databases", lambda _conn: {}
     )
+    monkeypatch.setattr("orpheus_engine.defs.orchard_sync.cli.load_claimed_orchard_schemas", lambda _conn: {})
     monkeypatch.setattr(
         "orpheus_engine.defs.orchard_sync.cli.upsert_sync_target",
         lambda _conn, target, _key: upserted.append(target),
@@ -409,6 +410,7 @@ def _patch_state(monkeypatch):
     monkeypatch.setattr(
         "orpheus_engine.defs.orchard_sync.cli._schemas_held_for_excluded_databases", lambda _conn: {}
     )
+    monkeypatch.setattr("orpheus_engine.defs.orchard_sync.cli.load_claimed_orchard_schemas", lambda _conn: {})
     monkeypatch.setattr(
         "orpheus_engine.defs.orchard_sync.cli.upsert_sync_target",
         lambda _conn, target, _key: upserted.append(target),

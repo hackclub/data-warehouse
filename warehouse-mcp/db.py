@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import time
 import unicodedata
 from typing import List, Dict, Any, Optional
 import psycopg
@@ -19,6 +20,17 @@ from psycopg_pool import AsyncConnectionPool, PoolTimeout
 from discovery import (
     CATALOG_SCHEMAS, DLT_COLUMNS, MATCH_DESCRIPTION, SchemaEntry, search_terms, word_start_regex,
 )
+from superseded import (
+    REPLACEMENT_HOLDS_DATA_STATUSES,
+    SUPERSEDED_SCHEMAS_SQL,
+    OrphanEvidence,
+    OrphanSchema,
+    classify as classify_orphan,
+)
+
+# How long the orphaned-Orchard-copy verdicts are reused before the check runs
+# again (it takes about a second on the production catalog).
+ORPHAN_CACHE_SECONDS = 300
 
 logger = logging.getLogger(__name__)
 
@@ -924,6 +936,8 @@ class Database:
 
     def __init__(self):
         self._pool: Optional[AsyncConnectionPool] = None
+        self._orphans: Optional[Dict[str, OrphanSchema]] = None
+        self._orphans_loaded_at = 0.0
 
     async def open(self) -> None:
         """Open the connection pool."""
@@ -1218,11 +1232,51 @@ class Database:
                 parts.append(f"{st}={counts[st]}")
         return f"{entry.name} (unmaterialized; {', '.join(parts)})"
 
+    async def orphan_orchard_schemas(self) -> Dict[str, OrphanSchema]:
+        """Orphaned Orchard copies by schema name, superseded or needing review (superseded.py).
+
+        Cached for ORPHAN_CACHE_SECONDS. Empty if the Orchard sync's tables are
+        missing or unreadable, or the check fails: then every schema is listed as before.
+        """
+        now = time.monotonic()
+        if self._orphans is not None and now - self._orphans_loaded_at < ORPHAN_CACHE_SECONDS:
+            return self._orphans
+        orphans: Dict[str, OrphanSchema] = {}
+        try:
+            rows, _ = await self.execute_query_with_params(
+                SUPERSEDED_SCHEMAS_SQL,
+                {"holds_data": list(REPLACEMENT_HOLDS_DATA_STATUSES)},
+            )
+            declared = {name for name in CATALOG_SCHEMAS if name.startswith("base_orchard_")}
+            for row in rows:
+                evidence = OrphanEvidence.from_row([
+                    row["schema_name"], row["database_ids"], row["replacement_schemas"],
+                    row["replacement_exists"], row["replacement_last_synced_at"],
+                    row["relation_count"], row["non_table_count"],
+                    row["tables_missing_in_replacement"], row["tables_without_data_in_replacement"],
+                    row["columns_only_in_old"], row["outside_dependents"], row["extra_grants"],
+                ])
+                verdict = classify_orphan(evidence, declared=declared)
+                if verdict is not None:
+                    orphans[verdict.schema_name] = verdict
+        except (
+            psycopg.errors.UndefinedTable,
+            psycopg.errors.InvalidSchemaName,
+            psycopg.errors.InsufficientPrivilege,
+        ):
+            orphans = {}
+        except Exception:  # noqa: BLE001 - discovery must keep working without the labels
+            logger.warning("Could not classify orphaned Orchard schemas", exc_info=True)
+            return self._orphans or {}
+        self._orphans, self._orphans_loaded_at = orphans, now
+        return orphans
+
     async def list_schema_entries(self) -> List[SchemaEntry]:
         """Every visible schema with its comment, plus unmaterialized Orchard targets.
 
         Hidden internal schemas are left out. The comment comes from pg_description
         (COMMENT ON SCHEMA), which warehouse_catalog.json and the syncs write.
+        Orphaned Orchard copies carry their verdict (``SchemaEntry.orphan``).
         """
         sql = """
             SELECT s.schema_name,
@@ -1235,8 +1289,13 @@ class Database:
             ORDER BY s.schema_name
         """
         rows, _ = await self.execute_query(sql)
+        orphans = await self.orphan_orchard_schemas()
         materialized = [
-            SchemaEntry(name=row["schema_name"], description=row["description"])
+            SchemaEntry(
+                name=row["schema_name"],
+                description=row["description"],
+                orphan=orphans.get(row["schema_name"]),
+            )
             for row in rows
             if not is_hidden_schema(row["schema_name"])
         ]
@@ -1775,6 +1834,7 @@ class Database:
         prefix: Optional[str] = None,
         include_dlt: bool = False,
         fetch_limit: int = SEARCH_FETCH_LIMIT,
+        skip_schemas: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Find tables and columns by name or comment across every visible schema.
 
@@ -1792,7 +1852,7 @@ class Database:
         base schemas, then the per-base syncs, exact names first); at most
         ``fetch_limit`` of each are fetched, the totals count every match. Hidden
         schemas are never searched; dlt bookkeeping tables (_dlt_*) and columns
-        (_dlt_id, ...) only with ``include_dlt``.
+        (_dlt_id, ...) only with ``include_dlt``; ``skip_schemas`` (superseded Orchard copies) are left out.
         """
         search = _validate_search(search)
         if not search:
@@ -1809,7 +1869,9 @@ class Database:
 
         terms = search_terms(search)
         params = {
-            "excluded": sorted(HIDDEN_SCHEMAS | {"pg_catalog", "information_schema", "pg_toast"}),
+            "excluded": sorted(
+                HIDDEN_SCHEMAS | {"pg_catalog", "information_schema", "pg_toast"} | set(skip_schemas or ())
+            ),
             "schema": schema_name,
             "prefix": like_pattern(prefix, contains=False) if prefix else None,
             "pattern": like_pattern(terms.name),

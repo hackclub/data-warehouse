@@ -27,7 +27,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from orpheus_engine.permission_grants import (  # noqa: F401  (re-exported for existing callers)
     EVENTS_TABLE,
@@ -185,9 +185,15 @@ def resolve_orchard_grants(
     members_by_org: dict[str, list[dict[str, Any]]],
     projects: list[dict[str, Any]],
     databases: list[dict[str, Any]],
+    target_schemas: Mapping[str, str] | None = None,
 ) -> CollectedPermissions:
-    """Resolve Orchard org/project memberships into deduplicated effective grants."""
-    schemas = database_target_schemas(databases)
+    """Resolve Orchard org/project memberships into deduplicated effective grants.
+
+    ``target_schemas`` (database ID -> schema, ``current_target_schemas``) names the
+    schema each database really syncs into; a database not in it gets the name
+    discovery would derive.
+    """
+    schemas = {**database_target_schemas(databases), **dict(target_schemas or {})}
     projects_by_id = {str(p.get("id")): p for p in projects if p.get("id")}
     projects_by_org: dict[str, list[dict[str, Any]]] = {}
     for proj in projects:
@@ -313,7 +319,35 @@ def resolve_orchard_grants(
     return collected
 
 
-def collect_orchard_grants(client: Any, *, org_id: str | None = None) -> CollectedPermissions:
+def current_target_schemas(conn: Any | None = None) -> dict[str, str]:
+    """Database ID -> the schema it syncs into: ``ops.orchard_sync_state``, else its pin.
+
+    A database the sync has moved (a pin added later) leaves its old schema behind
+    as a superseded copy; grants must name the schema it syncs into now.
+    """
+    from orpheus_engine.warehouse_catalog import pinned_schemas
+
+    from .config import ORCHARD_TARGET_PREFIX
+    from .state import DB_STATE_TABLE
+
+    out = dict(pinned_schemas(ORCHARD_TARGET_PREFIX))
+    if conn is None:
+        return out
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (DB_STATE_TABLE,))
+        if cur.fetchone()[0]:
+            cur.execute(f"SELECT database_id, target_schema FROM {DB_STATE_TABLE}")
+            out.update({str(db): str(schema) for db, schema in cur.fetchall() if schema})
+    conn.commit()
+    return out
+
+
+def collect_orchard_grants(
+    client: Any,
+    *,
+    org_id: str | None = None,
+    target_schemas: Mapping[str, str] | None = None,
+) -> CollectedPermissions:
     """Fetch orgs, members, projects and databases from the Orchard REST API and resolve grants.
 
     Any API failure raises, so a partial snapshot can never revoke real grants.
@@ -333,7 +367,7 @@ def collect_orchard_grants(client: Any, *, org_id: str | None = None) -> Collect
         members_by_org[oid] = client.list_organization_members(oid)
         projects.extend(p for p in client.list_projects(org_id=oid) if _project_org_id(p) in ("", oid))
         databases.extend(d for d in client.list_databases(org_id=oid) if _database_org_id(d) in ("", oid))
-    return resolve_orchard_grants(organizations, members_by_org, projects, databases)
+    return resolve_orchard_grants(organizations, members_by_org, projects, databases, target_schemas)
 
 
 # --- Snapshot apply & orchestration ----------------------------------------------------
@@ -389,7 +423,9 @@ def sync_orchard_permissions(
     start_permission_run(conn, run_id, SOURCE_SYSTEM_ORCHARD, org_id)
     collected: CollectedPermissions | None = None
     try:
-        collected = collect_orchard_grants(client, org_id=org_id)
+        collected = collect_orchard_grants(
+            client, org_id=org_id, target_schemas=current_target_schemas(conn)
+        )
         report = apply_permission_snapshot(
             conn,
             collected.grants.values(),

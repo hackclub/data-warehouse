@@ -1769,3 +1769,34 @@ def test_query_reply_reports_freshness_end_to_end(server, monkeypatch):
     assert "derived_demo.model_a: fresh, last built" in fresh and "WARNING" not in fresh
     assert "Data freshness" not in nothing
     assert "Data freshness" not in explained
+
+
+def test_superseded_orchard_copies_through_the_tools_own_login(server, monkeypatch):
+    """The MCP's psycopg 3 copy of the orphan check, on the sync's real ops tables."""
+    from orpheus_engine.defs.orchard_sync.catalog import ensure_catalog_schema
+    from orpheus_engine.defs.orchard_sync.state import ensure_orchard_sync_schema
+    from orpheus_engine_tests import test_orchard_superseded as engine_tests
+
+    _seed_orchard_sync_table_status(server)
+    with server.admin() as conn:
+        ensure_orchard_sync_schema(conn)
+        ensure_catalog_schema(conn)
+        engine_tests._seed(conn, "db-mcp-moved", "base_orchard_kilo_kilo_db", "base_orchard_kilo")
+        engine_tests._seed(
+            conn, "db-mcp-review", "base_orchard_lima_lima_db", "base_orchard_lima",
+            old_tables={"users": ["id"], "extra": ["id"]}, new_tables={"users": ["id"]},
+        )
+
+    async def use(database):
+        orphans = await database.orphan_orchard_schemas()
+        entries = {e.name: e for e in await database.list_schema_entries()}
+        return orphans, entries
+
+    orphans, entries = _on_database(server.mcp_url(), monkeypatch, use)
+    moved = orphans["base_orchard_kilo_kilo_db"]
+    assert moved.superseded and moved.replacement == "base_orchard_kilo"
+    review = orphans["base_orchard_lima_lima_db"]
+    assert not review.superseded and "1 table missing from the replacement" in review.reasons
+    assert entries["base_orchard_kilo_kilo_db"].superseded
+    assert entries["base_orchard_lima_lima_db"].orphan is review
+    assert entries["base_orchard_kilo"].orphan is None

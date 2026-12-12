@@ -319,7 +319,9 @@ SEARCH_RESULT = {
 def test_search_catalog_ranks_marts_and_core_sources_first(monkeypatch):
     fake = _search_db(SEARCH_RESULT)
     text = _call(monkeypatch, "search_catalog", {"search": "email"}, fake)
-    fake.search_catalog.assert_awaited_once_with("email", schema_name=None, prefix=None, include_dlt=False)
+    fake.search_catalog.assert_awaited_once_with(
+        "email", schema_name=None, prefix=None, include_dlt=False, skip_schemas=[]
+    )
     lines = text.splitlines()
     assert lines[:6] == [
         "Tables matching 'email' (5):",
@@ -354,7 +356,9 @@ def test_search_catalog_scoped_and_empty(monkeypatch):
         monkeypatch, "search_catalog",
         {"search": "zzz", "schema_name": "base_app", "include_dlt": True}, fake,
     )
-    fake.search_catalog.assert_awaited_once_with("zzz", schema_name="base_app", prefix=None, include_dlt=True)
+    fake.search_catalog.assert_awaited_once_with(
+        "zzz", schema_name="base_app", prefix=None, include_dlt=True, skip_schemas=[]
+    )
     assert "No tables in base_app matching 'zzz' by name or description." in text
     assert "No columns in base_app matching 'zzz' by name or description." in text
     assert "include_dlt" not in text
@@ -534,7 +538,9 @@ def test_discovery_tools_are_defined_and_point_away_from_information_schema():
     assert "information_schema" in list_tables.description
     search = tools["search_catalog"]
     assert search.inputSchema["required"] == ["search"]
-    assert set(search.inputSchema["properties"]) == {"search", "schema_name", "prefix", "include_dlt", "limit"}
+    assert set(search.inputSchema["properties"]) == {
+        "search", "schema_name", "prefix", "include_dlt", "include_superseded", "limit"
+    }
     assert "information_schema" in search.description
     assert "search" in tools["list_columns"].inputSchema["properties"]
     assert "list_tables" in tools["describe_schema"].description
