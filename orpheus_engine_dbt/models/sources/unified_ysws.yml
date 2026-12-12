@@ -52,11 +52,11 @@ sources:
 
       - name: approved_projects
         description: >
-          The Unified YSWS DB: one row per approved project (a "ship"), with
-          one author email per row. The source of truth for ships, weighted
-          projects, project URLs and stars. Ships = count(*); weighted
-          projects = sum(ysws_weighted_project_contribution). TRAP: the
-          "author" in ysws_weighted_project_contribution_per_author and
+          One approved project (ship) per row. *_per_author and
+          *_author_attribution credit YSWS staff, not builders. The Unified
+          YSWS DB, with the builder's email on each row: the
+          source of truth for ships, weighted projects, project URLs and
+          stars. Ships = count(*). TRAP: the "author" in ysws_weighted_project_contribution_per_author and
           ysws_weighted_project_author_attribution is the YSWS staff author
           (ysws_authors) credited with the project, not the teenager who built
           it: use it only to credit staff, never to count a participant's or a
@@ -64,7 +64,8 @@ sources:
           sum ysws_weighted_project_contribution (as
           marts_unified.hack_clubbers.weighted_projects_count does). Per
           program: explode ysws (a JSONB list of program record ids); the few
-          projects linked to two programs then count in each. A repo URL can
+          projects linked to two programs then count in each, and the few with
+          an empty ysws count in none. A repo URL can
           appear on several rows (teammates, or one repo approved in several
           programs); each row is its own approved project with its own weight.
         columns:
