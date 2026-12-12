@@ -165,7 +165,9 @@ def plan(
         if fp in seen:
             continue
         if _area_of(state) in unchecked:
-            out.held.append(fp)
+            # Count only what waits on the area: open alerts and unannounced resolutions.
+            if state.resolved_at is None or state.last_notified_at is not None:
+                out.held.append(fp)
             continue
         if state.resolved_at is None:
             out.resolve.append(fp)

@@ -507,6 +507,10 @@ def test_plan_holds_a_pending_resolution_while_its_area_errors_then_announces_it
         ("new", "job_failures.check_error:job_failures")
     ]
     assert kinds(alerts.plan(resolved, [], now=NOW)) == [("resolved", job.fingerprint)]
+    assert alerts.plan(resolved, [check_error("job_failures")], now=NOW).held == [job.fingerprint]
+    # A resolution already announced waits on nothing, so it is not counted as held.
+    done = {job.fingerprint: state(job, notified=None, resolved=ago(hours=30))}
+    assert alerts.plan(done, [check_error("job_failures")], now=NOW).held == []
 
 
 def test_plan_an_error_in_one_area_never_holds_another_areas_alerts():
