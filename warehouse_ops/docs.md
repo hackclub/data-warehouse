@@ -61,14 +61,23 @@ every call answers `401`. Check your key with `GET /api/ops/whoami`.
 
 ### `GET /api/ops/orchard/pending-reviews` (`orchard:read`)
 
-Tables awaiting initial review or paused by schema drift.
+Tables awaiting initial review, paused by schema drift, or with new columns.
 Query: `database_id` (repeatable, optional).
 
     curl -sS -H "Authorization: Bearer $WAREHOUSE_OPS_API_KEY" \
       '{BASE_URL}/api/ops/orchard/pending-reviews?database_id=<uuid>'
 
 Returns `{"count": N, "reviews": [{database_id, target_schema, source_schema,
-table_name, sync_status, status_reason, live_schema_fingerprint, columns: […]}, …]}`.
+table_name, sync_status, status_reason, live_schema_fingerprint, drift_diff,
+pending_new_columns, columns: […]}, …]}`.
+
+When an approved table only gains columns (every approved column is still there
+with the same type), it is not paused: it stays `syncing` and keeps copying its
+approved columns with their exclusions and redactions. The new columns are not
+copied. They are listed in `pending_new_columns` and `drift_diff.added`, and the
+table stays in this list until an approval covers them. A removed, renamed or
+retyped column is incompatible drift: the table is `drift_paused` and
+`pending_new_columns` is empty.
 
 ### `GET /api/ops/orchard/status` (`orchard:read`)
 
@@ -154,8 +163,8 @@ version, and the sync does not copy it again, only when both are true:
 - Its status is already steady under that approval: `syncing` (or `excluded`)
   at the approved fingerprint.
 
-A table in `error`, `drift_paused` or `pending_initial_review`, or one with no
-status row, gets a new version. So does any change, a new rationale included.
+A table in `error`, `drift_paused` or `pending_initial_review`, one with new
+columns awaiting review, or one with no status row, gets a new version. So does any change, a new rationale included.
 So after one table drifts, apply the whole database's spec again: only that
 table gets a new version and a full copy. An `exclude_db` re-apply with the same
 `db_rationale`, when every table is already excluded, writes nothing either.

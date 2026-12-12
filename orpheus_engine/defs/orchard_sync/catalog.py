@@ -1162,7 +1162,13 @@ def load_pending_reviews(
     *,
     database_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Keyless read of tables awaiting initial review or paused due to schema drift."""
+    """Keyless read of tables awaiting review.
+
+    That is tables awaiting initial review, tables paused by incompatible schema
+    drift, and tables that only gained columns: those keep syncing their approved
+    columns (``sync_status`` stays ``syncing``) and list the withheld new columns
+    in ``pending_new_columns`` until an approval covers them.
+    """
     with wh_conn.cursor() as cur:
         cur.execute(
             "SELECT to_regclass(%s) IS NOT NULL AND to_regclass(%s) IS NOT NULL",
@@ -1172,7 +1178,7 @@ def load_pending_reviews(
             return []
 
         params: list[Any] = [[STATUS_PENDING_INITIAL_REVIEW, STATUS_DRIFT_PAUSED]]
-        where = "WHERE s.sync_status = ANY(%s)"
+        where = "WHERE (s.sync_status = ANY(%s) OR s.drift_diff_json IS NOT NULL)"
         if database_ids:
             where += " AND s.database_id = ANY(%s)"
             params.append(database_ids)
@@ -1245,6 +1251,11 @@ def load_pending_reviews(
             "approved_schema_fingerprint": row[8],
             "drift_detected_at": row[9].isoformat() if row[9] else None,
             "drift_diff": drift_diff,
+            "pending_new_columns": (
+                [str(x["column"]) for x in (drift_diff or {}).get("added") or []]
+                if row[5] != STATUS_DRIFT_PAUSED
+                else []
+            ),
             "approval_id": str(row[11]) if row[11] else None,
             "approval_version": int(row[12]) if row[12] is not None else None,
             "ops_run_ref": row[13],

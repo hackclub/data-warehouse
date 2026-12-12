@@ -622,8 +622,10 @@ def test_source_side_redaction_drift_pause_reapproval_and_cli(pg18, tmp_path, ca
     wh.commit()
 
     # --- Table-level drift pause ---
-    # Alter ONLY profiles; insert a new row into sibling_events!
+    # Alter ONLY profiles incompatibly (an approved column is retyped and one is
+    # added); insert a new row into sibling_events!
     with src.cursor() as cur:
+        cur.execute("ALTER TABLE profiles ALTER COLUMN tag TYPE VARCHAR(200)")
         cur.execute("ALTER TABLE profiles ADD COLUMN extra_col TEXT")
         cur.execute("INSERT INTO sibling_events (label) VALUES ('ev2_during_drift')")
         cur.execute("SELECT pg_stat_force_next_flush()")
@@ -660,6 +662,12 @@ def test_source_side_redaction_drift_pause_reapproval_and_cli(pg18, tmp_path, ca
     assert statuses_drift[("public", "profiles")].drift_diff_json["added"] == [
         {"column": "extra_col", "pg_type": "text"}
     ]
+    assert statuses_drift[("public", "profiles")].drift_diff_json["type_changed"] == [
+        {"column": "tag", "before": "character varying(100)", "after": "character varying(200)"}
+    ]
+    paused_review = next(r for r in load_pending_reviews(wh) if r["table_name"] == "profiles")
+    assert paused_review["sync_status"] == STATUS_DRIFT_PAUSED
+    assert paused_review["pending_new_columns"] == []
 
     # --- Re-approve profiles (v2) -> resumes sync, clears [DRIFT PAUSED ...], updates schema comment ---
     cols_v2 = introspect_database_columns(src)
@@ -1770,8 +1778,10 @@ def test_orchard_healthy_table_provenance_comment_idempotency_and_drift_transiti
         assert rep2.tables_unchanged == 2
         assert ddl_writes == [], f"expected zero COMMENT ON TABLE DDL on no-op pass, got {ddl_writes}"
 
-        # 3) Schema drift pauses accounts and overwrites comment with [DRIFT PAUSED ...]
+        # 3) Incompatible schema drift (a retyped column) pauses accounts and
+        #    overwrites comment with [DRIFT PAUSED ...]
         with src.cursor() as cur:
+            cur.execute("ALTER TABLE public.accounts ALTER COLUMN email TYPE VARCHAR(320)")
             cur.execute("ALTER TABLE public.accounts ADD COLUMN recovery_code TEXT")
         src.commit()
 
@@ -1978,14 +1988,19 @@ def test_full_spec_reapply_after_one_table_drifts_only_resyncs_that_table(pg18, 
             "alpha": "skipped_unchanged", "beta": "skipped_unchanged", "gamma": "skipped_unchanged",
         }
 
-        # alpha drifts at source; the catalog notices; the engine pauses it.
+        # alpha gains a column at source; the catalog notices. Additive-only drift
+        # does not pause alpha: it keeps its approved columns and waits for review.
         with src.cursor() as cur:
             cur.execute("ALTER TABLE alpha ADD COLUMN extra TEXT")
         src.commit()
         cols_v2 = introspect_database_columns(src)
         apply_database_catalog_snapshot(wh, db_info, cols_v2)
         rep3 = sync_target(target, settings, now=t0 + timedelta(minutes=2))
-        assert {r.table_name: r.action for r in rep3.table_results}["alpha"] == "drift_paused"
+        assert {r.table_name: r.action for r in rep3.table_results}["alpha"] == "skipped_unchanged"
+        alpha_review = [r for r in load_pending_reviews(wh) if r["table_name"] == "alpha"]
+        assert len(alpha_review) == 1
+        assert alpha_review[0]["sync_status"] == STATUS_SYNCING
+        assert alpha_review[0]["pending_new_columns"] == ["extra"]
 
         # The reviewer re-applies the whole database's spec with alpha updated.
         before = load_current_approvals(wh, target.database_id)[1]

@@ -534,7 +534,7 @@ def _cmd_sync_catalog(args: argparse.Namespace) -> int:
 
 
 def _cmd_pending_reviews(args: argparse.Namespace) -> int:
-    """Keyless read of tables awaiting initial review or paused due to schema drift."""
+    """Keyless read of tables awaiting review, paused by schema drift, or with new columns."""
     warehouse_url = resolve_warehouse_url(args.warehouse_url)
     conn = psycopg2.connect(warehouse_url, options=default_warehouse_session_options())
     try:
@@ -545,7 +545,7 @@ def _cmd_pending_reviews(args: argparse.Namespace) -> int:
         print(json.dumps(reviews, indent=2, default=str))
     else:
         if not reviews:
-            print("No tables pending review or drift-paused.")
+            print("No tables pending review, drift-paused, or with new columns.")
         else:
             for item in reviews:
                 print(
@@ -555,6 +555,8 @@ def _cmd_pending_reviews(args: argparse.Namespace) -> int:
                 )
                 if item.get("status_reason"):
                     print(f"  reason: {item['status_reason']}")
+                if item.get("pending_new_columns"):
+                    print(f"  new columns awaiting review: {', '.join(item['pending_new_columns'])}")
                 col_summary = ", ".join(f"{c['column_name']}:{c['pg_type']}" for c in item["columns"])
                 print(f"  columns: {col_summary}")
     return 0
@@ -1084,7 +1086,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     pending = sub.add_parser(
         "pending-reviews",
-        help="Keyless read of tables awaiting initial approval or paused due to schema drift",
+        help="Keyless read of tables awaiting initial approval, paused by schema drift, or with new columns",
     )
     pending.add_argument("--database-id", action="append", help="Limit to specific Orchard database UUID(s)")
     pending.add_argument("--json", action="store_true", help="Output structured JSON")

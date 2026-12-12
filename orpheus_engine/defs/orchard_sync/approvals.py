@@ -354,6 +354,51 @@ def compute_drift_diff(
     }
 
 
+def additive_drift_new_columns(
+    approved_column_rules: Mapping[str, Mapping[str, Any]],
+    approved_schema_fingerprint: str | None,
+    live_columns: Mapping[str, str],
+) -> tuple[str, ...] | None:
+    """The new column names when the live table only gained columns, else ``None``.
+
+    Additive-only means every approved column is still there with the same type
+    (the fingerprint of the live columns, restricted to the approved ones, equals
+    the approved fingerprint) and at least one column was added. A removed,
+    renamed or retyped column, or a mismatch the column rules cannot explain,
+    returns ``None``: that drift stays incompatible and pauses the table.
+    """
+    if not approved_column_rules or not approved_schema_fingerprint:
+        return None
+    approved_names = set(approved_column_rules)
+    live_names = set(live_columns)
+    if not approved_names <= live_names:
+        return None
+    added = live_names - approved_names
+    if not added:
+        return None
+    approved_live_fp = compute_table_schema_fingerprint(
+        (name, live_columns[name]) for name in approved_names
+    )
+    if approved_live_fp != approved_schema_fingerprint:
+        return None
+    return tuple(sorted(added))
+
+
+def format_pending_columns_reason(new_columns: tuple[str, ...] | list[str]) -> str:
+    """``status_reason`` for a table that syncs its approved columns while new ones wait."""
+    return (
+        "Syncing approved columns; new columns withheld pending review: "
+        + ", ".join(new_columns)
+    )
+
+
+def drift_detected_since(existing: TableStatusRecord | None, now: datetime) -> datetime:
+    """Keep the first detection time while a table stays drifted (paused or awaiting review)."""
+    if existing is not None and existing.drift_detected_at and existing.drift_diff_json is not None:
+        return existing.drift_detected_at
+    return now
+
+
 def format_drift_summary(drift_diff: Mapping[str, list[dict[str, Any]]]) -> str:
     parts: list[str] = []
     added = drift_diff.get("added") or []
@@ -1221,21 +1266,32 @@ def refresh_database_table_statuses(
                     redacted_cols = tuple(
                         sorted(c for c, r in approval.column_rules.items() if r.get("action") == "redact_regex")
                     )
+                    new_cols = additive_drift_new_columns(
+                        approval.column_rules, approval.table_schema_fingerprint, live_cols
+                    )
+                    if new_cols is not None:
+                        # Only gained columns: the approved ones keep syncing, the new
+                        # ones wait for review. An error row stays an error until the
+                        # engine's next pass clears it.
+                        keep_error = existing is not None and existing.sync_status == STATUS_ERROR
+                        sync_status = STATUS_ERROR if keep_error else STATUS_SYNCING
+                        status_reason = (
+                            existing.status_reason if keep_error and existing else format_pending_columns_reason(new_cols)
+                        )
+                    else:
+                        sync_status = STATUS_DRIFT_PAUSED
+                        status_reason = f"Schema drift detected: {format_drift_summary(diff)}"
                     rec = TableStatusRecord(
                         database_id=database_id,
                         target_schema=target_schema,
                         source_schema=src_schema,
                         table_name=tbl_name,
                         warehouse_table_name=wh_table,
-                        sync_status=STATUS_DRIFT_PAUSED,
-                        status_reason=f"Schema drift detected: {format_drift_summary(diff)}",
+                        sync_status=sync_status,
+                        status_reason=status_reason,
                         live_schema_fingerprint=live_fp,
                         approved_schema_fingerprint=approval.table_schema_fingerprint,
-                        drift_detected_at=(
-                            existing.drift_detected_at
-                            if (existing and existing.sync_status == STATUS_DRIFT_PAUSED and existing.drift_detected_at)
-                            else run_now
-                        ),
+                        drift_detected_at=drift_detected_since(existing, run_now),
                         drift_diff_json=diff,
                         excluded_columns=excluded_cols,
                         redacted_columns=redacted_cols,

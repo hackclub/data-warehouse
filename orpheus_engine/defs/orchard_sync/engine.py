@@ -25,12 +25,15 @@ from .approvals import (
     STATUS_SYNCING,
     TableApproval,
     TableStatusRecord,
+    additive_drift_new_columns,
     apply_approval_to_metadata,
     compute_drift_diff,
     delete_table_status,
+    drift_detected_since,
     drop_inventory_secret_columns,
     ensure_approvals_schema,
     format_drift_summary,
+    format_pending_columns_reason,
     load_current_approvals,
     load_table_statuses,
     upsert_table_status,
@@ -647,11 +650,13 @@ def orchard_table_comment(
     *,
     excluded_columns: Iterable[str] = (),
     redacted_columns: Iterable[str] = (),
+    pending_columns: Iterable[str] = (),
 ) -> str:
     """Concise provenance ``COMMENT ON TABLE`` for a healthy synced Orchard table.
 
     Names only the Orchard project slug, database name, source schema/table, and
-    any excluded/redacted column names: never a host, login, password, or row data.
+    any excluded/redacted column names, plus new source columns withheld until a
+    review approves them: never a host, login, password, or row data.
     """
     slug = _COMMENT_TOKEN_RE.sub("-", target.project_slug or "").strip("-") or "unknown"
     db_name = _COMMENT_TOKEN_RE.sub("-", target.db_name or "").strip("-") or "unknown"
@@ -661,12 +666,15 @@ def orchard_table_comment(
         or "unknown"
     )
     parts = [f"Synced from Orchard ({slug}/{db_name}, source table {src_schema}.{clean_table})."]
-    excl = sorted({c for c in excluded_columns if c})
+    pending = sorted({c for c in pending_columns if c})
+    excl = sorted({c for c in excluded_columns if c} - set(pending))
     if excl:
         parts.append(f"Excluded secret columns: {', '.join(excl)}.")
     redacted = sorted({c for c in redacted_columns if c})
     if redacted:
         parts.append(f"Redacted columns: {', '.join(redacted)}.")
+    if pending:
+        parts.append(f"New source columns not synced until reviewed: {', '.join(pending)}.")
     return " ".join(parts)
 
 
@@ -1848,14 +1856,16 @@ def _sync_one_table(
         live_columns = {c.name: c.pg_type for c in raw_meta.columns}
         live_fp = raw_meta.table_schema_fingerprint
 
+    # Additive-only drift (the table only gained columns) keeps syncing the
+    # approved columns under their approved rules; the new columns are withheld
+    # (apply_approval_to_metadata leaves out unlisted columns) and the table stays
+    # in the review queue through drift_diff_json until an approval covers them.
+    pending_new_columns: tuple[str, ...] = ()
+    drift_diff: dict[str, list[dict[str, Any]]] | None = None
+    drift_ts: datetime | None = None
     if live_fp != approval.table_schema_fingerprint:
         drift_diff = compute_drift_diff(approval.column_rules, live_columns)
-        drift_summary = format_drift_summary(drift_diff)
-        drift_ts = (
-            existing_status.drift_detected_at
-            if (existing_status and existing_status.sync_status == STATUS_DRIFT_PAUSED and existing_status.drift_detected_at)
-            else now
-        )
+        drift_ts = drift_detected_since(existing_status, now)
         record_drift_events_if_missing(
             wh_conn,
             database_id=target.database_id,
@@ -1865,6 +1875,16 @@ def _sync_one_table(
             drift_diff=drift_diff,
             now=now,
         )
+        pending_new_columns = (
+            additive_drift_new_columns(
+                approval.column_rules, approval.table_schema_fingerprint, live_columns
+            )
+            or ()
+        )
+
+    if drift_diff is not None and drift_ts is not None and not pending_new_columns:
+        # Incompatible drift (removed, renamed or retyped columns): pause.
+        drift_summary = format_drift_summary(drift_diff)
         _set_table_drift_comment(
             wh_conn,
             target.target_schema,
@@ -1909,6 +1929,62 @@ def _sync_one_table(
             reason=f"schema_drift: {drift_summary}",
         )
 
+    withheld_columns = frozenset(pending_new_columns)
+    pending_status_reason = (
+        format_pending_columns_reason(pending_new_columns) if pending_new_columns else None
+    )
+
+    def _record_pending_new_columns() -> None:
+        """On paths that copy nothing, still put withheld new columns in the review queue.
+
+        Only a ``syncing`` row (or none) is touched: an ``error`` or ``drift_paused``
+        row is already in front of a reviewer and is cleared by the next full pass.
+        """
+        if not pending_new_columns:
+            return
+        if existing_status is not None and (
+            existing_status.sync_status != STATUS_SYNCING
+            or (
+                existing_status.drift_diff_json == drift_diff
+                and existing_status.status_reason == pending_status_reason
+                and existing_status.live_schema_fingerprint == live_fp
+                and existing_status.approved_schema_fingerprint == approval.table_schema_fingerprint
+                and str(existing_status.approval_id) == str(approval.approval_id)
+                and existing_status.approval_version == approval.version
+            )
+        ):
+            return
+        upsert_table_status(
+            wh_conn,
+            TableStatusRecord(
+                database_id=target.database_id,
+                target_schema=target.target_schema,
+                source_schema=stats.schema_name,
+                table_name=stats.table_name,
+                warehouse_table_name=tgt_table,
+                sync_status=STATUS_SYNCING,
+                status_reason=pending_status_reason,
+                live_schema_fingerprint=live_fp,
+                approved_schema_fingerprint=approval.table_schema_fingerprint,
+                drift_detected_at=drift_ts,
+                drift_diff_json=drift_diff,
+                excluded_columns=tuple(
+                    sorted(c for c, r in approval.column_rules.items() if r.get("action") == "exclude")
+                ),
+                redacted_columns=tuple(
+                    sorted(c for c, r in approval.column_rules.items() if r.get("action") == "redact_regex")
+                ),
+                last_synced_at=(
+                    existing_status.last_synced_at
+                    if existing_status
+                    else (prev.last_synced_at if prev else None)
+                ),
+                approval_id=approval.approval_id,
+                approval_version=approval.version,
+                ops_run_ref=approval.ops_run_ref,
+            ),
+        )
+
     approval_changed = (
         prev is None
         or prev.strategy == STRATEGY_SKIPPED
@@ -1925,8 +2001,14 @@ def _sync_one_table(
         and not stats_reset_changed
     ):
         excluded_col_names = sorted(
-            set(prev.excluded_columns.keys())
-            | {c for c, r in approval.column_rules.items() if r.get("action") == "exclude"}
+            (
+                (
+                    set(prev.excluded_columns.keys())
+                    | {c for c, r in approval.column_rules.items() if r.get("action") == "exclude"}
+                )
+                & set(live_columns)
+            )
+            - withheld_columns
         )
         redacted_col_names = sorted(
             c for c, r in approval.column_rules.items() if r.get("action") == "redact_regex"
@@ -1941,8 +2023,10 @@ def _sync_one_table(
                 stats.table_name,
                 excluded_columns=excluded_col_names,
                 redacted_columns=redacted_col_names,
+                pending_columns=pending_new_columns,
             ),
         )
+        _record_pending_new_columns()
         return TableSyncResult(
             source_schema=stats.schema_name,
             table_name=stats.table_name,
@@ -1979,9 +2063,10 @@ def _sync_one_table(
                 status_reason=plan.reason,
                 live_schema_fingerprint=live_fp,
                 approved_schema_fingerprint=approval.table_schema_fingerprint,
-                drift_detected_at=None,
-                drift_diff_json=None,
-                excluded_columns=tuple(sorted(meta.excluded_columns.keys())),
+                # Withheld new columns stay in the review queue even here.
+                drift_detected_at=drift_ts if pending_new_columns else None,
+                drift_diff_json=drift_diff if pending_new_columns else None,
+                excluded_columns=tuple(sorted(set(meta.excluded_columns) - withheld_columns)),
                 redacted_columns=meta.redacted_columns,
                 last_synced_at=prev.last_synced_at if prev else None,
                 approval_id=approval.approval_id,
@@ -2043,8 +2128,10 @@ def _sync_one_table(
                 stats.table_name,
                 excluded_columns=meta.excluded_columns.keys(),
                 redacted_columns=meta.redacted_columns,
+                pending_columns=pending_new_columns,
             ),
         )
+        _record_pending_new_columns()
         return TableSyncResult(
             source_schema=stats.schema_name,
             table_name=stats.table_name,
@@ -2131,7 +2218,8 @@ def _sync_one_table(
         # The run's budget ran out part-way through a chunked copy. What is done
         # is committed and the next run resumes it. Table state and status stay
         # as they were until it finishes (for a rebuild, readers keep the old
-        # table until the swap).
+        # table until the swap); withheld new columns still reach the queue.
+        _record_pending_new_columns()
         return TableSyncResult(
             source_schema=stats.schema_name,
             table_name=stats.table_name,
@@ -2249,6 +2337,7 @@ def _sync_one_table(
             stats.table_name,
             excluded_columns=meta.excluded_columns.keys(),
             redacted_columns=meta.redacted_columns,
+            pending_columns=pending_new_columns,
         ),
     )
     save_table_state(
@@ -2284,12 +2373,13 @@ def _sync_one_table(
             table_name=stats.table_name,
             warehouse_table_name=tgt_table,
             sync_status=STATUS_SYNCING,
-            status_reason=None,
+            status_reason=pending_status_reason,
             live_schema_fingerprint=live_fp,
             approved_schema_fingerprint=approval.table_schema_fingerprint,
-            drift_detected_at=None,
-            drift_diff_json=None,
-            excluded_columns=tuple(sorted(meta.excluded_columns.keys())),
+            # Set only while new columns are withheld: keeps the table in the review queue.
+            drift_detected_at=drift_ts if pending_new_columns else None,
+            drift_diff_json=drift_diff if pending_new_columns else None,
+            excluded_columns=tuple(sorted(set(meta.excluded_columns) - withheld_columns)),
             redacted_columns=meta.redacted_columns,
             last_synced_at=now,
             approval_id=approval.approval_id,

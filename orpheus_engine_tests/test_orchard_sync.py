@@ -1106,7 +1106,9 @@ def test_end_to_end_real_postgres_sync_and_rls(ephemeral_pg):
     wh.commit()
 
     # --- Cycle 4: Additive DDL + TWO consecutive incompatible rebuilds on PK table `articles` ---
-    # First: DDL without re-approval triggers table-level drift pause!
+    # First: DDL without re-approval. `users` only gains columns, so it keeps syncing
+    # its approved columns and withholds the new ones; `articles` loses a column, so
+    # it pauses.
     with src.cursor() as cur:
         cur.execute("ALTER TABLE users ADD COLUMN display_name TEXT, ADD COLUMN oauth_access_token TEXT")
         cur.execute("UPDATE users SET display_name = 'Alpha', oauth_access_token = 'tok-999', updated_at = '2026-12-09T12:05:00Z' WHERE id = 1")
@@ -1120,8 +1122,24 @@ def test_end_to_end_real_postgres_sync_and_rls(ephemeral_pg):
     rep4_paused = sync_target(target, settings, now=t3)
     assert rep4_paused.status == "ok"
     by_tbl4p = {r.table_name: r for r in rep4_paused.table_results}
-    assert by_tbl4p["users"].action == "drift_paused"
+    assert by_tbl4p["users"].action == "synced"
     assert by_tbl4p["articles"].action == "drift_paused"
+    with wh.cursor() as cur:
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'base_orchard_demo_app' AND table_name = 'users'"
+        )
+        users_cols = {r[0] for r in cur.fetchall()}
+        assert "display_name" not in users_cols and "oauth_access_token" not in users_cols
+        cur.execute(
+            "SELECT sync_status, drift_diff_json FROM ops.orchard_sync_table_status "
+            "WHERE database_id = %s AND table_name = 'users'",
+            (target.database_id,),
+        )
+        users_status, users_diff = cur.fetchone()
+        assert users_status == STATUS_SYNCING
+        assert [a["column"] for a in users_diff["added"]] == ["display_name", "oauth_access_token"]
+    wh.commit()
 
     # Re-approve users + articles with updated fingerprints -> resumes sync cleanly!
     _sync_catalog_and_approve(only_tables={"users", "articles"}, run_ref="runs/2026-12-09-1206-review.md@cafebabe")
