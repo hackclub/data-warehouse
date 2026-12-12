@@ -28,8 +28,14 @@
     model's configured `grants`;
   - since the view is security_invoker (macros/security_invoker_views.sql),
     gives every role that may SELECT the view SELECT on the derived table, and
-    every role with USAGE on marts_<domain> USAGE on derived_<domain>. Whoever
-    could read a marts_* table before can read its view after.
+    every role with USAGE on marts_<domain> USAGE on derived_<domain>
+    (copy_schema_usage(), a second statement). Whoever could read a marts_*
+    table before can read its view after.
+
+  Schema-level changes (creating marts_<domain>, granting USAGE) are shared by
+  every model of the domain, which dbt builds in parallel: they write only what
+  is missing, under one advisory lock (see "Schema grants and parallel builds"
+  below).
 
   The view's table and column comments come from the model's YAML: the
   persist_model_docs() post-hook that runs next (macros/warehouse_docs.sql).
@@ -80,7 +86,12 @@ DECLARE
   view_owner oid;
   grantee record;
 BEGIN
-  EXECUTE format('CREATE SCHEMA IF NOT EXISTS %I', mart_schema);
+  IF to_regnamespace(quote_ident(mart_schema)) IS NULL THEN
+    -- A first build: models of one domain running in parallel would race to
+    -- create the schema (a unique violation in pg_namespace).
+    PERFORM pg_advisory_xact_lock({{ schema_acl_lock_key() }});
+    EXECUTE format('CREATE SCHEMA IF NOT EXISTS %I', mart_schema);
+  END IF;
 
   SELECT c.relkind, c.relacl INTO old_kind, old_acl
   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -124,16 +135,9 @@ BEGIN
     EXECUTE format('GRANT SELECT ON %s TO %s', source_table,
       CASE WHEN grantee.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(grantee.grantee)) END);
   END LOOP;
-  FOR grantee IN
-    SELECT DISTINCT a.grantee FROM pg_namespace n, aclexplode(n.nspacl) a
-    WHERE n.nspname = mart_schema AND a.privilege_type = 'USAGE' AND a.grantee <> n.nspowner
-  LOOP
-    EXECUTE format('GRANT USAGE ON SCHEMA %I TO %s', derived_schema,
-      CASE WHEN grantee.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(grantee.grantee)) END);
-  END LOOP;
-
 END
 $publish_mart_view$;
+{{ copy_schema_usage(mart_schema, derived_schema) }};
 {%- for grantee in select_grantees %}
 GRANT SELECT ON {{ adapter.quote(mart_schema) }}.{{ adapter.quote(relation_name) }} TO {{ grantee }};
 {%- endfor %}
@@ -141,20 +145,120 @@ GRANT SELECT ON {{ adapter.quote(mart_schema) }}.{{ adapter.quote(relation_name)
 
 
 {#-
+  Schema grants and parallel builds.
+
+  GRANT ... ON SCHEMA rewrites the schema's pg_namespace row even when the
+  role already has the privilege, and takes no lock first. Two transactions
+  that both do it on one schema collide: the second waits for the first to
+  commit, then fails with "tuple concurrently updated". dbt builds the models
+  of one domain in parallel threads, and each model's post-hook runs in that
+  model's transaction, so before this check every model in derived_<domain>
+  rewrote the row and the run failed whenever two of them overlapped (from
+  2026-12-12, every materialize_frequent_job run on derived_finance_2026).
+
+  So the macros below grant only what is missing, read from the schema's ACL:
+  - in steady state every reader already has USAGE, nothing is written and
+    nothing waits;
+  - when a grant is missing, the transaction first takes one transaction-scope
+    advisory lock (schema_acl_lock_key), reads the ACL again and grants what is
+    still missing. The lock is held until the transaction commits, so the next
+    writer reads the committed row and does not collide with it. One key for
+    every schema means a transaction never waits on two of these locks, so
+    they cannot deadlock with each other. After taking the lock the
+    transaction changes only schema ACLs and objects its own model owns, so it
+    never waits on another model holding the lock. Postgres's deadlock
+    detector covers advisory locks too, so a cycle would end in an error, not a
+    hang.
+  An existing USAGE entry from any grantor counts as present: access is the
+  same, and the ACL is left alone.
+-#}
+{% macro schema_acl_lock_key() -%}
+  hashtextextended('orpheus_engine_dbt.schema_acl', 0)
+{%- endmacro %}
+
+
+{#-
+  The roles (aclitem grantee oids; 0 is PUBLIC) with USAGE on mart_schema,
+  other than its owner, that have no USAGE entry on derived_schema and do not
+  own it. SQL text; the schema names are PL/pgSQL expressions.
+-#}
+{% macro _missing_derived_usage_sql(mart_schema_expr, derived_schema_expr) -%}
+SELECT DISTINCT ma.grantee
+    FROM pg_namespace m, aclexplode(m.nspacl) ma, pg_namespace d
+    WHERE m.nspname = {{ mart_schema_expr }} AND d.nspname = {{ derived_schema_expr }}
+      AND ma.privilege_type = 'USAGE' AND ma.grantee <> m.nspowner AND ma.grantee <> d.nspowner
+      AND NOT EXISTS (
+        SELECT 1 FROM aclexplode(d.nspacl) da
+        WHERE da.grantee = ma.grantee AND da.privilege_type = 'USAGE'
+      )
+{%- endmacro %}
+
+
+{#-
+  Every role with USAGE on mart_schema gets USAGE on derived_schema, which a
+  security_invoker view in mart_schema needs. Grants only what is missing (see
+  "Schema grants and parallel builds" above). A DO statement, run by
+  publish_mart_view() in the model's transaction.
+-#}
+{% macro copy_schema_usage(mart_schema, derived_schema) -%}
+DO $copy_schema_usage$
+DECLARE
+  mart_schema text := {{ _mart_sql_literal(mart_schema) }};
+  derived_schema text := {{ _mart_sql_literal(derived_schema) }};
+  grantee record;
+BEGIN
+  IF NOT EXISTS ({{ _missing_derived_usage_sql('mart_schema', 'derived_schema') }}) THEN
+    RETURN;
+  END IF;
+  PERFORM pg_advisory_xact_lock({{ schema_acl_lock_key() }});
+  -- A new statement, so a new snapshot: it sees what the lock's last holder committed.
+  FOR grantee IN {{ _missing_derived_usage_sql('mart_schema', 'derived_schema') }}
+  LOOP
+    EXECUTE format('GRANT USAGE ON SCHEMA %I TO %s', derived_schema,
+      CASE WHEN grantee.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(grantee.grantee)) END);
+  END LOOP;
+END
+$copy_schema_usage$
+{%- endmacro %}
+
+
+{#-
   GRANT USAGE on each schema that exists to each role (plain names; quoted
   here). A schema that does not exist yet is skipped, so an on-run-end hook
-  does not fail a subset run that has not built it.
+  does not fail a subset run that has not built it. Grants only what is
+  missing (see "Schema grants and parallel builds" above): another dbt
+  process's models or hooks may be granting on the same schemas.
 -#}
 {% macro grant_schema_usage(schemas, roles) -%}
 DO $grant_schema_usage$
 DECLARE
   schema_name text;
   role_name text;
+  locked boolean := false;
 BEGIN
   FOREACH schema_name IN ARRAY ARRAY[{% for s in schemas %}{{ _mart_sql_literal(s) }}{{ ', ' if not loop.last }}{% endfor %}]::text[] LOOP
     IF to_regnamespace(quote_ident(schema_name)) IS NOT NULL THEN
       FOREACH role_name IN ARRAY ARRAY[{% for r in roles %}{{ _mart_sql_literal(r) }}{{ ', ' if not loop.last }}{% endfor %}]::text[] LOOP
-        EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', schema_name, role_name);
+        FOR pass IN 1..2 LOOP
+          -- The regrole cast fails on a missing role, as the GRANT did.
+          EXIT WHEN EXISTS (
+            SELECT 1 FROM pg_namespace n
+            WHERE n.nspname = schema_name AND (
+              n.nspowner = quote_ident(role_name)::regrole
+              OR EXISTS (
+                SELECT 1 FROM aclexplode(n.nspacl) a
+                WHERE a.grantee = quote_ident(role_name)::regrole AND a.privilege_type = 'USAGE'
+              )
+            )
+          );
+          IF locked THEN
+            EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', schema_name, role_name);
+            EXIT;
+          END IF;
+          -- Missing: take the lock, then check again with a new snapshot.
+          PERFORM pg_advisory_xact_lock({{ schema_acl_lock_key() }});
+          locked := true;
+        END LOOP;
       END LOOP;
     END IF;
   END LOOP;
