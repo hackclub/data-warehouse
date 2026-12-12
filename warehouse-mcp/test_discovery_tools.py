@@ -571,7 +571,11 @@ def test_other_refusals_do_not_mention_list_tables():
     )
 
 
-def test_the_docker_image_ships_discovery_py():
-    dockerfile = (Path(__file__).resolve().parent / "Dockerfile").read_text()
+def test_the_docker_image_ships_every_module():
+    """The Dockerfile copies named files, so a new module must be added to its COPY line."""
+    here = Path(__file__).resolve().parent
+    dockerfile = (here / "Dockerfile").read_text()
     copy_line = next(line for line in dockerfile.splitlines() if line.startswith("COPY auth_store.py"))
-    assert "discovery.py" in copy_line.split()
+    modules = {p.name for p in here.glob("*.py") if not p.name.startswith("test_")}
+    assert "discovery.py" in modules and "superseded.py" in modules
+    assert modules <= set(copy_line.split()), sorted(modules - set(copy_line.split()))

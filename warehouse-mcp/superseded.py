@@ -20,22 +20,17 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional, Sequence
 
 VERDICT_SUPERSEDED = "superseded"
-
-
 VERDICT_NEEDS_REVIEW = "needs_review"
-
 
 # How recently the replacement must have synced for the old copy to count as
 # superseded. Generous, so a sync outage of a few hours does not bring every old
 # copy back into discovery; the replacement's own freshness row shows the outage.
 REPLACEMENT_MAX_AGE = timedelta(hours=24)
 
-
 # Replacement table statuses that hold the database's data. drift_paused tables
 # stopped at a schema change, after the move, so they are still newer than the
 # old copy.
 REPLACEMENT_HOLDS_DATA_STATUSES = ("syncing", "drift_paused")
-
 
 # One row per orphan base_orchard_* schema, with the evidence classify() reads.
 # Arrays are text[] so both psycopg2 and psycopg 3 return Python lists.
