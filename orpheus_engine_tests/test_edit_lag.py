@@ -364,6 +364,48 @@ def test_run_warehouse_only(tables):
     assert 0 <= posts["lag_max_low_s"] <= posts["lag_max_s"] < 30
 
 
+def test_orchard_checked_reads_the_sync_state_tables(pg):
+    # The Orchard sync's own DDL, so a renamed column breaks this test.
+    from orpheus_engine.defs.orchard_sync.approvals import ensure_approvals_schema
+    from orpheus_engine.defs.orchard_sync.state import ensure_orchard_sync_schema
+
+    _exec(pg, "postgres", "DROP DATABASE IF EXISTS orchard_ops")
+    _exec(pg, "postgres", "CREATE DATABASE orchard_ops")
+    conn = psycopg2.connect(**pg.kwargs("orchard_ops"))
+    try:
+        assert measure_edit_lag.orchard_checked(conn, POSTS) is None  # no sync state yet
+        conn.commit()
+        ensure_orchard_sync_schema(conn)
+        ensure_approvals_schema(conn)
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO ops.orchard_sync_state (database_id, target_schema, project_id, last_synced_at) "
+                "VALUES ('db1', 'base_orchard_example', 'p1', %s)",
+                (at(0),),
+            )
+            cur.execute(
+                "INSERT INTO ops.orchard_table_sync_state (database_id, source_schema, table_name, strategy, "
+                "last_synced_at) VALUES ('db1', 'public', 'posts', 'full_refresh', %s)",
+                (at(-600),),
+            )
+            cur.execute(
+                "INSERT INTO ops.orchard_sync_table_status (database_id, target_schema, source_schema, table_name, "
+                "warehouse_table_name, sync_status) "
+                "VALUES ('db1', 'base_orchard_example', 'public', 'posts', 'posts', 'syncing')"
+            )
+        conn.commit()
+        assert measure_edit_lag.orchard_checked(conn, POSTS) == {
+            "database_checked_at": at(0),
+            "table_copied_at": at(-600),
+            "strategy": "full_refresh",
+        }
+        assert measure_edit_lag.orchard_checked(conn, DAILY) is None  # not a synced table
+        not_orchard = LagTableSpec.parse("public.posts=base_example.posts:id:updated_at")
+        assert measure_edit_lag.orchard_checked(conn, not_orchard) is None
+    finally:
+        conn.close()
+
+
 def test_main_requires_the_url_variables(tmp_path, capsys):
     env = tmp_path / "env"
     env.write_text("WAREHOUSE_COOLIFY_URL=\n")

@@ -46,6 +46,7 @@ import psycopg2
 
 from orpheus_engine.defs.freshness.edit_lag import (
     DEFAULT_MAX_EDITS_PER_POLL,
+    EDIT_COL,
     EditLagTracker,
     LagTableSpec,
     current_lag_seconds,
@@ -148,7 +149,7 @@ def run(
                 s = tracker.summary(polled_at)
                 line = f"{polled_at:%H:%M:%S} {spec.label}: edits {s['edits']} appeared {s['appeared']}"
                 if source_url:
-                    recent = source.filter(source["edit_at"] > started_at)
+                    recent = source.filter(source[EDIT_COL] > started_at)
                     line += (
                         f" missing {s['still_missing']} current lag "
                         f"{current_lag_seconds(recent, warehouse, polled_at):.0f}s"
