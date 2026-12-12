@@ -202,7 +202,7 @@ FRESHNESS_HINT = (
 # the server instructions and the query tool's description.
 DISCOVERY_HINT = (
     "To find data, use the catalog tools rather than querying information_schema: "
-    "list_schemas(search='...') ranks schemas (marts and core sources first), "
+    "list_schemas(search='...') ranks schemas (marts and canonical and core sources first), "
     "list_tables(schema_name='...') lists tables with approximate row counts, "
     "list_columns(..., search='...') filters a wide table's columns, and "
     "search_catalog(search='...') finds tables and columns by name everywhere."
@@ -458,7 +458,9 @@ def format_schema_matches(
     lines.append("")
     lines.append(
         "Ranked: [mart] (modelled, prefer these), then [derived] (the tables behind "
-        "the marts views) and [core source] (curated base_* schemas), then per-base and per-program syncs, then [secondary] dated, temp "
+        "the marts views), [canonical source] (the catalog's pinned base_airtable_* and "
+        "base_orchard_* schema for a base or program) and [core source] (curated base_* "
+        "schemas), then per-base and per-program syncs, then [secondary] dated, temp "
         "and copy schemas."
     )
     if truncated:
@@ -722,6 +724,8 @@ async def list_tools() -> list[Tool]:
                 "list_schemas(search='ysws') or list_schemas(prefix='base_airtable_', search='hcb'). "
                 "Matches come best first, each with a label and its description: "
                 "[mart], then [derived] (the tables behind the marts views) and "
+                "[canonical source] (the catalog's pinned base_airtable_* or base_orchard_* "
+                "schema for a base or program, e.g. base_airtable_unified_ysws_projects_db) and "
                 "[core source] (the curated schema for a source), then "
                 "per-base and per-program syncs, then [secondary] dated, temp and copy "
                 "schemas. Orchard targets with every table excluded from sync are "
@@ -773,7 +777,8 @@ async def list_tools() -> list[Tool]:
             name="list_tables",
             description=(
                 "List the tables and views in one schema, fast and compact: kind, "
-                "approximate row count (from table statistics, no scan), column count "
+                "approximate row count (from table statistics, no scan; a marts_* view "
+                "shows its derived_* table's), column count "
                 "and description. No sample rows: use describe_schema for those. "
                 "dlt child tables (parent__child) are counted on their parent and dlt "
                 "bookkeeping tables (_dlt_*) hidden, unless include_dlt=true. Use this "

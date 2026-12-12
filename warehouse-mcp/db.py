@@ -15,7 +15,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
-from discovery import DLT_COLUMNS, SchemaEntry
+from discovery import CATALOG_SCHEMAS, DLT_COLUMNS, SchemaEntry
 
 logger = logging.getLogger(__name__)
 
@@ -795,6 +795,56 @@ def _validate_table_name(table_name: str) -> None:
 
 # Most rows a catalog search or table listing fetches. The replies show far fewer.
 SEARCH_FETCH_LIMIT = 2000
+
+
+# Approximate rows of pg_class row ``c`` in pg_namespace row ``n``, from statistics
+# alone (never a scan): pg_class.reltuples, summed over the partitions of a
+# partitioned table. A marts_* view (orpheus_engine_dbt/macros/mart_views.sql) is
+# SELECT * FROM derived_<domain>.<same name>, so it gets that table's count when its
+# _RETURN rule reads that relation and nothing else. Any other view, and a foreign
+# table, has no estimate (NULL). -1 means never analyzed. Written with %% for
+# psycopg's parameter syntax.
+def _reltuples_sql(rel: str) -> str:
+    return f"""
+        CASE WHEN {rel}.relkind = 'p' THEN (
+            SELECT COALESCE(SUM(GREATEST(k.reltuples, 0)), 0)::float8
+            FROM pg_catalog.pg_inherits i
+            JOIN pg_catalog.pg_class k ON k.oid = i.inhrelid
+            WHERE i.inhparent = {rel}.oid
+        ) ELSE {rel}.reltuples::float8 END
+    """
+
+
+APPROX_ROWS_SQL = f"""
+    CASE
+        WHEN c.relkind = 'f' THEN NULL
+        WHEN c.relkind = 'v' THEN (
+            SELECT {_reltuples_sql('src')}
+            FROM pg_catalog.pg_rewrite rw
+            JOIN pg_catalog.pg_depend dep
+              ON dep.classid = 'pg_catalog.pg_rewrite'::regclass
+             AND dep.objid = rw.oid
+             AND dep.refclassid = 'pg_catalog.pg_class'::regclass
+            JOIN pg_catalog.pg_class src ON src.oid = dep.refobjid
+            JOIN pg_catalog.pg_namespace sn ON sn.oid = src.relnamespace
+            WHERE rw.ev_class = c.oid
+              AND rw.rulename = '_RETURN'
+              AND n.nspname LIKE 'marts\\_%%'
+              AND sn.nspname = 'derived_' || substr(n.nspname, length('marts_') + 1)
+              AND src.relname = c.relname
+              AND src.relkind IN ('r', 'p', 'm')
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_catalog.pg_depend other
+                  WHERE other.classid = 'pg_catalog.pg_rewrite'::regclass
+                    AND other.objid = rw.oid
+                    AND other.refclassid = 'pg_catalog.pg_class'::regclass
+                    AND other.refobjid NOT IN (c.oid, src.oid)
+              )
+            LIMIT 1
+        )
+        ELSE {_reltuples_sql('c')}
+    END
+"""
 MAX_SEARCH_CHARS = 200
 
 
@@ -1632,8 +1682,9 @@ class Database:
         """Tables, views and materialized views in one schema, from pg_catalog alone.
 
         One row each: table_name, kind (pg_class.relkind), approx_rows
-        (pg_class.reltuples, summed over partitions; -1 if never analyzed, None for a
-        view), column_count and description (the table comment). Partitions are
+        (pg_class.reltuples, summed over partitions; a marts_* view gets its derived_*
+        table's; -1 if never analyzed, None for any other view or a foreign table;
+        APPROX_ROWS_SQL), column_count and description (the table comment). Partitions are
         folded into their parent. Only relations the login may SELECT are listed.
         None if the schema does not exist or is hidden.
         """
@@ -1641,19 +1692,10 @@ class Database:
             raise ValueError(f"Invalid schema name: {schema_name}")
         if is_hidden_schema(schema_name):
             return None
-        sql = """
+        sql = f"""
             SELECT c.relname AS table_name,
                    c.relkind::text AS kind,
-                   CASE
-                       WHEN c.relkind IN ('v', 'f') THEN NULL
-                       WHEN c.relkind = 'p' THEN (
-                           SELECT COALESCE(SUM(GREATEST(k.reltuples, 0)), 0)::float8
-                           FROM pg_catalog.pg_inherits i
-                           JOIN pg_catalog.pg_class k ON k.oid = i.inhrelid
-                           WHERE i.inhparent = c.oid
-                       )
-                       ELSE c.reltuples::float8
-                   END AS approx_rows,
+                   {APPROX_ROWS_SQL} AS approx_rows,
                    (SELECT COUNT(*) FROM pg_catalog.pg_attribute a
                     WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped) AS column_count,
                    pg_catalog.obj_description(c.oid, 'pg_class') AS description
@@ -1716,6 +1758,7 @@ class Database:
             "word_inside": "%\\_" + like_pattern(search, contains=False),
             "include_dlt": include_dlt,
             "dlt_columns": sorted(DLT_COLUMNS),
+            "catalog_schemas": sorted(CATALOG_SCHEMAS),
             "fetch_limit": fetch_limit,
         }
         scope = """
@@ -1737,6 +1780,7 @@ class Database:
                 WHEN n.nspname LIKE 'derived\\_%%' THEN 1
                 WHEN n.nspname LIKE 'base\\_airtable\\_%%' OR n.nspname LIKE 'base\\_orchard\\_%%' THEN
                     CASE
+                        WHEN n.nspname = ANY(%(catalog_schemas)s) THEN 2
                         WHEN d.description IS NULL
                           OR d.description LIKE '%%), synced by airtable\\_sync.%%'
                           OR d.description LIKE '%%, managed by orchard\\_sync (%%'
@@ -1765,7 +1809,7 @@ class Database:
             SELECT n.nspname AS schema_name,
                    c.relname AS table_name,
                    c.relkind::text AS kind,
-                   CASE WHEN c.relkind IN ('v', 'f') THEN NULL ELSE c.reltuples::float8 END AS approx_rows,
+                   {APPROX_ROWS_SQL} AS approx_rows,
                    (SELECT COUNT(*) FROM pg_catalog.pg_attribute a
                     WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped) AS column_count,
                    d.description AS schema_description,

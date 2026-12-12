@@ -14,8 +14,12 @@ name matches:
 1. derived: derived_* (the tables dbt builds; each marts_* view reads one)
 2. core source: any other base_* or curated schema, i.e. one declared in
    warehouse_catalog.json. Inside the per-base namespaces (base_airtable_*,
-   base_orchard_*) these are told apart by their schema comment: the syncs write a
-   fixed comment (AUTO_SYNC_COMMENT_MARKERS), the catalog writes its own.
+   base_orchard_*) the catalog's own schemas (CATALOG_SCHEMAS) are labelled
+   [canonical source], even when a native sync has replaced the catalog's schema
+   comment with its fixed one (base_airtable_unified_ysws_projects_db). A schema
+   in those namespaces that the catalog does not declare is told apart by its
+   comment: the syncs write a fixed comment (AUTO_SYNC_COMMENT_MARKERS); any
+   other comment counts as curated.
 3. per-base / per-program sync, or another schema
 4. secondary: a dated, temp, copy, test, demo, staging or deprecated schema, by name
 5. not synced: an Orchard target schema with no tables in the warehouse
@@ -37,6 +41,105 @@ AUTO_SYNC_COMMENT_MARKERS = {
 }
 
 COLLAPSED_PREFIXES = ("base_orchard_", "base_airtable_")
+
+# The base_airtable_* and base_orchard_* schemas warehouse_catalog.json declares:
+# the pinned schema for a base or program, among the hundreds the syncs create.
+# The Docker image is built from warehouse-mcp/ alone and has no
+# warehouse_catalog.json, so the names are copied here; test_list_schemas.py fails
+# when they drift. To refresh them, run ``python3 warehouse-mcp/discovery.py`` from
+# the repository root and paste its output over this set.
+CATALOG_SCHEMAS: frozenset[str] = frozenset({
+    "base_airtable_arcade",
+    "base_airtable_athena_award",
+    "base_airtable_audit_logs",
+    "base_airtable_campfire",
+    "base_airtable_campfire_flagship",
+    "base_airtable_counterspell",
+    "base_airtable_daydream",
+    "base_airtable_daydream_ops",
+    "base_airtable_flavortown",
+    "base_airtable_genesis",
+    "base_airtable_hack_club_videos_db",
+    "base_airtable_high_seas",
+    "base_airtable_highway",
+    "base_airtable_juice",
+    "base_airtable_milkyway",
+    "base_airtable_mipmap",
+    "base_airtable_neighborhood",
+    "base_airtable_program_engagements",
+    "base_airtable_raw_all_bases",
+    "base_airtable_scrapyard",
+    "base_airtable_shipwrecked",
+    "base_airtable_shredder",
+    "base_airtable_slack_nps",
+    "base_airtable_sleepover",
+    "base_airtable_snowglobe",
+    "base_airtable_unified_ysws_projects_db",
+    "base_airtable_users",
+    "base_airtable_wrangler",
+    "base_orchard_ari",
+    "base_orchard_atlantis",
+    "base_orchard_attend",
+    "base_orchard_club_shop",
+    "base_orchard_club_starter_grant",
+    "base_orchard_contd",
+    "base_orchard_coral",
+    "base_orchard_crescent",
+    "base_orchard_cubed",
+    "base_orchard_dyad",
+    "base_orchard_embassy",
+    "base_orchard_expedition",
+    "base_orchard_explorables",
+    "base_orchard_fabricate",
+    "base_orchard_fallen",
+    "base_orchard_flavortown",
+    "base_orchard_flavortown_ahoy",
+    "base_orchard_grandma",
+    "base_orchard_haggle",
+    "base_orchard_half_life",
+    "base_orchard_haven",
+    "base_orchard_haven_booking",
+    "base_orchard_horizons",
+    "base_orchard_jame_gam",
+    "base_orchard_macondo",
+    "base_orchard_midnight",
+    "base_orchard_mipmap",
+    "base_orchard_out_to_c",
+    "base_orchard_phantom",
+    "base_orchard_pixl",
+    "base_orchard_player_two",
+    "base_orchard_playground",
+    "base_orchard_save_point",
+    "base_orchard_scare",
+    "base_orchard_scraps",
+    "base_orchard_shrink",
+    "base_orchard_stern",
+    "base_orchard_taiyaki",
+    "base_orchard_terra",
+    "base_orchard_theseus",
+    "base_orchard_thirdspace",
+    "base_orchard_three_am",
+    "base_orchard_trmnt",
+    "base_orchard_wrong_tool",
+})
+CANONICAL_LABEL = "canonical source"
+
+
+def build_catalog_schemas(catalog: dict) -> frozenset[str]:
+    """CATALOG_SCHEMAS as warehouse_catalog.json defines them.
+
+    Every visible (discoverable, not hidden) schema in a per-base namespace that is
+    not being dropped.
+    """
+    hidden = set(catalog.get("hidden_schemas", ()))
+    return frozenset(
+        entry["name"]
+        for entry in catalog["schemas"]
+        if entry["name"].lower().startswith(COLLAPSED_PREFIXES)
+        and entry.get("discoverable", True)
+        and entry["name"] not in hidden
+        and not str(entry.get("status", "")).startswith("drop_")
+    )
 LAYER_PREFIXES = ("base_orchard_", "base_airtable_", "marts_", "derived_", "base_")
 
 TIER_MART = 0
@@ -135,6 +238,9 @@ def classify_schema(entry: SchemaEntry) -> tuple[int, str]:
     if entry.unmaterialized is not None:
         return TIER_NOT_SYNCED, f"not synced: {_status_summary(entry.unmaterialized)}"
     tier, label = _base_tier(entry)
+    if label == CANONICAL_LABEL:
+        # The catalog declares it: never a copy, whatever its name says.
+        return tier, label
     reason = secondary_reason(entry.name, canonical=tier in (TIER_MART, TIER_DERIVED, TIER_CORE))
     if reason:
         return TIER_SECONDARY, f"secondary: {reason}"
@@ -149,6 +255,8 @@ def _base_tier(entry: SchemaEntry) -> tuple[int, str]:
     if low.startswith("derived_"):
         return TIER_DERIVED, "derived"
     if low.startswith(COLLAPSED_PREFIXES):
+        if low in CATALOG_SCHEMAS:
+            return TIER_CORE, CANONICAL_LABEL
         for marker, label in AUTO_SYNC_COMMENT_MARKERS.items():
             if entry.description and marker in entry.description:
                 return TIER_SYNCED, label
@@ -379,7 +487,8 @@ def format_tables_reply(
         notes.append(f"Hidden: {' and '.join(hidden)}. Pass include_dlt=true to list them.")
     if total:
         notes.append(
-            "Row counts are estimates from table statistics (? = never analyzed). "
+            "Row counts are estimates from table statistics (? = never analyzed); "
+            "a marts_* view shows its derived_* table's. "
             f"Columns: list_columns(schema_name='{schema_name}', table_name='...', search='...'); "
             "sample rows: describe_schema."
         )
@@ -450,7 +559,10 @@ def format_search_reply(
         notes.append(f"Narrow with {narrow}, or raise limit (max {SEARCH_MAX_LIMIT}).")
     if not include_dlt:
         notes.append("dlt bookkeeping tables (_dlt_*) and columns (_dlt_id, _dlt_load_id, ...) are left out; pass include_dlt=true.")
-    notes.append("Ranked: [mart], then [core source], then per-base/per-program syncs, then [secondary] copies.")
+    notes.append(
+        "Ranked: [mart], then [canonical source] and [core source], then per-base/per-program syncs, "
+        "then [secondary] copies."
+    )
     lines.append("")
     lines.extend(notes)
     return "\n".join(lines), len(tables) + len(columns)
@@ -458,3 +570,15 @@ def format_search_reply(
 
 SEARCH_DEFAULT_LIMIT = 30
 SEARCH_MAX_LIMIT = 200
+
+
+if __name__ == "__main__":  # pragma: no cover - maintenance helper
+    import json
+    from pathlib import Path
+
+    catalog_path = Path(__file__).resolve().parents[1] / "warehouse_catalog.json"
+    names = build_catalog_schemas(json.loads(catalog_path.read_text(encoding="utf-8")))
+    print("CATALOG_SCHEMAS: frozenset[str] = frozenset({")
+    for name in sorted(names):
+        print(f'    "{name}",')
+    print("})")

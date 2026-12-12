@@ -1233,6 +1233,89 @@ def test_discovery_tools_answer_through_the_server(server, monkeypatch):
     ]
 
 
+def _seed_mart_views(server) -> None:
+    """A derived_* schema and its marts_* views, as orpheus_engine_dbt/macros/mart_views.sql
+    makes them, plus views that are not a plain view of their derived table."""
+    with server.admin() as conn, conn.cursor() as cur:
+        cur.execute("DROP SCHEMA IF EXISTS marts_vdisco, derived_vdisco CASCADE")
+        cur.execute("CREATE SCHEMA derived_vdisco")
+        cur.execute("CREATE SCHEMA marts_vdisco")
+        cur.execute("CREATE TABLE derived_vdisco.projects (id int, title text)")
+        cur.execute("INSERT INTO derived_vdisco.projects SELECT g, 't' || g FROM generate_series(1, 400) g")
+        cur.execute("ANALYZE derived_vdisco.projects")
+        cur.execute("CREATE TABLE derived_vdisco.fresh (id int)")  # never analyzed: reltuples = -1
+        cur.execute("CREATE TABLE derived_vdisco.parts (id int, at date) PARTITION BY RANGE (at)")
+        cur.execute("CREATE TABLE derived_vdisco.parts_2025 PARTITION OF derived_vdisco.parts "
+                    "FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')")
+        cur.execute("INSERT INTO derived_vdisco.parts SELECT g, '2025-06-01' FROM generate_series(1, 250) g")
+        cur.execute("ANALYZE derived_vdisco.parts_2025")
+        cur.execute("CREATE TABLE derived_vdisco.joined (id int)")
+        cur.execute("ANALYZE derived_vdisco.joined")
+        for name in ("projects", "fresh", "parts"):
+            cur.execute(
+                f"CREATE VIEW marts_vdisco.{name} WITH (security_invoker = true) "
+                f"AS SELECT * FROM derived_vdisco.{name}"
+            )
+        # Reads a second relation: its rows are not the derived table's.
+        cur.execute(
+            "CREATE VIEW marts_vdisco.joined AS SELECT j.id, p.title FROM derived_vdisco.joined j "
+            "JOIN derived_vdisco.projects p USING (id)"
+        )
+        # Reads a derived table of another name, and a view over a view.
+        cur.execute("CREATE VIEW marts_vdisco.renamed AS SELECT * FROM derived_vdisco.projects")
+        cur.execute("CREATE VIEW marts_vdisco.stacked AS SELECT * FROM marts_vdisco.projects")
+        # A view outside marts_*.
+        cur.execute("CREATE VIEW derived_vdisco.projects_view AS SELECT * FROM derived_vdisco.projects")
+        cur.execute("GRANT USAGE ON SCHEMA marts_vdisco, derived_vdisco TO PUBLIC")
+        cur.execute("GRANT SELECT ON ALL TABLES IN SCHEMA marts_vdisco, derived_vdisco TO PUBLIC")
+
+
+def test_marts_views_show_their_derived_tables_row_counts(server, monkeypatch):
+    """list_tables and search_catalog estimate a marts_* view's rows from its derived_* table."""
+    _seed_mart_views(server)
+
+    async def use(database):
+        return {
+            "marts": await database.list_tables("marts_vdisco"),
+            "derived": await database.list_tables("derived_vdisco"),
+            "search": await database.search_catalog("projects", prefix="marts_vdisco"),
+        }
+
+    as_login = _on_database(server.mcp_url(), monkeypatch, use)
+    as_superuser = _on_database(server.admin_url(), monkeypatch, use)
+    assert as_login == as_superuser
+
+    marts = {row["table_name"]: (row["kind"], row["approx_rows"]) for row in as_login["marts"]}
+    assert marts == {
+        "projects": ("v", 400),
+        "fresh": ("v", -1),
+        "parts": ("v", 250),
+        "joined": ("v", None),
+        "renamed": ("v", None),
+        "stacked": ("v", None),
+    }
+    derived = {row["table_name"]: (row["kind"], row["approx_rows"]) for row in as_login["derived"]}
+    assert derived["projects"] == ("r", 400)
+    assert derived["projects_view"] == ("v", None)
+    found = {row["table_name"]: row["approx_rows"] for row in as_login["search"]["tables"]}
+    assert found == {"projects": 400}
+
+    try:
+        import server as mcp_server
+    except ImportError:
+        pytest.skip("needs the tool's environment (mcp)")
+
+    async def reply(database):
+        monkeypatch.setattr(mcp_server, "get_database", lambda: database)
+        return (await mcp_server.call_tool("list_tables", {"schema_name": "marts_vdisco"}))[0].text
+
+    text = _on_database(server.mcp_url(), monkeypatch, reply)
+    assert "  - projects (view, ~400 rows, 2 cols)" in text
+    assert "  - fresh (view, ? rows, 1 cols)" in text
+    assert "  - joined (view, 2 cols)" in text
+    assert "a marts_* view shows its derived_* table's" in text
+
+
 # Query execution: keyword columns, truncation, time limits, rename hints.
 
 

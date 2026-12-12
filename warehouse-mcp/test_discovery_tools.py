@@ -124,6 +124,32 @@ def test_list_tables_no_matches(monkeypatch):
     assert text.startswith("No tables matching search='zzz' in base_demo.")
 
 
+def test_list_tables_shows_row_counts_for_marts_views(monkeypatch):
+    rows = [
+        _table("projects", kind="v", rows=4300.0, cols=3),
+        _table("fresh", kind="v", rows=-1.0, cols=2),
+        _table("freshness", kind="v", rows=None, cols=6),
+    ]
+    text = _call(monkeypatch, "list_tables", {"schema_name": "marts_demo"}, _tables_db(rows))
+    assert "  - projects (view, ~4.3k rows, 3 cols)" in text
+    assert "  - fresh (view, ? rows, 2 cols)" in text
+    assert "  - freshness (view, 6 cols)" in text
+    assert "a marts_* view shows its derived_* table's" in text
+
+
+def test_list_tables_tool_says_marts_views_have_row_counts():
+    tools = {t.name: t for t in asyncio.run(mcp_server.list_tools())}
+    assert "a marts_* view shows its derived_* table's" in tools["list_tables"].description
+
+
+def test_approx_rows_sql_reads_statistics_not_rows():
+    """A marts_* view's estimate comes from its derived_* table's pg_class row, never a scan."""
+    sql = warehouse_db.APPROX_ROWS_SQL
+    assert "reltuples" in sql and "count(" not in sql.lower()
+    assert "'derived_' || substr(n.nspname, length('marts_') + 1)" in sql
+    assert "rw.rulename = '_RETURN'" in sql
+
+
 def test_list_tables_missing_schema(monkeypatch):
     fake = _tables_db(None)
     text = _call(monkeypatch, "list_tables", {"schema_name": "base_nope"}, fake)

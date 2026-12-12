@@ -10,6 +10,7 @@ per-base syncs, then dated, temp and copy schemas, each with a label and its com
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -60,10 +61,8 @@ CORE = [
     SchemaEntry("public", None),
 ]
 CURATED_PER_BASE = [
-    SchemaEntry(
-        "base_airtable_unified_ysws_projects_db",
-        "Airtable base unified ysws projects db: selected tables loaded by dlt.",
-    ),
+    # The native Airtable sync has replaced the catalog's comment with its own, as in prod.
+    airtable("unified_ysws_projects_db", "Unified YSWS Projects DB"),
     SchemaEntry("base_airtable_flavortown", "Airtable base flavortown: selected tables loaded by dlt."),
     SchemaEntry("base_airtable_raw_all_bases", "Every Airtable base and table (names and IDs)."),
     SchemaEntry("base_orchard_flavortown", "Flavortown: faithful mirror of the program's Orchard database (Sling)."),
@@ -222,7 +221,9 @@ def test_search_hcb_puts_the_hcb_marts_and_mirror_first(monkeypatch):
 def test_search_ysws_puts_the_mart_and_the_unified_base_first(monkeypatch):
     text, _ = _call(monkeypatch, {"search": "ysws", "limit": 5})
     assert _listed(text)[:2] == ["marts_hcb_ysws_true_spend", "base_airtable_unified_ysws_projects_db"]
-    assert "[core source]" in _line(text, "base_airtable_unified_ysws_projects_db")
+    assert _line(text, "base_airtable_unified_ysws_projects_db").endswith(
+        "[canonical source]: Airtable base Unified YSWS Projects DB (appTEST0000000000)"
+    )
     assert "(showing 5 of" in text
 
 
@@ -244,6 +245,88 @@ def test_search_unified_ysws_labels_the_canonical_base_and_its_copies(monkeypatc
     assert _line(text, "base_airtable_unified_ysws_projects_db_march_3_2025").endswith(
         "[secondary: dated copy]: Airtable base Unified YSWS Projects DB (March 3, 2025) (appTEST0000000000)"
     )
+
+
+# As in prod: the native Airtable sync has written its fixed comment on the canonical
+# base, and over a hundred per-base syncs named <program>_ysws sort before it.
+PROD_SHAPED_YSWS = sorted(
+    [
+        SchemaEntry("marts_hcb_ysws_true_spend", "YSWS true spend by program from HCB."),
+        SchemaEntry("derived_hcb_ysws_true_spend", "Tables behind the marts_hcb_ysws_true_spend views."),
+        airtable("unified_ysws_projects_db", "Unified YSWS Projects DB", "app3A5kJwYqxMLOgh"),
+        airtable("submit_unified_ysws_projects_db", "[SUBMIT] Unified YSWS Projects DB"),
+        airtable("unified_ysws_team_compensation", "Unified YSWS Team Compensation"),
+        airtable("unified_ysws_projects_db_july_2_2025", "Unified YSWS Projects DB (July 2, 2025)"),
+        SchemaEntry("base_airtable_raw_all_bases", "Every record of every Airtable base as JSONB."),
+    ]
+    + [airtable(f"a{i:03d}_ysws", f"A{i:03d} - YSWS") for i in range(150)]
+    + [airtable(f"base_{i:04d}", f"Base {i:04d}") for i in range(300)],
+    key=lambda e: e.name,
+)
+
+
+def test_prod_shaped_search_ysws_puts_the_canonical_base_in_the_top_three(monkeypatch):
+    text, _ = _call(monkeypatch, {"search": "ysws"}, entries=PROD_SHAPED_YSWS)
+    assert _listed(text)[:3] == [
+        "marts_hcb_ysws_true_spend",
+        "derived_hcb_ysws_true_spend",
+        "base_airtable_unified_ysws_projects_db",
+    ]
+    assert "[canonical source]: Airtable base Unified YSWS Projects DB (app3A5kJwYqxMLOgh)" in _line(
+        text, "base_airtable_unified_ysws_projects_db"
+    )
+
+
+def test_prod_shaped_search_unified_ysws_ranks_the_canonical_base_first(monkeypatch):
+    text, _ = _call(monkeypatch, {"search": "unified_ysws"}, entries=PROD_SHAPED_YSWS)
+    listed = _listed(text)
+    assert listed[0] == "base_airtable_unified_ysws_projects_db"
+    assert listed.index("base_airtable_submit_unified_ysws_projects_db") > 0
+    assert "[per-base sync]" in _line(text, "base_airtable_submit_unified_ysws_projects_db")
+    assert listed[-1] == "base_airtable_unified_ysws_projects_db_july_2_2025"
+
+
+def test_prod_shaped_search_airtable_marks_raw_all_bases_canonical(monkeypatch):
+    text, _ = _call(monkeypatch, {"search": "raw_all_bases"}, entries=PROD_SHAPED_YSWS)
+    assert _listed(text) == ["base_airtable_raw_all_bases"]
+    assert "[canonical source]" in _line(text, "base_airtable_raw_all_bases")
+
+
+def test_a_catalog_schema_is_never_demoted_as_a_copy(monkeypatch):
+    monkeypatch.setattr(discovery, "CATALOG_SCHEMAS", discovery.CATALOG_SCHEMAS | {"base_orchard_old_school"})
+    entry = orchard_sync("old-school")
+    assert discovery.classify_schema(entry) == (discovery.TIER_CORE, "canonical source")
+    assert discovery.classify_schema(orchard_sync("old-school-copy"))[0] == discovery.TIER_SECONDARY
+
+
+CATALOG = Path(__file__).resolve().parents[1] / "warehouse_catalog.json"
+
+
+def test_catalog_schemas_match_warehouse_catalog():
+    if not CATALOG.exists():
+        pytest.skip("warehouse_catalog.json is outside this checkout")
+    expected = discovery.build_catalog_schemas(json.loads(CATALOG.read_text(encoding="utf-8")))
+    assert discovery.CATALOG_SCHEMAS == expected, (
+        "discovery.CATALOG_SCHEMAS is out of date; run python3 warehouse-mcp/discovery.py "
+        "and paste its output over CATALOG_SCHEMAS"
+    )
+    assert {"base_airtable_unified_ysws_projects_db", "base_airtable_raw_all_bases"} <= expected
+
+
+def test_build_catalog_schemas_keeps_only_visible_per_base_schemas():
+    catalog = {
+        "hidden_schemas": ["base_airtable_hidden"],
+        "schemas": [
+            {"name": "base_airtable_kept", "status": "live", "discoverable": True},
+            {"name": "base_orchard_frozen", "status": "frozen"},
+            {"name": "base_airtable_hidden", "status": "live"},
+            {"name": "base_airtable_undiscoverable", "status": "live", "discoverable": False},
+            {"name": "base_airtable_dropped", "status": "drop_phase2"},
+            {"name": "base_hcb", "status": "live"},
+            {"name": "marts_hcb", "status": "live"},
+        ],
+    }
+    assert discovery.build_catalog_schemas(catalog) == {"base_airtable_kept", "base_orchard_frozen"}
 
 
 def test_search_words_match_like_underscores(monkeypatch):
@@ -421,7 +504,13 @@ def test_filtered_reply_stays_small(monkeypatch):
         (SchemaEntry("derived_hackatime_legacy"), discovery.TIER_DERIVED, "derived"),
         (SchemaEntry("derived_hcb_copy"), discovery.TIER_SECONDARY, "secondary: copy"),
         (SchemaEntry("base_hcb", None), discovery.TIER_CORE, "core source"),
-        (CURATED_PER_BASE[0], discovery.TIER_CORE, "core source"),
+        # Declared in the catalog: canonical whatever the comment says.
+        (CURATED_PER_BASE[0], discovery.TIER_CORE, "canonical source"),
+        (SchemaEntry("base_airtable_raw_all_bases"), discovery.TIER_CORE, "canonical source"),
+        (orchard_sync("flavortown"), discovery.TIER_CORE, "canonical source"),
+        # Not in the catalog: told apart by the comment.
+        (SchemaEntry("base_airtable_curated", "Curated: selected tables loaded by dlt."),
+         discovery.TIER_CORE, "core source"),
         (airtable("x", "X"), discovery.TIER_SYNCED, "per-base sync"),
         (orchard_sync("x"), discovery.TIER_SYNCED, "per-program sync"),
         (SchemaEntry("base_airtable_no_comment"), discovery.TIER_SYNCED, "per-base sync"),
