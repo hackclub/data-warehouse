@@ -439,6 +439,20 @@ def _freshness(app: "OpsApp", request: Request, body: dict, rid: str) -> Prepare
     )
 
 
+def _integrity(app: "OpsApp", request: Request, body: dict, rid: str) -> Prepared:
+    severity = request.query_params.get("severity") or None
+    area = request.query_params.get("area") or None
+    include_resolved = _query_bool(request, "include_resolved")
+    return Prepared(
+        call=lambda: app.with_conn(
+            "integrity", rid,
+            lambda c: ops.integrity_alerts(c, severity=severity, area=area, include_resolved=include_resolved),
+        ),
+        target=area,
+        summarize=lambda r: {"count": r.get("count"), "open_counts": r.get("open_counts")},
+    )
+
+
 def _asset_freshness(app: "OpsApp", request: Request, body: dict, rid: str) -> Prepared:
     schema = request.query_params.get("schema") or None
     stale_only = _query_bool(request, "stale_only")
@@ -616,6 +630,7 @@ ENDPOINTS: list[tuple[str, str, Endpoint]] = [
      Endpoint("airtable.hot-bases.unset", "airtable:write", _airtable_hot_set(False), mutating=True)),
     ("GET", "/api/ops/freshness", Endpoint("freshness", "freshness:read", _freshness)),
     ("GET", "/api/ops/freshness/assets", Endpoint("freshness.assets", "freshness:read", _asset_freshness)),
+    ("GET", "/api/ops/integrity", Endpoint("integrity", "freshness:read", _integrity)),
     ("POST", "/api/ops/warehouse/query", Endpoint("warehouse.query", "warehouse:query", _warehouse_query)),
     ("GET", "/api/ops/admin/keys", Endpoint("admin.keys", "admin", _admin_keys_list)),
     ("POST", "/api/ops/admin/keys", Endpoint("admin.keys.create", "admin", _admin_keys_create, mutating=True)),

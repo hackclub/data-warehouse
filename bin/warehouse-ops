@@ -16,6 +16,7 @@
     bin/warehouse-ops airtable hot-bases [list | set app… | unset app…] [--ops-run-ref <ref>] [--reason "…"]
     bin/warehouse-ops freshness [--schema s] [--status stale] [--stale-only]
     bin/warehouse-ops freshness-assets [--schema s] [--stale-only]
+    bin/warehouse-ops integrity [--severity critical] [--area job_failures] [--include-resolved]
     bin/warehouse-ops query (--sql "SELECT …" | --file q.sql | --stdin) [--max-rows 1000] \\
         [--timeout 30] [--ops-run-ref <ref>] [--reason "…"]
 
@@ -98,6 +99,14 @@ def build_request(args: argparse.Namespace, stdin_text: str | None = None) -> tu
         if args.stale_only:
             query["stale_only"] = ["true"]
         return "GET", "/api/ops/freshness" + ("/assets" if cmd == "freshness-assets" else ""), None, query
+    if cmd == "integrity":
+        if args.severity:
+            query["severity"] = [args.severity]
+        if args.area:
+            query["area"] = [args.area]
+        if args.include_resolved:
+            query["include_resolved"] = ["true"]
+        return "GET", "/api/ops/integrity", None, query
     if cmd == "query":
         if args.sql is not None:
             sql = args.sql
@@ -181,6 +190,10 @@ def parser() -> argparse.ArgumentParser:
         if name == "freshness":
             f.add_argument("--status")
         f.add_argument("--stale-only", action="store_true")
+    integrity = sub.add_parser("integrity", help="warehouse integrity alerts (freshness:read)")
+    integrity.add_argument("--severity", choices=["warning", "critical"])
+    integrity.add_argument("--area", choices=["job_failures", "reconciliation", "stale_models", "source_coverage"])
+    integrity.add_argument("--include-resolved", action="store_true")
 
     def change_flags(sp: argparse.ArgumentParser, run_ref_required: bool = False) -> None:
         sp.add_argument("--reason")

@@ -36,6 +36,10 @@ CATALOG_BASES_TABLE = "ops.airtable_catalog_bases"
 CATALOG_DATABASES_TABLE = "ops.orchard_catalog_databases"
 MIRROR_FRESHNESS_VIEW = "marts_ops.mirror_freshness"
 ASSET_FRESHNESS_VIEW = "marts_ops.asset_freshness"
+# Written by warehouse_integrity_monitor_job (orpheus_engine/defs/integrity/alerts.py).
+INTEGRITY_ALERTS_TABLE = "ops.warehouse_integrity_alerts"
+INTEGRITY_SEVERITIES = frozenset({"warning", "critical"})
+INTEGRITY_AREAS = frozenset({"job_failures", "reconciliation", "stale_models", "source_coverage"})
 
 _BASE_ID_RE = re.compile(r"^app[A-Za-z0-9]{14}$")
 _REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._:/#@+-]{0,199}$")
@@ -409,6 +413,46 @@ def freshness(conn: Any, *, schema: str | None, status: str | None, stale_only: 
         "count": len(rows),
         "schemas": rows,
     }
+
+
+def integrity_alerts(
+    conn: Any, *, severity: str | None, area: str | None, include_resolved: bool
+) -> dict[str, Any]:
+    """Open warehouse integrity alerts (and resolved ones on request), most severe and newest first."""
+    if severity is not None and severity not in INTEGRITY_SEVERITIES:
+        raise OpsInputError(f"severity must be one of {sorted(INTEGRITY_SEVERITIES)}")
+    if area is not None and area not in INTEGRITY_AREAS:
+        raise OpsInputError(f"area must be one of {sorted(INTEGRITY_AREAS)}")
+    with conn.cursor() as cur:
+        if not _view_exists(cur, INTEGRITY_ALERTS_TABLE):
+            raise NotFound(f"{INTEGRITY_ALERTS_TABLE} does not exist yet")
+        cur.execute(
+            f"SELECT severity, count(*) FROM {INTEGRITY_ALERTS_TABLE} WHERE resolved_at IS NULL GROUP BY 1"
+        )
+        open_counts = {"critical": 0, "warning": 0, **{r[0]: int(r[1]) for r in cur.fetchall()}}
+        where = ["TRUE"] if include_resolved else ["resolved_at IS NULL"]
+        params: list[Any] = []
+        if severity:
+            where.append("severity = %s")
+            params.append(severity)
+        if area:
+            where.append("area = %s")
+            params.append(area)
+        cur.execute(
+            f"""
+            SELECT fingerprint, check_name, area, subject, severity, summary, remediation, details,
+                   first_seen_at, last_seen_at, resolved_at, occurrences, last_notified_at
+            FROM {INTEGRITY_ALERTS_TABLE}
+            WHERE {' AND '.join(where)}
+            ORDER BY resolved_at IS NOT NULL, severity = 'critical' DESC, last_seen_at DESC
+            LIMIT 500
+            """,
+            params,
+        )
+        cols = [d[0] for d in cur.description]
+        rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+    conn.commit()
+    return {"open_counts": open_counts, "count": len(rows), "alerts": rows}
 
 
 def asset_freshness(conn: Any, *, schema: str | None, stale_only: bool) -> dict[str, Any]:

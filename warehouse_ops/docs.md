@@ -25,7 +25,7 @@ every call answers `401`. Check your key with `GET /api/ops/whoami`.
 | `orchard:write` | Orchard `sync-catalog` and `apply-approval`; job status |
 | `airtable:read` | Airtable pending reviews, status and hot bases |
 | `airtable:write` | Airtable `apply-approval` and hot-tier changes |
-| `freshness:read` | Mirror and asset freshness |
+| `freshness:read` | Mirror and asset freshness; warehouse integrity alerts |
 | `warehouse:query` | Read-only SQL against the warehouse (returns row values) |
 | `admin` | Keys, the kill switch and the audit log |
 
@@ -247,6 +247,18 @@ schemas: […]}`; `status_counts` always covers every schema.
 
 `marts_ops.asset_freshness`: one row per tracked asset. Query: `schema`,
 `stale_only=true`.
+
+## Integrity
+
+### `GET /api/ops/integrity` (`freshness:read`)
+
+`ops.warehouse_integrity_alerts`: the alerts `warehouse_integrity_monitor_job`
+raises every 30 minutes for repeated job failures, incomplete reconciliation,
+stale dbt models and missing source coverage. Open alerts only unless
+`include_resolved=true`; filter with `severity` (`warning`, `critical`) and
+`area` (`job_failures`, `reconciliation`, `stale_models`, `source_coverage`).
+Returns `{open_counts, count, alerts: […]}`; each alert has its `summary`, a
+`remediation` hint and `details` (counts, names, a redacted error line).
 
 ## Warehouse
 

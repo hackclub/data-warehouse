@@ -92,6 +92,8 @@ REVIEWED_OP_JOBS = {
     "warehouse_reader_grant_drift_job",
     "dagster_storage_janitor_job",
     "warehouse_secret_column_purge_job",
+    # Reads Dagster and the warehouse read-only; writes only ops.warehouse_integrity_alerts.
+    "warehouse_integrity_monitor_job",
 }
 # Sensors reviewed for which jobs they launch:
 # - orchard_data_sync_sensor -> orchard_data_sync_job (writes only base_orchard_* and ops.orchard_*)

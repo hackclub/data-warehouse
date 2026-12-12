@@ -52,6 +52,8 @@ READ_TABLES = (
     "ops.asset_sync_status",
     "marts_ops.mirror_freshness",
     "marts_ops.asset_freshness",
+    # warehouse_integrity_monitor_job's alerts (GET /api/ops/integrity).
+    "ops.warehouse_integrity_alerts",
 )
 
 # INSERT, UPDATE and DELETE (and SELECT, above): what sync-catalog and the two

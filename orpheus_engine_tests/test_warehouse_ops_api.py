@@ -15,6 +15,7 @@ import re
 import socket
 import time
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 
 import psycopg2
@@ -32,6 +33,8 @@ from orpheus_engine.defs.freshness.definitions import (
     FRESHNESS_DDL_STATEMENTS,
     FRESHNESS_VIEW_DDL_STATEMENTS,
 )
+from orpheus_engine.defs.integrity import alerts as integrity_alerts
+from orpheus_engine.defs.integrity.findings import Finding as IntegrityFinding
 from orpheus_engine.defs.orchard_sync.approvals import ensure_approvals_schema as or_ensure_approvals
 from orpheus_engine.defs.orchard_sync.catalog import ensure_catalog_schema as or_ensure_catalog
 from orpheus_engine.defs.orchard_sync.state import ensure_orchard_sync_schema
@@ -119,6 +122,27 @@ def _setup_sync_tables(pg: Pg) -> None:
         at_ensure_catalog(conn)
         at_ensure_approvals(conn)
         ensure_sync_state_schema(conn)
+        integrity_alerts.ensure_table(conn)
+        integrity_alerts.apply(
+            conn,
+            integrity_alerts.plan(
+                {},
+                [
+                    IntegrityFinding("job_failures.repeated", "materialize_frequent_job", "critical", "failed 9 runs",
+                                     "open the run", {"failure_streak": 9}),
+                    IntegrityFinding("source_coverage.unmapped_schema", "warehouse_catalog.json", "warning",
+                                     "2 unmapped", "add to catalog"),
+                    IntegrityFinding("stale_models.dbt", "marts_fin", "warning", "1 stale", "check dbt"),
+                ],
+                now=datetime.now(timezone.utc),
+            ),
+            now=datetime.now(timezone.utc),
+        )
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE ops.warehouse_integrity_alerts SET resolved_at = now() WHERE subject = 'marts_fin'"
+            )
+        conn.commit()
         with conn.cursor() as cur:
             for stmt in FRESHNESS_DDL_STATEMENTS:
                 cur.execute(stmt)
@@ -692,6 +716,23 @@ def test_freshness(client, keys):
     assert [a["asset_key"] for a in assets["assets"]] == ["loops_audience"]
 
 
+def test_integrity_alerts(client, keys):
+    fresh = h(keys["fresh"])
+    resp = client.get("/api/ops/integrity", headers=fresh)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["open_counts"] == {"critical": 1, "warning": 1}
+    assert [a["subject"] for a in body["alerts"]] == ["materialize_frequent_job", "warehouse_catalog.json"]
+    assert body["alerts"][0]["details"] == {"failure_streak": 9} and body["alerts"][0]["remediation"] == "open the run"
+    every = client.get("/api/ops/integrity?include_resolved=true", headers=fresh).json()
+    assert every["count"] == 3 and every["alerts"][-1]["subject"] == "marts_fin"
+    only = client.get("/api/ops/integrity?severity=warning&area=source_coverage", headers=fresh).json()
+    assert [a["check_name"] for a in only["alerts"]] == ["source_coverage.unmapped_schema"]
+    assert client.get("/api/ops/integrity?severity=info", headers=fresh).status_code == 400
+    assert client.get("/api/ops/integrity?area=timeline", headers=fresh).status_code == 400
+    assert client.get("/api/ops/integrity", headers=h(keys["admin"])).status_code == 403
+
+
 # Admin: keys, kill switch, audit
 
 
@@ -938,6 +979,8 @@ def test_client_cli_against_the_running_app(pg, keys, monkeypatch, capsys):
         monkeypatch.setenv("WAREHOUSE_OPS_API_KEY", keys["fresh"])
         assert cli.main(["freshness", "--stale-only"]) == 0
         assert json.loads(capsys.readouterr().out)["count"] == 1
+        assert cli.main(["integrity", "--severity", "critical"]) == 0
+        assert json.loads(capsys.readouterr().out)["open_counts"]["critical"] == 1
         assert cli.main(["orchard", "status"]) == 1  # no orchard scope
         assert "orchard:read" in capsys.readouterr().out
     finally:
