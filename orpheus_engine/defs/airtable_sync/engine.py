@@ -3760,11 +3760,6 @@ def _base_reconcile_stats(
     return stats
 
 
-def _load_reconcile_base_stats(conn: Any) -> dict[str, tuple[datetime | None, int]]:
-    """``{base_id: (oldest last_reconciled_at, total row_count)}`` from ``ops.airtable_sync_state``."""
-    return _base_reconcile_stats(_load_reconcile_table_state(conn))
-
-
 @dataclass(frozen=True)
 class ReconcileCoverage:
     """How many swept tables have gone longer than ``max_age_s`` without a completed reconcile."""
