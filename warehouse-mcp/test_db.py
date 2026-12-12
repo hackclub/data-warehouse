@@ -41,6 +41,7 @@ from psycopg import errors
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import db as warehouse_db
+import discovery
 from orpheus_engine_tests.test_warehouse_agent_login import server  # noqa: F401  (fixture)
 from scripts import provision_warehouse_agent_login as provision
 
@@ -1314,6 +1315,115 @@ def test_marts_views_show_their_derived_tables_row_counts(server, monkeypatch):
     assert "  - fresh (view, ? rows, 1 cols)" in text
     assert "  - joined (view, 2 cols)" in text
     assert "a marts_* view shows its derived_* table's" in text
+
+
+PHRASE_SCHEMAS = (
+    "base_airtable_unified_ysws_projects_db", "base_airtable_phrase_sync", "base_airtable_phrase_sync_may_7_2025",
+    "base_orchard_phrase", "derived_phrase_hackatime", "marts_phrase_hackatime",
+)
+
+
+def _seed_phrase_search(server) -> None:
+    """The canonical approved_projects table among synced copies, a camel-case
+    program table, and a documented Hackatime-like mart whose names do not say
+    'coding hours' but whose comments do."""
+    with server.admin() as conn, conn.cursor() as cur:
+        cur.execute(f"DROP SCHEMA IF EXISTS {', '.join(PHRASE_SCHEMAS)} CASCADE")
+        for schema in PHRASE_SCHEMAS:
+            cur.execute(f"CREATE SCHEMA {schema}")
+        cur.execute(
+            "COMMENT ON SCHEMA base_airtable_phrase_sync IS "
+            "'Airtable base Phrase (appTEST0000000002), synced by airtable_sync.'"
+        )
+        cur.execute(
+            "COMMENT ON SCHEMA base_airtable_phrase_sync_may_7_2025 IS "
+            "'Airtable base Phrase (May 7, 2025) (appTEST0000000003), synced by airtable_sync.'"
+        )
+        for schema in PHRASE_SCHEMAS[:3]:
+            cur.execute(f"CREATE TABLE {schema}.approved_projects (record_id text, email text)")
+        cur.execute('CREATE TABLE base_orchard_phrase."ApprovedProject" (id int)')
+        cur.execute(
+            "CREATE TABLE derived_phrase_hackatime.daily_activity "
+            "(hackatime_user_id int, activity_date date, hackatime_hours numeric)"
+        )
+        cur.execute(
+            "CREATE TABLE derived_phrase_hackatime.program_totals (program text, ships int)"
+        )
+        for name in ("daily_activity", "program_totals"):
+            cur.execute(
+                f"CREATE VIEW marts_phrase_hackatime.{name} WITH (security_invoker = true) "
+                f"AS SELECT * FROM derived_phrase_hackatime.{name}"
+            )
+        for schema, kind in (("derived_phrase_hackatime", "TABLE"), ("marts_phrase_hackatime", "VIEW")):
+            cur.execute(
+                f"COMMENT ON {kind} {schema}.daily_activity IS "
+                "'Coding hours per user per day, from coding heartbeats.'"
+            )
+            cur.execute(
+                f"COMMENT ON COLUMN {schema}.daily_activity.hackatime_hours IS "
+                "'Coding hours that day, rounded to 0.01.'"
+            )
+            cur.execute(
+                f"COMMENT ON {kind} {schema}.program_totals IS 'Approved projects (ships) per program.'"
+            )
+        cur.execute(f"GRANT USAGE ON SCHEMA {', '.join(PHRASE_SCHEMAS)} TO PUBLIC")
+        for schema in PHRASE_SCHEMAS:
+            cur.execute(f"GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO PUBLIC")
+
+
+def test_search_catalog_finds_phrases_and_descriptions(server, monkeypatch):
+    """'Approved projects' finds approved_projects, 'coding hours' the documented
+    activity mart, and exact names still rank first."""
+    _seed_phrase_search(server)
+
+    async def use(database):
+        return {
+            search: await database.search_catalog(search)
+            for search in ("Approved projects", "approved_projects", "coding hours", "hours coding")
+        }
+
+    as_login = _on_database(server.mcp_url(), monkeypatch, use)
+    as_superuser = _on_database(server.admin_url(), monkeypatch, use)
+    assert as_login == as_superuser
+
+    def ours(rows, *keys):
+        """Our rows, in the order the reply shows them (SQL's coarse order, refined)."""
+        ranked = discovery._rank_catalog_rows(rows)
+        return [tuple(r[k] for k in keys) for r in ranked if r["schema_name"] in PHRASE_SCHEMAS]
+
+    phrase = as_login["Approved projects"]
+    assert ours(phrase["tables"], "schema_name", "table_name", "quality") == [
+        # by schema tier, exact names first; the camel-case name matches word by word
+        ("base_airtable_unified_ysws_projects_db", "approved_projects", 0),
+        ("base_airtable_phrase_sync", "approved_projects", 0),
+        ("base_orchard_phrase", "ApprovedProject", 3),
+        ("base_airtable_phrase_sync_may_7_2025", "approved_projects", 0),
+        # a mart whose comment says it ranks after every name match
+        ("marts_phrase_hackatime", "program_totals", 4),
+        ("derived_phrase_hackatime", "program_totals", 4),
+    ]
+    assert ours(phrase["tables"], "description")[4] == ("Approved projects (ships) per program.",)
+
+    # The identifier search ranks the names as before and has no word-by-word match.
+    exact = as_login["approved_projects"]
+    assert ours(exact["tables"], "table_name", "quality")[0] == ("approved_projects", 0)
+    assert ("ApprovedProject",) not in ours(exact["tables"], "table_name")
+    assert exact["tables"][0]["schema_name"] == "base_airtable_unified_ysws_projects_db"
+    # SQL fetches name matches before description matches, so a fetch limit keeps the former.
+    qualities = [r["quality"] for r in phrase["tables"]]
+    assert qualities.index(4) > max(i for i, q in enumerate(qualities) if q < 4)
+
+    coding = as_login["coding hours"]
+    assert ours(coding["tables"], "schema_name", "table_name", "quality") == [
+        ("marts_phrase_hackatime", "daily_activity", 4),
+        ("derived_phrase_hackatime", "daily_activity", 4),
+    ]
+    assert ours(coding["columns"], "schema_name", "column_name", "description") == [
+        ("marts_phrase_hackatime", "hackatime_hours", "Coding hours that day, rounded to 0.01."),
+        ("derived_phrase_hackatime", "hackatime_hours", "Coding hours that day, rounded to 0.01."),
+    ]
+    # Word order does not matter for a description match.
+    assert ours(as_login["hours coding"]["tables"], "table_name") == ours(coding["tables"], "table_name")
 
 
 # Query execution: keyword columns, truncation, time limits, rename hints.

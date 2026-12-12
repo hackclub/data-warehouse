@@ -8,7 +8,7 @@ Provides tools for:
 - list_schemas: List database schemas, ranked, with their descriptions
 - list_tables: List a schema's tables with approximate row and column counts
 - list_columns: List (and filter) a table's columns
-- search_catalog: Find tables and columns by name across schemas
+- search_catalog: Find tables and columns by name, phrase or description across schemas
 - describe_schema: Get schema documentation with sample data
 """
 
@@ -210,7 +210,7 @@ DISCOVERY_HINT = (
     "list_schemas(search='...') ranks schemas (marts and canonical and core sources first), "
     "list_tables(schema_name='...') lists tables with approximate row counts, "
     "list_columns(..., search='...') filters a wide table's columns, and "
-    "search_catalog(search='...') finds tables and columns by name everywhere."
+    "search_catalog(search='...') finds tables and columns by name or description everywhere."
 )
 
 # The warehouse runs PostgreSQL 17. Agents trip over the same few dialect points,
@@ -854,20 +854,22 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="search_catalog",
             description=(
-                "Find tables and columns by name across every schema (or one schema, or "
-                "a schema prefix). Case-insensitive substring match, e.g. "
-                "search_catalog(search='email') or search_catalog(search='country', "
-                "schema_name='base_loops'). Returns matching tables (row and column "
-                "counts) and columns (type), best first: marts and core sources before "
-                "per-base syncs and copies, exact names first. Use this instead of "
-                "querying information_schema.columns."
+                "Find tables and columns by name or description across every schema (or "
+                "one schema, or a schema prefix). Case-insensitive; takes a name or an "
+                "ordinary phrase, e.g. search_catalog(search='email'), "
+                "search_catalog(search='approved projects') (spaces match underscores) "
+                "or search_catalog(search='coding hours') (also matches the words in "
+                "table and column descriptions). Returns matching tables (row and column "
+                "counts) and columns (type), best first: name matches (exact names first) "
+                "before description matches; marts and core sources before per-base "
+                "syncs and copies. Use this instead of querying information_schema.columns."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "search": {
                         "type": "string",
-                        "description": "Text to find in table and column names"
+                        "description": "A name or words to find in table and column names and descriptions"
                     },
                     "schema_name": {
                         "type": "string",

@@ -321,7 +321,7 @@ def test_search_catalog_ranks_marts_and_core_sources_first(monkeypatch):
     fake.search_catalog.assert_awaited_once_with("email", schema_name=None, prefix=None, include_dlt=False)
     lines = text.splitlines()
     assert lines[:6] == [
-        "Tables with 'email' in the name (5):",
+        "Tables matching 'email' (5):",
         "  - marts_people.email_summary (view, 7 cols) [mart]",
         "  - base_app.allowed_emails (table, ~3 rows, 2 cols) [core source]",
         "  - base_app.users__emails (table, ~9 rows, 3 cols) [core source]",
@@ -329,7 +329,7 @@ def test_search_catalog_ranks_marts_and_core_sources_first(monkeypatch):
         "  - base_airtable_x_copy.emails (table, ~50 rows, 4 cols) [secondary: copy]",
     ]
     assert lines[7:11] == [
-        "Columns with 'email' in the name (showing 3 of 3000, best first):",
+        "Columns matching 'email' (showing 3 of 3000, best first):",
         "  - marts_people.people.email text [mart]",
         "  - marts_people.people.backup_email text [mart]",
         "  - base_app.users.work_email text [core source]",
@@ -340,10 +340,10 @@ def test_search_catalog_ranks_marts_and_core_sources_first(monkeypatch):
 
 def test_search_catalog_limit_applies_to_each_section(monkeypatch):
     text = _call(monkeypatch, "search_catalog", {"search": "email", "limit": 1}, _search_db(SEARCH_RESULT))
-    assert "Tables with 'email' in the name (showing 1 of 5, best first):" in text
+    assert "Tables matching 'email' (showing 1 of 5, best first):" in text
     assert "  - marts_people.email_summary (view, 7 cols) [mart]" in text
     assert "base_app.allowed_emails" not in text
-    assert "Columns with 'email' in the name (showing 1 of 3000, best first):" in text
+    assert "Columns matching 'email' (showing 1 of 3000, best first):" in text
 
 
 def test_search_catalog_scoped_and_empty(monkeypatch):
@@ -354,11 +354,11 @@ def test_search_catalog_scoped_and_empty(monkeypatch):
         {"search": "zzz", "schema_name": "base_app", "include_dlt": True}, fake,
     )
     fake.search_catalog.assert_awaited_once_with("zzz", schema_name="base_app", prefix=None, include_dlt=True)
-    assert "No tables in base_app with 'zzz' in the name." in text
-    assert "No columns in base_app with 'zzz' in the name." in text
+    assert "No tables in base_app matching 'zzz' by name or description." in text
+    assert "No columns in base_app matching 'zzz' by name or description." in text
     assert "include_dlt" not in text
     text = _call(monkeypatch, "search_catalog", {"search": "zzz", "prefix": "marts_"}, _search_db(empty))
-    assert "No tables in schemas starting 'marts_' with 'zzz' in the name." in text
+    assert "No tables in schemas starting 'marts_' matching 'zzz' by name or description." in text
 
 
 @pytest.mark.parametrize(
@@ -382,6 +382,91 @@ def test_search_catalog_caps_limit(monkeypatch):
     many = dict(SEARCH_RESULT, columns=SEARCH_RESULT["columns"] * 100, column_total=300)
     text = _call(monkeypatch, "search_catalog", {"search": "email", "limit": 10**6}, _search_db(many))
     assert "(showing 200 of 300, best first)" in text
+
+
+PHRASE_RESULT = {
+    # Shaped like db.search_catalog's answer to 'coding hours': name matches, then
+    # description matches (quality 4), in no particular order.
+    "tables": [
+        {"schema_name": "marts_hackatime", "table_name": "daily_activity", "kind": "v", "approx_rows": 1.8e6,
+         "column_count": 6, "schema_description": None, "quality": discovery.MATCH_DESCRIPTION,
+         "description": "Coding hours per Hackatime user per day, from category = 'coding' heartbeats."},
+        {"schema_name": "base_airtable_x", "table_name": "coding_hours_log", "kind": "r", "approx_rows": 5.0,
+         "column_count": 2, "schema_description": AIRTABLE_COMMENT, "quality": discovery.MATCH_WORD_START,
+         "description": None},
+        {"schema_name": "base_app", "table_name": "HoursCoding", "kind": "r", "approx_rows": 5.0,
+         "column_count": 2, "schema_description": "App mirror.", "quality": discovery.MATCH_ALL_WORDS,
+         "description": None},
+        {"schema_name": "base_app", "table_name": "coding_hours", "kind": "r", "approx_rows": 5.0,
+         "column_count": 2, "schema_description": "App mirror.", "quality": discovery.MATCH_EXACT,
+         "description": "A comment that is not shown for a name match."},
+        {"schema_name": "base_airtable_x", "table_name": "sessions", "kind": "r", "approx_rows": 5.0,
+         "column_count": 2, "schema_description": AIRTABLE_COMMENT, "quality": discovery.MATCH_DESCRIPTION,
+         "description": "Coding sessions and their hours."},
+    ],
+    "table_total": 5,
+    "columns": [
+        {"schema_name": "marts_hackatime", "table_name": "daily_activity", "column_name": "hackatime_hours",
+         "data_type": "numeric", "schema_description": None, "quality": discovery.MATCH_DESCRIPTION,
+         "description": "Coding hours that day, rounded to 0.01."},
+        {"schema_name": "base_app", "table_name": "ships", "column_name": "review_coding_hours",
+         "data_type": "numeric", "schema_description": "App mirror.", "quality": discovery.MATCH_WORD_START},
+    ],
+    "column_total": 2,
+}
+
+
+def test_search_catalog_ranks_name_matches_before_description_matches(monkeypatch):
+    text = _call(monkeypatch, "search_catalog", {"search": "coding hours"}, _search_db(PHRASE_RESULT))
+    lines = text.splitlines()
+    assert lines[:6] == [
+        "Tables matching 'coding hours' (5):",
+        # exact name first, then a word match, then all words in any order; a
+        # description match after every name match, even from a better tier
+        "  - base_app.coding_hours (table, ~5 rows, 2 cols) [core source]",
+        "  - base_app.HoursCoding (table, ~5 rows, 2 cols) [core source]",
+        "  - base_airtable_x.coding_hours_log (table, ~5 rows, 2 cols) [per-base sync]",
+        "  - marts_hackatime.daily_activity (view, ~1.8M rows, 6 cols) [mart] (description): "
+        "Coding hours per Hackatime user per day, from category = 'coding' heartbeats.",
+        "  - base_airtable_x.sessions (table, ~5 rows, 2 cols) [per-base sync] (description): "
+        "Coding sessions and their hours.",
+    ]
+    assert lines[7:10] == [
+        "Columns matching 'coding hours' (2):",
+        "  - base_app.ships.review_coding_hours numeric [core source]",
+        "  - marts_hackatime.daily_activity.hackatime_hours numeric [mart] (description): "
+        "Coding hours that day, rounded to 0.01.",
+    ]
+
+
+def test_search_catalog_cuts_long_descriptions():
+    row = dict(PHRASE_RESULT["tables"][0], description="word " * 100)
+    text, _ = discovery.format_search_reply(
+        "word", {"tables": [row], "table_total": 1, "columns": [], "column_total": 0},
+        limit=10, scope="", include_dlt=False,
+    )
+    line = text.splitlines()[1]
+    assert line.endswith("…")
+    assert len(line.split("(description): ")[1]) == discovery.SEARCH_DESCRIPTION_CHARS
+
+
+@pytest.mark.parametrize(
+    "search, name, words, phrase",
+    [
+        ("Approved projects", "approved_projects", ("approv", "project"), True),
+        ("approved_projects", "approved_projects", ("approv", "project"), False),
+        ("  coding   hours ", "coding_hours", ("coding", "hour"), True),
+        ("hours per day", "hours_per_day", ("hour", "day"), True),
+        ("first_name", "first_name", ("first", "name"), False),
+        ("users__emails", "users__emails", ("user", "email"), False),
+        ("countries", "countries", ("countr",), False),
+        ("of the", "of_the", ("of", "the"), True),  # only stopwords: keep them
+        ("ids", "ids", ("ids",), False),  # too short to stem
+        ("___", "___", (), False),
+    ],
+)
+def test_search_terms(search, name, words, phrase):
+    assert discovery.search_terms(search) == discovery.SearchTerms(name, words, phrase)
 
 
 # Search helpers in db.py

@@ -16,7 +16,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
-from discovery import CATALOG_SCHEMAS, DLT_COLUMNS, SchemaEntry
+from discovery import CATALOG_SCHEMAS, DLT_COLUMNS, MATCH_DESCRIPTION, SchemaEntry, search_terms
 
 logger = logging.getLogger(__name__)
 
@@ -1774,15 +1774,22 @@ class Database:
         include_dlt: bool = False,
         fetch_limit: int = SEARCH_FETCH_LIMIT,
     ) -> Dict[str, Any]:
-        """Find tables and columns by name across every visible schema.
+        """Find tables and columns by name or comment across every visible schema.
 
-        Case-insensitive substring match on the table or column name. Returns
-        ``{"tables": rows, "table_total": n, "columns": rows, "column_total": n}``.
-        Rows come roughly best first (marts, then curated base schemas, then the
-        per-base syncs, exact names first); at most ``fetch_limit`` of each are
-        fetched, the totals count every match. Hidden schemas are never searched;
-        dlt bookkeeping tables (_dlt_*) and columns (_dlt_id, ...) only with
-        ``include_dlt``.
+        Case-insensitive. A row matches (its ``quality``, discovery.MATCH_*) when its
+        name is the search, has a word starting with it or contains it, spaces read
+        as underscores ('approved projects' finds approved_projects); for a search
+        with spaces, when its name contains each word in any order or case
+        (ApprovedProject); or when its comment (the table's for a table, the
+        column's for a column) contains each word ('coding hours'). Words are
+        stemmed and stopwords dropped (discovery.search_terms). Returns
+        ``{"tables": rows, "table_total": n, "columns": rows, "column_total": n}``;
+        each row carries its ``description`` (the comment). Rows come roughly best
+        first (name matches before description matches, then marts, then curated
+        base schemas, then the per-base syncs, exact names first); at most
+        ``fetch_limit`` of each are fetched, the totals count every match. Hidden
+        schemas are never searched; dlt bookkeeping tables (_dlt_*) and columns
+        (_dlt_id, ...) only with ``include_dlt``.
         """
         search = _validate_search(search)
         if not search:
@@ -1797,14 +1804,20 @@ class Database:
         if schema_name is not None and is_hidden_schema(schema_name):
             return {"tables": [], "table_total": 0, "columns": [], "column_total": 0}
 
+        terms = search_terms(search)
         params = {
             "excluded": sorted(HIDDEN_SCHEMAS | {"pg_catalog", "information_schema", "pg_toast"}),
             "schema": schema_name,
             "prefix": like_pattern(prefix, contains=False) if prefix else None,
-            "pattern": like_pattern(search),
-            "exact": search.lower(),
-            "word": like_pattern(search, contains=False),
-            "word_inside": "%\\_" + like_pattern(search, contains=False),
+            "pattern": like_pattern(terms.name),
+            "exact": terms.name,
+            "word": like_pattern(terms.name, contains=False),
+            "word_inside": "%\\_" + like_pattern(terms.name, contains=False),
+            # Each word as a LIKE pattern; an empty array (a search of only '_' or '-')
+            # turns word matching off, since ILIKE ALL of nothing is true.
+            "words": [like_pattern(word) for word in terms.words],
+            "phrase": terms.phrase,
+            "description_quality": MATCH_DESCRIPTION,
             "include_dlt": include_dlt,
             "dlt_columns": sorted(DLT_COLUMNS),
             "catalog_schemas": sorted(CATALOG_SCHEMAS),
@@ -1845,12 +1858,18 @@ class Database:
             ) d ON true
         """
 
-        def quality(column: str) -> str:
+        has_words = "cardinality(%(words)s::text[]) > 0"
+
+        def quality(column: str, description: str) -> str:
+            """The discovery.MATCH_* a row matched by; NULL if it does not match."""
             return f"""
                 CASE
                     WHEN lower({column}) = %(exact)s THEN 0
                     WHEN {column} ILIKE %(word)s OR {column} ILIKE %(word_inside)s THEN 1
-                    ELSE 2
+                    WHEN {column} ILIKE %(pattern)s THEN 2
+                    WHEN %(phrase)s AND {has_words} AND {column} ILIKE ALL(%(words)s::text[]) THEN 3
+                    WHEN {has_words} AND {description} ILIKE ALL(%(words)s::text[])
+                    THEN %(description_quality)s
                 END
             """
 
@@ -1862,14 +1881,18 @@ class Database:
                    (SELECT COUNT(*) FROM pg_catalog.pg_attribute a
                     WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped) AS column_count,
                    d.description AS schema_description,
-                   {quality('c.relname')} AS quality,
+                   td.description AS description,
+                   m.quality,
                    COUNT(*) OVER () AS total
             FROM pg_catalog.pg_class c
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
             {schema_description}
+            LEFT JOIN pg_catalog.pg_description td
+              ON td.objoid = c.oid AND td.classoid = 'pg_catalog.pg_class'::regclass AND td.objsubid = 0
+            CROSS JOIN LATERAL (SELECT {quality('c.relname', 'td.description')} AS quality) m
             WHERE {scope}
-              AND c.relname ILIKE %(pattern)s
-            ORDER BY {schema_tier}, {quality('c.relname')}, n.nspname, c.relname
+              AND m.quality IS NOT NULL
+            ORDER BY m.quality >= %(description_quality)s, {schema_tier}, m.quality, n.nspname, c.relname
             LIMIT %(fetch_limit)s
         """
         columns_sql = f"""
@@ -1878,17 +1901,22 @@ class Database:
                    a.attname AS column_name,
                    pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
                    d.description AS schema_description,
-                   {quality('a.attname')} AS quality,
+                   cd.description AS description,
+                   m.quality,
                    COUNT(*) OVER () AS total
             FROM pg_catalog.pg_attribute a
             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
             {schema_description}
+            LEFT JOIN pg_catalog.pg_description cd
+              ON cd.objoid = c.oid AND cd.classoid = 'pg_catalog.pg_class'::regclass AND cd.objsubid = a.attnum
+            CROSS JOIN LATERAL (SELECT {quality('a.attname', 'cd.description')} AS quality) m
             WHERE {scope}
               AND a.attnum > 0 AND NOT a.attisdropped
-              AND a.attname ILIKE %(pattern)s
+              AND m.quality IS NOT NULL
               AND (%(include_dlt)s OR a.attname <> ALL(%(dlt_columns)s))
-            ORDER BY {schema_tier}, {quality('a.attname')}, n.nspname, c.relname, a.attnum
+            ORDER BY m.quality >= %(description_quality)s, {schema_tier}, m.quality,
+                     n.nspname, c.relname, a.attnum
             LIMIT %(fetch_limit)s
         """
         tables, _ = await self.execute_query_with_params(tables_sql, params, max_rows=fetch_limit)

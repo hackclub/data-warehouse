@@ -498,15 +498,78 @@ def format_tables_reply(
     return "\n".join(lines), len(page)
 
 
+# How a search_catalog row matched, best first (the ``quality`` column db.py returns).
+# 0-2 are the name matches search_catalog has always made; 3 and 4 let an ordinary
+# phrase find a table ("coding hours", "approved projects"). Every name match ranks
+# ahead of every description match.
+MATCH_EXACT = 0        # the name is the search (spaces read as underscores)
+MATCH_WORD_START = 1   # a word of the name starts with it
+MATCH_CONTAINS = 2     # the name contains it
+MATCH_ALL_WORDS = 3    # a phrase search: the name contains each word, in any order or case
+MATCH_DESCRIPTION = 4  # the table or column comment contains each word; the name does not match
+
+# Words a phrase search ignores when matching words one by one ("hours per day").
+SEARCH_STOPWORDS = frozenset({
+    "a", "an", "and", "at", "by", "for", "from", "in", "is", "of", "on", "or", "per", "the", "to", "with",
+})
+# Endings cut off a search word so "projects" finds "project" and "hours" finds "hour".
+# Words are matched as substrings, so the stem still finds the full word.
+_STEM_SUFFIXES = ("ies", "ing", "es", "ed", "s")
+_STEM_MIN_CHARS = 4
+
+
+@dataclass(frozen=True)
+class SearchTerms:
+    """A search_catalog search, read as a name and as words.
+
+    ``name``: the search lowercased, each run of spaces an underscore; matched as a
+    substring of table and column names, the way search_catalog always has.
+    ``words``: its words, stemmed, stopwords left out (unless that leaves none);
+    each must appear in a comment for a description match, and, when ``phrase``,
+    in a name for an all-words match.
+    ``phrase``: the search has spaces, so it was typed as words, not an identifier.
+    An identifier such as 'first_name' keeps its literal meaning and never matches
+    'firstxname' word by word.
+    """
+
+    name: str
+    words: tuple[str, ...]
+    phrase: bool
+
+
+def stem_word(word: str) -> str:
+    """``word`` less a plural or verb ending, if at least four letters remain."""
+    for suffix in _STEM_SUFFIXES:
+        if word.endswith(suffix) and len(word) - len(suffix) >= _STEM_MIN_CHARS:
+            return word[: -len(suffix)]
+    return word
+
+
+def search_terms(search: str) -> SearchTerms:
+    low = search.strip().lower()
+    words = _search_words(low)
+    kept = [w for w in words if w not in SEARCH_STOPWORDS] or words
+    stems = tuple(dict.fromkeys(stem_word(w) for w in kept))
+    return SearchTerms(
+        name=re.sub(r"\s+", "_", low),
+        words=stems,
+        phrase=bool(re.search(r"\s", low)),
+    )
+
+
 def _rank_catalog_rows(rows: list[dict]) -> list[dict]:
-    """Best first: by schema tier, then how well the name matches, root tables before
-    dlt child tables, then schema and table."""
+    """Best first: name matches before description matches, then by schema tier, then
+    how well the name matches, root tables before dlt child tables, then schema and table."""
     def key(item):
         index, row = item
         tier, _ = classify_schema(SchemaEntry(row["schema_name"], row.get("schema_description")))
+        quality = row.get("quality", MATCH_CONTAINS)
         # A dlt child table (parent__child) after the root tables.
         is_child = "__" in row["table_name"]
-        return (tier, row.get("quality", 2), is_child, row["schema_name"].lower(), row["table_name"].lower(), index)
+        return (
+            quality >= MATCH_DESCRIPTION, tier, quality, is_child,
+            row["schema_name"].lower(), row["table_name"].lower(), index,
+        )
 
     return [row for _, row in sorted(enumerate(rows), key=key)]
 
@@ -533,10 +596,16 @@ def format_search_reply(
 
     def header(kind: str, shown: int, total: int) -> str:
         if total == 0:
-            return f"No {kind}{where} with {search!r} in the name."
+            return f"No {kind}{where} matching {search!r} by name or description."
         if shown < total:
-            return f"{kind.capitalize()}{where} with {search!r} in the name (showing {shown} of {total}, best first):"
-        return f"{kind.capitalize()}{where} with {search!r} in the name ({total}):"
+            return f"{kind.capitalize()}{where} matching {search!r} (showing {shown} of {total}, best first):"
+        return f"{kind.capitalize()}{where} matching {search!r} ({total}):"
+
+    def matched_by(row: dict) -> str:
+        """Why a description match is listed: the start of its comment."""
+        if row.get("quality", MATCH_CONTAINS) < MATCH_DESCRIPTION:
+            return ""
+        return f" (description): {short_description(row.get('description'), SEARCH_DESCRIPTION_CHARS)}"
 
     lines = [header("tables", len(tables), table_total)]
     for row in tables:
@@ -544,13 +613,15 @@ def format_search_reply(
         if row.get("approx_rows") is not None:
             parts.append(f"{format_count(row['approx_rows'])} rows")
         parts.append(f"{row['column_count']} cols")
-        lines.append(f"  - {row['schema_name']}.{row['table_name']} ({', '.join(parts)}){_schema_tag(row)}")
+        lines.append(
+            f"  - {row['schema_name']}.{row['table_name']} ({', '.join(parts)}){_schema_tag(row)}{matched_by(row)}"
+        )
     lines.append("")
     lines.append(header("columns", len(columns), column_total))
     for row in columns:
         lines.append(
             f"  - {row['schema_name']}.{row['table_name']}.{row['column_name']} "
-            f"{row['data_type']}{_schema_tag(row)}"
+            f"{row['data_type']}{_schema_tag(row)}{matched_by(row)}"
         )
 
     notes = []
@@ -560,8 +631,9 @@ def format_search_reply(
     if not include_dlt:
         notes.append("dlt bookkeeping tables (_dlt_*) and columns (_dlt_id, _dlt_load_id, ...) are left out; pass include_dlt=true.")
     notes.append(
-        "Ranked: [mart], then [canonical source] and [core source], then per-base/per-program syncs, "
-        "then [secondary] copies."
+        "Ranked: name matches (exact names first), then (description) matches on the table or column "
+        "comment; within each, [mart], then [canonical source] and [core source], then "
+        "per-base/per-program syncs, then [secondary] copies."
     )
     lines.append("")
     lines.extend(notes)
@@ -569,6 +641,7 @@ def format_search_reply(
 
 
 SEARCH_DEFAULT_LIMIT = 30
+SEARCH_DESCRIPTION_CHARS = 80
 SEARCH_MAX_LIMIT = 200
 
 
