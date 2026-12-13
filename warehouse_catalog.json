@@ -1748,6 +1748,16 @@
       "dbt_schema": "moderation_analytics"
     },
     {
+      "name": "marts_one_off_timeline_experiment",
+      "layer": "marts",
+      "domain": "one_off_timeline_experiment",
+      "source": "postgres",
+      "status": "live",
+      "discoverable": true,
+      "access": "agents",
+      "comment": "One-off Macondo timeline experiment. Read events for source-linked project and participant history. Removable, outside dbt."
+    },
+    {
       "name": "marts_ops",
       "layer": "marts",
       "domain": "ops",

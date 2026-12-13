@@ -185,7 +185,9 @@ def test_named_phase2_targets():
         )
     }
     marts = sorted(s.name for s in SCHEMAS if s.layer == "marts" and s.exists_after_phase2)
-    assert len(marts) == 13 and "marts_ops" in marts
+    assert set(marts) == {m for _, _, m in wc.derived_marts_pairs()} | {
+        "marts_ops", "marts_one_off_timeline_experiment",
+    }
 
 
 def test_phase2_steps_split_warehouse_metadata_and_empty_public():
