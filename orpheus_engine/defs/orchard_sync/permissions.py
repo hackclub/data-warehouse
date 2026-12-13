@@ -186,14 +186,30 @@ def resolve_orchard_grants(
     projects: list[dict[str, Any]],
     databases: list[dict[str, Any]],
     target_schemas: Mapping[str, str] | None = None,
+    claimed: Mapping[str, frozenset[str]] | None = None,
 ) -> CollectedPermissions:
     """Resolve Orchard org/project memberships into deduplicated effective grants.
 
     ``target_schemas`` (database ID -> schema, ``current_target_schemas``) names the
-    schema each database really syncs into; a database not in it gets the name
-    discovery would derive.
+    schema each database really syncs into. A database not in it gets the name
+    discovery would give it: the derived name, unless another database pins or
+    syncs into that name, or the sync's records tie it to other databases only
+    (``claimed``, ``load_claimed_orchard_schemas``), as with a superseded copy;
+    then the derived name plus its own ID's first 8 characters
+    (``pinned_target_schema``).
     """
-    schemas = {**database_target_schemas(databases), **dict(target_schemas or {})}
+    from .cli import pinned_target_schema
+
+    known = dict(target_schemas or {})
+    schemas: dict[str, str | None] = {}
+    for db_id, derived in database_target_schemas(databases).items():
+        if db_id in known:
+            schemas[db_id] = known[db_id]
+        elif derived:
+            schemas[db_id] = pinned_target_schema(db_id, derived, known, claimed)
+        else:
+            schemas[db_id] = derived
+    schemas.update(known)
     projects_by_id = {str(p.get("id")): p for p in projects if p.get("id")}
     projects_by_org: dict[str, list[dict[str, Any]]] = {}
     for proj in projects:
@@ -347,6 +363,7 @@ def collect_orchard_grants(
     *,
     org_id: str | None = None,
     target_schemas: Mapping[str, str] | None = None,
+    claimed: Mapping[str, frozenset[str]] | None = None,
 ) -> CollectedPermissions:
     """Fetch orgs, members, projects and databases from the Orchard REST API and resolve grants.
 
@@ -367,7 +384,9 @@ def collect_orchard_grants(
         members_by_org[oid] = client.list_organization_members(oid)
         projects.extend(p for p in client.list_projects(org_id=oid) if _project_org_id(p) in ("", oid))
         databases.extend(d for d in client.list_databases(org_id=oid) if _database_org_id(d) in ("", oid))
-    return resolve_orchard_grants(organizations, members_by_org, projects, databases, target_schemas)
+    return resolve_orchard_grants(
+        organizations, members_by_org, projects, databases, target_schemas, claimed
+    )
 
 
 # --- Snapshot apply & orchestration ----------------------------------------------------
@@ -423,8 +442,13 @@ def sync_orchard_permissions(
     start_permission_run(conn, run_id, SOURCE_SYSTEM_ORCHARD, org_id)
     collected: CollectedPermissions | None = None
     try:
+        from .cli import load_claimed_orchard_schemas
+
         collected = collect_orchard_grants(
-            client, org_id=org_id, target_schemas=current_target_schemas(conn)
+            client,
+            org_id=org_id,
+            target_schemas=current_target_schemas(conn),
+            claimed=load_claimed_orchard_schemas(conn),
         )
         report = apply_permission_snapshot(
             conn,

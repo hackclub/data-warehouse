@@ -421,6 +421,34 @@ def test_grants_name_the_schema_the_database_syncs_into(world):
     assert by_db(moved)[CLEAN[0]] == CLEAN[2]
 
 
+def test_grants_for_an_unenrolled_database_skip_a_claimed_name(world):
+    """A database the sync has not enrolled, whose name derives to a superseded copy,
+    gets the suffixed name discovery would give it, so its grants never name the copy
+    (and still do not once the copy is dropped: the history keeps the claim)."""
+    newcomer = "f00dcafe-0000-4000-8000-000000000001"
+    orgs = [{"id": "org-1", "slug": "org"}]
+    members = {"org-1": [{"role": "owner", "status": "active", "user": {"id": "u1", "email": "owner@example.org"}}]}
+    projects = [{"id": "p1", "slug": "alpha", "organizationId": "org-1"}]
+    project = {"id": "p1", "slug": "alpha", "organizationId": "org-1"}
+    databases = [
+        {"id": CLEAN[0], "name": "main", "status": "ready", "projectId": "p1", "project": project},
+        # Derives to CLEAN[1], the copy CLEAN[0] left behind when it moved.
+        {"id": newcomer, "name": "alpha-db", "status": "ready", "projectId": "p1", "project": project},
+    ]
+    with world.admin() as conn:
+        targets = current_target_schemas(conn)
+        claimed = load_claimed_orchard_schemas(conn)
+    assert newcomer not in targets and claimed[CLEAN[1]] == frozenset({CLEAN[0]})
+
+    by_db = lambda c: {g.resource_id: g.target_schema for g in c.grants.values() if g.resource_type == "database"}  # noqa: E731
+    unguarded = by_db(resolve_orchard_grants(orgs, members, projects, databases, targets))
+    assert unguarded[newcomer] == CLEAN[1]
+    guarded = by_db(resolve_orchard_grants(orgs, members, projects, databases, targets, claimed))
+    assert guarded[CLEAN[0]] == CLEAN[2]
+    assert guarded[newcomer] == pinned_target_schema(newcomer, CLEAN[1], targets, claimed)
+    assert guarded[newcomer] == CLEAN[1] + "_f00dcafe"
+
+
 # --- warehouse-mcp's copy -----------------------------------------------------------------
 
 
