@@ -1,5 +1,6 @@
 """Postgres storage for MCP access control, OAuth grants, and audit records."""
 
+from collections.abc import Iterable
 import hashlib
 from uuid import uuid4
 
@@ -16,9 +17,28 @@ def digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def normalize_superadmin_emails(values: str | Iterable[str]) -> tuple[str, ...]:
+    """Parse and normalize one or more (optionally comma-separated) superadmin emails."""
+    raw_items = [values] if isinstance(values, str) else list(values)
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for item in raw_items:
+        if not isinstance(item, str):
+            raise TypeError("Superadmin email values must be strings")
+        for part in item.split(","):
+            email = part.strip().lower()
+            if email and email not in seen:
+                seen.add(email)
+                normalized.append(email)
+    return tuple(normalized)
+
+
 class AuthStore:
-    def __init__(self, dsn: str, superadmin_email: str):
-        self.superadmin_email = superadmin_email
+    def __init__(self, dsn: str, superadmin_emails: str | Iterable[str]):
+        self.superadmin_emails = normalize_superadmin_emails(superadmin_emails)
+        if not self.superadmin_emails:
+            raise ValueError("At least one superadmin email is required")
+        self._superadmin_email_list = list(self.superadmin_emails)
         self.pool = AsyncConnectionPool(
             dsn, open=False, min_size=1, max_size=5, timeout=5,
             kwargs={"row_factory": dict_row, "options": "-c statement_timeout=5000"},
@@ -78,7 +98,7 @@ class AuthStore:
                     first_name = %(first_name)s, last_name = %(last_name)s
                 WHERE subject = %(subject)s
             """, identity)
-            admin = identity["email"] == self.superadmin_email
+            admin = identity["email"] in self.superadmin_emails
             if flow["purpose"] == "admin":
                 if not admin:
                     return False
@@ -115,7 +135,7 @@ class AuthStore:
                 SELECT u.* FROM mcp_auth.users u JOIN mcp_auth.codes c USING (subject)
                 WHERE c.code_hash = %s FOR UPDATE OF u
             """, (digest(code),))).fetchone()
-            if not user or not (user["approved"] or user["email"] == self.superadmin_email):
+            if not user or not (user["approved"] or user["email"] in self.superadmin_emails):
                 return False
             consumed = await (await conn.execute("""
                 DELETE FROM mcp_auth.codes
@@ -174,7 +194,7 @@ class AuthStore:
                     "client_id": client_id,
                 })
                 return False
-            if not row["active"] or not (row["approved"] or row["email"] == self.superadmin_email):
+            if not row["active"] or not (row["approved"] or row["email"] in self.superadmin_emails):
                 return False
             if row["consumed_at"] is None:
                 await conn.execute(
@@ -201,14 +221,14 @@ class AuthStore:
             SELECT u.* FROM mcp_auth.sessions s JOIN mcp_auth.users u USING (subject)
             WHERE s.token_hash = %s AND s.purpose = %s AND s.resource = %s
                 AND s.expires_at > now()
-                AND (u.email = %s OR (s.purpose = 'mcp' AND u.approved))
-        """, (token_hash, purpose, resource, self.superadmin_email))
+                AND (u.email = ANY(%s) OR (s.purpose = 'mcp' AND u.approved))
+        """, (token_hash, purpose, resource, self._superadmin_email_list))
 
     async def users(self):
         async with self.pool.connection() as conn:
             return await (await conn.execute("""
-                SELECT * FROM mcp_auth.users WHERE email <> %s ORDER BY email, subject
-            """, (self.superadmin_email,))).fetchall()
+                SELECT * FROM mcp_auth.users WHERE NOT (email = ANY(%s)) ORDER BY email, subject
+            """, (self._superadmin_email_list,))).fetchall()
 
     async def email_invites(self):
         async with self.pool.connection() as conn:
@@ -227,9 +247,9 @@ class AuthStore:
             SELECT u.subject, u.email FROM mcp_auth.users u
             JOIN mcp_auth.sessions s USING (subject)
             WHERE s.token_hash = %s AND s.purpose = 'admin' AND s.resource = %s
-                AND s.expires_at > now() AND u.email = %s
+                AND s.expires_at > now() AND u.email = ANY(%s)
             FOR UPDATE OF u
-        """, (digest(token), resource, self.superadmin_email))).fetchone()
+        """, (digest(token), resource, self._superadmin_email_list))).fetchone()
         if not actor:
             return None
         # Check again while holding the identity lock. A concurrent logout
@@ -246,9 +266,9 @@ class AuthStore:
             if not actor:
                 return False
             user = await (await conn.execute("""
-                UPDATE mcp_auth.users SET approved = %s WHERE subject = %s AND email <> %s
+                UPDATE mcp_auth.users SET approved = %s WHERE subject = %s AND NOT (email = ANY(%s))
                 RETURNING email
-            """, (approved, subject, self.superadmin_email))).fetchone()
+            """, (approved, subject, self._superadmin_email_list))).fetchone()
             if not user:
                 return True
             if not approved:
@@ -270,10 +290,10 @@ class AuthStore:
             if invited:
                 changed = await conn.execute("""
                     INSERT INTO mcp_auth.email_invites (email)
-                    SELECT %s WHERE %s <> %s
+                    SELECT %s WHERE NOT (%s = ANY(%s))
                         AND NOT EXISTS (SELECT 1 FROM mcp_auth.users WHERE email = %s)
                     ON CONFLICT DO NOTHING
-                """, (email, email, self.superadmin_email, email))
+                """, (email, email, self._superadmin_email_list, email))
             else:
                 changed = await conn.execute("DELETE FROM mcp_auth.email_invites WHERE email = %s", (email,))
             if changed.rowcount:

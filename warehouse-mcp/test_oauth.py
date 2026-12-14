@@ -671,3 +671,207 @@ def test_security_headers_follow_the_public_origin(monkeypatch, public_url, send
         assert response.headers["strict-transport-security"] == "max-age=31536000; includeSubDomains"
     else:
         assert "strict-transport-security" not in response.headers
+
+
+@pytest.mark.parametrize(
+    "env_vars, expected",
+    [
+        ({"MCP_SUPERADMIN_EMAIL": "Admin@Example.Test"}, ("admin@example.test",)),
+        (
+            {"MCP_SUPERADMIN_EMAIL": " Admin1@Example.Test , , admin2@example.test, ADMIN1@example.test "},
+            ("admin1@example.test", "admin2@example.test"),
+        ),
+        (
+            {"MCP_SUPERADMIN_EMAILS": "admin1@example.test, admin2@example.test"},
+            ("admin1@example.test", "admin2@example.test"),
+        ),
+        (
+            {
+                "MCP_SUPERADMIN_EMAIL": "admin1@example.test",
+                "MCP_SUPERADMIN_EMAILS": " Admin2@Example.Test , admin1@example.test, admin3@example.test ",
+            },
+            ("admin1@example.test", "admin2@example.test", "admin3@example.test"),
+        ),
+    ],
+)
+def test_superadmin_email_env_parsing(monkeypatch, env_vars, expected):
+    monkeypatch.setenv("MCP_PUBLIC_URL", "http://localhost:3000")
+    monkeypatch.setenv("HACKCLUB_CLIENT_ID", "test-client")
+    monkeypatch.setenv("HACKCLUB_CLIENT_SECRET", "test-secret")
+    monkeypatch.setenv("MCP_AUTH_DATABASE_URL", "postgresql://localhost/unused")
+    monkeypatch.delenv("MCP_SUPERADMIN_EMAIL", raising=False)
+    monkeypatch.delenv("MCP_SUPERADMIN_EMAILS", raising=False)
+    for key, value in env_vars.items():
+        monkeypatch.setenv(key, value)
+
+    monkeypatch.setattr(oauth.httpx, "AsyncClient", MagicMock())
+    auth = oauth.OAuth()
+    assert auth.superadmin_emails == expected
+    assert auth.store.superadmin_emails == expected
+
+
+@pytest.mark.parametrize(
+    "env_vars",
+    [
+        {},
+        {"MCP_SUPERADMIN_EMAIL": ""},
+        {"MCP_SUPERADMIN_EMAIL": " , ,  "},
+        {"MCP_SUPERADMIN_EMAILS": "   , "},
+    ],
+)
+def test_superadmin_email_env_rejects_empty(monkeypatch, env_vars):
+    monkeypatch.setenv("MCP_PUBLIC_URL", "http://localhost:3000")
+    monkeypatch.setenv("HACKCLUB_CLIENT_ID", "test-client")
+    monkeypatch.setenv("HACKCLUB_CLIENT_SECRET", "test-secret")
+    monkeypatch.setenv("MCP_AUTH_DATABASE_URL", "postgresql://localhost/unused")
+    monkeypatch.delenv("MCP_SUPERADMIN_EMAIL", raising=False)
+    monkeypatch.delenv("MCP_SUPERADMIN_EMAILS", raising=False)
+    for key, value in env_vars.items():
+        monkeypatch.setenv(key, value)
+
+    with pytest.raises(RuntimeError, match="cannot be empty"):
+        oauth.OAuth()
+
+
+def test_auth_store_rejects_empty_superadmins():
+    with pytest.raises(ValueError, match="At least one superadmin email"):
+        oauth.AuthStore("postgresql://localhost/unused", " , ")
+    with pytest.raises(ValueError, match="At least one superadmin email"):
+        oauth.AuthStore("postgresql://localhost/unused", [])
+
+
+def test_multiple_superadmins_admin_access_protection_and_audit(auth_database, monkeypatch):
+    origin = "http://localhost:3000"
+    headers = {"Origin": origin}
+    callback = "http://127.0.0.1:6543/callback"
+    admin1_email = "admin1@example.test"
+    admin2_email = "admin2@example.test"
+    member_email = "member@example.test"
+    monkeypatch.setenv("MCP_PUBLIC_URL", origin)
+    monkeypatch.setenv("HACKCLUB_CLIENT_ID", "test-client")
+    monkeypatch.setenv("HACKCLUB_CLIENT_SECRET", "test-secret")
+    monkeypatch.setenv("MCP_SUPERADMIN_EMAIL", f" {admin1_email.upper()} ")
+    monkeypatch.setenv("MCP_SUPERADMIN_EMAILS", f" {admin2_email.upper()} , {admin1_email} ")
+    monkeypatch.setenv("MCP_AUTH_DATABASE_URL", auth_database)
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
+    jwk["kid"] = "oidc-multi-admin-key"
+    upstream_grants = {}
+
+    def hca(request):
+        if request.url.path == "/oauth/discovery/keys":
+            return httpx.Response(200, json={"keys": [jwk]})
+        fields = parse_qs(request.content.decode())
+        challenge, nonce, subject, email = upstream_grants.pop(fields["code"][0])
+        assert pkce(fields["code_verifier"][0]) == challenge
+        now = int(time.time())
+        id_token = jwt.encode({
+            "iss": oauth.ISSUER, "aud": "test-client", "iat": now, "exp": now + 60,
+            "nonce": nonce, "sub": subject, "email": email, "email_verified": True,
+            "given_name": "Example", "family_name": "Admin",
+        }, private_key, algorithm="RS256", headers={"kid": jwk["kid"]})
+        return httpx.Response(200, json={"id_token": id_token})
+
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(oauth.httpx, "AsyncClient", lambda **kw: async_client(
+        **kw, transport=httpx.MockTransport(hca),
+    ))
+    warehouse = MagicMock()
+    warehouse.check_auth_database_isolation = AsyncMock()
+    monkeypatch.setattr(server, "init_database", AsyncMock(return_value=warehouse))
+    monkeypatch.setattr(server, "close_database", AsyncMock())
+    monkeypatch.setattr(server, "session_manager", server.StreamableHTTPSessionManager(
+        app=server.mcp, stateless=True, json_response=True,
+    ))
+    db = MagicMock()
+    db.execute_query = AsyncMock(return_value=([{"n": 1}], ["n"]))
+    monkeypatch.setattr(server, "get_database", lambda: db)
+
+    with TestClient(server.create_app(), base_url=origin, follow_redirects=False) as client:
+        client_id = client.post("/register", json={"redirect_uris": [callback]}).json()["client_id"]
+        verifier = "c" * 43
+        mcp_params = {
+            "client_id": client_id, "redirect_uri": callback,
+            "code_challenge": pkce(verifier), "code_challenge_method": "S256",
+            "response_type": "code", "resource": origin,
+        }
+
+        def finish(login, subject, email):
+            assert login.status_code == 200
+            _, target_url = login.headers["Refresh"].split("url=", 1)
+            fields = parse_qs(urlsplit(target_url).query)
+            code = uuid4().hex
+            upstream_grants[code] = (fields["code_challenge"][0], fields["nonce"][0], subject, email)
+            return client.get("/oauth/callback", params={"state": fields["state"][0], "code": code})
+
+        def admin_login(subject, email):
+            client.cookies.clear()
+            login = client.post("/admin", data={"action": "login"}, headers=headers)
+            return finish(login, subject, email)
+
+        # Regular user signs in once (denied) so they appear in /admin Accounts.
+        assert finish(client.post("/authorize", data=mcp_params, headers=headers), "member", member_email).status_code == 403
+        assert admin_login("member", member_email).status_code == 403
+
+        # First superadmin signs in to /admin.
+        assert admin_login("admin1", admin1_email).status_code == 303
+        admin1_token = client.cookies.get(oauth.ADMIN_COOKIE)
+        assert admin1_token
+
+        # Second superadmin signs in to /admin and approves member + invites another user.
+        assert admin_login("admin2", admin2_email).status_code == 303
+        admin2_token = client.cookies.get(oauth.ADMIN_COOKIE)
+        assert admin2_token
+        admin_page = client.get("/admin")
+        assert admin_page.status_code == 200
+        assert member_email in admin_page.text
+        assert admin1_email not in admin_page.text
+        assert admin2_email not in admin_page.text
+
+        # Second superadmin approves member; audit attributes the change to admin2.
+        assert client.post("/admin", data={"action": "approve", "subject": "member"}, headers=headers).status_code == 303
+        # Superadmin cannot invite themselves or another superadmin.
+        assert client.post("/admin", data={"action": "invite_email", "email": admin1_email}, headers=headers).status_code == 303
+        assert client.post("/admin", data={"action": "invite_email", "email": admin2_email}, headers=headers).status_code == 303
+        # Superadmin cannot revoke another superadmin even via direct POST.
+        assert client.post("/admin", data={"action": "revoke", "subject": "admin1"}, headers=headers).status_code == 303
+
+        with psycopg.connect(auth_database) as conn:
+            assert conn.execute("SELECT count(*) FROM mcp_auth.email_invites").fetchone() == (0,)
+            audit_rows = conn.execute("""
+                SELECT record FROM mcp_auth.audit WHERE record->>'event' = 'mcp_access_changed'
+            """).fetchall()
+            assert len(audit_rows) == 1
+            assert audit_rows[0][0]["caller_subject"] == "admin2"
+            assert audit_rows[0][0]["caller_email"] == admin2_email
+            assert audit_rows[0][0]["target_subject"] == "member"
+            assert audit_rows[0][0]["approved"] is True
+
+        # Second superadmin can also obtain and refresh MCP tokens without explicit approval.
+        mcp_cb = finish(client.post("/authorize", data=mcp_params, headers=headers), "admin2", admin2_email)
+        assert mcp_cb.status_code == 303
+        auth_code = parse_qs(urlsplit(mcp_cb.headers["location"]).query)["code"][0]
+        token_resp = client.post("/token", data={
+            "grant_type": "authorization_code", "code": auth_code,
+            "code_verifier": verifier, "client_id": client_id, "redirect_uri": callback,
+        })
+        assert token_resp.status_code == 200
+        refresh_resp = client.post("/token", data={
+            "grant_type": "refresh_token",
+            "refresh_token": token_resp.json()["refresh_token"],
+            "client_id": client_id,
+        })
+        assert refresh_resp.status_code == 200
+
+        # Removing admin2 from configured superadmins immediately invalidates their admin session.
+        async def check_removed_superadmin():
+            narrowed = oauth.AuthStore(auth_database, [admin1_email])
+            await narrowed.open()
+            try:
+                assert await narrowed.session_user(admin1_token, "admin", origin) is not None
+                assert await narrowed.session_user(admin2_token, "admin", origin) is None
+            finally:
+                await narrowed.pool.close()
+
+        asyncio.run(check_removed_superadmin())

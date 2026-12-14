@@ -15,7 +15,7 @@ import jwt
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from auth_store import AuthStore, digest
+from auth_store import AuthStore, digest, normalize_superadmin_emails
 
 logger = logging.getLogger(__name__)
 ISSUER = "https://auth.hackclub.com"
@@ -113,11 +113,14 @@ class OAuth:
         self.secure = parsed.scheme == "https"
         self.client_id = os.environ["HACKCLUB_CLIENT_ID"]
         self.client_secret = os.environ["HACKCLUB_CLIENT_SECRET"]
-        self.superadmin_email = os.environ["MCP_SUPERADMIN_EMAIL"].strip().lower()
+        self.superadmin_emails = normalize_superadmin_emails((
+            os.environ.get("MCP_SUPERADMIN_EMAIL", ""),
+            os.environ.get("MCP_SUPERADMIN_EMAILS", ""),
+        ))
         dsn = os.environ["MCP_AUTH_DATABASE_URL"]
-        if not all((self.client_id, self.client_secret, self.superadmin_email, dsn)):
+        if not all((self.client_id, self.client_secret, self.superadmin_emails, dsn)):
             raise RuntimeError("Warehouse MCP auth configuration cannot be empty")
-        self.store = AuthStore(dsn, self.superadmin_email)
+        self.store = AuthStore(dsn, self.superadmin_emails)
         self.http = httpx.AsyncClient(timeout=10, follow_redirects=False)
 
     @property
@@ -316,9 +319,9 @@ class OAuth:
             allowed = await self.store.complete_login(identity, flow, credential, self.origin)
             if not allowed:
                 guidance = (
-                    "Sign in using the configured superadmin account."
+                    "Sign in using a configured superadmin account."
                     if flow["purpose"] == "admin"
-                    else "Ask the warehouse superadmin to approve your account, then sign in again."
+                    else "Ask a warehouse superadmin to approve your account, then sign in again."
                 )
                 response = page("Access required", f"<p>{guidance}</p>", 403)
             elif flow["purpose"] == "admin":
