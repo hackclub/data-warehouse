@@ -33,8 +33,8 @@ Names
 through ``orpheus_engine_dbt/macros/generate_schema_name.sql``),
 ``marts_<name>`` for the views over them (``marts_ops`` holds the freshness
 views), the hidden schemas as they are, and the exceptions in
-``phase2_exceptions`` (``finance_2026``: Fivetran cannot rename a live
-destination schema).
+``phase2_exceptions`` (``finance_2026``: compatibility views under Fivetran's
+old schema name, kept until their last reader switches to ``base_finance_2026``).
 
 Phase 3 (the derived layer) adds the ``derived_*`` schemas (status
 ``new_phase3``). ``scripts/derived_layer_cutover.py`` creates them with the
