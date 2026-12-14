@@ -227,7 +227,7 @@ class AuthStore:
     async def users(self):
         async with self.pool.connection() as conn:
             return await (await conn.execute("""
-                SELECT * FROM mcp_auth.users WHERE NOT (email = ANY(%s)) ORDER BY email, subject
+                SELECT * FROM mcp_auth.users WHERE email <> ALL(%s) ORDER BY email, subject
             """, (self._superadmin_email_list,))).fetchall()
 
     async def email_invites(self):
@@ -266,7 +266,7 @@ class AuthStore:
             if not actor:
                 return False
             user = await (await conn.execute("""
-                UPDATE mcp_auth.users SET approved = %s WHERE subject = %s AND NOT (email = ANY(%s))
+                UPDATE mcp_auth.users SET approved = %s WHERE subject = %s AND email <> ALL(%s)
                 RETURNING email
             """, (approved, subject, self._superadmin_email_list))).fetchone()
             if not user:
@@ -290,7 +290,7 @@ class AuthStore:
             if invited:
                 changed = await conn.execute("""
                     INSERT INTO mcp_auth.email_invites (email)
-                    SELECT %s WHERE NOT (%s = ANY(%s))
+                    SELECT %s WHERE %s <> ALL(%s)
                         AND NOT EXISTS (SELECT 1 FROM mcp_auth.users WHERE email = %s)
                     ON CONFLICT DO NOTHING
                 """, (email, email, self._superadmin_email_list, email))
