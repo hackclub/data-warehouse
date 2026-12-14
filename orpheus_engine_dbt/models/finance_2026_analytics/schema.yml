@@ -6,35 +6,37 @@ version: 2
 models:
   - name: major_gifts
     description: >
-      Major gifts from the finance team's 2026 sheet (finance_2026.major_gifts,
-      loaded by Fivetran), one row per sheet row with a donor and an amount
-      cell. amount is NULL when the cell is not a number (e.g. 'TBD').
+      Major gifts from the finance team's 2026 sheet (base_finance_2026.major_gifts,
+      synced by Dagster every 15 minutes), one row per sheet row with a donor
+      and an amount cell. amount is NULL when the cell is not a number (e.g. 'TBD').
     columns:
       - name: donor
         description: "The sheet's internal donor name."
       - name: amount
         description: "Gift amount in dollars, parsed from the sheet ($ and commas stripped); NULL when not numeric."
       - name: date
-        description: "Received date, else the date leadership flagged the gift (sheet dates parsed as US M/D/Y)."
+        description: "Received date (sheet dates parsed as US M/D/Y); NULL while awaiting receipt."
       - name: status
         description: "'Received' when the sheet has a received date, else 'Awaiting Receipt'."
       - name: country
         description: "The sheet's donor origin."
       - name: source_synced_at
-        description: "When Fivetran last wrote the row (_fivetran_synced)."
+        description: "When the sync last read the sheet (base_finance_2026.major_gifts._synced_at)."
 
   - name: metadata
     description: >
-      Freshness of the finance_2026 sheets: one row per source sheet with the
-      newest _fivetran_synced stamp. A sheet nobody edits keeps an older stamp
-      even while the connector runs.
+      Freshness of the finance sheets: one row per base_finance_2026 table
+      with the newest _synced_at, when the Dagster sync last read that sheet
+      (every 15 minutes while it succeeds, edited or not).
     columns:
       - name: source_table
-        description: "finance_2026 table: hcb_expense_reporting, major_gifts or monthly_finances."
+        description: "base_finance_2026 table: hcb_expense_reporting, major_gifts or monthly_finances."
       - name: last_materialized_at
         description: "When dbt last rebuilt this table."
+      - name: last_synced_at
+        description: "max(_synced_at) of the table: when the sync last read the sheet."
       - name: last_fivetran_synced_at
-        description: "max(_fivetran_synced) of the sheet: when its current data arrived."
+        description: "Same as last_synced_at, under the name used while Fivetran loaded the sheets (kept for readers that still use it)."
 
   - name: monthly_summary
     description: >

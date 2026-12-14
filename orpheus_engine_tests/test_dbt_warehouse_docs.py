@@ -373,6 +373,7 @@ def test_only_core_sources_opt_in_to_comments():
         "base_airtable_raw_all_bases",
         "base_airtable_unified_ysws_projects_db",
         "base_auth",
+        "base_finance_2026",
         "base_hackatime",
         "base_hackatime_legacy",
         "base_hcb",

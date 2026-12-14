@@ -219,6 +219,14 @@ ZOOM_SELECTION = dg.AssetSelection.groups("zoom")
 HCB_MIRROR_ASSET_KEY = dg.AssetKey("hcb_warehouse_mirror")
 HCB_MIRROR_SELECTION = dg.AssetSelection.assets(HCB_MIRROR_ASSET_KEY)
 
+# The finance team's 2026 Google Sheets (orpheus_engine/defs/finance_sheets ->
+# base_finance_2026) on their own 15-minute job, which replaced the Fivetran
+# connector. Not in the frequent job with the finance dbt models: a sheet that
+# cannot be read (a renamed header, text in a number column) then fails only
+# this sync, and the models keep rebuilding from the last good load.
+FINANCE_SHEETS_ASSET_KEY = dg.AssetKey("finance_2026_sheets_sync")
+FINANCE_SHEETS_SELECTION = dg.AssetSelection.assets(FINANCE_SHEETS_ASSET_KEY)
+
 # The 15-minute jobs opt out of the instance-wide automatic run retry
 # (docker_deploy/dagster.yaml run_retries). Their next tick is at most 15 minutes
 # away, so a retry gains little. And when run monitoring kills a run at its
@@ -243,6 +251,7 @@ NO_AUTO_RETRY_TAGS = {"dagster/max_retries": "0"}
 #   dbt:           2 min to 2 h inside all-assets -> 4 h cap (under its 6 h cadence)
 #   hcb_mirror:    98-103 s inside all-assets -> 40 min cap (above the 30 min
 #                  HCB source statement_timeout, so Postgres ends a stuck read first)
+#   finance_sheets: three small Sheets reads, seconds -> 15 min cap
 #   all_assets:    takes hours                -> 6 h cap (its own cadence)
 # ---------------------------------------------------------------------------
 
@@ -262,6 +271,7 @@ materialize_all_assets_job = dg.define_asset_job(
         - ZOOM_SELECTION
         - DBT_SELECTION
         - HCB_MIRROR_SELECTION
+        - FINANCE_SHEETS_SELECTION
     ),
     tags={
         "dagster/max_runtime": "21600",  # 6 h
@@ -409,7 +419,29 @@ hcb_mirror_15min_schedule = _make_skip_if_running_schedule(
     default_status=dg.DefaultScheduleStatus.RUNNING,
 )
 
-# 11. Wrap in a Definitions so Dagster can find it
+# 11. Finance sheets job and schedule (every 15 minutes, its own job; see
+# FINANCE_SHEETS_SELECTION). Ticks at :07/:22/:37/:52, clear of the :00/:15/:30/:45
+# jobs, HCB :02/:17/:32/:47, hackatime :10, project search :50 and the purge :40,
+# so the frequent job's finance models (:00/:15/...) read a load at most 8 minutes old.
+materialize_finance_sheets_job = dg.define_asset_job(
+    name="materialize_finance_sheets_job",
+    selection=FINANCE_SHEETS_SELECTION,
+    tags={
+        "dagster/max_runtime": "900",  # 15 min
+        "orpheus/serial-job": "materialize_finance_sheets_job",
+        **NO_AUTO_RETRY_TAGS,
+    },
+)
+
+finance_sheets_15min_schedule = _make_skip_if_running_schedule(
+    name="finance_sheets_15min_schedule",
+    job=materialize_finance_sheets_job,
+    cron_schedule="7,22,37,52 * * * *",
+    # It replaces the Fivetran connector, so it must start on deploy.
+    default_status=dg.DefaultScheduleStatus.RUNNING,
+)
+
+# 12. Wrap in a Definitions so Dagster can find it
 defs = dg.Definitions(
     jobs=[
         materialize_all_assets_job,
@@ -420,6 +452,7 @@ defs = dg.Definitions(
         materialize_zoom_job,
         materialize_dbt_job,
         materialize_hcb_mirror_job,
+        materialize_finance_sheets_job,
     ],
     schedules=[
         materialize_all_assets_schedule,
@@ -430,5 +463,6 @@ defs = dg.Definitions(
         zoom_daily_schedule,
         dbt_6h_schedule,
         hcb_mirror_15min_schedule,
+        finance_sheets_15min_schedule,
     ],
 )

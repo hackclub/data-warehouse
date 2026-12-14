@@ -20,6 +20,7 @@ import orpheus_engine.defs.zoom.definitions as zoom_defs
 import orpheus_engine.defs.highway_github.definitions as highway_github_defs
 import orpheus_engine.defs.fillout.definitions as fillout_defs
 import orpheus_engine.defs.freshness.definitions as freshness_defs
+import orpheus_engine.defs.finance_sheets.definitions as finance_sheets_defs
 import orpheus_engine.defs.orchard_sync.definitions as orchard_sync_defs
 import orpheus_engine.defs.quickbooks_online.definitions as quickbooks_defs
 import orpheus_engine.defs.janitor.definitions as janitor_defs
@@ -63,6 +64,7 @@ def _build_definitions() -> dg.Definitions:
         highway_github_defs.defs,
         fillout_defs.defs,
         freshness_defs.defs,
+        finance_sheets_defs.defs,
         quickbooks_defs.defs,
         janitor_defs.defs,
         integrity_defs.defs,

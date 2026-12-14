@@ -148,11 +148,19 @@ def test_phase2_naming_rules(schema):
 def test_phase2_exceptions():
     exceptions = DOCUMENT["phase2_exceptions"]
     assert set(exceptions) == {"finance_2026", "public"}
+    # finance_2026 keeps Fivetran's name only as compatibility views over
+    # base_finance_2026 (scripts/finance_2026_cutover.py), until its last reader switches.
     finance = BY_NAME["finance_2026"]
-    assert (finance.source, finance.status, finance.previous_name) == ("fivetran", "live", None)
-    assert "Fivetran" in finance.phase2_note
+    assert (finance.layer, finance.source, finance.status, finance.previous_name) == ("marts", "dagster", "live", None)
+    assert "base_finance_2026" in finance.comment and "base_finance_2026" in finance.phase2_note
+    base = BY_NAME["base_finance_2026"]
+    assert (base.layer, base.source, base.status, base.previous_name) == ("base", "dagster", "live", None)
+
+
+def test_no_fivetran_connector_writes_the_warehouse():
+    """Fivetran is retired (2026-12): every schema it wrote is a frozen snapshot."""
     live_fivetran = [s.name for s in SCHEMAS if s.source == "fivetran" and s.status == "live"]
-    assert live_fivetran == ["finance_2026"]
+    assert live_fivetran == []
 
 
 def test_dropped_legacy_unified_ysws_snapshot_is_gone():
@@ -186,7 +194,7 @@ def test_named_phase2_targets():
     }
     marts = sorted(s.name for s in SCHEMAS if s.layer == "marts" and s.exists_after_phase2)
     assert set(marts) == {m for _, _, m in wc.derived_marts_pairs()} | {
-        "marts_ops", "marts_one_off_timeline_experiment",
+        "marts_ops", "marts_one_off_timeline_experiment", "finance_2026",
     }
 
 

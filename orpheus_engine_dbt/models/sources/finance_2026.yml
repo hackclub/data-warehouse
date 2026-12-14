@@ -1,12 +1,92 @@
 version: 2
 
+# The finance team's 2026 Google Sheets, copied every 15 minutes by the Dagster
+# asset finance_2026_sheets_sync (orpheus_engine/defs/finance_sheets) since
+# 2026-12, when it replaced the Fivetran connector that wrote finance_2026.
+# Column names are the sheet headers as Fivetran named them. Descriptions here
+# become Postgres comments on base_finance_2026.* (macros/warehouse_docs.sql).
+# They are public.
 sources:
   - name: finance_2026
-    schema: finance_2026
+    schema: base_finance_2026
+    meta: {warehouse_docs: true}
     tables:
       - name: major_gifts
-        description: "Major gifts tracking for 2026 fundraising."
+        description: >
+          Major gifts and pledges from the finance team's 2026 sheet, one row per
+          sheet row that has any value. Every column is text as the sheet shows
+          it: dates are M/D/YYYY or M/D/YY, amount is a bare number or text such
+          as 'TBD'. Parse before comparing (marts_finance_2026.major_gifts does).
+        meta: {dagster: {asset_key: ['finance_2026_sheets_sync']}}
+        columns:
+          - name: _row
+            description: "Position under the sheet's header row (1 = first row below it); stable while rows are not inserted above."
+          - name: hcb_owner
+            description: "Who on the team owns the gift."
+          - name: donation_expected_at
+            description: "When the gift is expected or due (text date)."
+          - name: internal_name
+            description: "The team's name for the donor."
+          - name: legal_name
+            description: "The donor's legal name, when recorded."
+          - name: amount
+            description: "Gift amount in dollars as text (a bare number, or text such as 'TBD')."
+          - name: received_at
+            description: "When the gift was received (text date); NULL while awaiting receipt."
+          - name: donor_origin
+            description: "The donor's country or region."
+          - name: notes
+            description: "Free-text notes."
+          - name: _synced_at
+            description: "When the sync read the sheet (the same for every row of a load). max(_synced_at) is when the table was last confirmed current."
+
       - name: monthly_finances
-        description: "Monthly finance summaries (expenses, other revenue, HQ interest)."
+        description: >
+          One row per month from the finance team's 2026 sheet: total expenses,
+          other revenue, HQ interest, cash and runway. Money columns are dollars
+          (double precision); a month not filled in yet has NULLs.
+        meta: {dagster: {asset_key: ['finance_2026_sheets_sync']}}
+        columns:
+          - name: _row
+            description: "Position under the sheet's header row (1 = first month)."
+          - name: month
+            description: "Month label as the sheet shows it, e.g. 'Jan 2026' (to_date(month, 'Mon YYYY'))."
+          - name: expenses
+            description: "Total Hack Club expenses that month."
+          - name: revenue_hq_interest
+            description: "Interest earned on HQ cash that month."
+          - name: revenue_other
+            description: "Other revenue that month."
+          - name: cash_hack_club
+            description: "Hack Club's own cash at month end."
+          - name: cash_fiscally_sponsored_groups
+            description: "Cash held for fiscally sponsored groups at month end."
+          - name: cash_total
+            description: "Total cash at month end (Hack Club and fiscally sponsored groups)."
+          - name: hack_club_runway_months_
+            description: "Hack Club's runway in months, as the sheet computes it."
+          - name: hack_club_projected_2026_spend_at_current_rate
+            description: "Projected 2026 spend at the current rate (a summary figure on the first rows)."
+          - name: notes
+            description: "The sheet's notes column (usually empty)."
+          - name: _synced_at
+            description: "When the sync read the sheet (the same for every row of a load)."
+
       - name: hcb_expense_reporting
-        description: "HCB expense reporting with interest and grant revenue."
+        description: >
+          One row per month from the HCB expense reporting sheet: HCB expenses,
+          bank interest and grant revenue, in dollars (double precision).
+        meta: {dagster: {asset_key: ['finance_2026_sheets_sync']}}
+        columns:
+          - name: _row
+            description: "Position under the sheet's header row (1 = first month)."
+          - name: month
+            description: "Month label as the sheet shows it, e.g. 'Jan 2026'."
+          - name: hcb_expenses
+            description: "HCB's expenses that month."
+          - name: hcb_revenue_from_bank_interest
+            description: "HCB revenue from bank interest that month."
+          - name: hcb_revenue_from_grants
+            description: "HCB revenue from grants that month; NULL when none."
+          - name: _synced_at
+            description: "When the sync read the sheet (the same for every row of a load)."

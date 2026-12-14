@@ -238,6 +238,7 @@ class TestJobGuardrails:
             "zoom_daily_schedule",
             "dbt_6h_schedule",
             "hcb_mirror_15min_schedule",
+            "finance_sheets_15min_schedule",
         }
 
     def test_zoom_daily_schedule_runs_at_0010_utc_and_skips_when_running(self):

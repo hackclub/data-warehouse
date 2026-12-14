@@ -1,8 +1,7 @@
 """Per-asset and per-schema warehouse freshness tables and live SQL views.
 
 Materializes ``ops.asset_sync_status`` (hidden) from Dagster's latest
-successful ``ASSET_MATERIALIZATION`` timestamps (plus the newest
-``_fivetran_synced`` stamp of each live Fivetran schema, one row per native
+successful ``ASSET_MATERIALIZATION`` timestamps (plus one row per native
 ``base_airtable_*`` / ``base_orchard_*`` schema from the Dagster-native syncs'
 own state tables (``ops.airtable_sync_state`` / ``ops.airtable_sync_table_status``
 and ``ops.orchard_sync_state`` / ``ops.orchard_sync_table_status``), and
@@ -66,6 +65,7 @@ FRESHNESS_VIEW = f"{FRESHNESS_SCHEMA}.mirror_freshness"
 # raw `base_hcb` schema only; the dbt models built on it keep their own rows and cadence.
 _SCHEDULED_JOB_CADENCES: tuple[tuple[str, int, int], ...] = (
     ("hcb_mirror_15min_schedule", 15, 30),
+    ("finance_sheets_15min_schedule", 15, 60),
     ("frequent_15min_schedule", 15, 60),
     ("unified_ysws_15min_schedule", 15, 60),
     ("hackatime_dau_hourly_schedule", 120, 360),
@@ -103,6 +103,7 @@ _GROUP_TO_SCHEMA: dict[str, tuple[str, str]] = {
 _EXPLICIT_ASSET_TO_SCHEMA: dict[str, tuple[str, str]] = {
     "airtable_audit_log_events": ("base_airtable_audit_logs", "api"),
     "airtable_enterprise_users": ("base_airtable_users", "api"),
+    "finance_2026_sheets_sync": ("base_finance_2026", "api"),
     "loops_audience": ("base_loops", "dlt"),
     "loops_audience_mailing_lists_to_warehouse": ("base_loops", "api"),
     "loops_campaigns_to_warehouse": ("base_loops", "api"),
@@ -129,48 +130,19 @@ _KNOWN_UNTRACKED_REASONS: dict[str, str] = {
     "ops": "Hidden internal schema: dlt staging tables and sync bookkeeping (not data)",
     "private": "Hidden internal schema: sync credentials (not data)",
     "internal": "Hidden internal schema: Postgres extensions (not data)",
+    "finance_2026": (
+        "Replaced by base_finance_2026 (the Fivetran finance sheets connector was retired 2026-12): "
+        "compatibility views over base_finance_2026 under the old names, kept until the 2026 "
+        "leadership dashboard reads base_finance_2026; its freshness is base_finance_2026's"
+    ),
 }
-
-# Fivetran connectors that still sync. Fivetran's own _fivetran_log stopped on
-# 2026-07-19 (and is dropped), so freshness comes from the data itself: Fivetran
-# stamps every row it writes with _fivetran_synced, and the Google Sheets
-# connector rewrites a whole sheet when it changes. Every other schema with
-# _fivetran_synced columns is a paused snapshot.
-LIVE_FIVETRAN_SCHEMAS: tuple[str, ...] = ("finance_2026",)
-
-_FIVETRAN_CADENCE_MINUTES = 360
-_FIVETRAN_STALE_MINUTES = 1440
-
-
-def fivetran_synced_sql(tables: Sequence[tuple[str, str]]) -> str:
-    """SQL for MAX(_fivetran_synced) per schema over the given (schema, table) pairs."""
-    if not tables:
-        raise ValueError("no Fivetran tables")
-    parts = [
-        f"SELECT {_sql_literal(schema)} AS schema_name, MAX(_fivetran_synced) AS last_synced "
-        f"FROM {_sql_ident(schema)}.{_sql_ident(table)}"
-        for schema, table in sorted(tables)
-    ]
-    return (
-        "SELECT schema_name, MAX(last_synced) FROM (\n"
-        + "\nUNION ALL\n".join(parts)
-        + "\n) t GROUP BY schema_name"
-    )
-
-
-def _sql_ident(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
-
-
-def _sql_literal(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
 
 
 @dataclass(frozen=True)
 class AssetFreshnessSpec:
     schema_name: str
     asset_key: str  # slash-joined for multi-part keys (e.g. "unified_analytics/events")
-    sync_type: str  # sling | dlt | api | dbt | fivetran | airtable_sync | orchard_sync | untracked
+    sync_type: str  # sling | dlt | api | dbt | airtable_sync | orchard_sync | untracked
     schedule_name: str
     expected_cadence_minutes: int
     stale_after_minutes: int
@@ -565,7 +537,7 @@ def fetch_latest_materializations(
     specs: Sequence[AssetFreshnessSpec],
 ) -> dict[str, datetime | None]:
     """Query Dagster for the latest successful materialization UTC time per asset_key."""
-    dagster_specs = [s for s in specs if s.tracking_status == "tracked" and s.sync_type != "fivetran"]
+    dagster_specs = [s for s in specs if s.tracking_status == "tracked"]
     asset_keys = [spec.dagster_asset_key() for spec in dagster_specs]
     if not asset_keys:
         return {}
@@ -986,9 +958,10 @@ def discover_warehouse_extra_specs(
     tracked_schemas: set[str],
 ) -> tuple[list[AssetFreshnessSpec], dict[str, datetime | None]]:
     """Inspect the warehouse Postgres read-only for:
-    1. Native per-base Airtable and per-database Orchard schemas (their sync state tables),
-    2. Live Fivetran schemas (LIVE_FIVETRAN_SCHEMAS: MAX(_fivetran_synced) over their tables), and
-    3. Any remaining non-system schemas with tables, recorded explicitly as untracked.
+    1. Native per-base Airtable and per-database Orchard schemas (their sync state tables), and
+    2. Any remaining non-system schemas with tables, recorded explicitly as untracked (no
+       Fivetran connector writes the warehouse since 2026-12: a schema with _fivetran_synced
+       columns is a frozen snapshot).
     """
     extra_specs: list[AssetFreshnessSpec] = []
     extra_times: dict[str, datetime | None] = {}
@@ -1007,28 +980,6 @@ def discover_warehouse_extra_specs(
             """
         )
         all_schemas = [row[0] for row in cur.fetchall()]
-
-        # 2. Live Fivetran schemas: newest _fivetran_synced over their tables.
-        cur.execute(
-            """
-            SELECT c.table_schema, c.table_name
-            FROM information_schema.columns c
-            JOIN information_schema.tables t
-              ON t.table_schema = c.table_schema AND t.table_name = c.table_name
-            WHERE c.column_name = '_fivetran_synced'
-              AND t.table_type = 'BASE TABLE'
-              AND c.table_schema = ANY(%s)
-            ORDER BY 1, 2
-            """,
-            (list(LIVE_FIVETRAN_SCHEMAS),),
-        )
-        live_fivetran_tables = [(row[0], row[1]) for row in cur.fetchall()]
-
-        fivetran_schemas: dict[str, tuple[bool, datetime | None]] = {}
-        if live_fivetran_tables:
-            cur.execute(fivetran_synced_sql(live_fivetran_tables))
-            for sch, last_sync in cur.fetchall():
-                fivetran_schemas[sch] = (False, last_sync)
 
         # Also identify legacy Fivetran-created schemas via _fivetran_synced column.
         cur.execute(
@@ -1059,37 +1010,7 @@ def discover_warehouse_extra_specs(
     for schema_name in all_schemas:
         if schema_name in seen:
             continue
-        if schema_name in fivetran_schemas:
-            all_paused, last_sync = fivetran_schemas[schema_name]
-            asset_key = f"fivetran/{schema_name}"
-            if all_paused:
-                extra_specs.append(
-                    AssetFreshnessSpec(
-                        schema_name=schema_name,
-                        asset_key=asset_key,
-                        sync_type="fivetran",
-                        schedule_name="fivetran_paused",
-                        expected_cadence_minutes=0,
-                        stale_after_minutes=0,
-                        tracking_status="untracked",
-                        untracked_reason="Paused Fivetran connector (historical snapshot)",
-                    )
-                )
-            else:
-                extra_specs.append(
-                    AssetFreshnessSpec(
-                        schema_name=schema_name,
-                        asset_key=asset_key,
-                        sync_type="fivetran",
-                        schedule_name="fivetran",
-                        expected_cadence_minutes=_FIVETRAN_CADENCE_MINUTES,
-                        stale_after_minutes=_FIVETRAN_STALE_MINUTES,
-                        tracking_status="tracked",
-                    )
-                )
-                extra_times[asset_key] = last_sync
-            seen.add(schema_name)
-        elif schema_name in fivetran_synced_schemas:
+        if schema_name in fivetran_synced_schemas and schema_name not in _KNOWN_UNTRACKED_REASONS:
             extra_specs.append(
                 AssetFreshnessSpec(
                     schema_name=schema_name,
@@ -1106,7 +1027,7 @@ def discover_warehouse_extra_specs(
         else:
             reason = _KNOWN_UNTRACKED_REASONS.get(schema_name) or orphan_reasons.get(
                 schema_name,
-                "Not tracked by a scheduled Dagster mirror or Fivetran connector (freshness unknown)",
+                "Not tracked by a scheduled Dagster mirror (freshness unknown)",
             )
             extra_specs.append(
                 AssetFreshnessSpec(
@@ -1157,7 +1078,7 @@ FRESHNESS_VIEW_DESCRIPTIONS: dict[str, str] = {
 _SHARED_COLUMN_DESCRIPTIONS: dict[str, str] = {
     "schema_name": "Warehouse schema (Postgres namespace) the data lands in.",
     "sync_type": (
-        "How the data arrives: sling, dlt, api, dbt, fivetran, airtable_sync "
+        "How the data arrives: sling, dlt, api, dbt, airtable_sync "
         "(native per-base Airtable sync), orchard_sync (native per-database "
         "Orchard sync) or untracked."
     ),

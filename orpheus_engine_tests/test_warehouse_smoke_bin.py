@@ -313,6 +313,5 @@ def test_smoke_assets_exist_in_the_frequent_job_one_per_engine():
     # Each smoke asset's in-job parents are in the subset, so the run needs nothing else.
     selected = set(found)
     assert found["stardance_ahoy_warehouse_mirror"]["parents"] == []
-    assert found["finance_2026_analytics/metadata"]["parents"] == [] or all(
-        parent.startswith("finance_2026/") for parent in found["finance_2026_analytics/metadata"]["parents"]
-    )
+    # Its only upstream is the finance sheets sync, which runs in its own job.
+    assert found["finance_2026_analytics/metadata"]["parents"] in ([], ["finance_2026_sheets_sync"])

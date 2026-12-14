@@ -45,7 +45,7 @@
     "private"
   ],
   "phase2_exceptions": {
-    "finance_2026": "Live Fivetran destination; Fivetran cannot rename it in place.",
+    "finance_2026": "Compatibility views under Fivetran's old schema name, kept until their last reader switches to base_finance_2026.",
     "public": "Postgres's default schema."
   },
   "schemas": [
@@ -657,6 +657,16 @@
       "discoverable": true,
       "access": "agents",
       "comment": "Fillout form submissions."
+    },
+    {
+      "name": "base_finance_2026",
+      "layer": "base",
+      "domain": "finance_2026",
+      "source": "dagster",
+      "status": "live",
+      "discoverable": true,
+      "access": "agents",
+      "comment": "The finance team's 2026 Google Sheets (major gifts, monthly finances, HCB expense reporting), read every 15 minutes by the Dagster asset finance_2026_sheets_sync. Fivetran's column names; _row is the position under the header, _synced_at when the sheet was read."
     },
     {
       "name": "base_forge",
@@ -1496,7 +1506,7 @@
       "status": "new_phase3",
       "discoverable": true,
       "access": "agents",
-      "comment": "Tables behind the marts_finance_2026 views (dbt models finance_2026_analytics/*). 2026 finance rollups (major gifts, monthly summary) and sheet freshness from finance_2026. Query marts_finance_2026; dbt rebuilds these tables each run.",
+      "comment": "Tables behind the marts_finance_2026 views (dbt models finance_2026_analytics/*). 2026 finance rollups (major gifts, monthly summary) and sheet freshness from base_finance_2026. Query marts_finance_2026; dbt rebuilds these tables each run.",
       "dbt_schema": "finance_2026_analytics"
     },
     {
@@ -1622,14 +1632,14 @@
     },
     {
       "name": "finance_2026",
-      "layer": "base",
+      "layer": "marts",
       "domain": "finance_2026",
-      "source": "fivetran",
+      "source": "dagster",
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "2026 finance Google Sheets (major gifts, monthly finances, HCB expense reporting), loaded by Fivetran. Freshness is MAX(_fivetran_synced).",
-      "phase2_note": "Fivetran exception: the live connector writes this schema and Fivetran cannot rename a destination schema in place, so it keeps its name until Dagster syncs these sheets itself."
+      "comment": "Compatibility views over base_finance_2026 with the Fivetran tables' names and columns (_fivetran_synced is _synced_at; the dropped legacy columns are NULL), for readers that have not switched yet. Query base_finance_2026 or marts_finance_2026 instead.",
+      "phase2_note": "Fivetran wrote this schema until 2026-12 and could not rename it. scripts/finance_2026_cutover.py replaced its tables with views over base_finance_2026; drop it once the 2026 leadership dashboard reads base_finance_2026."
     },
     {
       "name": "internal",
@@ -1660,7 +1670,7 @@
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "2026 finance rollups (major gifts, monthly summary) and sheet freshness from finance_2026. Views over derived_finance_2026.",
+      "comment": "2026 finance rollups (major gifts, monthly summary) and sheet freshness from base_finance_2026. Views over derived_finance_2026.",
       "dbt_schema": "finance_2026_analytics"
     },
     {

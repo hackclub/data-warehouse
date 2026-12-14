@@ -102,6 +102,9 @@ def test_derived_cadence_matches_actual_dagster_job_selection():
         "hcb_mirror_15min_schedule": schedules.HCB_MIRROR_SELECTION.resolve(
             asset_graph, allow_missing=True
         ),
+        "finance_sheets_15min_schedule": schedules.FINANCE_SHEETS_SELECTION.resolve(
+            asset_graph, allow_missing=True
+        ),
     }
 
     specs = build_asset_specs(defs_mod.defs)
@@ -413,40 +416,44 @@ def test_changing_a_description_changes_the_ddl_hash(monkeypatch):
     assert fresh._view_ddl_comment(FRESHNESS_VIEW) != before
 
 
-def test_live_fivetran_freshness_reads_fivetran_synced_not_the_dead_log(server):
-    """finance_2026 freshness is MAX(_fivetran_synced); _fivetran_log is never read."""
-    from orpheus_engine.defs.freshness.definitions import LIVE_FIVETRAN_SCHEMAS
+def test_no_fivetran_schema_is_tracked_and_finance_2026_points_at_its_replacement(server):
+    """Fivetran is retired: a schema with _fivetran_synced columns is a frozen snapshot,
+    _fivetran_log is never read, and finance_2026 (compatibility views, or Fivetran's
+    tables before the cutover) is untracked with a pointer to base_finance_2026."""
+    from orpheus_engine.defs.freshness import definitions as fresh
 
-    assert LIVE_FIVETRAN_SCHEMAS == ("finance_2026",)
-    newest = datetime(2026, 12, 9, 5, 1, 15, tzinfo=timezone.utc)
+    assert not hasattr(fresh, "LIVE_FIVETRAN_SCHEMAS")
     with server.admin() as conn:
         with conn.cursor() as cur:
             cur.execute("CREATE SCHEMA IF NOT EXISTS finance_2026")
-            for table, synced in (
-                ("hcb_expense_reporting", newest),
-                ("major_gifts", newest - timedelta(hours=8)),
-                ("monthly_finances", newest - timedelta(days=9)),
-            ):
-                cur.execute(f"CREATE TABLE IF NOT EXISTS finance_2026.{table} (_row bigint, _fivetran_synced timestamptz)")
-                cur.execute(f"INSERT INTO finance_2026.{table} VALUES (1, %s)", (synced,))
+            cur.execute("CREATE TABLE IF NOT EXISTS finance_2026.major_gifts (_row bigint, _fivetran_synced timestamptz)")
+            cur.execute("INSERT INTO finance_2026.major_gifts VALUES (1, now())")
             # A paused snapshot with the same column, and a stale log that must be ignored.
             cur.execute("CREATE SCHEMA IF NOT EXISTS base_facebook_pages")
             cur.execute("CREATE TABLE IF NOT EXISTS base_facebook_pages.page (id int, _fivetran_synced timestamptz)")
             cur.execute("CREATE SCHEMA IF NOT EXISTS _fivetran_log")
-            cur.execute("CREATE TABLE IF NOT EXISTS _fivetran_log.connection (connection_id text, connection_name text, paused bool)")
             cur.execute("CREATE TABLE IF NOT EXISTS _fivetran_log.log (connection_id text, time_stamp timestamptz, message_event text)")
-            cur.execute("INSERT INTO _fivetran_log.connection VALUES ('c1', 'finance_2026.major_gifts', false)")
-            cur.execute("INSERT INTO _fivetran_log.log VALUES ('c1', '2026-07-19 22:16:44+00', 'sync_end')")
         specs, times = discover_warehouse_extra_specs(conn, set())
     by_schema = {s.schema_name: s for s in specs}
+    assert not any(s.sync_type == "fivetran" for s in specs)
+    assert not any(key.startswith("fivetran/") for key in times)
     finance = by_schema["finance_2026"]
-    assert (finance.sync_type, finance.tracking_status, finance.asset_key) == ("fivetran", "tracked", "fivetran/finance_2026")
-    assert times["fivetran/finance_2026"] == newest
+    assert (finance.sync_type, finance.tracking_status) == ("untracked", "untracked")
+    assert "base_finance_2026" in finance.untracked_reason
     assert by_schema["base_facebook_pages"].tracking_status == "untracked"
     assert "Legacy Fivetran snapshot" in by_schema["base_facebook_pages"].untracked_reason
-    # The dead log schema is just another untracked schema, not a Fivetran source.
     assert by_schema["_fivetran_log"].sync_type == "untracked"
-    assert "fivetran/_fivetran_log" not in times
+
+
+def test_finance_sheets_sync_is_tracked_on_its_own_15_minute_schedule():
+    import orpheus_engine.definitions as defs_mod
+
+    specs = {s.asset_key: s for s in build_asset_specs(defs_mod.defs)}
+    finance = specs["finance_2026_sheets_sync"]
+    assert (finance.schema_name, finance.sync_type, finance.tracking_status) == ("base_finance_2026", "api", "tracked")
+    assert (finance.schedule_name, finance.expected_cadence_minutes, finance.stale_after_minutes) == (
+        "finance_sheets_15min_schedule", 15, 60,
+    )
 
 
 def test_no_code_reads_the_dead_fivetran_log():

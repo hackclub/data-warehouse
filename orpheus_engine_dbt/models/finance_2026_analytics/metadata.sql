@@ -4,14 +4,14 @@
 ) }}
 
 {#-
-  When Fivetran last delivered each finance_2026 sheet.
+  When each finance sheet was last read into base_finance_2026.
 
-  Fivetran's own log schema (_fivetran_log) stopped updating on 2026-07-19, so
-  it is no longer read. Fivetran stamps every row it writes with
-  _fivetran_synced, and the Google Sheets connector rewrites a whole sheet
-  whenever it changes, so MAX(_fivetran_synced) is when that sheet's current
-  data arrived. A sheet nobody edits keeps an older stamp even while the
-  connector runs.
+  The Dagster asset finance_2026_sheets_sync rereads every sheet every 15
+  minutes and stamps each row with _synced_at, so MAX(_synced_at) is when the
+  table was last confirmed current (whether or not anyone edited the sheet).
+  last_fivetran_synced_at is the same value under the name readers used while
+  Fivetran loaded these sheets (until 2026-12); the 2026 leadership dashboard
+  still reads it.
 -#}
 {%- set finance_tables = ['hcb_expense_reporting', 'major_gifts', 'monthly_finances'] %}
 
@@ -19,7 +19,8 @@
 SELECT
   '{{ table_name }}'::text AS source_table,
   NOW() AS last_materialized_at,
-  MAX(_fivetran_synced) AS last_fivetran_synced_at
+  MAX(_synced_at) AS last_synced_at,
+  MAX(_synced_at) AS last_fivetran_synced_at
 FROM {{ source('finance_2026', table_name) }}
 {% if not loop.last %}UNION ALL{% endif %}
 {% endfor %}

@@ -31,7 +31,8 @@ SMOKE_ASSETS = (
     # Sling: incremental Stardance Ahoy mirror. It also resolves the shared Sling
     # resource, so an unset program database setting fails it.
     ("stardance_ahoy_warehouse_mirror",),
-    # dbt: a three-row table of Fivetran sync times, with no Dagster upstream.
+    # dbt: a three-row table of the finance sheets' sync times. Its upstream
+    # (finance_2026_sheets_sync) runs in its own job, not this one.
     ("finance_2026_analytics", "metadata"),
 )
 SMOKE_ENGINES = {

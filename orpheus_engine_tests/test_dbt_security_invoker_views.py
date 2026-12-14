@@ -178,9 +178,10 @@ def test_real_project_parses_and_compiles_with_the_macro(tmp_path, pg_url):
     )
     compiled = next(target.rglob("finance_2026_analytics/metadata.sql")).read_text()
     assert "_fivetran_log" not in compiled
-    assert compiled.count("MAX(_fivetran_synced)") == 3
+    assert "MAX(_fivetran_synced)" not in compiled  # the column, not the kept alias last_fivetran_synced_at
+    assert compiled.count("MAX(_synced_at)") == 6  # last_synced_at and its Fivetran-era alias
     for table in ("hcb_expense_reporting", "major_gifts", "monthly_finances"):
-        assert f'"finance_2026"."{table}"' in compiled
+        assert f'"base_finance_2026"."{table}"' in compiled
     # The macro is picked up by dispatch over dbt-postgres's own.
     manifest = (target / "manifest.json").read_text()
     assert "macro.orpheus_engine_dbt_project.postgres__create_view_as" in manifest
