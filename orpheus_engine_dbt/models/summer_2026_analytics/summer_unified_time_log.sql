@@ -516,7 +516,7 @@ blueprint_custom_hourly AS (
         code_url,
         ROUND((entry_hours * LEAST(day_total_hours, 24) / day_total_hours)::numeric, 4) AS raw_hours_logged,
         'custom'::text AS logging_method,
-        ('base_blueprint.journal_entries.duration_seconds (capped 24h/entry + 24h/user-day); entries=' || entry_count::text) AS source_detail
+        ('base_orchard_blueprint.journal_entries.duration_seconds (capped 24h/entry + 24h/user-day); entries=' || entry_count::text) AS source_detail
     FROM (
         SELECT *,
             SUM(entry_hours) OVER (

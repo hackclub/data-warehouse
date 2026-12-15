@@ -103,7 +103,7 @@ blueprint_custom_hourly AS (
         NULLIF(BTRIM(proj.repo_link), '') AS code_url,
         ROUND(SUM(je.duration_seconds)::numeric / 3600.0, 4) AS raw_hours_logged,
         'custom'::text AS logging_method,
-        ('base_blueprint.journal_entries; entries=' || COUNT(*)::text) AS source_detail
+        ('base_orchard_blueprint.journal_entries; entries=' || COUNT(*)::text) AS source_detail
     FROM {{ source('blueprint', 'journal_entries') }} je
     JOIN {{ source('blueprint', 'projects') }} proj ON proj.id = je.project_id
     JOIN {{ source('blueprint', 'users') }} u ON u.id = je.user_id

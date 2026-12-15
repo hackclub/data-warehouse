@@ -2,11 +2,14 @@ version: 2
 
 sources:
   - name: summer_of_making_2025
-    schema: base_summer_of_making_2025
+    # Summer of Making's database moved from Coolify to Orchard in 2026-12; the
+    # native Orchard sync copies it here. base_summer_of_making_2025 is the
+    # frozen Sling copy.
+    schema: base_orchard_summer_of_making
     tables:
       - name: users
         description: "Summer of Making 2025 users with email."
-        meta: { dagster: { deps: ['summer_of_making_2025_warehouse_mirror'] } }
+        meta: { dagster: { deps: ['orchard_data_sync'] } }
       - name: projects
         description: "Summer of Making 2025 projects with hackatime_project_keys array and repo_link."
-        meta: { dagster: { deps: ['summer_of_making_2025_warehouse_mirror'] } }
+        meta: { dagster: { deps: ['orchard_data_sync'] } }

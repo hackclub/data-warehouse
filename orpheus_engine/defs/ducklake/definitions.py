@@ -53,6 +53,11 @@ EXCLUDED_TABLES = frozenset({
     # metadata COPYs they would otherwise cost every run.
     "base_summer_of_making_2025.active_insights_jobs",
     "base_summer_of_making_2025.active_insights_requests",
+    # The same telemetry in Summer of Making's Orchard database, should its
+    # approval ever include it (base_summer_of_making_2025 is frozen since the
+    # app moved to Orchard on 2026-12-15).
+    "base_orchard_summer_of_making.active_insights_jobs",
+    "base_orchard_summer_of_making.active_insights_requests",
     # OAuth refresh token for the QuickBooks Online sync — secret material
     # that must never be mirrored out of the warehouse. It now lives in the
     # excluded private schema; the old name stays listed until the sync has

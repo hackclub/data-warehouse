@@ -244,15 +244,16 @@ def test_job_and_schedule_are_registered():
 def test_real_programs_are_discovered_and_scoped():
     programs, skipped = drift._discover_reader_programs({})
     assert programs == []
-    for name in ("forge", "construct", "stardance", "siege"):
+    for name in ("construct", "stardance", "siege"):
         assert skipped[name] == "URL not set"
     # The Orchard program databases moved to the native Orchard sync, which reads
-    # its own login: no Orchard program is left for this check.
-    assert not {"haven", "pixl", "fallen", "attend"} & set(skipped)
-    from orpheus_engine.defs.sling.programs.forge import forge_replication_config
+    # its own login: no Orchard program is left for this check. Neither are the
+    # programs that moved from Coolify to Orchard in 2026-12.
+    assert not {"haven", "pixl", "fallen", "attend", "forge", "joe", "blueprint"} & set(skipped)
+    from orpheus_engine.defs.sling.programs.stardance import stardance_replication_config
 
-    assert "public.ahoy_visits" in drift._col_streams(forge_replication_config)
-    assert "public.badges" not in drift._col_streams(forge_replication_config)
+    assert "public.lookout_sessions" in drift._col_streams(stardance_replication_config)
+    assert "public.active_storage_attachments" not in drift._col_streams(stardance_replication_config)
 
 
 @pytest.fixture

@@ -64,8 +64,8 @@ def test_every_active_sling_mirror_and_multi_asset_schemas_are_tracked():
     assert "marts_unified" in by_schema
     assert "unified_analytics/events" in by_schema["marts_unified"]
     assert by_schema["derived_unified"] == by_schema["marts_unified"]
-    # joe_warehouse_mirror writes to schema base_fraud_joe
-    assert "joe_warehouse_mirror" in by_schema["base_fraud_joe"]
+    # A Sling mirror's schema comes from its replication config.
+    assert "stardance_ahoy_warehouse_mirror" in by_schema["base_stardance_ahoy"]
 
 
 def test_derived_cadence_matches_actual_dagster_job_selection():

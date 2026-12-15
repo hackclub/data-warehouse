@@ -33,6 +33,14 @@ _SLING_OBJECT_RE = re.compile(r'"object":\s*f?"([a-z0-9_]+)\.')
 _PHASE2_RE = re.compile(r"^(base|derived|marts)_[a-z0-9]+(?:_[a-z0-9]+)*$")
 _IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 
+# Frozen Sling copy of a Coolify database -> the schema its Orchard database syncs into.
+COOLIFY_TO_ORCHARD = {
+    "base_blueprint": "base_orchard_blueprint",
+    "base_forge": "base_orchard_forge",
+    "base_fraud_joe": "base_orchard_telescreen_slackbot",
+    "base_summer_of_making_2025": "base_orchard_summer_of_making",
+}
+
 
 # --- Structure -----------------------------------------------------------------
 
@@ -281,7 +289,7 @@ def _sling_targets() -> dict[str, bool]:
 
 def test_every_sling_target_is_declared():
     targets = _sling_targets()
-    assert len(targets) >= 20
+    assert len(targets) >= 15
     for schema, enabled in targets.items():
         if not enabled and schema not in BY_NAME:
             continue  # a disabled mirror that never created its schema
@@ -290,7 +298,9 @@ def test_every_sling_target_is_declared():
         assert entry.source == "sling", schema
         assert entry.status == ("live" if enabled else "frozen"), schema
         assert schema.startswith("base_"), schema
-    declared = {s.name for s in SCHEMAS if s.source == "sling" and s.exists_after_phase2}
+    # A live Sling schema needs its config; a frozen one may have none left (its
+    # program moved to Orchard and the native Orchard sync copies it elsewhere).
+    declared = {s.name for s in SCHEMAS if s.source == "sling" and s.status == "live" and s.exists_after_phase2}
     assert declared <= set(targets), declared - set(targets)
 
 
@@ -312,9 +322,9 @@ def test_orchard_and_external_counts():
     live_targets = {schema for schema, enabled in _sling_targets().items() if enabled}
     assert {s.name for s in live_sling} == live_targets
     assert {f"base_{n}" for n in (
-        "hcb", "hackatime", "hackatime_legacy", "auth", "stardance", "stardance_ahoy", "blueprint",
-        "forge", "fraud_joe", "siege", "summer_of_making_2025",
+        "hcb", "hackatime", "hackatime_legacy", "auth", "stardance", "stardance_ahoy", "siege",
     )} <= live_targets
+    assert not set(COOLIFY_TO_ORCHARD) & live_targets
     former_orchard = sorted(
         s.name for s in SCHEMAS if wc.loaded_by_in_phase2(s) == "sling" and s.source_host == "orchard"
     )
@@ -323,6 +333,43 @@ def test_orchard_and_external_counts():
         "ari", "attend", "club_shop", "club_starter_grant", "crescent", "fallen", "flavortown",
         "flavortown_ahoy", "haggle", "haven", "haven_booking", "terra", "theseus", "thirdspace",
     )} <= set(former_orchard)
+
+
+def test_programs_moved_from_coolify_to_orchard():
+    """Summer of Making, Forge, Joe and Blueprint moved from Coolify to Orchard on
+    2026-12-15. Their Sling copies stay, frozen, for history; the native Orchard
+    sync writes the base_orchard_* schema its discovery names, and dbt reads that."""
+    import yaml
+
+    from orpheus_engine.defs.orchard_sync import config as orchard_config
+
+    family = next(
+        f for f in wc.dynamic_schema_families() if f.prefix == orchard_config.ORCHARD_TARGET_PREFIX
+    )
+    targets = _sling_targets()
+    for old, new in COOLIFY_TO_ORCHARD.items():
+        entry = BY_NAME[old]
+        assert (entry.source, entry.status, entry.source_host) == ("sling", "frozen", "external"), old
+        assert new in entry.comment, old
+        assert old not in targets, f"a Sling config still writes {old}"
+        # A dynamic schema of the Orchard family, not declared one by one.
+        assert family.owns(new) and new not in BY_NAME and new not in PINNED, new
+    sources = {}
+    for path in sorted((DBT_MODELS / "sources").glob("*.yml")):
+        for source in yaml.safe_load(path.read_text()).get("sources") or []:
+            sources[source["name"]] = source
+    assert sources["blueprint"]["schema"] == "base_orchard_blueprint"
+    assert sources["summer_of_making_2025"]["schema"] == "base_orchard_summer_of_making"
+    for name in ("blueprint", "summer_of_making_2025"):
+        for table in sources[name]["tables"]:
+            assert table["meta"]["dagster"]["deps"] == ["orchard_data_sync"], (name, table["name"])
+    for path in DBT_MODELS.rglob("*"):
+        if path.suffix not in (".sql", ".yml"):
+            continue
+        # Comments may name a frozen copy; no model or source reads one.
+        code = "\n".join(line.split("--")[0].split("#")[0] for line in path.read_text().splitlines())
+        for old in COOLIFY_TO_ORCHARD:
+            assert not re.search(rf"\b{old}\b", code), (path.name, old)
 
 
 def test_pinned_orchard_schemas():

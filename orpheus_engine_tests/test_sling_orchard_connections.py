@@ -27,23 +27,27 @@ from scripts.provision_warehouse_reader import (
     main as provision_main,
 )
 
+# The columns each frozen fixture program's config left out.
+FIXTURE_EXCLUDED_COLUMNS = {"forge": sling_reader_fixtures.FORGE_EXCLUDED_COLUMNS}
+
 
 @pytest.fixture(autouse=True)
 def _frozen_program_modules(monkeypatch):
-    """Fallen and Midnight moved to the native Orchard sync; the reader tooling
-    is still tested against their last Sling configs."""
+    """Fallen and Midnight moved to the native Orchard sync, and Forge from Coolify
+    to Orchard; the reader tooling is still tested against their last Sling configs."""
     sling_reader_fixtures.install(monkeypatch)
 
 
-# The Sling programs whose connection strips sslrootcert=system for Sling.
+# A Sling program connection built with _sling_connection_url, which strips
+# sslrootcert=system for Sling (Forge's, the last one, is a fixture now).
 @pytest.mark.parametrize("program", ["forge"])
 @pytest.mark.parametrize("configured", [False, True])
 def test_program_connection(monkeypatch, program, configured):
-    env = program_env_var(
-        importlib.import_module(f"orpheus_engine.defs.sling.programs.{program}"), program
-    )
+    env = program_env_var(sling_reader_fixtures.module(program), program)
     monkeypatch.delenv(env, raising=False)
-    monkeypatch.delenv(f"{env}_SLING", raising=False)
+    # Registered with monkeypatch so the derived copy is removed afterwards.
+    monkeypatch.setenv(f"{env}_SLING", "unset")
+    monkeypatch.delenv(f"{env}_SLING")
     # An invalid Auth key must have no effect on either direct connection.
     monkeypatch.setenv("AUTH_SSH_PRIVATE_KEY_B64", "invalid-base64")
     if configured:
@@ -52,27 +56,21 @@ def test_program_connection(monkeypatch, program, configured):
             "postgresql://reader:fake@db.example.com:5432/test"
             "?sslmode=verify-full&sslrootcert=system&application_name=test",
         )
-    module = importlib.import_module(f"orpheus_engine.defs.sling.programs.{program}")
-    try:
-        importlib.reload(module)
-        conn = _isolate_missing_program_connection(getattr(module, f"{program}_db_connection"))
-        initialized = SlingResource(connections=[conn]).process_config_and_initialize()
-        resolved = initialized.connections[0]
-        if configured:
-            assert resolved.connection_string == (
-                "postgresql://reader:fake@db.example.com:5432/test"
-                "?sslmode=verify-full&application_name=test"
-            )
-        else:
-            assert resolved.connection_string == (
-                f"postgres://missing-env-{env.lower().replace('_', '-')}.invalid:5432/unset"
-            )
-        assert not getattr(resolved, "ssh_tunnel", None)
-        assert not getattr(resolved, "ssh_private_key", None)
-    finally:
-        # Do not leave a derived test env reference in the imported module.
-        monkeypatch.delenv(env, raising=False)
-        importlib.reload(module)
+    module = sling_reader_fixtures.module(program)
+    conn = _isolate_missing_program_connection(getattr(module, f"{program}_db_connection"))
+    initialized = SlingResource(connections=[conn]).process_config_and_initialize()
+    resolved = initialized.connections[0]
+    if configured:
+        assert resolved.connection_string == (
+            "postgresql://reader:fake@db.example.com:5432/test"
+            "?sslmode=verify-full&application_name=test"
+        )
+    else:
+        assert resolved.connection_string == (
+            f"postgres://missing-env-{env.lower().replace('_', '-')}.invalid:5432/unset"
+        )
+    assert not getattr(resolved, "ssh_tunnel", None)
+    assert not getattr(resolved, "ssh_private_key", None)
 
 
 def test_warehouse_connection_strips_channel_binding(monkeypatch):
@@ -111,6 +109,7 @@ def _synthetic_catalog_for_program(program: str) -> dict[str, list[str]]:
     excluded_map = (
         EXCLUDED_COLUMNS.get(program)
         or CUSTOM_EXCLUDED_COLUMNS.get(program)
+        or FIXTURE_EXCLUDED_COLUMNS.get(program)
         or {}
     )
     catalog: dict[str, list[str]] = {
@@ -180,6 +179,7 @@ def test_reader_grants_and_sql(
     excluded_map = (
         EXCLUDED_COLUMNS.get(program)
         or CUSTOM_EXCLUDED_COLUMNS.get(program)
+        or FIXTURE_EXCLUDED_COLUMNS.get(program)
         or {}
     )
     for stream_name, excluded_cols in excluded_map.items():

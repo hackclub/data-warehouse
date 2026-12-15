@@ -594,10 +594,10 @@
       "layer": "base",
       "domain": "blueprint",
       "source": "sling",
-      "status": "live",
+      "status": "frozen",
       "discoverable": true,
       "access": "agents",
-      "comment": "Blueprint: faithful mirror of the program's Postgres database (Sling).",
+      "comment": "Blueprint: last Sling mirror of its Coolify database, frozen 2026-12-15 when the app moved to Orchard. Current data is in base_orchard_blueprint (native Orchard sync).",
       "source_host": "external"
     },
     {
@@ -674,10 +674,10 @@
       "layer": "base",
       "domain": "forge",
       "source": "sling",
-      "status": "live",
+      "status": "frozen",
       "discoverable": true,
       "access": "agents",
-      "comment": "Forge: faithful mirror of the program's Postgres database (Sling).",
+      "comment": "Forge: last Sling mirror of its Coolify database, frozen 2026-12-15 when the app moved to Orchard. Current data is in base_orchard_forge (native Orchard sync).",
       "source_host": "external"
     },
     {
@@ -686,10 +686,10 @@
       "layer": "base",
       "domain": "fraud_joe",
       "source": "sling",
-      "status": "live",
+      "status": "frozen",
       "discoverable": true,
       "access": "agents",
-      "comment": "Joe (fraud review): faithful mirror of the program's Postgres database (Sling).",
+      "comment": "Joe (fraud review, Fraudpheus): last Sling mirror of its Coolify database, frozen 2026-12-15 when the app moved to Orchard. Current data is in base_orchard_telescreen_slackbot (native Orchard sync).",
       "source_host": "external"
     },
     {
@@ -1459,10 +1459,10 @@
       "layer": "base",
       "domain": "summer_of_making_2025",
       "source": "sling",
-      "status": "live",
+      "status": "frozen",
       "discoverable": true,
       "access": "agents",
-      "comment": "Summer of Making 2025: faithful mirror of the program's Postgres database (Sling).",
+      "comment": "Summer of Making 2025: last Sling mirror of its Coolify database, frozen 2026-12-15 when the app moved to Orchard. Current data is in base_orchard_summer_of_making (native Orchard sync).",
       "source_host": "external"
     },
     {

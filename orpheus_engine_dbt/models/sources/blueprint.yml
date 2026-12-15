@@ -2,14 +2,16 @@ version: 2
 
 sources:
   - name: blueprint
-    schema: base_blueprint
+    # Blueprint's database moved from Coolify to Orchard in 2026-12; the native
+    # Orchard sync copies it here. base_blueprint is the frozen Sling copy.
+    schema: base_orchard_blueprint
     tables:
       - name: users
         description: "Blueprint users."
-        meta: { dagster: { deps: ['blueprint_warehouse_mirror'] } }
+        meta: { dagster: { deps: ['orchard_data_sync'] } }
       - name: projects
         description: "Blueprint projects with repo_link."
-        meta: { dagster: { deps: ['blueprint_warehouse_mirror'] } }
+        meta: { dagster: { deps: ['orchard_data_sync'] } }
       - name: journal_entries
         description: "Blueprint journal entries with duration_seconds."
-        meta: { dagster: { deps: ['blueprint_warehouse_mirror'] } }
+        meta: { dagster: { deps: ['orchard_data_sync'] } }

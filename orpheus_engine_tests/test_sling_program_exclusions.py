@@ -1,14 +1,12 @@
-import importlib
 import re
 
 import pytest
 
-from orpheus_engine import warehouse_catalog as wc
-
-# Programs still mirrored by Sling, and the Orchard programs whose Sling configs
-# became approvals for the native Orchard sync (orpheus_engine/defs/orchard_sync/
-# sling_migration.py). The same exclusions are checked against both.
-SLING_PROGRAMS = ["forge"]
+# The Orchard programs whose Sling configs became approvals for the native
+# Orchard sync (orpheus_engine/defs/orchard_sync/sling_migration.py). Forge, the
+# last Sling program checked here, moved from Coolify to Orchard on 2026-12-15;
+# its approval lives with the other Orchard reviews, and its last Sling config is
+# a fixture in sling_reader_fixtures.py.
 ORCHARD_PROGRAMS = [
     "haven", "haven_booking", "atlantis", "pixl", "cubed", "mipmap", "contd",
     "coral", "grandma", "stern", "out_to_c", "scraps", "trmnt", "three_am",
@@ -16,7 +14,7 @@ ORCHARD_PROGRAMS = [
     "save_point", "scare", "fallen", "ari", "expedition", "taiyaki",
     "player_two", "haggle",
 ]
-PROGRAMS = SLING_PROGRAMS + ORCHARD_PROGRAMS
+PROGRAMS = ORCHARD_PROGRAMS
 
 # Tables that hold login state, bearer secrets, caches or one-off backups.
 # Fallen's timer_sessions and huddle_sessions are work-timer and coworking
@@ -32,14 +30,6 @@ UNMIRRORED_TABLE = re.compile(
 # stored as a row value (a key/value settings table) is invisible to the
 # column checks below, so the whole table stays out.
 UNMIRRORED_TABLES = {
-    "forge": [
-        "public.app_settings",
-        "public.versions",
-        "public.airtable_queue_items",
-        "public.active_storage_variant_records",
-        "public.schema_migrations",
-        "public.ar_internal_metadata",
-    ],
     "expedition": ["public.sessions", "public.hackatime_connections"],
     "taiyaki": [
         "public.user_sessions",
@@ -140,28 +130,12 @@ UNMIRRORED_TABLES = {
     ],
 }
 
-# Tables the program's warehouse reader has no grant on. Selecting one fails
-# the whole mirror, so they stay out until the reader is granted them.
-NOT_GRANTED_TABLES = {
-    "forge": ["public.referral_prize_pools"],
-}
-
 # Secret or contact columns that must stay excluded wherever their table is
 # mirrored, checked against each program's live schema when it was added.
 EXCLUDED_COLUMNS = {
     "haggle": {
         "public.competitions_ship": ["screenshot", "predictions", "log"],
         "public.rsvp_rsvp": ["hackatime_token"],
-    },
-    "forge": {
-        "public.active_storage_blobs": ["key", "metadata"],
-        "public.ahoy_visits": ["ip", "visit_token", "visitor_token", "latitude", "longitude"],
-        "public.audit_events": ["metadata", "ip_address"],
-        "public.contractor_agreements": ["signed_ip"],
-        "public.contractor_invoices": ["signed_ip"],
-        "public.orders": ["hcb_grant_link"],
-        "public.spork_checks": ["screen_errors", "error_message"],
-        "public.users": ["address_line1", "address_line2", "postal_code", "phone_number", "hca_token"],
     },
     "expedition": {
         "public.files": ["bytes"],
@@ -493,11 +467,6 @@ CUSTOM_EXCLUDED_COLUMNS = {
 }
 
 
-def _config(program):
-    module = importlib.import_module(f"orpheus_engine.defs.sling.programs.{program}")
-    return getattr(module, f"{program}_replication_config")
-
-
 def _mirror(program):
     from orpheus_engine.defs.orchard_sync.sling_migration import SLING_MIRRORS
 
@@ -516,30 +485,6 @@ def test_every_excluded_column_entry_is_checked():
     assert set(CUSTOM_EXCLUDED_COLUMNS) == {"attend", "horizons", "midnight"}
 
 
-@pytest.mark.parametrize("program", SLING_PROGRAMS)
-def test_streams_are_listed_explicitly(program):
-    config = _config(program)
-    assert config["source"] == f"{program.upper()}_DB"
-    assert config["target"] == "WAREHOUSE_DB"
-    assert config["defaults"]["mode"] == "full-refresh"
-    assert config["streams"]
-    # warehouse_catalog.json: base_<program> for a Sling mirror (not on Orchard).
-    schema = config["defaults"]["object"].split(".", 1)[0]
-    assert schema == f"base_{program}"
-    assert wc.phase2_name_map().get(program, schema) == schema
-    assert config["defaults"]["object"] == f"{schema}.{{stream_table}}"
-    for stream, options in config["streams"].items():
-        assert (options or {}).get("mode", "full-refresh") == "full-refresh"
-        assert "*" not in stream
-        table = stream.split(".", 1)[1]
-        assert not UNMIRRORED_TABLE.search(table), stream
-        assert stream not in UNMIRRORED_TABLES.get(program, []), stream
-        assert stream not in NOT_GRANTED_TABLES.get(program, []), stream
-        # Exclusion lists only: a new column is reviewed by adding it here.
-        for column in (options or {}).get("select", []):
-            assert column.startswith("-"), (stream, column)
-
-
 @pytest.mark.parametrize("program", ORCHARD_PROGRAMS)
 def test_orchard_approvals_list_tables_explicitly(program):
     """The native sync copies only the tables the program's Sling config listed."""
@@ -554,16 +499,6 @@ def test_orchard_approvals_list_tables_explicitly(program):
         assert rule.only is None, stream
     # A table the config did not list is not copied.
     assert mirror.rule_for("public", "unlisted_secret_table") is None
-
-
-@pytest.mark.parametrize("program", SLING_PROGRAMS)
-def test_secret_columns_are_excluded(program):
-    streams = _config(program)["streams"]
-    for stream, columns in EXCLUDED_COLUMNS[program].items():
-        assert stream in streams, stream
-        select = (streams[stream] or {}).get("select", [])
-        for column in columns:
-            assert f"-{column}" in select, (stream, column)
 
 
 @pytest.mark.parametrize("program", ORCHARD_PROGRAMS)
