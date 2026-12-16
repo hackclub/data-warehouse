@@ -25,6 +25,7 @@ import orpheus_engine.defs.orchard_sync.definitions as orchard_sync_defs
 import orpheus_engine.defs.quickbooks_online.definitions as quickbooks_defs
 import orpheus_engine.defs.janitor.definitions as janitor_defs
 import orpheus_engine.defs.integrity.definitions as integrity_defs
+import orpheus_engine.defs.warehouse_access.definitions as warehouse_access_defs
 import orpheus_engine.defs.secret_columns.definitions as secret_columns_defs
 import orpheus_engine.defs.ysws_true_spend_site.definitions as ysws_true_spend_site_defs
 import orpheus_engine.schedules as schedules
@@ -68,6 +69,7 @@ def _build_definitions() -> dg.Definitions:
         quickbooks_defs.defs,
         janitor_defs.defs,
         integrity_defs.defs,
+        warehouse_access_defs.defs,
         secret_columns_defs.defs,
         ysws_true_spend_site_defs.defs,
         orchard_sync_defs.defs,
