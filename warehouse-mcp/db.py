@@ -693,23 +693,23 @@ SCOPED_FORBIDDEN_WORDS = frozenset({
     'set', 'reset', 'show', 'do', 'copy', 'explain', 'listen', 'notify', 'load',
     'discard', 'call', 'prepare', 'execute', 'deallocate', 'declare',
 })
+# Object-identifier types: a cast turns a name into an OID or back without a
+# privilege check, and so does a cast to the type's array (_regclass, ...).
+_OBJECT_IDENTIFIER_TYPES = (
+    'regclass', 'regnamespace', 'regrole', 'regproc', 'regprocedure', 'regoper',
+    'regoperator', 'regtype', 'regconfig', 'regdictionary', 'regcollation',
+)
 # Names a scoped query may not use, quoted or not, besides FORBIDDEN_FUNCTIONS and
 # every pg_* name (catalog tables, views and functions) or to_reg* function.
 SCOPED_FORBIDDEN_NAMES = frozenset({
     'information_schema',
-    # Object-identifier types: a cast turns a name into an OID or back.
-    'regclass', 'regnamespace', 'regrole', 'regproc', 'regprocedure', 'regoper',
-    'regoperator', 'regtype', 'regconfig', 'regdictionary', 'regcollation',
+    *_OBJECT_IDENTIFIER_TYPES,
+    *(f'_{name}' for name in _OBJECT_IDENTIFIER_TYPES),
     # Functions that look objects up by name or OID without the privileges a read needs.
     'obj_description', 'col_description', 'shobj_description', 'format_type',
     'row_security_active', 'nextval', 'currval', 'setval', 'lastval',
 })
 _PRIVILEGE_FUNCTION = re.compile(r"^has_[a-z_]*privilege$")
-# Object-identifier types and their arrays (_regclass, ...): casting '{name}' or an
-# OID array to one looks names up in the catalog without a privilege check.
-_OBJECT_IDENTIFIER_TYPE = re.compile(
-    r"^_?reg(class|namespace|role|proc|procedure|oper|operator|type|config|dictionary|collation)$"
-)
 # A qualifier with one of these shapes names a schema; outside the scope it is refused.
 SCOPED_SCHEMA_SHAPED = re.compile(r"^(base|marts|derived|ops|pg)_|^(ops|private|internal|public)$")
 # Unquoted SQL keywords that can precede "(" without being a function call.
@@ -1064,7 +1064,6 @@ def _scoped_forbidden_name(name: str) -> bool:
         or low in SCOPED_FORBIDDEN_NAMES
         or low.startswith(('pg_', 'to_reg'))
         or bool(_PRIVILEGE_FUNCTION.match(low))
-        or bool(_OBJECT_IDENTIFIER_TYPE.match(low))
     )
 
 
