@@ -139,6 +139,40 @@ def test_plan_rejects_tables_outside_base_and_derived(name):
         spec.plan(doc)
 
 
+@pytest.mark.parametrize("name", [
+    "base_hcb.t", "base_slack.messages", "base_quickbooks.invoices", "base_finance_2026.major_gifts",
+    "derived_finance_2026.monthly_summary", "derived_hcb.transactions",
+    "derived_hcb_ysws_true_spend.spend", "base_hcb_archive.t",
+])
+def test_plan_rejects_schemas_the_timeline_must_never_read(name):
+    doc = _macondo()
+    doc["sources"][name] = doc["sources"].pop("base_orchard_macondo.users")
+    with pytest.raises(spec.SpecError, match="never reads"):
+        spec.plan(doc)
+
+
+def test_split_relation_rejects_denied_schemas_server_side():
+    with pytest.raises(spec.SpecError):
+        spec.split_relation("base_hcb.t")
+    # Names that only contain a denied word are still allowed.
+    assert spec.split_relation("base_airtable_slack_nps.t") == ("base_airtable_slack_nps", "t")
+    assert spec.split_relation("base_orchard_hcbx.t") == ("base_orchard_hcbx", "t")
+
+
+def test_timeline_denies_every_schema_the_scoped_access_job_denies():
+    from orpheus_engine.defs.warehouse_access import reconcile
+
+    for schema in reconcile.DENIED_SCHEMAS:
+        assert spec.timeline_denied(schema) or not spec.SCHEMA_RE.match(schema), schema
+
+
+def test_a_denied_participant_table_is_rejected():
+    doc = _macondo()
+    doc["participants"] = {"relation": "base_hcb.users", "key": "id", "email": "email"}
+    with pytest.raises(spec.SpecError, match="never reads"):
+        spec.plan(doc)
+
+
 def test_plan_rejects_wrong_adapters_duplicate_kinds_and_duplicate_keys():
     doc = _macondo()
     doc["sources"]["base_orchard_ari.Review"]["adapter"] = "macondo_order_letters"

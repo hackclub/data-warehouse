@@ -1,10 +1,18 @@
 """The strict SQL guard for scoped callers (db.validate_scoped_sql), without a database."""
 
+import json
+import re
+from pathlib import Path
+
 import pytest
 
 pytest.importorskip("psycopg_pool")
 
-from db import SQLValidationError, validate_scoped_sql  # noqa: E402
+from db import (  # noqa: E402
+    SCOPED_CATALOG_UNPREFIXED_SCHEMAS,
+    SQLValidationError,
+    validate_scoped_sql,
+)
 from scoped import SCOPED_NOT_FOUND, ScopedNotPermitted, redact_schema_names  # noqa: E402
 
 ALLOWED = frozenset({
@@ -149,6 +157,17 @@ def test_session_catalog_and_text_execution_escapes_are_refused(sql):
     "SELECT base_hcb.f()",
     "SELECT public.util_schema_markdown('base_hcb')",
     "SELECT some_other_schema.f('base_hcb')",
+    # Catalog schemas without a base_/marts_/derived_ prefix, such as the finance
+    # compatibility views, are refused by the guard, not left to PostgreSQL.
+    "SELECT * FROM finance_2026.major_gifts",
+    'SELECT * FROM "finance_2026"."major_gifts"',
+    "SELECT * FROM FINANCE_2026.major_gifts",
+    "SELECT * FROM base_orchard_alpha.projects JOIN finance_2026.major_gifts ON true",
+    "SELECT * FROM warehouse.finance_2026.major_gifts",
+    "SELECT finance_2026.f()",
+    "SELECT * FROM warehouse_metadata.freshness",
+    "SELECT * FROM public_loops_analytics.t",
+    "SELECT * FROM ops_metabase_uploads.t",
 ])
 def test_schemas_outside_the_scope_read_as_not_found(sql):
     with pytest.raises(ScopedNotPermitted) as caught:
@@ -197,6 +216,34 @@ def test_a_real_and_a_made_up_unpermitted_schema_fail_identically():
             check(sql)
         errors.append(str(caught.value))
     assert errors[0] == errors[1] == SCOPED_NOT_FOUND
+
+
+def test_closed_and_missing_unprefixed_schemas_fail_identically():
+    errors = []
+    for sql in ("SELECT * FROM finance_2026.major_gifts", "SELECT * FROM base_no_such_thing.t"):
+        with pytest.raises(ScopedNotPermitted) as caught:
+            check(sql)
+        errors.append(str(caught.value))
+    assert errors[0] == errors[1] == SCOPED_NOT_FOUND
+
+
+CATALOG = Path(__file__).resolve().parents[1] / "warehouse_catalog.json"
+PREFIXED = re.compile(r"^(base|marts|derived)_")
+
+
+def test_unprefixed_schemas_match_warehouse_catalog():
+    # The Docker image is built from warehouse-mcp/ alone, so the names are copied.
+    if not CATALOG.exists():
+        pytest.skip("warehouse_catalog.json is outside this checkout")
+    schemas = json.loads(CATALOG.read_text())["schemas"]
+    expected = {s["name"] for s in schemas if not PREFIXED.match(s["name"])}
+    assert SCOPED_CATALOG_UNPREFIXED_SCHEMAS == expected
+
+
+def test_every_unprefixed_catalog_schema_is_refused():
+    for schema in sorted(SCOPED_CATALOG_UNPREFIXED_SCHEMAS):
+        with pytest.raises(ScopedNotPermitted):
+            check(f"SELECT * FROM {schema}.t")
 
 
 def test_the_guard_does_not_depend_on_what_exists():

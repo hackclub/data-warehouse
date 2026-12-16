@@ -98,6 +98,26 @@ REF_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,30}$")
 COLUMN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 SCHEMA_RE = re.compile(r"^(base|derived)_[a-z0-9_]{1,58}$")
 TABLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
+# Schemas a mapping may never read, checked here rather than left to the client
+# or the reviewer. Each family is the schema itself and every schema named
+# <family>_...: HCB, Slack and finance data (and what dbt derives from them) are
+# not program events. It covers the base_/derived_ schemas in
+# orpheus_engine.defs.warehouse_access.reconcile.DENIED_SCHEMAS (that module is
+# not in the warehouse_ops image; test_marts_timeline.py checks the two agree).
+TIMELINE_DENIED_SCHEMA_FAMILIES: tuple[str, ...] = (
+    "base_hcb",
+    "derived_hcb",
+    "base_slack",
+    "base_finance",
+    "derived_finance",
+    "base_quickbooks",
+)
+
+
+def timeline_denied(schema: str) -> bool:
+    """Whether a mapping is refused for reading ``schema``."""
+    schema = schema.lower()
+    return any(schema == f or schema.startswith(f + "_") for f in TIMELINE_DENIED_SCHEMA_FAMILIES)
 LABEL_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
 UNIT_RE = re.compile(r"^[a-z][a-z_]{0,19}$")
 
@@ -168,6 +188,7 @@ def split_relation(name: Any, where: str = "source") -> tuple[str, str]:
     schema, dot, table = name.partition(".")
     require(dot and SCHEMA_RE.match(schema) and TABLE_RE.match(table),
             f"{where} {name!r} must be schema.table in a base_* or derived_* schema")
+    require(not timeline_denied(schema), f"{where} {name!r}: the timeline never reads {schema}")
     return schema, table
 
 

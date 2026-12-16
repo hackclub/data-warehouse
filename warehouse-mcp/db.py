@@ -712,6 +712,50 @@ SCOPED_FORBIDDEN_NAMES = frozenset({
 _PRIVILEGE_FUNCTION = re.compile(r"^has_[a-z_]*privilege$")
 # A qualifier with one of these shapes names a schema; outside the scope it is refused.
 SCOPED_SCHEMA_SHAPED = re.compile(r"^(base|marts|derived|ops|pg)_|^(ops|private|internal|public)$")
+# Every schema warehouse_catalog.json declares without a base_/marts_/derived_
+# prefix (the finance_2026 compatibility views, dlt staging, ...) also names a
+# schema. The Docker image is built from warehouse-mcp/ alone and has no
+# warehouse_catalog.json, so the names are copied here; test_scoped_guard.py
+# fails when they drift.
+SCOPED_CATALOG_UNPREFIXED_SCHEMAS: frozenset[str] = frozenset({
+    "_fivetran_log",
+    "airtable_athena_award_staging",
+    "airtable_campfire_flagship_staging",
+    "airtable_campfire_staging",
+    "airtable_daydream_ops_staging",
+    "airtable_daydream_staging",
+    "airtable_flavortown_staging",
+    "airtable_genesis_staging",
+    "airtable_hack_club_videos_db_staging",
+    "airtable_highway_staging",
+    "airtable_milkyway_staging",
+    "airtable_mipmap_staging",
+    "airtable_neighborhood_staging",
+    "airtable_shipwrecked_staging",
+    "airtable_shredder_staging",
+    "airtable_slack_nps_staging",
+    "airtable_sleepover_staging",
+    "airtable_snowglobe_staging",
+    "airtable_unified_ysws_projects_db_staging",
+    "airtable_wrangler_staging",
+    "finance_2026",
+    "internal",
+    "loops_staging",
+    "ops",
+    "ops_metabase_uploads",
+    "private",
+    "public",
+    "public_loops_analytics",
+    "review",
+    "warehouse_metadata",
+})
+
+
+def _scoped_schema_shaped(name: str) -> bool:
+    name = name.lower()
+    return bool(SCOPED_SCHEMA_SHAPED.search(name)) or name in SCOPED_CATALOG_UNPREFIXED_SCHEMAS
+
+
 # Unquoted SQL keywords that can precede "(" without being a function call.
 SCOPED_NON_CALL_KEYWORDS = frozenset({
     'all', 'and', 'any', 'array', 'as', 'at', 'between', 'by', 'case', 'check',
@@ -1101,7 +1145,7 @@ def validate_scoped_sql(sql: str, allowed_schemas: frozenset) -> None:
             continue
         if text in allowed_schemas:
             continue
-        if SCOPED_SCHEMA_SHAPED.search(text.lower()):
+        if _scoped_schema_shaped(text):
             raise ScopedNotPermitted()
     # Every function call must resolve to a pg_catalog built-in (unqualified) or a
     # schema in allowed_schemas (qualified). Checked from the query text alone so the
