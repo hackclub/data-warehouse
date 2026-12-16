@@ -21,11 +21,12 @@
         _warehouse_smoke_container.OP_JOBS. --asset is refused for it, and it
         passes when the run ends SUCCESS.
 
-The run is launched as a subset of a scheduled job, so it carries that job's
-orpheus/serial-job tag and Dagster queues it behind any run of the same job rather
-than syncing the same assets twice at once. It reaches Dagster through the app
-container over one SSH session (bin/_warehouse_relay.py). It writes only what a
-scheduled run of those assets writes. It never cancels or retries a run.
+An asset run is launched as a subset of a scheduled job, and an op job run as
+that whole job, so either carries the job's orpheus/serial-job tag and Dagster
+queues it behind any run of the same job rather than running it twice at once.
+It reaches Dagster through the app container over one SSH session
+(bin/_warehouse_relay.py). It writes only what a scheduled run of that job
+writes. It never cancels or retries a run.
 
 Exit codes: 0 passed; 1 the run failed or an asset did not materialize; 2 refused
 or could not launch; 3 still running at --timeout-minutes (left running).
