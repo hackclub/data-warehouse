@@ -8,6 +8,12 @@ caller has ``USAGE`` on the schema and ``SELECT`` on every table the source
 reads, and whether each column it uses still has the type recorded when the
 mapping was applied. If not, that source adds no rows: no error, no notice.
 
+``email`` comes from the source row or from the program's participant table
+(:class:`spec.Participants`). The participant table has its own gate: a caller
+who may read a source but not the participant table gets that source's rows
+with a NULL email, so the timeline never shows an address its reader could not
+select.
+
 Every name in the SQL comes from a mapping that passed :func:`spec.plan` (names
 checked by pattern) and :func:`resolve` (checked against ``pg_catalog``), and
 is quoted again here; adapter SQL comes from :mod:`.adapters`.
@@ -17,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass
 from typing import Any, Iterable
 
 from .adapters import FAMILIES
@@ -51,6 +58,7 @@ COLUMNS = (
     ("occurred_on", "date"),
     ("occurred_at", "timestamp without time zone"),
     ("user_ref", "text"),
+    ("email", "text"),
     ("project_ref", "text"),
     ("actor_ref", "text"),
     ("summary", "text"),
@@ -59,6 +67,42 @@ COLUMNS = (
     ("source_pk", "jsonb"),
     ("refs", "jsonb"),
 )
+
+VIEW_COMMENT = (
+    "Cross-program timeline of source events: one row per action recorded in a base_* or derived_* "
+    "table, for a person's or project's history across programs. The programs are the active rows of "
+    "ops.timeline_mappings (the marts_timeline schema comment lists them). To filter by program, user or "
+    "date, call marts_timeline.events_for(p_program, p_user_ref, p_since): the view builds every event "
+    "before a WHERE applies. Sort by occurred_on, occurred_at, event_id. user_ref is program-specific "
+    "(an email only for the ysws program); join email to marts_unified.hack_clubbers.email for one "
+    "person's history across programs. One Unified YSWS approval can appear as both macondo/ysws_approved "
+    "and ysws/ysws_project_approved, so cross-program counts must pick one. You see only events from "
+    "tables you may read; others are left out silently, so missing rows can mean missing access. "
+    "Mappings are reviewed through the Ops API."
+)
+COLUMN_COMMENTS = {
+    "event_id": "Stable ID: program, kind and the source row key. Each kind has one source table.",
+    "program": "Program the refs belong to (the mapping's program name).",
+    "kind": "Action recorded by the source, e.g. project_created. A review decision is distinct from a "
+            "Unified YSWS approval.",
+    "occurred_on": "Source calendar day, including daily totals and date-only approvals.",
+    "occurred_at": "Source wall clock, without timezone (timestamptz sources in UTC). NULL for day-only facts; "
+                   "do not infer order within those days. Cross-source offsets are unverified.",
+    "user_ref": "The program's participant ID (text), not necessarily the actor. For reviews, the submitter. "
+                "Program-specific: an email only for the ysws program.",
+    "email": "The participant's email as lower(btrim(email)), the form of marts_unified.hack_clubbers.email: "
+             "from the source row, or from the program's participant table by user_ref. NULL when the "
+             "source links the participant only indirectly, the address is blank, or you may not read "
+             "the table it comes from.",
+    "project_ref": "The program's project ID (text) when linked directly.",
+    "actor_ref": "The program's user ID of who performed the action, when mapped. A grant sender can differ "
+                 "from its recipient.",
+    "summary": "Searchable action, with an allowlisted outcome or a quantity (e.g. coding seconds) where mapped.",
+    "source_schema": "Schema of the source table. Use with source_table and source_pk to check the record.",
+    "source_table": "Source table name (unquoted).",
+    "source_pk": "Source row key as a one-field object; values are text, including numeric IDs.",
+    "refs": "Other program IDs for the event as an object, e.g. ship_id (a submission attempt) or order_id.",
+}
 
 # Relation kinds a source may be: tables, partitioned tables, materialized views, foreign tables.
 SOURCE_RELKINDS = ("r", "p", "m", "f")
@@ -165,7 +209,40 @@ def _in(typ: str, family: str) -> bool:
     return typ in FAMILIES[family]
 
 
-def _event_sql(program: str, source: Source, event: Event, fps: dict[str, dict[str, Any]]) -> str:
+PARTICIPANT_ALIAS = "tl_participant"
+
+
+def normalized_email(expr: str) -> str:
+    """``lower(btrim(email))`` with blanks as NULL, as ``marts_unified.hack_clubbers.email``."""
+    return f"NULLIF(lower(btrim({expr}::text)), '')"
+
+
+def _email_sql(plan: Plan, source: Source, fps: dict[str, dict[str, Any]]) -> tuple[str, str] | None:
+    """(email expression, join clause) for a source with a direct email link, else None."""
+    link = plan.email_link(source)
+    if link == "row":
+        return normalized_email(f"r.{ident(source.email)}"), ""
+    if link != "participants":
+        return None
+    part = plan.participants
+    user_col = source.entities["user_ref"]
+    if source.adapter is None and source.name == part.relation and user_col == part.key:
+        return normalized_email(f"r.{ident(part.email)}"), ""  # the participant table itself
+    key_type = fps[part.relation]["columns"][part.key]
+    user = f"r.{ident(user_col)}"
+    key = f"pp.{ident(part.key)}"
+    if _column_type(source, user_col, fps) != key_type:
+        user, key = f"{user}::text", f"{key}::text"
+    join = (f"LEFT JOIN LATERAL (\n"
+            f"    SELECT {normalized_email(f'pp.{ident(part.email)}')} AS email\n"
+            f"    FROM {qualified(part.relation)} pp WHERE {key} = {user}\n"
+            f"    ORDER BY 1 NULLS LAST LIMIT 1\n"
+            f") {PARTICIPANT_ALIAS} ON true\n")
+    return f"{PARTICIPANT_ALIAS}.email", join
+
+
+def _event_sql(program: str, source: Source, event: Event, fps: dict[str, dict[str, Any]],
+               email: tuple[str, str] | None = None) -> str:
     def col(name: str) -> str:
         return f"r.{ident(name)}"
 
@@ -209,15 +286,17 @@ def _event_sql(program: str, source: Source, event: Event, fps: dict[str, dict[s
                       "is_true": f"{col(column)} IS TRUE"}[test])
     relation = ident(source.adapter.name) if source.adapter else qualified(source.name)
     label = event.kind.replace("_", " ")
+    email_expr, join = email if email else ("NULL::text", "")
     return (
         f"SELECT {literal(f'{program}:{event.kind}:')} || {pk} AS event_id, {literal(program)}::text AS program,\n"
         f"       {literal(event.kind)}::text AS kind, {occurred_on} AS occurred_on,\n"
         f"       {occurred_at}::timestamp AS occurred_at, {ref('user_ref')} AS user_ref,\n"
+        f"       {email_expr} AS email,\n"
         f"       {ref('project_ref')} AS project_ref, {actor} AS actor_ref,\n"
         f"       concat_ws(' ', {literal(label)}, {detail}) AS summary,\n"
         f"       {literal(source.schema)}::text AS source_schema, {literal(source.table)}::text AS source_table,\n"
         f"       jsonb_build_object({literal(source.key)}, {pk}) AS source_pk, {refs} AS refs\n"
-        f"FROM {relation} r\nWHERE {' AND '.join(where)}"
+        f"FROM {relation} r\n{join}WHERE {' AND '.join(where)}"
     )
 
 
@@ -231,8 +310,23 @@ def _gate(relation: str, columns: Iterable[str], fps: dict[str, dict[str, Any]])
             f"ARRAY[{names}]::text[], ARRAY[{types}]::text[])")
 
 
-def compile_plan(plan: Plan, fingerprints: dict[str, dict[str, Any]]) -> list[tuple[tuple[str, ...], str]]:
-    """(gates, query) for each source: the query yields the function's columns."""
+@dataclass(frozen=True)
+class CompiledSource:
+    """One source's SQL. ``query`` yields the function's columns.
+
+    With a participant-table email, ``query`` joins that table and runs only
+    when ``email_gates`` pass; otherwise ``plain`` (the same rows, email NULL)
+    runs. Without one, ``email_gates`` is empty and ``plain`` is None.
+    """
+
+    gates: tuple[str, ...]
+    query: str
+    email_gates: tuple[str, ...] = ()
+    plain: str | None = None
+
+
+def compile_plan(plan: Plan, fingerprints: dict[str, dict[str, Any]]) -> list[CompiledSource]:
+    """The SQL and gates for each source."""
     out = []
     for source in plan.sources:
         if source.adapter is None:
@@ -242,9 +336,19 @@ def compile_plan(plan: Plan, fingerprints: dict[str, dict[str, Any]]) -> list[tu
             gates = tuple(_gate(rel, cols, fingerprints)
                           for rel, cols in sorted(source.adapter.requires.items()))
             prefix = source.adapter.sql + "\n"
-        events = "\nUNION ALL\n".join(_event_sql(plan.program, source, e, fingerprints)
-                                      for e in source.events)
-        out.append((gates, f"{prefix}SELECT e.* FROM (\n{events}\n) e"))
+
+        def query(email: tuple[str, str] | None) -> str:
+            events = "\nUNION ALL\n".join(_event_sql(plan.program, source, e, fingerprints, email)
+                                          for e in source.events)
+            return f"{prefix}SELECT e.* FROM (\n{events}\n) e"
+
+        email = _email_sql(plan, source, fingerprints)
+        if plan.email_link(source) == "participants":
+            part = plan.participants
+            email_gates = (_gate(part.relation, (part.key, part.email), fingerprints),)
+            out.append(CompiledSource(gates, query(email), email_gates, query(None)))
+        else:
+            out.append(CompiledSource(gates, query(email)))
     return out
 
 
@@ -253,7 +357,16 @@ def _indent(text: str, spaces: int) -> str:
     return "\n".join(pad + line if line else line for line in text.splitlines())
 
 
-def function_body(compiled: list[tuple[str, list[tuple[tuple[str, ...], str]]]]) -> str:
+_FILTER = ("WHERE (p_user_ref IS NULL OR e.user_ref = p_user_ref)",
+           "  AND (v_since IS NULL OR coalesce(e.occurred_at, e.occurred_on::timestamp) >= v_since);")
+
+
+def _return_query(query: str, spaces: int) -> list[str]:
+    pad = " " * spaces
+    return [pad + "RETURN QUERY", _indent(query, spaces), *(pad + line for line in _FILTER)]
+
+
+def function_body(compiled: list[tuple[str, list[CompiledSource]]]) -> str:
     """The PL/pgSQL body for (program, compiled sources) pairs, in a stable order."""
     lines = [
         "",
@@ -263,14 +376,18 @@ def function_body(compiled: list[tuple[str, list[tuple[tuple[str, ...], str]]]])
         "BEGIN",
     ]
     for program, sources in sorted(compiled, key=lambda item: item[0]):
-        for gates, query in sources:
-            cond = " AND\n       ".join((f"(p_program IS NULL OR p_program = {literal(program)})", *gates))
+        for source in sources:
+            cond = " AND\n       ".join((f"(p_program IS NULL OR p_program = {literal(program)})",
+                                         *source.gates))
             lines.append(f"    IF {cond} THEN")
-            lines.append("        RETURN QUERY")
-            lines.append(_indent(query, 8))
-            lines.append("        WHERE (p_user_ref IS NULL OR e.user_ref = p_user_ref)")
-            lines.append("          AND (v_since IS NULL OR coalesce(e.occurred_at, e.occurred_on::timestamp) "
-                         ">= v_since);")
+            if source.plain is None:
+                lines += _return_query(source.query, 8)
+            else:
+                lines.append(f"        IF {' AND '.join(source.email_gates)} THEN")
+                lines += _return_query(source.query, 12)
+                lines.append("        ELSE")
+                lines += _return_query(source.plain, 12)
+                lines.append("        END IF;")
             lines.append("    END IF;")
     lines += ["    RETURN;", "END", ""]
     return "\n".join(lines)
@@ -278,6 +395,21 @@ def function_body(compiled: list[tuple[str, list[tuple[tuple[str, ...], str]]]])
 
 def body_sha256(body: str) -> str:
     return hashlib.sha256(body.encode()).hexdigest()
+
+
+def result_signature() -> str:
+    """The function's result as ``pg_get_function_result`` prints it."""
+    return "TABLE(" + ", ".join(f"{name} {typ}" for name, typ in COLUMNS) + ")"
+
+
+INSTALLED_RESULT_SQL = "SELECT pg_get_function_result(to_regprocedure(%s))"
+
+
+def view_sql() -> list[str]:
+    """Create the view over the function and document it (as the view's owner)."""
+    return [f"CREATE OR REPLACE VIEW {VIEW} WITH (security_invoker = true) AS SELECT * FROM {FUNCTION}()",
+            f"COMMENT ON VIEW {VIEW} IS {literal(VIEW_COMMENT)}",
+            *(f"COMMENT ON COLUMN {VIEW}.{name} IS {literal(text)}" for name, text in COLUMN_COMMENTS.items())]
 
 
 def function_sql(body: str) -> str:
@@ -334,13 +466,14 @@ $ready$"""
 def preview_sql(plan: Plan, fingerprints: dict[str, dict[str, Any]]) -> str:
     """One read-only SELECT counting the plan's events per kind, for the query login.
 
-    Columns: kind, events, distinct_ids, null_ids, attributed.
+    Columns: kind, events, distinct_ids, null_ids, attributed, with_email.
     """
-    parts = [f"({query})" for _, query in compile_plan(plan, fingerprints)]
+    parts = [f"({source.query})" for source in compile_plan(plan, fingerprints)]
     union = "\nUNION ALL\n".join(parts)
     return (
         "SELECT e.kind, count(*) AS events, count(DISTINCT e.event_id) AS distinct_ids,\n"
-        "       count(*) - count(e.event_id) AS null_ids, count(e.actor_ref) AS attributed\n"
+        "       count(*) - count(e.event_id) AS null_ids, count(e.actor_ref) AS attributed,\n"
+        "       count(e.email) AS with_email\n"
         f"FROM (\n{union}\n) e\nGROUP BY e.kind ORDER BY e.kind"
     )
 

@@ -1822,7 +1822,7 @@
       "status": "live",
       "discoverable": true,
       "access": "agents",
-      "comment": "Cross-program event timeline: events is one row per action in a base_* or derived_* table, with user_ref (program-specific), project_ref, actor_ref and source keys. To filter by program, user or date, call events_for(p_program, p_user_ref, p_since). Rows come only from tables you may read. Compiled from reviewed mappings (ops.timeline_mappings) by the Ops API, outside dbt."
+      "comment": "Cross-program event timeline: events is one row per action in a base_* or derived_* table, with user_ref (program-specific), email (joins to marts_unified.hack_clubbers.email), project_ref, actor_ref and source keys. To filter by program, user or date, call events_for(p_program, p_user_ref, p_since). Rows come only from tables you may read. Compiled from reviewed mappings (ops.timeline_mappings) by the Ops API, outside dbt."
     },
     {
       "name": "marts_unified",

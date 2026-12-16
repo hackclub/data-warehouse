@@ -22,8 +22,19 @@ or, for a reviewed cross-source join, the table an adapter in
             "summary": {"outcome": {"column": "decision", "values": ["changes", "approved"]}}
           }}
         }
-      }
+      },
+      "participants": {"relation": "base_orchard_macondo.users", "key": "id", "email": "email"}
     }
+
+``participants`` (optional) names the program's participant table: every
+source that maps ``user_ref`` gets the ``email`` of the participant row whose
+``key`` equals it. A source can instead name an email column on its own rows
+(``"entities": {"email": "email"}``), for tables that carry the participant's
+address but no participant ID; that column wins over the participant table.
+Both are written as ``lower(btrim(email))``, empty as NULL, the form
+``marts_unified.hack_clubbers.email`` uses. A participant reached only through
+another table (a transition, a review, a JSON author list) is an indirect link
+and gets no email here.
 
 Everything named here is a column name, a kind or a short label, checked by
 pattern; :func:`plan` turns a document into the column requirements the live
@@ -67,6 +78,7 @@ LABEL_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
 UNIT_RE = re.compile(r"^[a-z][a-z_]{0,19}$")
 
 ENTITY_FIELDS = ("user_ref", "project_ref", "actor_ref")
+EMAIL_FAMILIES = (TEXT,)
 
 
 class SpecError(ValueError):
@@ -168,6 +180,7 @@ class Source:
     entities: dict[str, str]  # user_ref/project_ref/actor_ref -> column
     refs: dict[str, str]  # extra ref name -> column
     events: tuple[Event, ...]
+    email: str | None = None  # a column on the source's own rows with the participant's email
 
     def columns(self) -> dict[str, tuple[str, ...]]:
         cols: dict[str, set[str] | None] = {}
@@ -186,6 +199,8 @@ class Source:
             need(col, KEYLIKE)
         for col in self.refs.values():
             need(col, KEYLIKE)
+        if self.email:
+            need(self.email, EMAIL_FAMILIES)
         for event in self.events:
             for col, fams in event.columns():
                 need(col, fams)
@@ -193,10 +208,34 @@ class Source:
 
 
 @dataclass(frozen=True)
+class Participants:
+    """The program's participant table: ``key`` is what ``user_ref`` holds, ``email`` their address."""
+
+    relation: str  # schema.table
+    schema: str
+    table: str
+    key: str
+    email: str
+
+    def columns(self) -> dict[str, tuple[str, ...]]:
+        return {self.key: tuple(sorted(types_of(KEYLIKE))),
+                self.email: tuple(sorted(types_of(EMAIL_FAMILIES)))}
+
+
+@dataclass(frozen=True)
 class Plan:
     program: str
     sources: tuple[Source, ...]
     kinds: tuple[str, ...] = field(default=())
+    participants: Participants | None = None
+
+    def email_link(self, source: Source) -> str | None:
+        """How the source's events get an email: ``row``, ``participants`` or None (no direct link)."""
+        if source.email:
+            return "row"
+        if self.participants is not None and "user_ref" in source.entities:
+            return "participants"
+        return None
 
     def requirements(self) -> dict[str, dict[str, tuple[str, ...]]]:
         """``schema.table`` -> column -> allowed PostgreSQL types (empty: any), for every relation read."""
@@ -208,6 +247,13 @@ class Plan:
             for relation, cols in source.adapter.requires.items():
                 out.setdefault(relation, {}).update(
                     {c: tuple(sorted(types_of(f))) for c, f in cols.items()})
+        if self.participants is not None:
+            # A source may read the participant table too: a column must suit both uses.
+            cols = out.setdefault(self.participants.relation, {})
+            for col, types in self.participants.columns().items():
+                both = sorted(set(types) & set(cols[col])) if cols.get(col) else list(types)
+                require(both, f"{self.participants.relation}.{col} is used in ways no one type allows")
+                cols[col] = tuple(both)
         return out
 
     def relations(self) -> tuple[str, ...]:
@@ -252,9 +298,19 @@ def _event(kind: str, raw: Any, where: str) -> Event:
     return Event(kind, at, day, actor, when, quantity, outcome)
 
 
+def _participants(raw: Any) -> Participants:
+    where = "participants"
+    raw = _keys(raw, where, {"relation", "key", "email"})
+    schema, table = split_relation(raw["relation"], f"{where}.relation")
+    key = _column(raw["key"], f"{where}.key")
+    email = _column(raw["email"], f"{where}.email")
+    require(key != email, f"{where}.key and {where}.email must be different columns")
+    return Participants(raw["relation"], schema, table, key, email)
+
+
 def plan(doc: Any) -> Plan:
     """Check a document's structure (no database) and return what it reads."""
-    doc = _keys(doc, "mapping", {"spec_version", "program", "sources"})
+    doc = _keys(doc, "mapping", {"spec_version", "program", "sources"}, {"participants"})
     require(type(doc["spec_version"]) is int and doc["spec_version"] == SPEC_VERSION,
             f"spec_version must be {SPEC_VERSION}")
     program = doc["program"]
@@ -276,8 +332,9 @@ def plan(doc: Any) -> Plan:
             require(adapter.source == name, f"{where}: adapter {adapter.name} reads {adapter.source}")
             require(adapter.program == program, f"{where}: adapter {adapter.name} is for {adapter.program}")
         key = _column(raw.get("key", "id"), f"{where}.key")
-        ents = _keys(raw["entities"], f"{where}.entities", set(), {*ENTITY_FIELDS, "refs"})
+        ents = _keys(raw["entities"], f"{where}.entities", set(), {*ENTITY_FIELDS, "refs", "email"})
         entities = {f: _column(ents[f], f"{where}.entities.{f}") for f in ENTITY_FIELDS if f in ents}
+        email = _column(ents["email"], f"{where}.entities.email") if "email" in ents else None
         refs: dict[str, str] = {}
         if "refs" in ents:
             require(isinstance(ents["refs"], dict) and len(ents["refs"]) <= 10,
@@ -296,12 +353,16 @@ def plan(doc: Any) -> Plan:
             kinds.append(kind)
             events.append(_event(kind, event, f"{where}.events.{kind}"))
         require(len(kinds) <= MAX_EVENTS, f"at most {MAX_EVENTS} kinds")
-        source = Source(name, schema, table, adapter, key, entities, refs, tuple(events))
+        source = Source(name, schema, table, adapter, key, entities, refs, tuple(events), email)
         if adapter is not None:
             for col in source.columns():
                 require(col in adapter.outputs, f"{where}: adapter {adapter.name} has no column {col!r}")
         sources.append(source)
-    return Plan(program, tuple(sources), tuple(sorted(kinds)))
+    participants = _participants(doc["participants"]) if "participants" in doc else None
+    if participants is not None:
+        require(any("user_ref" in s.entities and not s.email for s in sources),
+                "participants is set but no source maps user_ref without its own email")
+    return Plan(program, tuple(sources), tuple(sorted(kinds)), participants)
 
 
 # The experiment's version 1 document

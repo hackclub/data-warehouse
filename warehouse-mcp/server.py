@@ -918,7 +918,7 @@ async def list_tools() -> list[Tool]:
                 "- marts_ops: Sync freshness (mirror_freshness per schema, asset_freshness per asset)\n"
                 "- base_airtable_unified_ysws_projects_db: Shipped projects and NPS on programs\n"
                 "- marts_unified: User histories and events on users\n"
-                "- marts_timeline: One timeline of program events (events, events_for) by user_ref\n"
+                "- marts_timeline: One timeline of program events (events, events_for) by user_ref or email\n"
                 "- base_loops.audience: User profile fields (geocoded country, etc.)\n"
                 "- marts_hackatime: Coding activity (preferred over base_hackatime)"
             ),

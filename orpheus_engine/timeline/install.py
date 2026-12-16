@@ -22,37 +22,9 @@ READER_ROLES = (
     "hc_warehouse_scoped_select",
 )
 
-VIEW_COMMENT = (
-    "Cross-program timeline of source events: one row per action recorded in a base_* or derived_* "
-    "table, for a person's or project's history across programs. The programs are the active rows of "
-    "ops.timeline_mappings (the marts_timeline schema comment lists them). To filter by program, user or "
-    "date, call marts_timeline.events_for(p_program, p_user_ref, p_since): the view builds every event "
-    "before a WHERE applies. Sort by occurred_on, occurred_at, event_id. user_ref is program-specific "
-    "(an email only for the ysws program), so joining people across programs needs a mapping between "
-    "their IDs. One Unified YSWS approval can appear as both macondo/ysws_approved and "
-    "ysws/ysws_project_approved, so cross-program counts must pick one. You see only events from tables "
-    "you may read; others are left out silently, so missing rows can mean missing access. Mappings are "
-    "reviewed through the Ops API."
-)
-COLUMN_COMMENTS = {
-    "event_id": "Stable ID: program, kind and the source row key. Each kind has one source table.",
-    "program": "Program the refs belong to (the mapping's program name).",
-    "kind": "Action recorded by the source, e.g. project_created. A review decision is distinct from a "
-            "Unified YSWS approval.",
-    "occurred_on": "Source calendar day, including daily totals and date-only approvals.",
-    "occurred_at": "Source wall clock, without timezone (timestamptz sources in UTC). NULL for day-only facts; "
-                   "do not infer order within those days. Cross-source offsets are unverified.",
-    "user_ref": "The program's participant ID (text), not necessarily the actor. For reviews, the submitter. "
-                "Program-specific: an email only for the ysws program.",
-    "project_ref": "The program's project ID (text) when linked directly.",
-    "actor_ref": "The program's user ID of who performed the action, when mapped. A grant sender can differ "
-                 "from its recipient.",
-    "summary": "Searchable action, with an allowlisted outcome or a quantity (e.g. coding seconds) where mapped.",
-    "source_schema": "Schema of the source table. Use with source_table and source_pk to check the record.",
-    "source_table": "Source table name (unquoted).",
-    "source_pk": "Source row key as a one-field object; values are text, including numeric IDs.",
-    "refs": "Other program IDs for the event as an object, e.g. ship_id (a submission attempt) or order_id.",
-}
+# Kept here for callers that read them from the install module.
+VIEW_COMMENT = compiler.VIEW_COMMENT
+COLUMN_COMMENTS = compiler.COLUMN_COMMENTS
 
 
 def _literal(value: str) -> str:
@@ -62,6 +34,14 @@ def _literal(value: str) -> str:
 def _if_role(role: str, statement: str) -> str:
     return (
         f"DO $$ BEGIN IF EXISTS (SELECT FROM pg_roles WHERE rolname = {_literal(role)}) THEN "
+        f"EXECUTE {_literal(statement)}; END IF; END $$;"
+    )
+
+
+def _if_column(column: str, statement: str) -> str:
+    return (
+        f"DO $$ BEGIN IF EXISTS (SELECT FROM pg_attribute WHERE attrelid = {_literal(compiler.VIEW)}::regclass "
+        f"AND attname = {_literal(column)} AND NOT attisdropped) THEN "
         f"EXECUTE {_literal(statement)}; END IF; END $$;"
     )
 
@@ -90,7 +70,9 @@ def render_statements(owner: str, readers: tuple[str, ...] = READER_ROLES) -> li
         f"ALTER VIEW {compiler.VIEW} OWNER TO {o};",
         f"COMMENT ON VIEW {compiler.VIEW} IS {_literal(VIEW_COMMENT)};",
     ]
-    lines += [f"COMMENT ON COLUMN {compiler.VIEW}.{name} IS {_literal(text)};"
+    # A function compiled before a column was added keeps its columns until the
+    # Ops API's next apply rebuilds it (manage.recompile), so comment only those.
+    lines += [_if_column(name, f"COMMENT ON COLUMN {compiler.VIEW}.{name} IS {_literal(text)}")
               for name, text in COLUMN_COMMENTS.items()]
     for role in readers:
         r = compiler.ident(role)

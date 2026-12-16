@@ -101,12 +101,61 @@ def compiled_sha256(cur: Any) -> str | None:
     return compiler.body_sha256(row[0]) if row else None
 
 
+_ACL_SQL = {
+    "view": "SELECT c.relacl IS NOT NULL, pg_get_userbyid(c.relowner), "
+            "(SELECT coalesce(json_agg(json_build_array(pg_get_userbyid(a.grantee), a.grantee = 0, "
+            "a.privilege_type, a.is_grantable) ORDER BY 1), '[]') "
+            " FROM aclexplode(c.relacl) a WHERE a.grantee <> c.relowner) "
+            "FROM pg_class c WHERE c.oid = to_regclass(%s)",
+    "function": "SELECT p.proacl IS NOT NULL, pg_get_userbyid(p.proowner), "
+                "(SELECT coalesce(json_agg(json_build_array(pg_get_userbyid(a.grantee), a.grantee = 0, "
+                "a.privilege_type, a.is_grantable) ORDER BY 1), '[]') "
+                " FROM aclexplode(p.proacl) a WHERE a.grantee <> p.proowner) "
+                "FROM pg_proc p WHERE p.oid = to_regprocedure(%s)",
+}
+
+
+def _privileges(cur: Any, kind: str, name: str) -> list[str]:
+    """Statements that give ``name`` (a view or function) the owner and grants it has now."""
+    cur.execute(_ACL_SQL[kind], (name,))
+    row = cur.fetchone()
+    if row is None:
+        return []
+    explicit, owner, grants = row
+    target = name if kind == "view" else f"FUNCTION {name}"
+    out = [f"ALTER {'VIEW' if kind == 'view' else 'FUNCTION'} {name} OWNER TO {compiler.ident(owner)}"]
+    if explicit:  # NULL means the defaults, which a new object has anyway
+        out.append(f"REVOKE ALL ON {target} FROM PUBLIC")
+        for grantee, public, privilege, grantable in _json(grants):
+            who = "PUBLIC" if public else compiler.ident(grantee)
+            out.append(f"GRANT {privilege} ON {target} TO {who}" + (" WITH GRANT OPTION" if grantable else ""))
+    return out
+
+
 def recompile(cur: Any, entries: Iterable[tuple[Plan, dict[str, Any]]]) -> str:
     """Replace events_for with the given mappings and list their programs in the schema
-    comment. Returns the body's digest."""
+    comment. Returns the body's digest.
+
+    ``CREATE OR REPLACE FUNCTION`` cannot change the columns a function
+    returns. When the installed one returns other columns (it predates
+    ``email``), the view and the function are dropped and created again in
+    this transaction, with the same owner, grants and comments.
+    """
     entries = list(entries)
     sql, digest = compiler.compile_function(entries)
-    cur.execute(sql)
+    cur.execute(compiler.INSTALLED_RESULT_SQL, (compiler.FUNCTION_SIGNATURE,))
+    installed = cur.fetchone()[0]
+    if installed is not None and installed != compiler.result_signature():
+        restore = _privileges(cur, "function", compiler.FUNCTION_SIGNATURE) + _privileges(cur, "view", compiler.VIEW)
+        cur.execute(f"DROP VIEW IF EXISTS {compiler.VIEW}")
+        cur.execute(f"DROP FUNCTION {compiler.FUNCTION_SIGNATURE}")
+        cur.execute(sql)
+        for statement in compiler.view_sql():
+            cur.execute(statement)
+        for statement in restore:
+            cur.execute(statement)
+    else:
+        cur.execute(sql)
     cur.execute(f"COMMENT ON SCHEMA {compiler.SCHEMA} IS %s",
                 (compiler.schema_comment(plan.program for plan, _ in entries),))
     cur.execute(f"COMMENT ON FUNCTION {compiler.FUNCTION_SIGNATURE} IS %s",
@@ -116,9 +165,9 @@ def recompile(cur: Any, entries: Iterable[tuple[Plan, dict[str, Any]]]) -> str:
 
 
 def _counts(rows: Iterable[tuple]) -> dict[str, dict[str, int]]:
-    return {kind: {"events": int(events), "distinct_ids": int(distinct), "null_ids": int(nulls),
-                   "attributed": int(attributed)}
-            for kind, events, distinct, nulls, attributed in rows}
+    """Per kind: events, distinct_ids, null_ids, attributed, and with_email when counted."""
+    names = ("events", "distinct_ids", "null_ids", "attributed", "with_email")
+    return {row[0]: {name: int(value) for name, value in zip(names, row[1:])} for row in rows}
 
 
 def _query_counts(connect_query: Callable[[], Any], sql: str, params: tuple = ()) -> dict[str, dict[str, int]]:
@@ -141,6 +190,8 @@ def count_diff(before: dict[str, dict[str, int]], after: dict[str, dict[str, int
         b = before.get(kind, {}).get("events", 0)
         a = after.get(kind, {}).get("events", 0)
         out[kind] = {"before": b, "after": a, "change": a - b}
+        if "with_email" in after.get(kind, {}):
+            out[kind]["after_with_email"] = after[kind]["with_email"]
     return out
 
 
@@ -197,6 +248,9 @@ def apply(
                 before = _query_counts(connect_query, compiler.BEFORE_COUNTS_SQL, (plan.program,))
                 if status == "active":
                     after = _query_counts(connect_query, compiler.preview_sql(plan, fingerprints))
+                    if not any(plan.email_link(s) for s in plan.sources):
+                        for c in after.values():  # no email link: keep the counts as they were
+                            c.pop("with_email", None)
                 bad = sorted(k for k, c in after.items()
                              if c["null_ids"] or c["distinct_ids"] != c["events"])
                 if bad:

@@ -240,11 +240,21 @@ always hot and cannot be demoted here for longer than that.
 
 `marts_timeline.events` is one row per action recorded in a warehouse table
 (`base_*` or `derived_*`): `event_id, program, kind, occurred_on, occurred_at,
-user_ref, project_ref, actor_ref, summary, source_schema, source_table,
+user_ref, email, project_ref, actor_ref, summary, source_schema, source_table,
 source_pk, refs`. `marts_timeline.events_for(p_program, p_user_ref, p_since)`
 returns the same rows, filtered before they are built. Both run with the
 reader's own privileges: a source whose tables the reader cannot read, or
 whose mapped columns were removed or retyped, adds no rows (no error).
+
+`email` is the participant's address as `lower(btrim(email))`, blank as NULL,
+the form of `marts_unified.hack_clubbers.email`, so one person's history across
+programs is a join on it. It comes from a direct link only: an email column on
+the source row (`"entities": {"email": "<column>"}`), or the program's
+participant table (`"participants": {"relation": "<schema.table>", "key":
+"<column>", "email": "<column>"}`), matched on `user_ref`. The participant
+table is gated on its own: a reader who may read a source but not that table
+gets the source's rows with a NULL email. Sources that reach a participant
+only through another table have a NULL email for now.
 
 Each program has one mapping in `ops.timeline_mappings` (history in
 `ops.timeline_mapping_history`): a version 2 JSON document that names tables,
@@ -307,6 +317,8 @@ refused (`400`); the mapping and a history row are written; and
 Returns `{program, dry_run, applied, changed, status, version,
 previous_version, spec_sha256, previous_sha256, compiled_sha256, kinds,
 relations, totals: {before, after}, counts: {kind: {before, after, change}}}`.
+When the mapping has an email link, each kind's counts add `after_with_email`
+(events with an email after the apply).
 Applying the same mapping again, with no column change, writes nothing
 (`changed: false`). The audit row keeps the digests and counts. `503` if this
 server has no query login set up.
