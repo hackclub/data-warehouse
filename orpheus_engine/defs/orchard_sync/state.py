@@ -207,55 +207,80 @@ def ensure_orchard_sync_schema(conn: Any) -> None:
     conn.commit()
 
 
+_UPSERT_TARGET_SAVEPOINT = "orchard_upsert_sync_target"
+
+
 def upsert_sync_target(conn: Any, target: OrchardSyncTarget, encryption_key: str) -> None:
-    """Insert or update an Orchard sync target with an encrypted password."""
+    """Insert or update an Orchard sync target with an encrypted password, then commit.
+
+    The write runs inside a savepoint. If it fails (a ``UniqueViolation`` on
+    ``target_schema`` when another row already holds the schema, say), only the
+    savepoint is rolled back and the error is raised, so the connection stays
+    usable: a caller enrolling many databases records the error and carries on
+    instead of every later database failing with ``InFailedSqlTransaction``.
+    """
     encrypted = encrypt_password(target.password, encryption_key)
+    use_savepoint = not getattr(conn, "autocommit", False)
     with conn.cursor() as cur:
-        cur.execute(
-            f"""
-            INSERT INTO {TARGETS_TABLE} (
-                database_id, project_id, project_slug, db_name, target_schema,
-                internal_host, ro_host, replicas, port, reader_user,
-                encrypted_password, sync_tier, enabled, excluded_reason, updated_at
-            ) VALUES (
-                %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, NOW()
-            )
-            ON CONFLICT (database_id) DO UPDATE SET
-                project_id = EXCLUDED.project_id,
-                project_slug = EXCLUDED.project_slug,
-                db_name = EXCLUDED.db_name,
-                target_schema = EXCLUDED.target_schema,
-                internal_host = EXCLUDED.internal_host,
-                ro_host = EXCLUDED.ro_host,
-                replicas = EXCLUDED.replicas,
-                port = EXCLUDED.port,
-                reader_user = EXCLUDED.reader_user,
-                encrypted_password = EXCLUDED.encrypted_password,
-                sync_tier = EXCLUDED.sync_tier,
-                enabled = EXCLUDED.enabled,
-                excluded_reason = EXCLUDED.excluded_reason,
-                updated_at = NOW()
-            """,
-            (
-                target.database_id,
-                target.project_id,
-                target.project_slug,
-                target.db_name,
-                target.target_schema,
-                target.internal_host,
-                target.ro_host,
-                target.replicas,
-                target.port,
-                target.reader_user,
-                encrypted,
-                target.sync_tier,
-                target.enabled,
-                target.excluded_reason,
-            ),
-        )
+        if use_savepoint:
+            cur.execute(f"SAVEPOINT {_UPSERT_TARGET_SAVEPOINT}")
+        try:
+            _execute_target_upsert(cur, target, encrypted)
+        except Exception:
+            if use_savepoint:
+                cur.execute(f"ROLLBACK TO SAVEPOINT {_UPSERT_TARGET_SAVEPOINT}")
+                cur.execute(f"RELEASE SAVEPOINT {_UPSERT_TARGET_SAVEPOINT}")
+            raise
+        if use_savepoint:
+            cur.execute(f"RELEASE SAVEPOINT {_UPSERT_TARGET_SAVEPOINT}")
     conn.commit()
+
+
+def _execute_target_upsert(cur: Any, target: OrchardSyncTarget, encrypted: str) -> None:
+    cur.execute(
+        f"""
+        INSERT INTO {TARGETS_TABLE} (
+            database_id, project_id, project_slug, db_name, target_schema,
+            internal_host, ro_host, replicas, port, reader_user,
+            encrypted_password, sync_tier, enabled, excluded_reason, updated_at
+        ) VALUES (
+            %s, %s, %s, %s, %s,
+            %s, %s, %s, %s, %s,
+            %s, %s, %s, %s, NOW()
+        )
+        ON CONFLICT (database_id) DO UPDATE SET
+            project_id = EXCLUDED.project_id,
+            project_slug = EXCLUDED.project_slug,
+            db_name = EXCLUDED.db_name,
+            target_schema = EXCLUDED.target_schema,
+            internal_host = EXCLUDED.internal_host,
+            ro_host = EXCLUDED.ro_host,
+            replicas = EXCLUDED.replicas,
+            port = EXCLUDED.port,
+            reader_user = EXCLUDED.reader_user,
+            encrypted_password = EXCLUDED.encrypted_password,
+            sync_tier = EXCLUDED.sync_tier,
+            enabled = EXCLUDED.enabled,
+            excluded_reason = EXCLUDED.excluded_reason,
+            updated_at = NOW()
+        """,
+        (
+            target.database_id,
+            target.project_id,
+            target.project_slug,
+            target.db_name,
+            target.target_schema,
+            target.internal_host,
+            target.ro_host,
+            target.replicas,
+            target.port,
+            target.reader_user,
+            encrypted,
+            target.sync_tier,
+            target.enabled,
+            target.excluded_reason,
+        ),
+    )
 
 
 def load_enabled_targets(

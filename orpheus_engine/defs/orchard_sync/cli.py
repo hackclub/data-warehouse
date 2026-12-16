@@ -191,6 +191,18 @@ def _schemas_held_for_excluded_databases(conn: Any) -> dict[str, str]:
     return {str(r[0]): str(r[1]) for r in rows}
 
 
+def _recover_aborted_transaction(conn: Any) -> None:
+    """Roll back ``conn`` if a failed statement left its transaction aborted.
+
+    Every write in discovery commits as it goes, so the rollback loses only the
+    failed statement's work.
+    """
+    info = getattr(conn, "info", None)
+    status = getattr(info, "transaction_status", None)
+    if status == psycopg2.extensions.TRANSACTION_STATUS_INERROR:
+        conn.rollback()
+
+
 def discover_and_upsert_targets(
     client: OrchardApiClient,
     conn: Any,
@@ -260,6 +272,7 @@ def discover_and_upsert_targets(
     enrolled: list[dict[str, Any]] = []
     for payload, conn_payload in records:
         db_id = str(payload.get("id") or "")
+        target_schema: str | None = None
         try:
             proj = payload.get("project") or {}
             slug = (proj.get("slug") or proj.get("name") or "").lower()
@@ -270,6 +283,7 @@ def discover_and_upsert_targets(
                 pins=pins,
                 claimed=claimed,
             )
+            target_schema = target.target_schema
             claim_target_schema(claimed, target.target_schema, target.database_id)
             held = held_schemas.get(target.database_id) if target.database_id in pins else None
             if held is not None and held != target.target_schema:
@@ -280,6 +294,7 @@ def discover_and_upsert_targets(
                     target.target_schema,
                 )
                 target = dataclasses.replace(target, target_schema=held)
+                target_schema = held
                 held_back += 1
             if target.target_schema in sling_managed:
                 logger.warning(
@@ -306,9 +321,24 @@ def discover_and_upsert_targets(
                 "replicas": target.replicas,
             })
         except Exception as exc:
+            # upsert_sync_target rolls back its own savepoint; this catches an
+            # aborted transaction left by anything else, so one database's error
+            # never fails the rest with InFailedSqlTransaction.
+            _recover_aborted_transaction(conn)
             err_msg = sanitize_error_message(exc)
-            logger.warning("Failed enrolling Orchard database %s: %s", db_id, err_msg)
-            errors.append({"database_id": db_id, "error": err_msg})
+            logger.error(
+                "Failed enrolling Orchard database %s (target schema %s): %s: %s",
+                db_id,
+                target_schema or "unknown",
+                type(exc).__name__,
+                err_msg,
+            )
+            errors.append({
+                "database_id": db_id,
+                "target_schema": target_schema,
+                "error_type": type(exc).__name__,
+                "error": err_msg,
+            })
 
     return {
         "discovered": len(target_ids),
