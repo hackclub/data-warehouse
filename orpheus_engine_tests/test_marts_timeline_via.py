@@ -145,9 +145,12 @@ def _demo() -> dict:
         "program": "demo",
         "participants": {"relation": "base_orchard_demo.users", "key": "id", "email": "email"},
         "sources": {
-            "base_orchard_demo.users": {"entities": {"user_ref": "id"}, "events": {"account_created": created}},
+            "base_orchard_demo.users": {
+                "entities": {"user_ref": "id"},
+                "events": {"account_created": {"at": "created_at", "email_ref": "id"}},
+            },
             "base_orchard_demo.transitions": {
-                "entities": {"actor_ref": "actor_id", "refs": {"submission_id": "submission_id"}},
+                "entities": {"refs": {"submission_id": "submission_id"}},
                 "participant_via": {"relation": "base_orchard_demo.submissions", "key": "id",
                                     "ref": "submission_id", "user_ref": "user_id"},
                 "events": {"submission_state_changed": created},
@@ -233,15 +236,12 @@ def test_plan_rejects_bad_participant_via(changes, message):
 
 def test_plan_rejects_via_beside_a_direct_link_or_an_adapter():
     doc = _demo()
-    doc["sources"]["base_orchard_demo.transitions"]["entities"]["user_ref"] = "actor_id"
-    with pytest.raises(spec.SpecError, match="already links its participant directly"):
-        spec.plan(doc)
-    doc = _demo()
     doc["sources"]["base_airtable_demo.checks"]["entities"]["email"] = "record_id"
     with pytest.raises(spec.SpecError, match="own email cannot name participant_via"):
         spec.plan(doc)
     doc = _demo()
     del doc["participants"]
+    del doc["sources"]["base_orchard_demo.users"]["events"]["account_created"]["email_ref"]
     with pytest.raises(spec.SpecError, match="user_ref needs the mapping's participants table"):
         spec.plan(doc)
     from orpheus_engine_tests.timeline_fixture import legacy_spec
@@ -250,6 +250,11 @@ def test_plan_rejects_via_beside_a_direct_link_or_an_adapter():
     macondo["sources"]["base_orchard_ari.Review"]["participant_via"] = {
         "relation": "base_orchard_macondo.ships", "key": "id", "ref": "ship_id", "user_ref": "user_id"}
     with pytest.raises(spec.SpecError, match="adapter source cannot name participant_via"):
+        spec.plan(macondo)
+    macondo = spec.from_legacy(legacy_spec())
+    macondo["sources"]["base_orchard_ari.Review"]["events"]["review_decided"]["email_via"] = {
+        "relation": "base_orchard_macondo.ships", "key": "id", "ref": "ship_id", "user_ref": "user_id"}
+    with pytest.raises(spec.SpecError, match="adapter source cannot name email_via"):
         spec.plan(macondo)
 
 
@@ -336,15 +341,15 @@ def test_full_reader_gets_the_submitters_email_and_nulls_for_uncertain_links(pg,
     rows = pg.q(f"SELECT event_id, user_ref, actor_ref, email FROM {EVENTS} "
                 f"WHERE kind = 'submission_state_changed' ORDER BY occurred_at", user="role_all")
     assert rows == [
-        ("demo:submission_state_changed:1", None, U4, "ana@example.com"),  # the submitter, not the actor
-        ("demo:submission_state_changed:2", None, U4, "bo@example.com"),
-        ("demo:submission_state_changed:3", None, U4, None),  # two submissions share the key
-        ("demo:submission_state_changed:4", None, U4, None),  # submitter has no participant row
-        ("demo:submission_state_changed:5", None, U4, None),  # submission without a user
-        ("demo:submission_state_changed:6", None, U4, None),  # blank address
-        ("demo:submission_state_changed:7", None, U4, None),  # no such submission
-        ("demo:submission_state_changed:8", None, U4, None),  # no ref
-        ("demo:submission_state_changed:9", None, U1, "ana@example.com"),
+        ("demo:submission_state_changed:1", None, None, "ana@example.com"),
+        ("demo:submission_state_changed:2", None, None, "bo@example.com"),
+        ("demo:submission_state_changed:3", None, None, None),  # two submissions share the key
+        ("demo:submission_state_changed:4", None, None, None),  # submitter has no participant row
+        ("demo:submission_state_changed:5", None, None, None),  # submission without a user
+        ("demo:submission_state_changed:6", None, None, None),  # blank address
+        ("demo:submission_state_changed:7", None, None, None),  # no such submission
+        ("demo:submission_state_changed:8", None, None, None),  # no ref
+        ("demo:submission_state_changed:9", None, None, "ana@example.com"),
     ]
     emails = _emails(pg, "role_all")
     assert {k: emails[k] for k in sorted(emails) if k.startswith("demo:order_moved")} == {
@@ -610,3 +615,54 @@ def test_a_changed_first_parent_falls_through_to_the_second(pg, applied_multi):
     finally:
         pg.q("ALTER TABLE base_airtable_multi.live RENAME COLUMN email_old TO email")
     assert _multi_emails(pg, "role_all")["m1"] == "live1@example.com"
+
+
+def test_actor_ref_beats_participant_via_and_mixed_event_email_via_splits_gates(pg, applied_multi):
+    # A single table with both an actor_ref event (reviewer) and an email_via event (submitter via parent).
+    doc = {
+        "spec_version": 2,
+        "program": "mixed",
+        "participants": {"relation": "base_orchard_demo.users", "key": "id", "email": "email"},
+        "sources": {
+            "base_orchard_demo.transitions": {
+                "entities": {"refs": {"submission_id": "submission_id"}},
+                "events": {
+                    "transition_reviewed": {"at": "created_at", "actor_ref": "actor_id"},
+                    "transition_via_parent": {
+                        "at": "created_at",
+                        "email_via": {
+                            "relation": "base_orchard_demo.submissions", "key": "id",
+                            "ref": "submission_id", "user_ref": "user_id",
+                        },
+                    },
+                },
+            },
+        },
+    }
+    plan = spec.plan(doc)
+    assert plan.email_link(plan.sources[0]) == "mixed"
+    res = _apply(pg, doc)
+    assert res["applied"]
+    rows = dict(pg.q(
+        f"SELECT event_id, email FROM {EVENTS} WHERE program = 'mixed' AND source_pk ->> 'id' = '1'",
+        user="role_all",
+    ))
+    assert rows == {
+        "mixed:transition_reviewed:1": "cy@example.com",  # actor U4
+        "mixed:transition_via_parent:1": "ana@example.com",  # parent submission's user U1
+    }
+    # When actor_ref is present alongside legacy participant_via, actor_ref wins (actor, not subject).
+    legacy_doc = copy.deepcopy(_demo())
+    legacy_doc["program"] = "legacy_via"
+    legacy_doc["sources"]["base_orchard_demo.transitions"]["entities"]["actor_ref"] = "actor_id"
+    res2 = _apply(pg, legacy_doc)
+    assert res2["applied"]
+    rows2 = dict(pg.q(
+        f"SELECT event_id, email FROM {EVENTS} WHERE program = 'legacy_via' "
+        f"AND kind = 'submission_state_changed' AND source_pk ->> 'id' IN ('1', '9')",
+        user="role_all",
+    ))
+    assert rows2 == {
+        "legacy_via:submission_state_changed:1": "cy@example.com",  # actor U4, not submitter U1
+        "legacy_via:submission_state_changed:9": "ana@example.com",  # actor U1
+    }

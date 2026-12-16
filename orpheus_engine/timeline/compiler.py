@@ -8,12 +8,16 @@ caller has ``USAGE`` on the schema and ``SELECT`` on every table the source
 reads, and whether each column it uses still has the type recorded when the
 mapping was applied. If not, that source adds no rows: no error, no notice.
 
-``email`` comes from the source row or from the program's participant table
-(:class:`spec.Participants`). The participant table has its own gate: a caller
-who may read a source but not the participant table gets that source's rows
-with a NULL email, so the timeline never shows an address its reader could not
-select. An indirect link (``participant_via``) gates its parent table the same
-way, and the participant table too when the parent names a ``user_ref``.
+``email`` is the actor's address (who performed the action that caused the
+event to be emitted): from an email column on the source row, from the
+program's participant table (:class:`spec.Participants`) by the event's actor
+ID (``email_ref`` or ``actor_ref``), or through an indirect parent link
+(``email_via`` / ``participant_via``). It never falls back to ``user_ref``. The
+participant table has its own gate: a caller who may read a source but not the
+participant table gets that source's rows with a NULL email, so the timeline
+never shows an address its reader could not select. An indirect link gates its
+parent table the same way, and the participant table too when the parent names
+a ``user_ref``.
 
 Every name in the SQL comes from a mapping that passed :func:`spec.plan` (names
 checked by pattern) and :func:`resolve` (checked against ``pg_catalog``), and
@@ -28,7 +32,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 from .adapters import FAMILIES
-from .spec import Event, Plan, Source, SpecError
+from .spec import Event, Plan, Source, SpecError, Via
 
 SCHEMA = "marts_timeline"
 FUNCTION = f"{SCHEMA}.events_for"
@@ -75,11 +79,13 @@ VIEW_COMMENT = (
     "ops.timeline_mappings (the marts_timeline schema comment lists them). To filter by program, user or "
     "date, call marts_timeline.events_for(p_program, p_user_ref, p_since): the view builds every event "
     "before a WHERE applies. Sort by occurred_on, occurred_at, event_id. user_ref is program-specific "
-    "(an email only for the ysws program); join email to marts_unified.hack_clubbers.email for one "
-    "person's history across programs. One Unified YSWS approval can appear as both macondo/ysws_approved "
-    "and ysws/ysws_project_approved, so cross-program counts must pick one. You see only events from "
-    "tables you may read; others are left out silently, so missing rows can mean missing access. "
-    "Mappings are reviewed through the Ops API."
+    "(an email only for the ysws program). email is the actor's email (who performed the action that "
+    "caused the event to be emitted, e.g. reviewer for a review or spot check, submitter for a "
+    "submission; NULL when the actor cannot be reliably identified, never falling back to user_ref) "
+    "and joins to marts_unified.hack_clubbers.email. One Unified YSWS approval can appear as both "
+    "macondo/ysws_approved and ysws/ysws_project_approved, so cross-program counts must pick one. You "
+    "see only events from tables you may read; others are left out silently, so missing rows can mean "
+    "missing access. Mappings are reviewed through the Ops API."
 )
 COLUMN_COMMENTS = {
     "event_id": "Stable ID: program, kind and the source row key. Each kind has one source table.",
@@ -91,11 +97,12 @@ COLUMN_COMMENTS = {
                    "do not infer order within those days. Cross-source offsets are unverified.",
     "user_ref": "The program's participant ID (text), not necessarily the actor. For reviews, the submitter. "
                 "Program-specific: an email only for the ysws program.",
-    "email": "The participant's email as lower(btrim(email)), the form of marts_unified.hack_clubbers.email: "
-             "from the source row, from the program's participant table by user_ref, or through the "
-             "parent row the event belongs to (e.g. a submission's submitter). NULL when there is no such "
-             "link, the parent row is missing or ambiguous, the address is blank, or you may not read a "
-             "table it comes from.",
+    "email": "The actor's email (who did something that caused the event to be emitted) as lower(btrim(email)), "
+             "the form of marts_unified.hack_clubbers.email: e.g. the reviewer for a review or spot check, the "
+             "submitter for a project submission. Resolved from the event's actor email column, its actor ID in "
+             "the program's participant table, or an indirect actor link. NULL when the actor cannot be reliably "
+             "identified (never falls back to user_ref), the address is blank, or you may not read a table it "
+             "comes from.",
     "project_ref": "The program's project ID (text) when linked directly.",
     "actor_ref": "The program's user ID of who performed the action, when mapped. A grant sender can differ "
                  "from its recipient.",
@@ -234,15 +241,16 @@ def _participant_join(plan: Plan, user: str, user_type: str, fps: dict[str, dict
             f") {alias} ON true\n")
 
 
-def _via_sql(plan: Plan, source: Source, index: int, fps: dict[str, dict[str, Any]]) -> tuple[str, str]:
-    """(email expression, join clauses) for the source's ``participant_via`` link ``index``.
+def _via_sql(plan: Plan, source: Source, vias: tuple[Via, ...], index: int,
+             fps: dict[str, dict[str, Any]]) -> tuple[str, str]:
+    """(email expression, join clauses) for indirect link ``index`` in ``vias``.
 
     The parent table is grouped by its key and only keys with exactly one row
     are kept, so a ref matching no row or several rows gives a NULL email and
     never repeats an event. The grouped subquery is joined (not LATERAL), so
     the planner can hash it without an index on the parent key.
     """
-    via = source.vias[index]
+    via = vias[index]
     suffix = f"_{index + 1}" if index else ""  # the first link keeps the plain aliases
     via_alias, part_alias = VIA_ALIAS + suffix, PARTICIPANT_ALIAS + suffix
     parent = fps[via.relation]["columns"]
@@ -269,9 +277,9 @@ def _via_sql(plan: Plan, source: Source, index: int, fps: dict[str, dict[str, An
     return f"{part_alias}.email", join + _participant_join(plan, f"{via_alias}.value", value_type, fps, part_alias)
 
 
-def _via_gates(plan: Plan, source: Source, index: int, fps: dict[str, dict[str, Any]]) -> tuple[str, ...]:
+def _via_gates(plan: Plan, vias: tuple[Via, ...], index: int, fps: dict[str, dict[str, Any]]) -> tuple[str, ...]:
     """The gates link ``index`` needs: its parent, and the participant table for a ``user_ref``."""
-    via = source.vias[index]
+    via = vias[index]
     gates = (_gate(via.relation, via.columns(), fps),)
     if via.user_ref:
         part = plan.participants
@@ -279,45 +287,45 @@ def _via_gates(plan: Plan, source: Source, index: int, fps: dict[str, dict[str, 
     return gates
 
 
-def _via_variants(plan: Plan, source: Source, fps: dict[str, dict[str, Any]]
+def _via_variants(plan: Plan, source: Source, vias: tuple[Via, ...], fps: dict[str, dict[str, Any]]
                   ) -> list[tuple[tuple[str, ...], tuple[str, str]]]:
-    """(gates, (email expression, joins)) for every non-empty subset of the source's links.
+    """(gates, (email expression, joins)) for every non-empty subset of ``vias``.
 
     Largest subsets first, so the first variant whose gates all pass uses every
     link the reader may read. A query never names a table outside its gates:
     PostgreSQL checks privileges on every table a query names, read or not.
     The email is the first link's that is not NULL, in mapping order.
     """
-    n = len(source.vias)
+    n = len(vias)
     subsets = sorted((tuple(i for i in range(n) if mask >> i & 1) for mask in range(1, 2 ** n)),
                      key=lambda subset: (-len(subset), subset))
     out = []
     for subset in subsets:
         gates: list[str] = []
         for i in subset:
-            gates += [g for g in _via_gates(plan, source, i, fps) if g not in gates]
-        parts = [_via_sql(plan, source, i, fps) for i in subset]
+            gates += [g for g in _via_gates(plan, vias, i, fps) if g not in gates]
+        parts = [_via_sql(plan, source, vias, i, fps) for i in subset]
         expr = parts[0][0] if len(parts) == 1 else f"coalesce({', '.join(p[0] for p in parts)})"
         out.append((tuple(gates), (expr, "".join(p[1] for p in parts))))
     return out
 
 
-def _email_sql(plan: Plan, source: Source, fps: dict[str, dict[str, Any]]) -> tuple[str, str] | None:
-    """(email expression, join clause) for a source with a direct email link, else None.
-
-    ``participant_via`` sources are compiled by :func:`_via_variants` instead.
-    """
-    link = plan.email_link(source)
-    if link == "row":
-        return normalized_email(f"r.{ident(source.email)}"), ""
-    if link != "participants":
+def _direct_event_email_sql(plan: Plan, source: Source, event: Event, fps: dict[str, dict[str, Any]],
+                            *, allow_participants: bool) -> tuple[str, str] | None:
+    """(email expression, join clause) for a non-``via`` event, else None."""
+    link = plan.event_email_link(source, event)
+    if link is None:
+        return None
+    kind, target = link
+    if kind == "row":
+        return normalized_email(f"r.{ident(target)}"), ""
+    if kind != "participants" or not allow_participants:
         return None
     part = plan.participants
-    user_col = source.entities["user_ref"]
-    if source.adapter is None and source.name == part.relation and user_col == part.key:
+    if source.adapter is None and source.name == part.relation and target == part.key:
         return normalized_email(f"r.{ident(part.email)}"), ""  # the participant table itself
     return f"{PARTICIPANT_ALIAS}.email", _participant_join(
-        plan, f"r.{ident(user_col)}", _column_type(source, user_col, fps), fps)
+        plan, f"r.{ident(target)}", _column_type(source, target, fps), fps)
 
 
 def _event_sql(program: str, source: Source, event: Event, fps: dict[str, dict[str, Any]],
@@ -408,7 +416,7 @@ class CompiledSource:
 
 
 def compile_plan(plan: Plan, fingerprints: dict[str, dict[str, Any]]) -> list[CompiledSource]:
-    """The SQL and gates for each source."""
+    """The SQL and gates for each source (split by indirect link group when a source mixes them)."""
     out = []
     for source in plan.sources:
         if source.adapter is None:
@@ -419,25 +427,50 @@ def compile_plan(plan: Plan, fingerprints: dict[str, dict[str, Any]]) -> list[Co
                           for rel, cols in sorted(source.adapter.requires.items()))
             prefix = source.adapter.sql + "\n"
 
-        def query(email: tuple[str, str] | None) -> str:
-            events = "\nUNION ALL\n".join(_event_sql(plan.program, source, e, fingerprints, email)
-                                          for e in source.events)
-            return f"{prefix}SELECT e.* FROM (\n{events}\n) e"
+        direct_events: list[Event] = []
+        via_groups: dict[tuple[Via, ...], list[Event]] = {}
+        for event in source.events:
+            link = plan.event_email_link(source, event)
+            if link is not None and link[0] == "via":
+                via_groups.setdefault(link[1], []).append(event)
+            else:
+                direct_events.append(event)
 
-        link = plan.email_link(source)
-        if link == "via":
-            variants = _via_variants(plan, source, fingerprints)
+        if direct_events:
+            needs_part = any(
+                (link := plan.event_email_link(source, e)) is not None and link[0] == "participants"
+                for e in direct_events
+            )
+
+            def direct_query(allow_part: bool) -> str:
+                events = "\nUNION ALL\n".join(
+                    _event_sql(
+                        plan.program, source, e, fingerprints,
+                        _direct_event_email_sql(plan, source, e, fingerprints, allow_participants=allow_part),
+                    )
+                    for e in direct_events
+                )
+                return f"{prefix}SELECT e.* FROM (\n{events}\n) e"
+
+            if needs_part:
+                part = plan.participants
+                email_gates = (_gate(part.relation, (part.key, part.email), fingerprints),)
+                out.append(CompiledSource(gates, direct_query(True), email_gates, direct_query(False)))
+            else:
+                out.append(CompiledSource(gates, direct_query(False)))
+
+        for vias, via_events in via_groups.items():
+            def via_query(email: tuple[str, str] | None, *, _events: list[Event] = via_events) -> str:
+                events = "\nUNION ALL\n".join(
+                    _event_sql(plan.program, source, e, fingerprints, email)
+                    for e in _events
+                )
+                return f"{prefix}SELECT e.* FROM (\n{events}\n) e"
+
+            variants = _via_variants(plan, source, vias, fingerprints)
             (full_gates, full), rest = variants[0], variants[1:]
-            out.append(CompiledSource(gates, query(full), full_gates, query(None),
-                                      tuple((g, query(e)) for g, e in rest)))
-        elif link == "participants":
-            part = plan.participants
-            email_gates = (_gate(part.relation, (part.key, part.email), fingerprints),)
-            out.append(CompiledSource(gates, query(_email_sql(plan, source, fingerprints)),
-                                      email_gates, query(None)))
-        else:
-            email = _email_sql(plan, source, fingerprints)
-            out.append(CompiledSource(gates, query(email)))
+            out.append(CompiledSource(gates, via_query(full), full_gates, via_query(None),
+                                      tuple((g, via_query(e)) for g, e in rest)))
     return out
 
 

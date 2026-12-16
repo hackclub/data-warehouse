@@ -26,38 +26,52 @@ or, for a reviewed cross-source join, the table an adapter in
       "participants": {"relation": "base_orchard_macondo.users", "key": "id", "email": "email"}
     }
 
-``participants`` (optional) names the program's participant table: every
-source that maps ``user_ref`` gets the ``email`` of the participant row whose
-``key`` equals it. A source can instead name an email column on its own rows
-(``"entities": {"email": "email"}``), for tables that carry the participant's
-address but no participant ID; that column wins over the participant table.
-Both are written as ``lower(btrim(email))``, empty as NULL, the form
-``marts_unified.hack_clubbers.email`` uses.
+``email`` on ``marts_timeline.events`` is the **actor's** email — the person
+who performed the action that caused the event to be emitted (e.g. the reviewer
+for a review or spot check, the submitter for a submission) — written as
+``lower(btrim(email))``, empty as NULL, the form
+``marts_unified.hack_clubbers.email`` uses. If the actor cannot be reliably
+identified, ``email`` is NULL: it never falls back to ``user_ref`` (whoever the
+event happened to).
 
-A source whose rows reach the participant only through a parent row (a state
-transition through its submission or order, a review through its shipment)
-names that link with ``participant_via``::
+``participants`` (optional) names the program's user table: ``key`` is the
+program user ID and ``email`` their address. For each event, ``email`` is
+resolved in this order (stopping at the first rule that applies):
 
-    "base_orchard_phantom.submission_transitions": {
-      "entities": {"actor_ref": "actor_id", "refs": {"submission_id": "submission_id"}},
-      "participant_via": {"relation": "base_orchard_phantom.submissions", "key": "id",
-                          "ref": "submission_id", "user_ref": "user_id"},
-      "events": {...}
-    }
+1. Event-level ``email`` (``"email": "col"``): an email column on the source or
+   adapter row holding the actor's address directly.
+2. Event-level ``email_ref`` (``"email_ref": "col"``): an actor ID column on
+   the source or adapter row, looked up in ``participants`` (useful when the
+   actor ID is not mapped to ``actor_ref``).
+3. Event-level ``email_via``: one link object or a list of up to three links
+   through a parent row (same format as ``participant_via`` below), when the
+   actor is reached only through a parent row (e.g. a shipment's submitter
+   through its project). At most one of ``email``, ``email_ref`` and
+   ``email_via`` may be set on an event.
+4. The event's ``actor_ref`` (event-level ``actor_ref`` or source-level
+   ``entities.actor_ref``), looked up in ``participants`` when set.
+5. Source-level ``entities.email``: an email column on the source row when
+   every event on that source is performed by that address.
+6. Source-level ``participant_via``: indirect parent link(s) when every
+   remaining event on that source is performed by the linked person.
+7. Otherwise NULL.
+
+For an indirect link (``email_via`` or ``participant_via``)::
+
+    "email_via": {"relation": "base_orchard_fabricate.projects", "key": "id",
+                  "ref": "project_id", "user_ref": "user_id"}
 
 The source's ``ref`` column is matched to the parent's ``key``; the parent's
-``user_ref`` column is then looked up in the participant table, or the
-parent's ``email`` column is used as it is (exactly one of the two). With
+``user_ref`` column is then looked up in ``participants``, or the parent's
+``email`` column is used as it is (exactly one of the two). With
 ``"ref_shape": "single_element_array"`` the ref is a ``jsonb`` array (an
 Airtable link field) and only a one-element array links. A ref that matches no
 parent row or more than one gives a NULL email: an uncertain match is never
-guessed. ``participant_via`` can also be a list of up to three links, tried
-in order: the email is the first one that is not NULL (an Airtable spotcheck
-links a live project or, failing that, an eliminated one). Each parent is
-gated on its own, so a parent the reader cannot read is skipped and the next
-link still applies. The link only sets ``email``; ``user_ref`` stays as
-mapped. A source with a direct link (its own email, or ``user_ref`` with a
-participant table) cannot also name one, nor can an adapter source.
+guessed. A list of up to three links is tried in order (the first non-NULL
+email wins); each parent is gated on its own, so a parent the reader cannot
+read is skipped and the next link still applies. The link only sets ``email``;
+``user_ref`` and ``actor_ref`` stay as mapped. An adapter source cannot name
+``email_via`` or ``participant_via``.
 
 Everything named here is a column name, a kind or a short label, checked by
 pattern; :func:`plan` turns a document into the column requirements the live
@@ -201,6 +215,9 @@ class Event:
     when: tuple[str, str] | None  # (test, column)
     quantity: tuple[str, str] | None  # (column, unit)
     outcome: tuple[str, tuple[str, ...]] | None  # (column, values)
+    email: str | None = None  # direct actor email column on this event's row
+    email_ref: str | None = None  # actor ID column looked up in participants
+    email_via: tuple[Via, ...] = ()  # indirect actor link(s) through a parent row
 
     def columns(self) -> list[tuple[str, tuple[str, ...]]]:
         """Each column this event reads and the type families it may have (empty: any)."""
@@ -211,6 +228,12 @@ class Event:
             cols.append((self.day, (DATE, TEXT)))
         if self.actor_ref:
             cols.append((self.actor_ref, KEYLIKE))
+        if self.email:
+            cols.append((self.email, EMAIL_FAMILIES))
+        if self.email_ref:
+            cols.append((self.email_ref, KEYLIKE))
+        for via in self.email_via:
+            cols.append((via.ref, REF_SHAPES[via.shape]))
         if self.when:
             test, col = self.when
             cols.append((col, {"positive": (NUMBER,), "is_true": (BOOLEAN,), "not_null": ()}[test]))
@@ -306,15 +329,35 @@ class Plan:
     kinds: tuple[str, ...] = field(default=())
     participants: Participants | None = None
 
-    def email_link(self, source: Source) -> str | None:
-        """How the source's events get an email: ``row``, ``participants``, ``via`` or None (no link)."""
+    def event_email_link(self, source: Source, event: Event) -> tuple[str, Any] | None:
+        """How ``event`` gets its actor email: ``('row', col)``, ``('participants', col)``,
+        ``('via', vias)`` or None (no reliable actor link; email is NULL).
+
+        Never falls back to ``user_ref``.
+        """
+        if event.email:
+            return ("row", event.email)
+        if event.email_ref:
+            return ("participants", event.email_ref)
+        if event.email_via:
+            return ("via", event.email_via)
+        actor = event.actor_ref or source.entities.get("actor_ref")
+        if actor and self.participants is not None:
+            return ("participants", actor)
         if source.email:
-            return "row"
-        if self.participants is not None and "user_ref" in source.entities:
-            return "participants"
+            return ("row", source.email)
         if source.vias:
-            return "via"
+            return ("via", source.vias)
         return None
+
+    def email_link(self, source: Source) -> str | None:
+        """Summary of how ``source``'s events get an actor email: ``row``, ``participants``,
+        ``via``, ``mixed`` or None (no event on this source has an actor email link).
+        """
+        kinds = {link[0] for e in source.events if (link := self.event_email_link(source, e)) is not None}
+        if not kinds:
+            return None
+        return next(iter(kinds)) if len(kinds) == 1 else "mixed"
 
     def requirements(self) -> dict[str, dict[str, tuple[str, ...]]]:
         """``schema.table`` -> column -> allowed PostgreSQL types (empty: any), for every relation read."""
@@ -338,6 +381,9 @@ class Plan:
         for source in self.sources:
             for via in source.vias:
                 merge(via.relation, via.columns())
+            for event in source.events:
+                for via in event.email_via:
+                    merge(via.relation, via.columns())
         if self.participants is not None:
             merge(self.participants.relation, self.participants.columns())
         return out
@@ -346,12 +392,17 @@ class Plan:
         return tuple(sorted(self.requirements()))
 
 
-def _event(kind: str, raw: Any, where: str) -> Event:
-    raw = _keys(raw, where, set(), {"at", "day", "actor_ref", "when", "summary"})
+def _event(kind: str, raw: Any, where: str, source: str = "") -> Event:
+    raw = _keys(raw, where, set(), {"at", "day", "actor_ref", "email", "email_ref", "email_via", "when", "summary"})
     require(("at" in raw) != ("day" in raw), f"{where} needs exactly one of at or day")
     at = _column(raw["at"], f"{where}.at") if "at" in raw else None
     day = _column(raw["day"], f"{where}.day") if "day" in raw else None
     actor = _column(raw["actor_ref"], f"{where}.actor_ref") if "actor_ref" in raw else None
+    email_fields = [k for k in ("email", "email_ref", "email_via") if k in raw]
+    require(len(email_fields) <= 1, f"{where} may set at most one of email, email_ref or email_via")
+    email = _column(raw["email"], f"{where}.email") if "email" in raw else None
+    email_ref = _column(raw["email_ref"], f"{where}.email_ref") if "email_ref" in raw else None
+    email_via = _vias(raw["email_via"], where, source, field_name="email_via") if "email_via" in raw else ()
     when = None
     if "when" in raw:
         cond = raw["when"]
@@ -381,7 +432,7 @@ def _event(kind: str, raw: Any, where: str) -> Event:
             outcome = (_column(body["column"], f"{where}.summary.outcome.column"), tuple(values))
         else:
             raise SpecError(f"{where}.summary must be quantity or outcome")
-    return Event(kind, at, day, actor, when, quantity, outcome)
+    return Event(kind, at, day, actor, when, quantity, outcome, email, email_ref, email_via)
 
 
 def _participants(raw: Any) -> Participants:
@@ -394,9 +445,9 @@ def _participants(raw: Any) -> Participants:
     return Participants(raw["relation"], schema, table, key, email)
 
 
-def _vias(raw: Any, where: str, source: str) -> tuple[Via, ...]:
+def _vias(raw: Any, where: str, source: str, *, field_name: str = "participant_via") -> tuple[Via, ...]:
     """One link (an object) or up to MAX_VIAS of them (a list), tried in order."""
-    where = f"{where}.participant_via"
+    where = f"{where}.{field_name}"
     if isinstance(raw, dict):
         return (_via(raw, where, source),)
     require(isinstance(raw, list) and 0 < len(raw) <= MAX_VIAS,
@@ -466,7 +517,10 @@ def plan(doc: Any) -> Plan:
                     f"{where}: kind {kind!r} must be lowercase letters, digits and _")
             require(kind not in kinds, f"kind {kind!r} is used twice; kinds are unique in a program")
             kinds.append(kind)
-            events.append(_event(kind, event, f"{where}.events.{kind}"))
+            ev = _event(kind, event, f"{where}.events.{kind}", name)
+            if ev.email_via:
+                require(adapter is None, f"{where}.events.{kind}: an adapter source cannot name email_via")
+            events.append(ev)
         require(len(kinds) <= MAX_EVENTS, f"at most {MAX_EVENTS} kinds")
         vias: tuple[Via, ...] = ()
         if "participant_via" in raw:
@@ -479,19 +533,34 @@ def plan(doc: Any) -> Plan:
                 require(col in adapter.outputs, f"{where}: adapter {adapter.name} has no column {col!r}")
         sources.append(source)
     participants = _participants(doc["participants"]) if "participants" in doc else None
+    result = Plan(program, tuple(sources), tuple(sorted(kinds)), participants)
     for source in sources:
-        if not source.vias:
-            continue
-        where = f"sources[{source.name!r}].participant_via"
-        require(not (participants is not None and "user_ref" in source.entities),
-                f"{where}: the source already links its participant directly by user_ref")
-        require(all(v.email for v in source.vias) or participants is not None,
-                f"{where}.user_ref needs the mapping's participants table")
+        if source.vias:
+            where = f"sources[{source.name!r}].participant_via"
+            require(all(v.email for v in source.vias) or participants is not None,
+                    f"{where}.user_ref needs the mapping's participants table")
+        for ev in source.events:
+            ewhere = f"sources[{source.name!r}].events.{ev.kind}"
+            if ev.email_ref:
+                require(participants is not None,
+                        f"{ewhere}.email_ref needs the mapping's participants table")
+            if ev.email_via:
+                require(all(v.email for v in ev.email_via) or participants is not None,
+                        f"{ewhere}.email_via.user_ref needs the mapping's participants table")
     if participants is not None:
-        require(any(("user_ref" in s.entities and not s.email) or any(v.user_ref for v in s.vias)
-                    for s in sources),
-                "participants is set but no source maps user_ref without its own email")
-    return Plan(program, tuple(sources), tuple(sorted(kinds)), participants)
+        uses_participants = False
+        for source in sources:
+            for ev in source.events:
+                link = result.event_email_link(source, ev)
+                if link is None:
+                    continue
+                if link[0] == "participants":
+                    uses_participants = True
+                elif link[0] == "via" and any(v.user_ref for v in link[1]):
+                    uses_participants = True
+        require(uses_participants,
+                "participants is set but no event resolves an actor email through it")
+    return result
 
 
 # The experiment's version 1 document

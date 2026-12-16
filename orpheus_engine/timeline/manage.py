@@ -156,6 +156,8 @@ def recompile(cur: Any, entries: Iterable[tuple[Plan, dict[str, Any]]]) -> str:
             cur.execute(statement)
     else:
         cur.execute(sql)
+        for statement in compiler.view_sql()[1:]:  # refresh view and column comments in place
+            cur.execute(statement)
     cur.execute(f"COMMENT ON SCHEMA {compiler.SCHEMA} IS %s",
                 (compiler.schema_comment(plan.program for plan, _ in entries),))
     cur.execute(f"COMMENT ON FUNCTION {compiler.FUNCTION_SIGNATURE} IS %s",

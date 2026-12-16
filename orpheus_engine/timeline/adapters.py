@@ -132,6 +132,44 @@ macondo_ari_reviews AS (
 ))
 
 _register(Adapter(
+    name="macondo_ari_reviews_with_reviewer",
+    program="macondo",
+    source="base_orchard_ari.Review",
+    sql=f"""WITH {_SHIPS},
+ari_reviewers AS (
+    SELECT id, (array_agg(email))[1] AS email
+    FROM base_orchard_ari."User"
+    WHERE id IS NOT NULL
+    GROUP BY id HAVING count(*) = 1
+),
+macondo_ari_reviews_with_reviewer AS (
+    SELECT r.id, r."createdAt", r.decision, r."reviewerId" AS reviewer_id,
+           u.email AS reviewer_email, a.user_id, a.project_id, a.ship_id
+    FROM ari_submissions a
+    JOIN base_orchard_ari."Review" r ON r."submissionId" = a.id
+    LEFT JOIN ari_reviewers u ON u.id = r."reviewerId"
+)""",
+    requires={
+        **_SHIPS_REQUIRES,
+        "base_orchard_ari.Review": {
+            "id": KEYLIKE, "submissionId": KEYLIKE, "reviewerId": KEYLIKE, "decision": (TEXT,),
+            "createdAt": (TIMESTAMP, TIMESTAMPTZ),
+        },
+        "base_orchard_ari.User": {"id": KEYLIKE, "email": (TEXT,)},
+    },
+    outputs={
+        "id": "base_orchard_ari.Review.id",
+        "createdAt": "base_orchard_ari.Review.createdAt",
+        "decision": "base_orchard_ari.Review.decision",
+        "reviewer_id": "base_orchard_ari.Review.reviewerId",
+        "reviewer_email": "base_orchard_ari.User.email",
+        "ship_id": "base_orchard_macondo.ships.id",
+        "user_id": "base_orchard_macondo.ships.user_id",
+        "project_id": "base_orchard_macondo.ships.project_id",
+    },
+))
+
+_register(Adapter(
     name="macondo_ysws_approvals",
     program="macondo",
     source="base_airtable_unified_ysws_projects_db.approved_projects",

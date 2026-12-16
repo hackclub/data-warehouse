@@ -246,41 +246,52 @@ returns the same rows, filtered before they are built. Both run with the
 reader's own privileges: a source whose tables the reader cannot read, or
 whose mapped columns were removed or retyped, adds no rows (no error).
 
-`email` is the participant's address as `lower(btrim(email))`, blank as NULL,
-the form of `marts_unified.hack_clubbers.email`, so one person's history across
-programs is a join on it. It comes from an email column on the source row
-(`"entities": {"email": "<column>"}`), or the program's participant table
-(`"participants": {"relation": "<schema.table>", "key": "<column>", "email":
-"<column>"}`), matched on `user_ref`. The participant table is gated on its
-own: a reader who may read a source but not that table gets the source's rows
-with a NULL email.
+`email` is the **actor's** address (the person who performed the action that
+caused the event to be emitted — e.g. the reviewer for a review or spot check,
+the submitter for a project submission) as `lower(btrim(email))`, blank as NULL,
+the form of `marts_unified.hack_clubbers.email`. When the actor cannot be
+reliably identified, `email` is NULL: it never falls back to `user_ref`
+(whoever the event happened to).
 
-A source that reaches the participant only through a parent row (a state
-transition through its submission, a review through its shipment) names the
-link on the source, beside `entities`:
+For each event, `email` is resolved in this order:
 
-    "participant_via": {"relation": "<schema.table>", "key": "<parent column>",
-                        "ref": "<source column>", "user_ref": "<parent column>"}
+1. Event-level `"email": "<column>"`: a column on the source or adapter row
+   holding the actor's address directly.
+2. Event-level `"email_ref": "<column>"`: an actor ID column looked up in the
+   mapping's `"participants": {"relation": "<schema.table>", "key": "<column>",
+   "email": "<column>"}` table (useful when the actor ID is not mapped to
+   `actor_ref`).
+3. Event-level `"email_via"`: an indirect parent link (or list of up to three
+   links, tried in order) when the actor is reached only through a parent row
+   (for example a shipment's submitter through its project).
+4. The event's `actor_ref` (event-level `actor_ref` or source-level
+   `entities.actor_ref`), looked up in `participants` when set.
+5. Source-level `"entities": {"email": "<column>"}` or `"participant_via"`,
+   when every remaining event on that source is performed by that person.
+6. Otherwise NULL.
+
+An indirect link (`email_via` on an event, or `participant_via` on a source)
+names the parent row:
+
+    "email_via": {"relation": "<schema.table>", "key": "<parent column>",
+                  "ref": "<source column>", "user_ref": "<parent column>"}
 
 The source's `ref` matches the parent's `key`; the parent's `user_ref` is then
-looked up in the participant table. Use `"email": "<parent column>"` instead of
+looked up in `participants`. Use `"email": "<parent column>"` instead of
 `user_ref` when the parent holds the address itself, and `"ref_shape":
 "single_element_array"` when `ref` is a `jsonb` link array (Airtable): only a
 one-element array links. A ref that matches no parent row or several gives a
-NULL email, never a guess. The parent (and the participant table, for
-`user_ref`) is gated like the participant table: a reader who cannot read it
-gets the events with a NULL email. The link sets `email` only, not `user_ref`.
-
-`participant_via` can also be a list of up to three such links, tried in
-order: the email is the first one that is not NULL (for example a spotcheck's
-live project, then its eliminated project). Each parent is gated on its own,
-so a reader who may read only the second parent still gets its address.
+NULL email, never a guess. Both `participants` and every parent table are gated
+on their own: a reader who may read a source but not a lookup table gets the
+events with a NULL email (or falls through to the next readable link in a list).
+The link sets `email` only, not `user_ref` or `actor_ref`.
 
 Each program has one mapping in `ops.timeline_mappings` (history in
 `ops.timeline_mapping_history`): a version 2 JSON document that names tables,
 columns and event kinds, and never SQL. Cross-source joins are reviewed
 adapters chosen by name (`macondo_ari_submissions`, `macondo_ari_reviews`,
-`macondo_ysws_approvals`, `macondo_order_letters`). The document format is in
+`macondo_ari_reviews_with_reviewer`, `macondo_ysws_approvals`,
+`macondo_order_letters`). The document format is in
 `orpheus_engine/timeline/spec.py`; validate one offline with
 `python -m orpheus_engine.timeline validate mapping.json`.
 

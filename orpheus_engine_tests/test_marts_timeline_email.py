@@ -1,10 +1,9 @@
-"""marts_timeline.events.email on a throwaway Postgres: direct links, permissions, the upgrade.
+"""marts_timeline.events.email on a throwaway Postgres: actor emails, permissions, the upgrade.
 
-A made-up program ("demo") with a participant table, sources that link to it
-by user_ref (same type and a text column against a uuid key), a source with no
-participant link (indirect: email stays NULL) and an Airtable-like table that
-carries the address on its own rows. Every reader connects as its own login.
-Only synthetic rows and example.com addresses.
+A made-up program ("demo") with a participant table, sources that resolve actor
+emails by actor_ref, email_ref, per-event row email, and sources/events with no
+reliable actor (which stay NULL and never fall back to user_ref). Every reader
+connects as its own login. Only synthetic rows and example.com addresses.
 """
 
 from __future__ import annotations
@@ -26,26 +25,35 @@ EVENTS = compiler.VIEW
 U1 = "11111111-1111-4111-8111-111111111111"
 U2 = "22222222-2222-4222-8222-222222222222"
 U3 = "33333333-3333-4333-8333-333333333333"
+U4 = "44444444-4444-4444-8444-444444444444"  # reviewer
 U9 = "99999999-9999-4999-8999-999999999999"  # no participant row
 
 MIRRORS_SQL = f"""
 CREATE SCHEMA base_orchard_demo;
 CREATE TABLE base_orchard_demo.users(id uuid PRIMARY KEY, email varchar(200), created_at timestamp);
-CREATE TABLE base_orchard_demo.projects(id int, user_id uuid, created_at timestamp);
+CREATE TABLE base_orchard_demo.projects(
+    id int, user_id uuid, reviewer_id uuid, created_at timestamp, reviewed_at timestamp, archived_at timestamp
+);
 CREATE TABLE base_orchard_demo.posts(id int, author text, created_at timestamptz);
 CREATE TABLE base_orchard_demo.transitions(id int, project_id int, created_at timestamp);
 CREATE SCHEMA base_airtable_demo;
-CREATE TABLE base_airtable_demo.submissions(record_id text, email text, created_at timestamp);
+CREATE TABLE base_airtable_demo.submissions(record_id text, email text, created_at timestamp, synced_at timestamp);
 
 INSERT INTO base_orchard_demo.users VALUES
-    ('{U1}', '  Ana@Example.COM ', '2026-01-01'), ('{U2}', '   ', '2026-01-02'), ('{U3}', NULL, '2026-01-03');
+    ('{U1}', '  Ana@Example.COM ', '2026-01-01'), ('{U2}', '   ', '2026-01-02'),
+    ('{U3}', NULL, '2026-01-03'), ('{U4}', 'REV@example.com', '2026-01-03');
 INSERT INTO base_orchard_demo.projects VALUES
-    (1, '{U1}', '2026-01-04'), (2, '{U2}', '2026-01-05'), (3, '{U3}', '2026-01-06'),
-    (4, '{U9}', '2026-01-07'), (5, NULL, '2026-01-08');
+    (1, '{U1}', '{U4}', '2026-01-04', '2026-01-15', '2026-01-20'),
+    (2, '{U2}', NULL,   '2026-01-05', '2026-01-16', NULL),
+    (3, '{U3}', '{U9}', '2026-01-06', '2026-01-17', NULL),
+    (4, '{U9}', NULL,   '2026-01-07', NULL,         NULL),
+    (5, NULL,   NULL,   '2026-01-08', NULL,         NULL);
 INSERT INTO base_orchard_demo.posts VALUES (1, '{U1}', '2026-01-09 10:00+00'), (2, 'not-a-uuid', '2026-01-10 10:00+00');
 INSERT INTO base_orchard_demo.transitions VALUES (1, 1, '2026-01-11');
 INSERT INTO base_airtable_demo.submissions VALUES
-    ('rec1', 'BEN@example.com ', '2026-01-12'), ('rec2', '', '2026-01-13'), ('rec3', NULL, '2026-01-14');
+    ('rec1', 'BEN@example.com ', '2026-01-12', '2026-01-18'),
+    ('rec2', '', '2026-01-13', NULL),
+    ('rec3', NULL, '2026-01-14', NULL);
 """
 
 
@@ -120,15 +128,36 @@ def _demo() -> dict:
         "program": "demo",
         "participants": {"relation": "base_orchard_demo.users", "key": "id", "email": "email"},
         "sources": {
-            "base_orchard_demo.users": {"entities": {"user_ref": "id"}, "events": {"account_created": created}},
-            "base_orchard_demo.projects": {"entities": {"user_ref": "user_id", "project_ref": "id"},
-                                           "events": {"project_created": created}},
-            "base_orchard_demo.posts": {"entities": {"user_ref": "author"}, "events": {"post_published": created}},
-            # Linked to a participant only through projects: indirect, no email here.
-            "base_orchard_demo.transitions": {"entities": {"project_ref": "project_id"},
-                                              "events": {"project_moved": created}},
-            "base_airtable_demo.submissions": {"key": "record_id", "entities": {"email": "email"},
-                                               "events": {"submitted": created}},
+            "base_orchard_demo.users": {
+                "entities": {"user_ref": "id"},
+                "events": {"account_created": {"at": "created_at", "email_ref": "id"}},
+            },
+            "base_orchard_demo.projects": {
+                "entities": {"user_ref": "user_id", "project_ref": "id"},
+                "events": {
+                    "project_created": {"at": "created_at", "actor_ref": "user_id"},
+                    "project_reviewed": {"at": "reviewed_at", "actor_ref": "reviewer_id"},
+                    # No actor column: email stays NULL even though user_ref is mapped.
+                    "project_auto_archived": {"at": "archived_at"},
+                },
+            },
+            "base_orchard_demo.posts": {
+                "entities": {"user_ref": "author"},
+                "events": {"post_published": {"at": "created_at", "actor_ref": "author"}},
+            },
+            # No actor link: email stays NULL.
+            "base_orchard_demo.transitions": {
+                "entities": {"project_ref": "project_id"},
+                "events": {"project_moved": created},
+            },
+            "base_airtable_demo.submissions": {
+                "key": "record_id",
+                "entities": {},
+                "events": {
+                    "submitted": {"at": "created_at", "email": "email"},
+                    "auto_synced": {"at": "synced_at"},
+                },
+            },
         },
     }
 
@@ -165,19 +194,34 @@ def test_plan_rejects_bad_participants(participants):
 
 def test_plan_rejects_bad_row_emails_and_useless_participants():
     doc = _demo()
-    doc["sources"]["base_airtable_demo.submissions"]["entities"]["email"] = "lower(email)"
+    doc["sources"]["base_airtable_demo.submissions"]["events"]["submitted"]["email"] = "lower(email)"
     with pytest.raises(spec.SpecError, match="column name"):
         spec.plan(doc)
+    # An event cannot name two email fields at once.
+    doc = _demo()
+    doc["sources"]["base_orchard_demo.projects"]["events"]["project_created"]["email"] = "user_id"
+    doc["sources"]["base_orchard_demo.projects"]["events"]["project_created"]["email_ref"] = "user_id"
+    with pytest.raises(spec.SpecError, match="at most one of email, email_ref or email_via"):
+        spec.plan(doc)
+    # email_ref requires participants.
+    doc = _demo()
+    del doc["participants"]
+    with pytest.raises(spec.SpecError, match="email_ref needs the mapping's participants table"):
+        spec.plan(doc)
+    # participants set, but no event resolves an actor email through it (user_ref alone is not enough).
     doc = _demo()
     for source in doc["sources"].values():
-        source["entities"].pop("user_ref", None)
-    with pytest.raises(spec.SpecError, match="no source maps user_ref"):
+        source["entities"].pop("actor_ref", None)
+        for ev in source["events"].values():
+            ev.pop("actor_ref", None)
+            ev.pop("email_ref", None)
+    with pytest.raises(spec.SpecError, match="no event resolves an actor email through it"):
         spec.plan(doc)
     # An adapter source can name only the adapter's own columns.
     from orpheus_engine_tests.timeline_fixture import legacy_spec
 
     macondo = spec.from_legacy(legacy_spec())
-    macondo["sources"]["base_orchard_ari.Review"]["entities"]["email"] = "email"
+    macondo["sources"]["base_orchard_ari.Review"]["events"]["review_decided"]["email"] = "email"
     with pytest.raises(spec.SpecError, match="has no column 'email'"):
         spec.plan(macondo)
 
@@ -193,13 +237,21 @@ def test_plan_records_the_participant_table_and_email_links():
         "base_orchard_demo.transitions": None,
         "base_orchard_demo.users": "participants",
     }
+    projects = [s for s in plan.sources if s.name == "base_orchard_demo.projects"][0]
+    by_kind = {e.kind: plan.event_email_link(projects, e) for e in projects.events}
+    assert by_kind == {
+        "project_auto_archived": None,
+        "project_created": ("participants", "user_id"),
+        "project_reviewed": ("participants", "reviewer_id"),
+    }
     users = plan.requirements()["base_orchard_demo.users"]
     assert set(users) == {"id", "email", "created_at"}
     assert "character varying" in users["email"] and "uuid" in users["id"]
     # A mapping without participants or row emails is unchanged: no email links.
     plain = _demo()
     del plain["participants"]
-    del plain["sources"]["base_airtable_demo.submissions"]["entities"]["email"]
+    del plain["sources"]["base_orchard_demo.users"]["events"]["account_created"]["email_ref"]
+    del plain["sources"]["base_airtable_demo.submissions"]["events"]["submitted"]["email"]
     plain_plan = spec.plan(plain)
     assert not any(plain_plan.email_link(s) for s in plain_plan.sources)
     assert "email" not in plain_plan.requirements()["base_orchard_demo.users"]
@@ -211,19 +263,23 @@ def test_compiled_sql_normalizes_and_gates_the_participant_table():
         "base_orchard_demo.users": compiler.fingerprint(
             {"id": "uuid", "email": "character varying", "created_at": "timestamp without time zone"}),
         "base_orchard_demo.projects": compiler.fingerprint(
-            {"id": "integer", "user_id": "uuid", "created_at": "timestamp without time zone"}),
+            {"id": "integer", "user_id": "uuid", "reviewer_id": "uuid",
+             "created_at": "timestamp without time zone", "reviewed_at": "timestamp without time zone",
+             "archived_at": "timestamp without time zone"}),
         "base_orchard_demo.posts": compiler.fingerprint(
             {"id": "integer", "author": "text", "created_at": "timestamp with time zone"}),
         "base_orchard_demo.transitions": compiler.fingerprint(
             {"id": "integer", "project_id": "integer", "created_at": "timestamp without time zone"}),
         "base_airtable_demo.submissions": compiler.fingerprint(
-            {"record_id": "text", "email": "text", "created_at": "timestamp without time zone"}),
+            {"record_id": "text", "email": "text", "created_at": "timestamp without time zone",
+             "synced_at": "timestamp without time zone"}),
     }
     compiled = {s.name: c for s, c in zip(plan.sources, compiler.compile_plan(plan, fps))}
     projects = compiled["base_orchard_demo.projects"]
     assert projects.email_gates == ("marts_timeline.relation_ready('base_orchard_demo', 'users', "
                                     "ARRAY['email', 'id']::text[], ARRAY['character varying', 'uuid']::text[])",)
     assert 'pp."id" = r."user_id"\n' in projects.query  # same type: no cast, so the key's index applies
+    assert 'pp."id" = r."reviewer_id"\n' in projects.query
     assert "NULLIF(lower(btrim(pp.\"email\"::text)), '')" in projects.query
     assert "LATERAL" not in projects.plain and "NULL::text AS email" in projects.plain
     assert 'pp."id"::text = r."author"::text' in compiled["base_orchard_demo.posts"].query
@@ -231,6 +287,7 @@ def test_compiled_sql_normalizes_and_gates_the_participant_table():
     assert "LATERAL" not in users.query and "NULLIF(lower(btrim(r.\"email\"::text)), '')" in users.query
     submissions = compiled["base_airtable_demo.submissions"]
     assert submissions.plain is None and "NULLIF(lower(btrim(r.\"email\"::text)), '')" in submissions.query
+    assert "NULL::text AS email" in submissions.query  # auto_synced stays NULL on the same table
     assert compiled["base_orchard_demo.transitions"].plain is None
     assert "NULL::text AS email" in compiled["base_orchard_demo.transitions"].query
     body = compiler.function_body([("demo", list(compiled.values()))])
@@ -258,30 +315,39 @@ def applied(pg):
 def test_apply_reports_email_coverage(pg, applied):
     counts = applied["counts"]
     assert counts["project_created"] == {"before": 0, "after": 5, "change": 5, "after_with_email": 1}
-    assert counts["account_created"]["after_with_email"] == 1
+    assert counts["project_reviewed"] == {"before": 0, "after": 3, "change": 3, "after_with_email": 1}
+    assert counts["project_auto_archived"] == {"before": 0, "after": 1, "change": 1, "after_with_email": 0}
+    assert counts["account_created"]["after_with_email"] == 2
     assert counts["post_published"]["after_with_email"] == 1
     assert counts["project_moved"]["after_with_email"] == 0
     assert counts["submitted"] == {"before": 0, "after": 3, "change": 3, "after_with_email": 1}
+    assert counts["auto_synced"] == {"before": 0, "after": 1, "change": 1, "after_with_email": 0}
 
 
 def test_full_reader_gets_normalized_direct_emails(pg, applied):
-    rows = pg.q(f"SELECT event_id, user_ref, email FROM {EVENTS} WHERE program = 'demo' ORDER BY event_id",
+    rows = pg.q(f"SELECT event_id, user_ref, actor_ref, email FROM {EVENTS} WHERE program = 'demo' ORDER BY event_id",
                 user="role_all")
     assert rows == [
-        ("demo:account_created:" + U1, U1, "ana@example.com"),
-        ("demo:account_created:" + U2, U2, None),  # blank address
-        ("demo:account_created:" + U3, U3, None),
-        ("demo:post_published:1", U1, "ana@example.com"),  # text user_ref against a uuid key
-        ("demo:post_published:2", "not-a-uuid", None),
-        ("demo:project_created:1", U1, "ana@example.com"),
-        ("demo:project_created:2", U2, None),
-        ("demo:project_created:3", U3, None),
-        ("demo:project_created:4", U9, None),  # no participant row
-        ("demo:project_created:5", None, None),
-        ("demo:project_moved:1", None, None),  # indirect: a follow-up links these
-        ("demo:submitted:rec1", None, "ben@example.com"),  # the row's own address
-        ("demo:submitted:rec2", None, None),
-        ("demo:submitted:rec3", None, None),
+        ("demo:account_created:" + U1, U1, None, "ana@example.com"),
+        ("demo:account_created:" + U2, U2, None, None),  # blank address
+        ("demo:account_created:" + U3, U3, None, None),
+        ("demo:account_created:" + U4, U4, None, "rev@example.com"),
+        ("demo:auto_synced:rec1", None, None, None),  # automation on same table: NULL, not submitter
+        ("demo:post_published:1", U1, U1, "ana@example.com"),  # text actor_ref against a uuid key
+        ("demo:post_published:2", "not-a-uuid", "not-a-uuid", None),
+        ("demo:project_auto_archived:1", U1, None, None),  # no actor: NULL, never falls back to user_ref
+        ("demo:project_created:1", U1, U1, "ana@example.com"),
+        ("demo:project_created:2", U2, U2, None),
+        ("demo:project_created:3", U3, U3, None),
+        ("demo:project_created:4", U9, U9, None),  # no participant row
+        ("demo:project_created:5", None, None, None),
+        ("demo:project_moved:1", None, None, None),
+        ("demo:project_reviewed:1", U1, U4, "rev@example.com"),  # reviewer, not submitter
+        ("demo:project_reviewed:2", U2, None, None),  # NULL reviewer_id: stays NULL, never falls back to user_id
+        ("demo:project_reviewed:3", U3, U9, None),  # unknown reviewer_id
+        ("demo:submitted:rec1", None, None, "ben@example.com"),  # the row's own actor address
+        ("demo:submitted:rec2", None, None, None),
+        ("demo:submitted:rec3", None, None, None),
     ]
     # events_for returns the email column too, and email joins like hack_clubbers.email.
     assert pg.q(f"SELECT count(*) FROM {compiler.FUNCTION}('demo', %s) WHERE email = lower(btrim(%s))",
@@ -290,20 +356,28 @@ def test_full_reader_gets_normalized_direct_emails(pg, applied):
 
 def test_reader_without_the_participant_table_gets_rows_without_emails(pg, applied):
     emails = _emails(pg, "role_projects")
-    assert set(emails) == {"demo:project_created:1", "demo:project_created:2", "demo:project_created:3",
-                           "demo:project_created:4", "demo:project_created:5", "demo:post_published:1",
-                           "demo:post_published:2", "demo:project_moved:1"}
+    assert set(emails) == {
+        "demo:project_created:1", "demo:project_created:2", "demo:project_created:3",
+        "demo:project_created:4", "demo:project_created:5",
+        "demo:project_reviewed:1", "demo:project_reviewed:2", "demo:project_reviewed:3",
+        "demo:project_auto_archived:1",
+        "demo:post_published:1", "demo:post_published:2", "demo:project_moved:1",
+    }
     assert set(emails.values()) == {None}
 
 
 def test_each_reader_sees_only_emails_from_tables_it_may_read(pg, applied):
-    assert _emails(pg, "role_air") == {"demo:submitted:rec1": "ben@example.com", "demo:submitted:rec2": None,
-                                       "demo:submitted:rec3": None}
+    assert _emails(pg, "role_air") == {
+        "demo:auto_synced:rec1": None,
+        "demo:submitted:rec1": "ben@example.com", "demo:submitted:rec2": None, "demo:submitted:rec3": None,
+    }
     assert _emails(pg, "role_none") == {}
     assert _emails(pg, OPS_ROLE) == {}  # the owner reads no mirror
     scoped = _emails(pg, "wh_u_demo")  # USAGE on the Orchard schema only, SELECT through a role
     assert not any(k.startswith("demo:submitted") for k in scoped)
     assert scoped["demo:project_created:1"] == "ana@example.com"
+    assert scoped["demo:project_reviewed:1"] == "rev@example.com"
+    assert scoped["demo:project_auto_archived:1"] is None
     assert scoped["demo:account_created:" + U1] == "ana@example.com"
 
 
@@ -399,8 +473,70 @@ def test_apply_rebuilds_a_function_without_email_and_keeps_grants(pg, applied, m
 def test_a_mapping_without_email_links_still_compiles(pg, applied):
     doc = copy.deepcopy(_demo())
     del doc["participants"]
-    del doc["sources"]["base_airtable_demo.submissions"]["entities"]["email"]
+    del doc["sources"]["base_orchard_demo.users"]["events"]["account_created"]["email_ref"]
+    del doc["sources"]["base_airtable_demo.submissions"]["events"]["submitted"]["email"]
     with closing(pg.connect(OPS_ROLE)) as conn:
         current = manage.status(conn)["mappings"][0]["spec_sha256"]
     result = _apply(pg, doc, dry_run=True, expected_sha256=current)
     assert result["counts"]["project_created"] == {"before": 5, "after": 5, "change": 0}
+
+
+def test_macondo_ari_reviews_with_reviewer_resolves_reviewer_email(pg, applied):
+    pg.q("""
+        CREATE SCHEMA base_orchard_macondo;
+        CREATE TABLE base_orchard_macondo.users(id text, email text, created_at timestamp);
+        CREATE TABLE base_orchard_macondo.ships(
+            id int, created_at timestamp, user_id text, project_id int,
+            ari_submission_id text, airtable_record_id text
+        );
+        CREATE SCHEMA base_orchard_ari;
+        CREATE TABLE base_orchard_ari."Submission"(id text, "receivedAt" timestamp);
+        CREATE TABLE base_orchard_ari."Review"(
+            id text, "submissionId" text, "reviewerId" text, decision text, "createdAt" timestamp
+        );
+        CREATE TABLE base_orchard_ari."User"(id text, email text);
+        INSERT INTO base_orchard_macondo.users VALUES ('maker1', 'maker@example.com', '2026-01-01');
+        INSERT INTO base_orchard_macondo.ships VALUES (10, '2026-01-02', 'maker1', 100, 'sub1', NULL);
+        INSERT INTO base_orchard_ari."Submission" VALUES ('sub1', '2026-01-02 00:01:00');
+        INSERT INTO base_orchard_ari."User" VALUES
+            ('rev1', '  Reviewer@Example.COM '),
+            ('dup', 'a@example.com'), ('dup', 'b@example.com');
+        INSERT INTO base_orchard_ari."Review" VALUES
+            ('r1', 'sub1', 'rev1', 'approved', '2026-01-03'),
+            ('r2', 'sub1', NULL, 'changes', '2026-01-04'),
+            ('r3', 'sub1', 'missing', 'rejected', '2026-01-05'),
+            ('r4', 'sub1', 'dup', 'approved', '2026-01-06');
+    """)
+    doc = {
+        "spec_version": 2,
+        "program": "macondo",
+        "participants": {"relation": "base_orchard_macondo.users", "key": "id", "email": "email"},
+        "sources": {
+            "base_orchard_macondo.ships": {
+                "entities": {"user_ref": "user_id", "project_ref": "project_id", "refs": {"ship_id": "id"}},
+                "events": {"ship_submitted": {"at": "created_at", "actor_ref": "user_id"}},
+            },
+            "base_orchard_ari.Review": {
+                "adapter": "macondo_ari_reviews_with_reviewer",
+                "entities": {"user_ref": "user_id", "project_ref": "project_id", "refs": {"ship_id": "ship_id"}},
+                "events": {
+                    "review_decided": {
+                        "at": "createdAt",
+                        "email": "reviewer_email",
+                        "summary": {"outcome": {"column": "decision", "values": ["approved", "changes", "rejected"]}},
+                    }
+                },
+            },
+        },
+    }
+    res = _apply(pg, doc)
+    assert res["applied"]
+    rows = pg.q(f"SELECT event_id, user_ref, email FROM {EVENTS} WHERE program = 'macondo' ORDER BY event_id",
+                user="role_all")
+    assert rows == [
+        ("macondo:review_decided:r1", "maker1", "reviewer@example.com"),
+        ("macondo:review_decided:r2", "maker1", None),
+        ("macondo:review_decided:r3", "maker1", None),
+        ("macondo:review_decided:r4", "maker1", None),  # duplicate User.id: NULL, never duplicated
+        ("macondo:ship_submitted:10", "maker1", "maker@example.com"),
+    ]
