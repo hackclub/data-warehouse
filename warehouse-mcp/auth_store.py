@@ -9,11 +9,10 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from migrate import apply_auth_migrations
+# mcp_auth.users.access_level and email_invites.access_level: one list, in scoped.py.
+from scoped import ACCESS_LEVELS, ACCESS_SCOPED as DEFAULT_ACCESS_LEVEL
 
 REFRESH_REUSE_GRACE_SECONDS = 90
-# mcp_auth.users.access_level and email_invites.access_level (scoped.py).
-ACCESS_LEVELS = ("scoped", "full")
-DEFAULT_ACCESS_LEVEL = "scoped"
 
 
 def digest(value: str) -> str:
