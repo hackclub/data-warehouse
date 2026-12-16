@@ -306,7 +306,8 @@ def test_compiled_sql_groups_the_parent_and_gates_each_table():
     assert checks.email_gates == (
         "marts_timeline.relation_ready('base_airtable_demo', 'projects', "
         "ARRAY['email', 'record_id']::text[], ARRAY['character varying', 'text']::text[])",)
-    assert "jsonb_array_length(r.\"project\") = 1 THEN r.\"project\" ->> 0 END" in checks.query
+    assert ("WHEN jsonb_typeof(r.\"project\") = 'array' THEN CASE WHEN jsonb_array_length(r.\"project\") = 1 "
+            "THEN r.\"project\" ->> 0 END END") in checks.query
     assert "tl_participant" not in checks.query and "tl_via.value AS email" in checks.query
     # The source's own gate includes the ref column; parents are not in it.
     assert "'submission_id'" in transitions.gates[0] and "submissions" not in transitions.gates[0]

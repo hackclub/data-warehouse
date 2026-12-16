@@ -253,8 +253,9 @@ def _via_sql(plan: Plan, source: Source, index: int, fps: dict[str, dict[str, An
     key = f"{via_alias}.key"
     ref = f"r.{ident(via.ref)}"
     if via.shape == "single_element_array":
-        ref = (f"CASE WHEN jsonb_typeof({ref}) = 'array' AND jsonb_array_length({ref}) = 1 "
-               f"THEN {ref} ->> 0 END")
+        # Nested, not AND: only CASE fixes the order, and jsonb_array_length raises on a scalar.
+        ref = (f"CASE WHEN jsonb_typeof({ref}) = 'array' THEN "
+               f"CASE WHEN jsonb_array_length({ref}) = 1 THEN {ref} ->> 0 END END")
         key = f"{key}::text"
     elif _column_type(source, via.ref, fps) != parent[via.key]:
         ref, key = f"{ref}::text", f"{key}::text"
@@ -302,12 +303,13 @@ def _via_variants(plan: Plan, source: Source, fps: dict[str, dict[str, Any]]
 
 
 def _email_sql(plan: Plan, source: Source, fps: dict[str, dict[str, Any]]) -> tuple[str, str] | None:
-    """(email expression, join clause) for a source with an email link, else None."""
+    """(email expression, join clause) for a source with a direct email link, else None.
+
+    ``participant_via`` sources are compiled by :func:`_via_variants` instead.
+    """
     link = plan.email_link(source)
     if link == "row":
         return normalized_email(f"r.{ident(source.email)}"), ""
-    if link == "via":
-        return _via_variants(plan, source, fps)[0][1]  # every link
     if link != "participants":
         return None
     part = plan.participants
