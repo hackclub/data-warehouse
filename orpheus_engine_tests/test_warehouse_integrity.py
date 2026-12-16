@@ -776,7 +776,7 @@ def test_collect_warehouse_reads_the_syncs_real_tables_in_a_read_only_session(pg
     assert found["stale_models.dbt"][0].details["model_count"] == 1
 
 
-def test_collect_warehouse_reads_the_newest_ok_permission_sync_per_source(pg):
+def test_collect_warehouse_reads_the_newest_full_ok_permission_sync_per_source(pg):
     from orpheus_engine import permission_grants
 
     _create_database(pg, "wh_perm")
@@ -784,17 +784,19 @@ def test_collect_warehouse_reads_the_newest_ok_permission_sync_per_source(pg):
     try:
         permission_grants.ensure_permission_schema(admin)
         with admin.cursor() as cur:
-            for source, status, age in (
-                ("orchard", "ok", "3 hours"),
-                ("orchard", "error", "1 minute"),  # a failed run never counts
-                ("orchard", "running", "0 minutes"),
-                ("airtable", "ok", "2 days"),
-                ("airtable", "ok", "10 minutes"),
+            for source, status, age, org_scope in (
+                ("orchard", "ok", "3 hours", None),
+                ("orchard", "error", "1 minute", None),  # a failed run never counts
+                ("orchard", "running", "0 minutes", None),
+                ("orchard", "ok", "5 minutes", "org_scoped"),  # nor does a run scoped to some orgs
+                ("airtable", "ok", "2 days", None),
+                ("airtable", "ok", "10 minutes", None),
             ):
                 cur.execute(
-                    "INSERT INTO ops.permission_sync_runs (sync_run_id, source_system, status, started_at, finished_at)"
-                    " VALUES (gen_random_uuid(), %s, %s, now() - %s::interval, now() - %s::interval)",
-                    (source, status, age, age),
+                    "INSERT INTO ops.permission_sync_runs"
+                    " (sync_run_id, source_system, org_scope, status, started_at, finished_at)"
+                    " VALUES (gen_random_uuid(), %s, %s, %s, now() - %s::interval, now() - %s::interval)",
+                    (source, org_scope, status, age, age),
                 )
         admin.commit()
     finally:

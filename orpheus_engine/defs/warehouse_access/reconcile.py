@@ -33,10 +33,11 @@ Who may read what comes only from ``ops.permission_effective_grants``:
   source's own prefix.
 
 A run fails without applying anything (``upstream_stale:<source>``) unless both
-the Orchard and the Airtable permission sync finished ``ok`` within
-``PERMISSION_SYNC_MAX_AGE``: ``ops.permission_effective_grants`` would still hold
-grants revoked since. It never drops roles for that; warehouse-mcp refuses scoped
-callers once the last successful reconcile is too old.
+the Orchard and the Airtable permission sync finished a full ``ok`` run
+(``org_scope`` NULL) within ``PERMISSION_SYNC_MAX_AGE``:
+``ops.permission_effective_grants`` would still hold grants revoked since. It
+never drops roles for that; warehouse-mcp refuses scoped callers once the last
+successful reconcile is too old.
 
 Each run, under an advisory lock, computes the desired roles and grants,
 diffs them against the live catalog, applies the difference, checks that a
@@ -702,10 +703,12 @@ class UpstreamStaleError(RuntimeError):
 
 
 # Ages from the database clock, the same clock the syncs stamp finished_at with.
+# Only full runs count: a run scoped to some orgs or workspaces (org_scope set)
+# leaves every other grant as old as before.
 PERMISSION_SYNC_AGES_SQL = f"""
 SELECT source_system, now() - max(finished_at)
 FROM {PERMISSION_SYNC_RUNS_TABLE}
-WHERE status = 'ok' AND finished_at IS NOT NULL AND source_system = ANY(%s)
+WHERE status = 'ok' AND finished_at IS NOT NULL AND org_scope IS NULL AND source_system = ANY(%s)
 GROUP BY source_system
 """
 

@@ -181,14 +181,14 @@ class Warehouse:
                 (email, resource_id),
             )
 
-    def sync_run(self, source: str, *, status: str = "ok", age: str = "0 minutes") -> None:
+    def sync_run(self, source: str, *, status: str = "ok", age: str = "0 minutes", org_scope: str | None = None) -> None:
         """One finished ``ops.permission_sync_runs`` row for ``source``, ``age`` ago."""
         self.run_params(
             """
-            INSERT INTO ops.permission_sync_runs (sync_run_id, source_system, status, started_at, finished_at)
-            VALUES (gen_random_uuid(), %s, %s, NOW() - %s::interval - interval '1 minute', NOW() - %s::interval)
+            INSERT INTO ops.permission_sync_runs (sync_run_id, source_system, org_scope, status, started_at, finished_at)
+            VALUES (gen_random_uuid(), %s, %s, %s, NOW() - %s::interval - interval '1 minute', NOW() - %s::interval)
             """,
-            (source, status, age, age),
+            (source, org_scope, status, age, age),
         )
 
     def run_params(self, statement, params):
@@ -483,6 +483,8 @@ def test_stale_permission_sync_fails_the_reconcile(wh):
     wh.run_params("DELETE FROM ops.permission_sync_runs WHERE source_system = 'orchard'", None)
     wh.sync_run(ra.ORCHARD, age="3 hours")
     wh.sync_run(ra.ORCHARD, status="error")
+    # Nor does a fresh run scoped to one org: every other grant is still three hours old.
+    wh.sync_run(ra.ORCHARD, org_scope="org_scoped")
     with pytest.raises(ra.UpstreamStaleError, match="upstream_stale:orchard"):
         wh.reconcile()
     latest = wh.query(f"SELECT status, error, stats FROM {RUNS_TABLE} ORDER BY started_at DESC LIMIT 1")[0]

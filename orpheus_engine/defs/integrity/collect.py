@@ -196,11 +196,11 @@ SELECT database_id, source_schema || '.' || table_name AS table_name, updated_at
 FROM ops.orchard_chunked_copy_progress
 """
 
-# The newest ok run per permission sync source (bounded: one row per source).
+# The newest full (unscoped) ok run per permission sync source (bounded: one row per source).
 PERMISSION_SYNCS_SQL = """
 SELECT source_system, max(finished_at) AS last_ok_at
 FROM ops.permission_sync_runs
-WHERE status = 'ok' AND finished_at IS NOT NULL
+WHERE status = 'ok' AND finished_at IS NOT NULL AND org_scope IS NULL
 GROUP BY source_system
 """
 
