@@ -29,6 +29,8 @@ SCOPES = {
     "airtable:read": "Airtable pending reviews, status and hot bases",
     "airtable:write": "Airtable apply-approval and hot-tier changes",
     "freshness:read": "marts_ops mirror and asset freshness",
+    "timeline:read": "marts_timeline mappings: pending (unmapped or drifted tables) and status",
+    "timeline:write": "Apply (or dry-run) a marts_timeline mapping and recompile marts_timeline.events_for",
     "warehouse:query": "Read-only SQL against the warehouse (row values of every mirror and mart)",
     "admin": "Make, list and revoke keys; the kill switch; read the audit log",
 }
@@ -184,6 +186,24 @@ class Store:
                 "ORDER BY revoked_at IS NOT NULL, created_at DESC"
             )
             return [_row_to_key(r) for r in cur.fetchall()]
+
+    def add_scopes(self, key_id: int, scopes: Any) -> ApiKey:
+        """Add scopes to a live key (for example new scopes after a deploy). Keeps its others."""
+        scope_list = validate_scopes(scopes)
+        with self._conn("keys") as conn, conn.cursor() as cur:
+            cur.execute(
+                f"""
+                UPDATE {KEYS_TABLE}
+                SET scopes = ARRAY(SELECT DISTINCT unnest(scopes || %s::text[]) ORDER BY 1)
+                WHERE id = %s AND revoked_at IS NULL
+                RETURNING {_KEY_COLS}
+                """,
+                (scope_list, key_id),
+            )
+            row = cur.fetchone()
+        if not row:
+            raise StoreError(f"no live key with id {key_id}")
+        return _row_to_key(row)
 
     def revoke_key(self, key_id: int, revoked_by: str, reason: str) -> ApiKey:
         revoked_by = validate_name(revoked_by, "revoked_by")

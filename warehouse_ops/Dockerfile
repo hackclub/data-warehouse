@@ -17,6 +17,7 @@ RUN pip install --no-cache-dir --no-deps -r /tmp/requirements.txt && pip check
 # __init__ files stay empty so the Dagster wiring is never imported.
 COPY warehouse_catalog.json ./
 COPY orpheus_engine/warehouse_catalog.py orpheus_engine/permission_grants.py ./orpheus_engine/
+COPY orpheus_engine/timeline ./orpheus_engine/timeline
 COPY orpheus_engine/defs/orchard_sync ./orpheus_engine/defs/orchard_sync
 COPY orpheus_engine/defs/airtable_sync ./orpheus_engine/defs/airtable_sync
 COPY orpheus_engine/defs/secret_columns/inventory.py orpheus_engine/defs/secret_columns/purge.py \
@@ -31,7 +32,7 @@ ARG SOURCE_COMMIT=""
 ENV SOURCE_COMMIT=${SOURCE_COMMIT}
 
 # Fail the build if an import is missing, rather than the first request.
-RUN python -c "import warehouse_ops.app, warehouse_ops.admin, warehouse_ops.operations, warehouse_ops.query"
+RUN python -c "import warehouse_ops.app, warehouse_ops.admin, warehouse_ops.operations, warehouse_ops.query, orpheus_engine.timeline.manage"
 
 RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app
 USER appuser

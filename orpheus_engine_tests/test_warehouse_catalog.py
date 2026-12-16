@@ -202,7 +202,7 @@ def test_named_phase2_targets():
     }
     marts = sorted(s.name for s in SCHEMAS if s.layer == "marts" and s.exists_after_phase2)
     assert set(marts) == {m for _, _, m in wc.derived_marts_pairs()} | {
-        "marts_ops", "marts_one_off_timeline_experiment", "finance_2026",
+        "marts_ops", "marts_one_off_timeline_experiment", "marts_timeline", "finance_2026",
     }
 
 

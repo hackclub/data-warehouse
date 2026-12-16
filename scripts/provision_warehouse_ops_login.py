@@ -22,6 +22,11 @@ Grants only, keeping the password (after a new sync table, or to repair drift):
 
     ... --render-grants-sql-file <scratch.sql>
 
+Install or repair marts_timeline and ops.timeline_mappings (owned by the login,
+read by the reader logins; idempotent, keeps the compiled events_for):
+
+    ... --render-timeline-sql-file <scratch.sql>
+
 Turn the login off (the last-resort kill switch; the service then fails closed):
 
     ... --render-disable-sql-file <scratch.sql>
@@ -70,6 +75,7 @@ from warehouse_ops.schema import (
     QUERY_ROLE,
     render_grant_statements,
     render_own_table_statements,
+    render_timeline_statements,
 )
 
 URL_ENV_VAR = "WAREHOUSE_OPS_DATABASE_URL"
@@ -107,6 +113,11 @@ def _role() -> str:
 
 def render_grants_sql() -> str:
     lines = ["BEGIN;", *render_grant_statements(OPS_ROLE), "COMMIT;"]
+    return "\n".join(lines) + "\n"
+
+
+def render_timeline_sql() -> str:
+    lines = ["BEGIN;", "SET LOCAL lock_timeout = '10s';", *render_timeline_statements(OPS_ROLE), "COMMIT;"]
     return "\n".join(lines) + "\n"
 
 
@@ -203,6 +214,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--write-env-file", type=Path)
     parser.add_argument("--render-grants-sql-file", type=Path)
     parser.add_argument("--render-disable-sql-file", type=Path)
+    parser.add_argument("--render-timeline-sql-file", type=Path,
+                        help="install or repair marts_timeline and its mapping tables")
     parser.add_argument("--env-file", type=Path, help=f"file with {URL_ENV_VAR}, for --verify")
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--query-login", action="store_true",
@@ -231,6 +244,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("the query login has no table grants; re-run its setup SQL instead")
         _write_private(args.render_grants_sql_file, render_grants_sql())
         print(f"wrote {args.render_grants_sql_file}")
+        return 0
+    if args.render_timeline_sql_file:
+        if args.query_login:
+            parser.error("the timeline belongs to the ops login, not the query login")
+        _write_private(args.render_timeline_sql_file, render_timeline_sql())
+        print(f"wrote {args.render_timeline_sql_file}")
         return 0
     if args.render_disable_sql_file:
         _write_private(args.render_disable_sql_file,

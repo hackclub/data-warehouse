@@ -14,6 +14,10 @@
     bin/warehouse-ops airtable pending-reviews|status [--base-id app…]...
     bin/warehouse-ops airtable apply-approval (--file spec.json | --stdin) [--reason "…"]
     bin/warehouse-ops airtable hot-bases [list | set app… | unset app…] [--ops-run-ref <ref>] [--reason "…"]
+    bin/warehouse-ops timeline pending [--schema base_orchard_x [--table t]] [--include-ok]
+    bin/warehouse-ops timeline status
+    bin/warehouse-ops timeline apply (--file mapping.json | --stdin) --ops-run-ref <ref> \\
+        [--dry-run] [--expected-sha256 <sha>] [--paused] [--reason "…"]
     bin/warehouse-ops freshness [--schema s] [--status stale] [--stale-only]
     bin/warehouse-ops freshness-assets [--schema s] [--stale-only]
     bin/warehouse-ops integrity [--severity critical] [--area job_failures] [--include-resolved]
@@ -107,6 +111,36 @@ def build_request(args: argparse.Namespace, stdin_text: str | None = None) -> tu
         if args.include_resolved:
             query["include_resolved"] = ["true"]
         return "GET", "/api/ops/integrity", None, query
+    if cmd == "timeline":
+        op = args.op
+        if op == "pending":
+            if args.schema:
+                query["schema"] = [args.schema]
+            if args.table:
+                if not args.schema:
+                    raise Usage("--table needs --schema")
+                query["table"] = [args.table]
+            if args.include_ok:
+                query["include_ok"] = ["true"]
+            return "GET", "/api/ops/timeline/pending", None, query
+        if op == "status":
+            return "GET", "/api/ops/timeline/status", None, query
+        if op == "apply":
+            # Sent as text so the server also refuses duplicate keys.
+            if args.stdin or args.file == "-":
+                raw = stdin_text if stdin_text is not None else sys.stdin.read()
+            else:
+                raw = Path(args.file).read_text(encoding="utf-8")
+            try:
+                json.loads(raw)
+            except ValueError as exc:
+                raise Usage(f"the mapping is not valid JSON: {exc}") from None
+            body = {"mapping": raw, "dry_run": bool(args.dry_run)}
+            if args.expected_sha256:
+                body["expected_sha256"] = args.expected_sha256
+            if args.paused:
+                body["status"] = "paused"
+            return "POST", "/api/ops/timeline/apply", with_reason(body), query
     if cmd == "query":
         if args.sql is not None:
             sql = args.sql
@@ -203,6 +237,20 @@ def parser() -> argparse.ArgumentParser:
         src = sp.add_mutually_exclusive_group(required=True)
         src.add_argument("--file")
         src.add_argument("--stdin", action="store_true")
+
+    timeline = sub.add_parser("timeline", help="marts_timeline mappings (timeline:read, timeline:write)")
+    timeline_ops = timeline.add_subparsers(dest="op", required=True)
+    t_pending = timeline_ops.add_parser("pending")
+    t_pending.add_argument("--schema")
+    t_pending.add_argument("--table")
+    t_pending.add_argument("--include-ok", action="store_true")
+    timeline_ops.add_parser("status")
+    t_apply = timeline_ops.add_parser("apply")
+    spec_flags(t_apply)
+    change_flags(t_apply, run_ref_required=True)
+    t_apply.add_argument("--dry-run", action="store_true", help="validate and count, then roll back")
+    t_apply.add_argument("--expected-sha256", help="the current spec_sha256 (timeline status), to replace")
+    t_apply.add_argument("--paused", action="store_true", help="keep the mapping but drop its events")
 
     q = sub.add_parser("query", help="read-only SQL against the warehouse (warehouse:query)")
     q_src = q.add_mutually_exclusive_group(required=True)

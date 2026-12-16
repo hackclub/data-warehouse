@@ -4,6 +4,7 @@
         [--scopes a,b | --agent-scopes] [--expires-in-days N]
     python -m warehouse_ops.admin list-keys
     python -m warehouse_ops.admin revoke-key ID --by WHO --reason WHY
+    python -m warehouse_ops.admin add-scopes ID --scopes a,b --by WHO --reason WHY
     python -m warehouse_ops.admin kill-switch on|off --by WHO --reason WHY
     python -m warehouse_ops.admin check
 
@@ -26,7 +27,7 @@ import uuid
 from typing import Sequence
 
 from .app import OpsApp, Settings, _default
-from .schema import APPEND_TABLES, OWN_TABLES, READ_TABLES, WRITE_TABLES
+from .schema import APPEND_TABLES, OWN_TABLES, READ_TABLES, TIMELINE_FUNCTION, TIMELINE_SCHEMA, WRITE_TABLES
 from .store import DEFAULT_AGENT_SCOPES, StoreError
 
 
@@ -61,6 +62,19 @@ def check(app: OpsApp) -> list[str]:
                             (table,))
                 if not cur.fetchone()[0]:
                     problems.append(f"{table} is not owned by {user}")
+            cur.execute("SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = %s",
+                        (TIMELINE_SCHEMA,))
+            row = cur.fetchone()
+            if row is None:
+                problems.append(f"schema {TIMELINE_SCHEMA} is missing")
+            elif row[0] != user:
+                problems.append(f"schema {TIMELINE_SCHEMA} is not owned by {user}")
+            else:
+                cur.execute("SELECT pg_get_userbyid(proowner) FROM pg_proc WHERE oid = to_regprocedure(%s)",
+                            (TIMELINE_FUNCTION,))
+                row = cur.fetchone()
+                if row is None or row[0] != user:
+                    problems.append(f"{TIMELINE_FUNCTION} is missing or not owned by {user}")
             for table in READ_TABLES:
                 cur.execute("SELECT to_regclass(%s) IS NOT NULL", (table,))
                 if cur.fetchone()[0]:
@@ -188,6 +202,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     revoke.add_argument("key_id", type=int)
     revoke.add_argument("--by", required=True)
     revoke.add_argument("--reason", required=True)
+    add = sub.add_parser("add-scopes")
+    add.add_argument("key_id", type=int)
+    add.add_argument("--scopes", required=True, help="comma-separated")
+    add.add_argument("--by", required=True)
+    add.add_argument("--reason", required=True)
     kill = sub.add_parser("kill-switch")
     kill.add_argument("state", choices=["on", "off"])
     kill.add_argument("--by", required=True)
@@ -212,6 +231,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "revoke-key":
             key = app.store.revoke_key(args.key_id, f"cli:{args.by}", args.reason)
             _audit(app, "cli.revoke-key", f"key:{key.id}", args.by, args.reason, {"revoked_at": key.revoked_at})
+            print(json.dumps(key.as_dict(), default=_default, indent=2))
+        elif args.command == "add-scopes":
+            before = {k.id: k.scopes for k in app.store.list_keys()}.get(args.key_id, ())
+            key = app.store.add_scopes(args.key_id, [s.strip() for s in args.scopes.split(",") if s.strip()])
+            _audit(app, "cli.add-scopes", f"key:{key.id}", args.by, args.reason,
+                   {"added": sorted(set(key.scopes) - set(before)), "scopes": list(key.scopes)})
             print(json.dumps(key.as_dict(), default=_default, indent=2))
         elif args.command == "kill-switch":
             state = app.store.set_kill_switch(args.state == "on", f"cli:{args.by}", args.reason)

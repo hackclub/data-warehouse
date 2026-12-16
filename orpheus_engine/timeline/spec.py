@@ -1,0 +1,370 @@
+"""The timeline mapping document: a versioned JSON spec with no SQL in it.
+
+One document per program. Each source is a warehouse table (``schema.table``)
+or, for a reviewed cross-source join, the table an adapter in
+:mod:`orpheus_engine.timeline.adapters` reads its facts from::
+
+    {
+      "spec_version": 2,
+      "program": "macondo",
+      "sources": {
+        "base_orchard_macondo.projects": {
+          "key": "id",
+          "entities": {"user_ref": "user_id", "project_ref": "id"},
+          "events": {"project_created": {"at": "created_at", "actor_ref": "user_id"}}
+        },
+        "base_orchard_ari.Review": {
+          "adapter": "macondo_ari_reviews",
+          "entities": {"user_ref": "user_id", "project_ref": "project_id",
+                       "refs": {"ship_id": "ship_id"}},
+          "events": {"review_decided": {
+            "at": "createdAt",
+            "summary": {"outcome": {"column": "decision", "values": ["changes", "approved"]}}
+          }}
+        }
+      }
+    }
+
+Everything named here is a column name, a kind or a short label, checked by
+pattern; :func:`plan` turns a document into the column requirements the live
+check (``catalog.resolve``) and the compiler use. ``from_legacy`` converts the
+experiment's version 1 document (``experiments/one_off_timeline``).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from .adapters import (
+    ADAPTERS,
+    BOOLEAN,
+    DATE,
+    FAMILIES,
+    KEYLIKE,
+    LEGACY_ADAPTER_NAMES,
+    NUMBER,
+    TEXT,
+    TIMESTAMP,
+    TIMESTAMPTZ,
+    Adapter,
+)
+
+SPEC_VERSION = 2
+MAX_SOURCES = 100
+MAX_EVENTS = 400
+
+PROGRAM_RE = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
+KIND_RE = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
+REF_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,30}$")
+COLUMN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
+SCHEMA_RE = re.compile(r"^(base|derived)_[a-z0-9_]{1,58}$")
+TABLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
+LABEL_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
+UNIT_RE = re.compile(r"^[a-z][a-z_]{0,19}$")
+
+ENTITY_FIELDS = ("user_ref", "project_ref", "actor_ref")
+
+
+class SpecError(ValueError):
+    """The mapping document is invalid. The message names the field."""
+
+
+def require(condition: Any, message: str) -> None:
+    if not condition:
+        raise SpecError(message)
+
+
+def _keys(obj: Any, where: str, required: set[str], optional: set[str] = frozenset()) -> dict:
+    require(isinstance(obj, dict), f"{where} must be an object")
+    missing = required - obj.keys()
+    extra = obj.keys() - required - optional
+    require(not missing, f"{where} is missing {', '.join(sorted(missing))}")
+    require(not extra, f"{where} has unknown field(s) {', '.join(sorted(extra))}")
+    return obj
+
+
+def _column(value: Any, where: str) -> str:
+    require(isinstance(value, str) and COLUMN_RE.match(value), f"{where} must be a column name")
+    return value
+
+
+def unique_keys(pairs: list[tuple[str, Any]]) -> dict:
+    """``json.loads(..., object_pairs_hook=unique_keys)`` refuses duplicate keys."""
+    result = dict(pairs)
+    require(len(pairs) == len(result), "duplicate JSON key")
+    return result
+
+
+def loads(text: str) -> dict:
+    try:
+        doc = json.loads(text, object_pairs_hook=unique_keys)
+    except ValueError as exc:
+        raise SpecError(f"not valid JSON: {exc}") from None
+    require(isinstance(doc, dict), "the mapping must be a JSON object")
+    return doc
+
+
+def canonical(doc: dict) -> str:
+    return json.dumps(doc, sort_keys=True, separators=(",", ":"))
+
+
+def sha256(doc: dict) -> str:
+    return hashlib.sha256(canonical(doc).encode()).hexdigest()
+
+
+def types_of(families: tuple[str, ...]) -> set[str]:
+    """The PostgreSQL base type names in these families."""
+    return set().union(*(FAMILIES[f] for f in families)) if families else set()
+
+
+def split_relation(name: Any, where: str = "source") -> tuple[str, str]:
+    require(isinstance(name, str), f"{where} must be schema.table")
+    schema, dot, table = name.partition(".")
+    require(dot and SCHEMA_RE.match(schema) and TABLE_RE.match(table),
+            f"{where} {name!r} must be schema.table in a base_* or derived_* schema")
+    return schema, table
+
+
+@dataclass(frozen=True)
+class Event:
+    kind: str
+    at: str | None
+    day: str | None
+    actor_ref: str | None
+    when: tuple[str, str] | None  # (test, column)
+    quantity: tuple[str, str] | None  # (column, unit)
+    outcome: tuple[str, tuple[str, ...]] | None  # (column, values)
+
+    def columns(self) -> list[tuple[str, tuple[str, ...]]]:
+        """Each column this event reads and the type families it may have (empty: any)."""
+        cols: list[tuple[str, tuple[str, ...]]] = []
+        if self.at:
+            cols.append((self.at, (TIMESTAMP, TIMESTAMPTZ)))
+        if self.day:
+            cols.append((self.day, (DATE, TEXT)))
+        if self.actor_ref:
+            cols.append((self.actor_ref, KEYLIKE))
+        if self.when:
+            test, col = self.when
+            cols.append((col, {"positive": (NUMBER,), "is_true": (BOOLEAN,), "not_null": ()}[test]))
+        if self.quantity:
+            cols.append((self.quantity[0], (NUMBER,)))
+        if self.outcome:
+            cols.append((self.outcome[0], (TEXT,)))
+        return cols
+
+
+@dataclass(frozen=True)
+class Source:
+    name: str  # schema.table, as keyed in the document
+    schema: str
+    table: str
+    adapter: Adapter | None
+    key: str
+    entities: dict[str, str]  # user_ref/project_ref/actor_ref -> column
+    refs: dict[str, str]  # extra ref name -> column
+    events: tuple[Event, ...]
+
+    def columns(self) -> dict[str, tuple[str, ...]]:
+        cols: dict[str, set[str] | None] = {}
+
+        def need(col: str, families: tuple[str, ...]) -> None:
+            if not families:
+                cols.setdefault(col, None)
+                return
+            current = cols.get(col)
+            fams = types_of(families)
+            cols[col] = fams if current is None else (current & fams)
+            require(cols[col], f"{self.name}.{col} is used in ways no one type allows")
+
+        need(self.key, KEYLIKE)
+        for col in self.entities.values():
+            need(col, KEYLIKE)
+        for col in self.refs.values():
+            need(col, KEYLIKE)
+        for event in self.events:
+            for col, fams in event.columns():
+                need(col, fams)
+        return {c: tuple(sorted(f)) if f else () for c, f in cols.items()}
+
+
+@dataclass(frozen=True)
+class Plan:
+    program: str
+    sources: tuple[Source, ...]
+    kinds: tuple[str, ...] = field(default=())
+
+    def requirements(self) -> dict[str, dict[str, tuple[str, ...]]]:
+        """``schema.table`` -> column -> allowed PostgreSQL types (empty: any), for every relation read."""
+        out: dict[str, dict[str, tuple[str, ...]]] = {}
+        for source in self.sources:
+            if source.adapter is None:
+                out.setdefault(source.name, {}).update(source.columns())
+                continue
+            for relation, cols in source.adapter.requires.items():
+                out.setdefault(relation, {}).update(
+                    {c: tuple(sorted(types_of(f))) for c, f in cols.items()})
+        return out
+
+    def relations(self) -> tuple[str, ...]:
+        return tuple(sorted(self.requirements()))
+
+
+def _event(kind: str, raw: Any, where: str) -> Event:
+    raw = _keys(raw, where, set(), {"at", "day", "actor_ref", "when", "summary"})
+    require(("at" in raw) != ("day" in raw), f"{where} needs exactly one of at or day")
+    at = _column(raw["at"], f"{where}.at") if "at" in raw else None
+    day = _column(raw["day"], f"{where}.day") if "day" in raw else None
+    actor = _column(raw["actor_ref"], f"{where}.actor_ref") if "actor_ref" in raw else None
+    when = None
+    if "when" in raw:
+        cond = raw["when"]
+        require(isinstance(cond, dict) and len(cond) == 1, f"{where}.when must have one test")
+        test, col = next(iter(cond.items()))
+        require(test in ("positive", "not_null", "is_true"),
+                f"{where}.when must be positive, not_null or is_true")
+        when = (test, _column(col, f"{where}.when.{test}"))
+    quantity = outcome = None
+    if "summary" in raw:
+        summary = raw["summary"]
+        require(isinstance(summary, dict) and len(summary) == 1,
+                f"{where}.summary must be one of quantity or outcome")
+        name, body = next(iter(summary.items()))
+        if name == "quantity":
+            body = _keys(body, f"{where}.summary.quantity", {"column", "unit"})
+            require(isinstance(body["unit"], str) and UNIT_RE.match(body["unit"]),
+                    f"{where}.summary.quantity.unit must be a short lowercase word")
+            quantity = (_column(body["column"], f"{where}.summary.quantity.column"), body["unit"])
+        elif name == "outcome":
+            body = _keys(body, f"{where}.summary.outcome", {"column", "values"})
+            values = body["values"]
+            require(isinstance(values, list) and values and len(values) <= 20
+                    and all(isinstance(v, str) and LABEL_RE.match(v) for v in values)
+                    and len(set(values)) == len(values),
+                    f"{where}.summary.outcome.values must be 1-20 distinct short labels")
+            outcome = (_column(body["column"], f"{where}.summary.outcome.column"), tuple(values))
+        else:
+            raise SpecError(f"{where}.summary must be quantity or outcome")
+    return Event(kind, at, day, actor, when, quantity, outcome)
+
+
+def plan(doc: Any) -> Plan:
+    """Check a document's structure (no database) and return what it reads."""
+    doc = _keys(doc, "mapping", {"spec_version", "program", "sources"})
+    require(type(doc["spec_version"]) is int and doc["spec_version"] == SPEC_VERSION,
+            f"spec_version must be {SPEC_VERSION}")
+    program = doc["program"]
+    require(isinstance(program, str) and PROGRAM_RE.match(program),
+            "program must be lowercase letters, digits and _")
+    raw_sources = doc["sources"]
+    require(isinstance(raw_sources, dict) and 0 < len(raw_sources) <= MAX_SOURCES,
+            f"sources must be an object with 1-{MAX_SOURCES} entries")
+    kinds: list[str] = []
+    sources = []
+    for name, raw in sorted(raw_sources.items()):
+        where = f"sources[{name!r}]"
+        schema, table = split_relation(name, where)
+        raw = _keys(raw, where, {"entities", "events"}, {"adapter", "key"})
+        adapter = None
+        if "adapter" in raw:
+            adapter = ADAPTERS.get(raw["adapter"]) if isinstance(raw["adapter"], str) else None
+            require(adapter is not None, f"{where}.adapter must be one of {', '.join(sorted(ADAPTERS))}")
+            require(adapter.source == name, f"{where}: adapter {adapter.name} reads {adapter.source}")
+            require(adapter.program == program, f"{where}: adapter {adapter.name} is for {adapter.program}")
+        key = _column(raw.get("key", "id"), f"{where}.key")
+        ents = _keys(raw["entities"], f"{where}.entities", set(), {*ENTITY_FIELDS, "refs"})
+        entities = {f: _column(ents[f], f"{where}.entities.{f}") for f in ENTITY_FIELDS if f in ents}
+        refs: dict[str, str] = {}
+        if "refs" in ents:
+            require(isinstance(ents["refs"], dict) and len(ents["refs"]) <= 10,
+                    f"{where}.entities.refs must be an object of at most 10 names")
+            for ref, col in sorted(ents["refs"].items()):
+                require(REF_NAME_RE.match(ref) and ref not in ENTITY_FIELDS,
+                        f"{where}.entities.refs name {ref!r} must be lowercase letters, digits and _")
+                refs[ref] = _column(col, f"{where}.entities.refs.{ref}")
+        raw_events = raw["events"]
+        require(isinstance(raw_events, dict) and raw_events, f"{where}.events must be a non-empty object")
+        events = []
+        for kind, event in sorted(raw_events.items()):
+            require(isinstance(kind, str) and KIND_RE.match(kind),
+                    f"{where}: kind {kind!r} must be lowercase letters, digits and _")
+            require(kind not in kinds, f"kind {kind!r} is used twice; kinds are unique in a program")
+            kinds.append(kind)
+            events.append(_event(kind, event, f"{where}.events.{kind}"))
+        require(len(kinds) <= MAX_EVENTS, f"at most {MAX_EVENTS} kinds")
+        source = Source(name, schema, table, adapter, key, entities, refs, tuple(events))
+        if adapter is not None:
+            for col in source.columns():
+                require(col in adapter.outputs, f"{where}: adapter {adapter.name} has no column {col!r}")
+        sources.append(source)
+    return Plan(program, tuple(sources), tuple(sorted(kinds)))
+
+
+# The experiment's version 1 document
+
+
+_LEGACY_ENTITIES = {"user_id": "user_ref", "project_id": "project_ref"}
+_LEGACY_REFS = ("ship_id", "order_id")
+_LEGACY_ADAPTER_SOURCES = {
+    "base_orchard_ari.Submission": "ari_submissions",
+    "base_orchard_ari.Review": "ari_reviews",
+    "base_airtable_unified_ysws_projects_db.approved_projects": "ysws_approvals",
+    "base_orchard_theseus.letters": "order_letters",
+}
+
+
+def from_legacy(doc: Any) -> dict:
+    """The experiment's ``{"version": 1, "program": "macondo", ...}`` as a version 2 document.
+
+    ``user_id`` becomes ``user_ref``, ``project_id`` ``project_ref``, ``ship_id``
+    and ``order_id`` go into ``refs``, ``actor`` becomes ``actor_ref``,
+    ``seconds`` a quantity in seconds and ``outcome.decision`` an outcome on the
+    ``decision`` column. Adapters take their new names; the approval adapter
+    keeps ``record_id`` as its key.
+    """
+    doc = _keys(doc, "legacy mapping", {"version", "program", "sources"})
+    require(doc["version"] == 1 and doc["program"] == "macondo", "expected the Macondo version 1 document")
+    sources: dict[str, Any] = {}
+    require(isinstance(doc["sources"], dict), "legacy sources must be an object")
+    for name, raw in doc["sources"].items():
+        raw = _keys(raw, name, {"entities", "events"}, {"adapter"})
+        out: dict[str, Any] = {}
+        if "adapter" in raw or name in _LEGACY_ADAPTER_SOURCES:
+            legacy = raw.get("adapter")
+            require(legacy == _LEGACY_ADAPTER_SOURCES.get(name), f"{name}: unexpected adapter {legacy!r}")
+            out["adapter"] = LEGACY_ADAPTER_NAMES[legacy]
+            if legacy == "ysws_approvals":
+                out["key"] = "record_id"
+        entities: dict[str, Any] = {}
+        refs: dict[str, str] = {}
+        for ent, col in raw["entities"].items():
+            if ent in _LEGACY_ENTITIES:
+                entities[_LEGACY_ENTITIES[ent]] = col
+            elif ent in _LEGACY_REFS:
+                refs[ent] = col
+            else:
+                raise SpecError(f"{name}: unknown legacy entity {ent!r}")
+        if refs:
+            entities["refs"] = refs
+        out["entities"] = entities
+        events: dict[str, Any] = {}
+        for kind, ev in raw["events"].items():
+            ev = _keys(ev, f"{name}.{kind}", set(), {"at", "day", "when", "actor", "seconds", "outcome"})
+            new: dict[str, Any] = {k: ev[k] for k in ("at", "day", "when") if k in ev}
+            if "actor" in ev:
+                new["actor_ref"] = ev["actor"]
+            if "seconds" in ev:
+                new["summary"] = {"quantity": {"column": ev["seconds"], "unit": "seconds"}}
+            if "outcome" in ev:
+                outcome = _keys(ev["outcome"], f"{name}.{kind}.outcome", {"decision"})
+                new["summary"] = {"outcome": {"column": "decision", "values": list(outcome["decision"])}}
+            events[kind] = new
+        out["events"] = events
+        sources[name] = out
+    converted = {"spec_version": SPEC_VERSION, "program": "macondo", "sources": sources}
+    plan(converted)
+    return converted

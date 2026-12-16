@@ -464,6 +464,72 @@ def _asset_freshness(app: "OpsApp", request: Request, body: dict, rid: str) -> P
     )
 
 
+# Timeline (marts_timeline)
+
+
+def _timeline_pending(app: "OpsApp", request: Request, body: dict, rid: str) -> Prepared:
+    schema = request.query_params.get("schema") or None
+    table = request.query_params.get("table") or None
+    if schema is not None:
+        ops.pg_name(schema, "schema")
+    if table is not None:
+        ops.pg_name(table, "table")
+    include_ok = _query_bool(request, "include_ok")
+    return Prepared(
+        call=lambda: app.with_conn(
+            "timeline-pending", rid,
+            lambda c: ops.timeline_pending(c, schema=schema, table=table, include_ok=include_ok),
+        ),
+        target=f"{schema}.{table}" if table else schema,
+        summarize=lambda r: {"count": r.get("count"), "status_counts": r.get("status_counts")},
+    )
+
+
+def _timeline_status(app: "OpsApp", request: Request, body: dict, rid: str) -> Prepared:
+    return Prepared(
+        call=lambda: app.with_conn("timeline-status", rid, ops.timeline_status),
+        summarize=lambda r: {"count": r.get("count"), "in_sync": (r.get("compiled") or {}).get("in_sync")},
+    )
+
+
+def _timeline_apply(app: "OpsApp", request: Request, body: dict, rid: str) -> Prepared:
+    if "mapping" not in body:
+        raise ops.OpsInputError("mapping is required: the version 2 timeline mapping (object or JSON text)")
+    run_ref = ops.ops_run_ref(body.get("ops_run_ref"))
+    doc = ops.timeline_mapping(body.get("mapping"))
+    dry_run = body.get("dry_run", False)
+    if not isinstance(dry_run, bool):
+        raise ops.OpsInputError("dry_run must be true or false")
+    status = body.get("status", "active")
+    if status not in ("active", "paused"):
+        raise ops.OpsInputError("status must be active or paused")
+    expected = ops.timeline_sha(body.get("expected_sha256"))
+    why = ops.reason(body.get("reason"))
+    if not app.settings.query_database_url:
+        raise HttpError(503, "timeline apply counts events as the read-only query login, which is not set up "
+                             "on this server (WAREHOUSE_OPS_QUERY_DATABASE_URL)")
+    actor = f"key:{request.state.key.id}:{request.state.key.name}"[:100]
+
+    def call() -> Any:
+        return app.with_conn(
+            "timeline-apply", rid,
+            lambda c: ops.timeline_apply(
+                c, doc, connect_query=lambda: app.checked_query_conn(f"warehouse-ops:timeline-count:{rid[:8]}", 110),
+                ops_run_ref=run_ref, applied_by=actor, reason=why, dry_run=dry_run,
+                expected_sha256=expected, status=status, request_id=rid,
+            ),
+        )
+
+    def summarize(result: Any) -> dict[str, Any]:
+        # Digests and counts per kind: never a row value.
+        keys = ("program", "dry_run", "applied", "changed", "status", "version", "previous_version",
+                "spec_sha256", "previous_sha256", "compiled_sha256", "totals", "counts")
+        return {k: result.get(k) for k in keys} if isinstance(result, dict) else {}
+
+    return Prepared(call=call, target=f"timeline:{doc['program']}", ops_run_ref=run_ref, reason=why,
+                    summarize=summarize)
+
+
 # Warehouse (read-only SQL)
 
 
@@ -631,6 +697,10 @@ ENDPOINTS: list[tuple[str, str, Endpoint]] = [
     ("GET", "/api/ops/freshness", Endpoint("freshness", "freshness:read", _freshness)),
     ("GET", "/api/ops/freshness/assets", Endpoint("freshness.assets", "freshness:read", _asset_freshness)),
     ("GET", "/api/ops/integrity", Endpoint("integrity", "freshness:read", _integrity)),
+    ("GET", "/api/ops/timeline/pending", Endpoint("timeline.pending", "timeline:read", _timeline_pending)),
+    ("GET", "/api/ops/timeline/status", Endpoint("timeline.status", "timeline:read", _timeline_status)),
+    ("POST", "/api/ops/timeline/apply",
+     Endpoint("timeline.apply", "timeline:write", _timeline_apply, mutating=True)),
     ("POST", "/api/ops/warehouse/query", Endpoint("warehouse.query", "warehouse:query", _warehouse_query)),
     ("GET", "/api/ops/admin/keys", Endpoint("admin.keys", "admin", _admin_keys_list)),
     ("POST", "/api/ops/admin/keys", Endpoint("admin.keys.create", "admin", _admin_keys_create, mutating=True)),
@@ -716,6 +786,18 @@ class OpsApp:
     def connect_query(self, app_name: str, timeout_seconds: int) -> Any:
         """A new connection as the read-only query login (never the ops login)."""
         return self._connect_query(self.settings.query_database_url, app_name, timeout_seconds)
+
+    def checked_query_conn(self, app_name: str, timeout_seconds: int) -> Any:
+        """A query-login connection that has passed wq.check_login (a limited reader, not this login)."""
+        conn = self.connect_query(app_name, timeout_seconds)
+        try:
+            with conn.cursor() as cur:
+                wq.check_login(cur)
+            conn.rollback()
+        except Exception:
+            conn.close()
+            raise
+        return conn
 
     def require_orchard_token(self) -> None:
         if not self._orchard_client_factory and not self.settings.orchard_api_token:

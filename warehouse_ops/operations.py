@@ -469,3 +469,56 @@ def asset_freshness(conn: Any, *, schema: str | None, stale_only: bool) -> dict[
     if stale_only:
         rows = [r for r in rows if r.get("is_stale") is True]
     return {"count": len(rows), "assets": rows}
+
+
+# Timeline (marts_timeline; orpheus_engine/timeline)
+
+
+def timeline_mapping(value: Any) -> dict[str, Any]:
+    """The mapping as an object, or as JSON text (which also refuses duplicate keys)."""
+    from orpheus_engine.timeline import spec as tspec
+
+    try:
+        doc = tspec.loads(value) if isinstance(value, str) else value
+        tspec.plan(doc)
+    except tspec.SpecError as exc:
+        raise OpsInputError(f"invalid mapping: {exc}") from None
+    return doc
+
+
+def timeline_sha(value: Any) -> str | None:
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise OpsInputError("expected_sha256 must be the 64-character hex spec_sha256 from timeline status")
+    return value
+
+
+def _timeline_call(fn: Callable[[], Any]) -> Any:
+    from orpheus_engine.timeline import manage
+    from orpheus_engine.timeline.spec import SpecError
+
+    try:
+        return fn()
+    except SpecError as exc:
+        raise OpsInputError(str(exc)) from None
+    except manage.Conflict as exc:
+        raise Conflict(str(exc)) from None
+
+
+def timeline_pending(conn: Any, *, schema: str | None, table: str | None, include_ok: bool) -> dict[str, Any]:
+    from orpheus_engine.timeline import manage
+
+    return _timeline_call(lambda: manage.pending(conn, schema=schema, table=table, include_ok=include_ok))
+
+
+def timeline_status(conn: Any) -> dict[str, Any]:
+    from orpheus_engine.timeline import manage
+
+    return _timeline_call(lambda: manage.status(conn))
+
+
+def timeline_apply(conn: Any, doc: dict[str, Any], *, connect_query: Callable[[], Any], **kwargs: Any) -> dict[str, Any]:
+    from orpheus_engine.timeline import manage
+
+    return _timeline_call(lambda: manage.apply(conn, doc, connect_query=connect_query, **kwargs))

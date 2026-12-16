@@ -1,7 +1,8 @@
 """The ops API's own tables, and every grant its login holds.
 
-``hc_warehouse_ops`` owns three tables of its own and may otherwise read and
-write only the sync bookkeeping below. It has no predefined role such as
+``hc_warehouse_ops`` owns three tables of its own, the timeline's mapping
+tables and the ``marts_timeline`` schema (``orpheus_engine/timeline``), and may
+otherwise read and write only the sync bookkeeping below. It has no predefined role such as
 ``pg_read_all_data``: it cannot read mirrored data (``base_*``, ``derived_*``,
 ``marts_*`` other than ``marts_ops``), ``private.orchard_sync_targets`` or any other
 credential table. ``scripts/provision_warehouse_ops_login.py`` renders this
@@ -9,6 +10,12 @@ into SQL for the admin step; the tests run it on a throwaway Postgres.
 """
 
 from __future__ import annotations
+
+from orpheus_engine.timeline import install as timeline_install
+from orpheus_engine.timeline.compiler import FUNCTION_SIGNATURE as TIMELINE_FUNCTION
+from orpheus_engine.timeline.compiler import SCHEMA as TIMELINE_SCHEMA
+from orpheus_engine.timeline.manage import HISTORY_TABLE as TIMELINE_HISTORY_TABLE
+from orpheus_engine.timeline.manage import MAPPINGS_TABLE as TIMELINE_MAPPINGS_TABLE
 
 OPS_ROLE = "hc_warehouse_ops"
 # The second, read-only login that POST /api/ops/warehouse/query runs as
@@ -21,7 +28,10 @@ QUERY_ROLE = "hc_warehouse_ops_query"
 KEYS_TABLE = "private.ops_api_keys"
 AUDIT_TABLE = "ops.ops_api_audit"
 SETTINGS_TABLE = "ops.ops_api_settings"
-OWN_TABLES = (KEYS_TABLE, AUDIT_TABLE, SETTINGS_TABLE)
+# The timeline's mappings (POST /api/ops/timeline/apply writes them and
+# recompiles marts_timeline, which this login also owns).
+TIMELINE_TABLES = (TIMELINE_MAPPINGS_TABLE, TIMELINE_HISTORY_TABLE)
+OWN_TABLES = (KEYS_TABLE, AUDIT_TABLE, SETTINGS_TABLE, *TIMELINE_TABLES)
 
 # The schemas the login needs USAGE on. All exist in production; the grant
 # SQL skips a missing one.
@@ -183,9 +193,19 @@ def render_grant_statements(role: str = OPS_ROLE) -> list[str]:
     return lines
 
 
+def render_timeline_statements(role: str = OPS_ROLE) -> list[str]:
+    """Install marts_timeline and its mapping tables (as the admin), owned by the login.
+
+    Idempotent; an installed events_for is kept. Grants read access to the
+    reader logins that exist (orpheus_engine.timeline.install.READER_ROLES).
+    """
+    return timeline_install.render_statements(role)
+
+
 def render_own_table_statements(role: str = OPS_ROLE) -> list[str]:
     """Create the service's own tables (as the admin) and hand them to the login."""
     lines = [stmt.strip() + ";" for stmt in OWN_TABLE_DDL]
+    lines += render_timeline_statements(role)
     for table in OWN_TABLES:
         lines.append(f"ALTER TABLE {table} OWNER TO {_ident(role)};")
     return lines

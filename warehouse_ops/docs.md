@@ -3,7 +3,7 @@
 Base URL: `{BASE_URL}`. These docs: `GET {BASE_URL}/api/ops` (no key needed).
 
 This API runs the warehouse's Orchard and Airtable sync review operations,
-reports freshness and runs read-only SQL. It runs inside the warehouse's own network as its own
+reviews the `marts_timeline` event mappings, reports freshness and runs read-only SQL. It runs inside the warehouse's own network as its own
 database login, which can touch only the sync bookkeeping tables; read-only SQL
 runs as a second login that can read but never write. The warehouse
 database password, the Orchard API token and the sync encryption key never
@@ -26,6 +26,8 @@ every call answers `401`. Check your key with `GET /api/ops/whoami`.
 | `airtable:read` | Airtable pending reviews, status and hot bases |
 | `airtable:write` | Airtable `apply-approval` and hot-tier changes |
 | `freshness:read` | Mirror and asset freshness; warehouse integrity alerts |
+| `timeline:read` | `marts_timeline` mappings: pending tables and status |
+| `timeline:write` | Apply or dry-run a `marts_timeline` mapping |
 | `warehouse:query` | Read-only SQL against the warehouse (returns row values) |
 | `admin` | Keys, the kill switch and the audit log |
 
@@ -53,7 +55,7 @@ every call answers `401`. Check your key with `GET /api/ops/whoami`.
 | `401` | No key, or the key is unknown, expired or revoked |
 | `403` | The key lacks the scope, or your address is not allowed |
 | `404` | Not found |
-| `409` | Conflict (a job of that kind is running; hot-base cap) |
+| `409` | Conflict (a job of that kind is running; hot-base cap; the timeline mapping changed) |
 | `429` | Too many read-only queries running at once; try again shortly |
 | `503` | Turned off, kill switch engaged, or audit log unavailable |
 
@@ -233,6 +235,81 @@ days. You do not need these endpoints for normal work.
 A change made here is held for 2 hours, then automatic tiering manages the base
 again. Bases listed in the sync's optional `AIRTABLE_SYNC_HOT_BASE_IDS` setting are
 always hot and cannot be demoted here for longer than that.
+
+## Timeline
+
+`marts_timeline.events` is one row per action recorded in a warehouse table
+(`base_*` or `derived_*`): `event_id, program, kind, occurred_on, occurred_at,
+user_ref, project_ref, actor_ref, summary, source_schema, source_table,
+source_pk, refs`. `marts_timeline.events_for(p_program, p_user_ref, p_since)`
+returns the same rows, filtered before they are built. Both run with the
+reader's own privileges: a source whose tables the reader cannot read, or
+whose mapped columns were removed or retyped, adds no rows (no error).
+
+Each program has one mapping in `ops.timeline_mappings` (history in
+`ops.timeline_mapping_history`): a version 2 JSON document that names tables,
+columns and event kinds, and never SQL. Cross-source joins are reviewed
+adapters chosen by name (`macondo_ari_submissions`, `macondo_ari_reviews`,
+`macondo_ysws_approvals`, `macondo_order_letters`). The document format is in
+`orpheus_engine/timeline/spec.py`; validate one offline with
+`python -m orpheus_engine.timeline validate mapping.json`.
+
+The loop, like an Orchard review: `pending` to find tables that changed or
+are unmapped, edit the mapping, `apply` with `dry_run: true` to read the event
+counts, then `apply` for real.
+
+### `GET /api/ops/timeline/pending` (`timeline:read`)
+
+Compares live `pg_catalog` columns with the column fingerprints recorded when
+each mapping was applied. Reads the catalog only, never rows. Query: `schema`
+(a `base_*` or `derived_*` schema; default: every schema a mapping reads),
+`table` (with `schema`), `include_ok=true` to list unchanged mapped tables too.
+
+Returns `{count, status_counts, schemas, truncated, items: […]}`. Each item has
+`schema`, `table`, `status` (`unmapped`, `drifted` or `missing`) and `mappings`
+(program, status, version, `spec_sha256`). A mapped item adds `drift_diff`
+(`added`, `removed`, `type_changed: [{column, from, to}]`), `breaks_mapping`
+(true when a column the mapping reads changed or the table is gone: its events
+are skipped until the mapping is applied again) and `broken_columns`. An
+unmapped item lists its `columns` and types.
+
+### `GET /api/ops/timeline/status` (`timeline:read`)
+
+Every mapping (`program`, `status` active or paused, `version`, `spec_sha256`,
+`ops_run_ref`, `reason`, `applied_at`, `applied_by`, `kinds`), each source
+table's health (`ok`, `drifted`, `broken` or `missing`, with `drift_diff`),
+the mapping's overall `health`, `compiled: {installed, installed_sha256,
+expected_sha256, in_sync}` (whether `events_for` was compiled from the active
+rows) and the 20 latest history rows.
+
+### `POST /api/ops/timeline/apply` (`timeline:write`)
+
+    {
+      "mapping": { "spec_version": 2, "program": "macondo", "sources": { … } },
+      "ops_run_ref": "<your run id>",     // required
+      "reason": "…",
+      "dry_run": true,                    // default false
+      "expected_sha256": "<spec_sha256>", // required to replace an existing mapping
+      "status": "active"                  // or "paused": keep the mapping, drop its events
+    }
+
+`mapping` may be an object or JSON text (text also refuses duplicate keys).
+The structure is checked first (`400`), then, in one transaction: the mapping
+table is locked; `expected_sha256` must match the program's current
+`spec_sha256` (`409` otherwise; leave it out for a new program); every table,
+column and type the mapping reads is checked against the live catalog (`400`
+naming each problem); events are counted per kind before and after, as the
+read-only query login, and a kind whose key is missing or not unique is
+refused (`400`); the mapping and a history row are written; and
+`marts_timeline.events_for` is recompiled from every active mapping. With
+`dry_run: true` all of it runs and is rolled back.
+
+Returns `{program, dry_run, applied, changed, status, version,
+previous_version, spec_sha256, previous_sha256, compiled_sha256, kinds,
+relations, totals: {before, after}, counts: {kind: {before, after, change}}}`.
+Applying the same mapping again, with no column change, writes nothing
+(`changed: false`). The audit row keeps the digests and counts. `503` if this
+server has no query login set up.
 
 ## Freshness
 

@@ -1,5 +1,11 @@
 # One-off Macondo timeline experiment
 
+Promoted: `marts_timeline` (`orpheus_engine/timeline/`) now serves these events for any
+program, permission-aware, with mappings reviewed through the Ops API. Convert this
+experiment's document with `python -m orpheus_engine.timeline convert-legacy`, and compare
+the two with `orpheus_engine/timeline/parity_macondo.sql`. This schema stays until it is
+retired as described below.
+
 Query `marts_one_off_timeline_experiment.events` for one participant, project, submission or order.
 For example, to find a request for changes followed by an approval on the same attempt, then
 inspect the full project history, use

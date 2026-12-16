@@ -1815,6 +1815,16 @@
       "dbt_schema": "summer_2026_analytics"
     },
     {
+      "name": "marts_timeline",
+      "layer": "marts",
+      "domain": "timeline",
+      "source": "postgres",
+      "status": "live",
+      "discoverable": true,
+      "access": "agents",
+      "comment": "Cross-program event timeline (Macondo first): events is one row per action in a base_* or derived_* table, with user_ref, project_ref, actor_ref and source keys. events_for(p_program, p_user_ref, p_since) filters early. Rows come only from tables you may read. Compiled from reviewed mappings (ops.timeline_mappings) by the Ops API, outside dbt."
+    },
+    {
       "name": "marts_unified",
       "previous_name": "public_unified_analytics",
       "layer": "marts",
