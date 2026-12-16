@@ -34,6 +34,7 @@ TIMESTAMP = "timestamp"
 TIMESTAMPTZ = "timestamptz"
 DATE = "date"
 BOOLEAN = "boolean"
+JSONB = "jsonb"
 
 # PostgreSQL base type names (format_type(atttypid, NULL)) in each family.
 FAMILIES: dict[str, frozenset[str]] = {
@@ -45,6 +46,7 @@ FAMILIES: dict[str, frozenset[str]] = {
     TIMESTAMPTZ: frozenset({"timestamp with time zone"}),
     DATE: frozenset({"date"}),
     BOOLEAN: frozenset({"boolean"}),
+    JSONB: frozenset({"jsonb"}),
 }
 KEYLIKE = (TEXT, INTEGER, UUID)
 

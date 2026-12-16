@@ -12,7 +12,8 @@ mapping was applied. If not, that source adds no rows: no error, no notice.
 (:class:`spec.Participants`). The participant table has its own gate: a caller
 who may read a source but not the participant table gets that source's rows
 with a NULL email, so the timeline never shows an address its reader could not
-select.
+select. An indirect link (``participant_via``) gates its parent table the same
+way, and the participant table too when the parent names a ``user_ref``.
 
 Every name in the SQL comes from a mapping that passed :func:`spec.plan` (names
 checked by pattern) and :func:`resolve` (checked against ``pg_catalog``), and
@@ -91,9 +92,10 @@ COLUMN_COMMENTS = {
     "user_ref": "The program's participant ID (text), not necessarily the actor. For reviews, the submitter. "
                 "Program-specific: an email only for the ysws program.",
     "email": "The participant's email as lower(btrim(email)), the form of marts_unified.hack_clubbers.email: "
-             "from the source row, or from the program's participant table by user_ref. NULL when the "
-             "source links the participant only indirectly, the address is blank, or you may not read "
-             "the table it comes from.",
+             "from the source row, from the program's participant table by user_ref, or through the "
+             "parent row the event belongs to (e.g. a submission's submitter). NULL when there is no such "
+             "link, the parent row is missing or ambiguous, the address is blank, or you may not read a "
+             "table it comes from.",
     "project_ref": "The program's project ID (text) when linked directly.",
     "actor_ref": "The program's user ID of who performed the action, when mapped. A grant sender can differ "
                  "from its recipient.",
@@ -210,6 +212,7 @@ def _in(typ: str, family: str) -> bool:
 
 
 PARTICIPANT_ALIAS = "tl_participant"
+VIA_ALIAS = "tl_via"
 
 
 def normalized_email(expr: str) -> str:
@@ -217,28 +220,66 @@ def normalized_email(expr: str) -> str:
     return f"NULLIF(lower(btrim({expr}::text)), '')"
 
 
+def _participant_join(plan: Plan, user: str, user_type: str, fps: dict[str, dict[str, Any]]) -> str:
+    """LEFT JOIN the participant row whose key equals ``user`` (an expression of ``user_type``)."""
+    part = plan.participants
+    key = f"pp.{ident(part.key)}"
+    if user_type != fps[part.relation]["columns"][part.key]:
+        user, key = f"{user}::text", f"{key}::text"
+    return (f"LEFT JOIN LATERAL (\n"
+            f"    SELECT {normalized_email(f'pp.{ident(part.email)}')} AS email\n"
+            f"    FROM {qualified(part.relation)} pp WHERE {key} = {user}\n"
+            f"    ORDER BY 1 NULLS LAST LIMIT 1\n"
+            f") {PARTICIPANT_ALIAS} ON true\n")
+
+
+def _via_sql(plan: Plan, source: Source, fps: dict[str, dict[str, Any]]) -> tuple[str, str]:
+    """(email expression, join clauses) for a ``participant_via`` link.
+
+    The parent table is grouped by its key and only keys with exactly one row
+    are kept, so a ref matching no row or several rows gives a NULL email and
+    never repeats an event. The grouped subquery is joined (not LATERAL), so
+    the planner can hash it without an index on the parent key.
+    """
+    via = source.via
+    parent = fps[via.relation]["columns"]
+    if via.user_ref:
+        value, value_type = f"v.{ident(via.user_ref)}", parent[via.user_ref]
+    else:
+        value, value_type = normalized_email(f"v.{ident(via.email)}"), "text"
+    key = f"{VIA_ALIAS}.key"
+    ref = f"r.{ident(via.ref)}"
+    if via.shape == "single_element_array":
+        ref = (f"CASE WHEN jsonb_typeof({ref}) = 'array' AND jsonb_array_length({ref}) = 1 "
+               f"THEN {ref} ->> 0 END")
+        key = f"{key}::text"
+    elif _column_type(source, via.ref, fps) != parent[via.key]:
+        ref, key = f"{ref}::text", f"{key}::text"
+    join = (f"LEFT JOIN (\n"
+            f"    SELECT v.{ident(via.key)} AS key, (array_agg({value}))[1] AS value\n"
+            f"    FROM {qualified(via.relation)} v WHERE v.{ident(via.key)} IS NOT NULL\n"
+            f"    GROUP BY v.{ident(via.key)} HAVING count(*) = 1\n"
+            f") {VIA_ALIAS} ON {key} = {ref}\n")
+    if via.email:
+        return f"{VIA_ALIAS}.value", join
+    return f"{PARTICIPANT_ALIAS}.email", join + _participant_join(plan, f"{VIA_ALIAS}.value", value_type, fps)
+
+
 def _email_sql(plan: Plan, source: Source, fps: dict[str, dict[str, Any]]) -> tuple[str, str] | None:
-    """(email expression, join clause) for a source with a direct email link, else None."""
+    """(email expression, join clause) for a source with an email link, else None."""
     link = plan.email_link(source)
     if link == "row":
         return normalized_email(f"r.{ident(source.email)}"), ""
+    if link == "via":
+        return _via_sql(plan, source, fps)
     if link != "participants":
         return None
     part = plan.participants
     user_col = source.entities["user_ref"]
     if source.adapter is None and source.name == part.relation and user_col == part.key:
         return normalized_email(f"r.{ident(part.email)}"), ""  # the participant table itself
-    key_type = fps[part.relation]["columns"][part.key]
-    user = f"r.{ident(user_col)}"
-    key = f"pp.{ident(part.key)}"
-    if _column_type(source, user_col, fps) != key_type:
-        user, key = f"{user}::text", f"{key}::text"
-    join = (f"LEFT JOIN LATERAL (\n"
-            f"    SELECT {normalized_email(f'pp.{ident(part.email)}')} AS email\n"
-            f"    FROM {qualified(part.relation)} pp WHERE {key} = {user}\n"
-            f"    ORDER BY 1 NULLS LAST LIMIT 1\n"
-            f") {PARTICIPANT_ALIAS} ON true\n")
-    return f"{PARTICIPANT_ALIAS}.email", join
+    return f"{PARTICIPANT_ALIAS}.email", _participant_join(
+        plan, f"r.{ident(user_col)}", _column_type(source, user_col, fps), fps)
 
 
 def _event_sql(program: str, source: Source, event: Event, fps: dict[str, dict[str, Any]],
@@ -343,9 +384,14 @@ def compile_plan(plan: Plan, fingerprints: dict[str, dict[str, Any]]) -> list[Co
             return f"{prefix}SELECT e.* FROM (\n{events}\n) e"
 
         email = _email_sql(plan, source, fingerprints)
-        if plan.email_link(source) == "participants":
-            part = plan.participants
-            email_gates = (_gate(part.relation, (part.key, part.email), fingerprints),)
+        link = plan.email_link(source)
+        if link in ("participants", "via"):
+            email_gates: tuple[str, ...] = ()
+            if link == "via":
+                email_gates += (_gate(source.via.relation, source.via.columns(), fingerprints),)
+            if link == "participants" or source.via.user_ref:
+                part = plan.participants
+                email_gates += (_gate(part.relation, (part.key, part.email), fingerprints),)
             out.append(CompiledSource(gates, query(email), email_gates, query(None)))
         else:
             out.append(CompiledSource(gates, query(email)))

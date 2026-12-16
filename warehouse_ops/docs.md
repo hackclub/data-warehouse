@@ -248,13 +248,28 @@ whose mapped columns were removed or retyped, adds no rows (no error).
 
 `email` is the participant's address as `lower(btrim(email))`, blank as NULL,
 the form of `marts_unified.hack_clubbers.email`, so one person's history across
-programs is a join on it. It comes from a direct link only: an email column on
-the source row (`"entities": {"email": "<column>"}`), or the program's
-participant table (`"participants": {"relation": "<schema.table>", "key":
-"<column>", "email": "<column>"}`), matched on `user_ref`. The participant
-table is gated on its own: a reader who may read a source but not that table
-gets the source's rows with a NULL email. Sources that reach a participant
-only through another table have a NULL email for now.
+programs is a join on it. It comes from an email column on the source row
+(`"entities": {"email": "<column>"}`), or the program's participant table
+(`"participants": {"relation": "<schema.table>", "key": "<column>", "email":
+"<column>"}`), matched on `user_ref`. The participant table is gated on its
+own: a reader who may read a source but not that table gets the source's rows
+with a NULL email.
+
+A source that reaches the participant only through a parent row (a state
+transition through its submission, a review through its shipment) names the
+link on the source, beside `entities`:
+
+    "participant_via": {"relation": "<schema.table>", "key": "<parent column>",
+                        "ref": "<source column>", "user_ref": "<parent column>"}
+
+The source's `ref` matches the parent's `key`; the parent's `user_ref` is then
+looked up in the participant table. Use `"email": "<parent column>"` instead of
+`user_ref` when the parent holds the address itself, and `"ref_shape":
+"single_element_array"` when `ref` is a `jsonb` link array (Airtable): only a
+one-element array links. A ref that matches no parent row or several gives a
+NULL email, never a guess. The parent (and the participant table, for
+`user_ref`) is gated like the participant table: a reader who cannot read it
+gets the events with a NULL email. The link sets `email` only, not `user_ref`.
 
 Each program has one mapping in `ops.timeline_mappings` (history in
 `ops.timeline_mapping_history`): a version 2 JSON document that names tables,
