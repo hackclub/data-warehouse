@@ -360,7 +360,8 @@ def test_full_reader_gets_the_submitters_email_and_nulls_for_uncertain_links(pg,
         "demo:check_done:chk8": None,  # empty array
     }
     # One row per event: a duplicated parent never repeats an event.
-    assert pg.q(f"SELECT count(*), count(DISTINCT event_id) FROM {EVENTS}", user="role_all") == [(25, 25)]
+    assert pg.q(f"SELECT count(*), count(DISTINCT event_id) FROM {EVENTS} WHERE program = 'demo'",
+                user="role_all") == [(25, 25)]
     # The email joins across sources like hack_clubbers.email; user_ref filters are unchanged.
     assert pg.q(f"SELECT count(*) FROM {compiler.FUNCTION}('demo') WHERE email = lower(btrim(%s))",
                 (" ANA@example.com",), user="role_all") == [(3,)]
@@ -420,3 +421,191 @@ def test_apply_refuses_a_parent_whose_columns_do_not_fit(pg, applied):
     doc["sources"]["base_airtable_demo.checks"]["participant_via"]["ref"] = "record_id"
     with pytest.raises(spec.SpecError, match="checks.record_id is used in ways no one type allows"):
         _apply(pg, doc, dry_run=True, expected_sha256=current)
+
+
+# Ordered links: a list of participant_via, the first non-NULL email wins
+
+
+MULTI_SQL = """
+CREATE SCHEMA base_airtable_multi;
+CREATE TABLE base_airtable_multi.live(record_id text, email text);
+CREATE TABLE base_airtable_multi.eliminated(record_id text, email text);
+CREATE TABLE base_airtable_multi.checks(record_id text, project jsonb, project_eliminated jsonb, created_at timestamp);
+INSERT INTO base_airtable_multi.live VALUES
+    ('recL1', 'Live1@example.com'), ('recL2', ' '), ('recDup', 'ga@example.com'), ('recDup', 'gb@example.com');
+INSERT INTO base_airtable_multi.eliminated VALUES
+    ('recE1', 'elim1@example.com'), ('recE2', 'ELIM2@example.com '),
+    ('recDup2', 'ha@example.com'), ('recDup2', 'hb@example.com');
+INSERT INTO base_airtable_multi.checks VALUES
+    ('m1', '["recL1"]', '["recE1"]', '2026-05-01'),  -- both resolve: the first link wins
+    ('m2', NULL, '["recE1"]', '2026-05-02'),         -- first ref NULL
+    ('m3', '["recZ"]', '["recE2"]', '2026-05-03'),   -- first ref matches no row
+    ('m4', '["recL2"]', '["recE2"]', '2026-05-04'),  -- first parent's address is blank
+    ('m5', '["recDup"]', '["recDup2"]', '2026-05-05'),  -- both ambiguous
+    ('m6', '["recDup"]', '["recE1"]', '2026-05-06'), -- first ambiguous, second certain
+    ('m7', NULL, NULL, '2026-05-07'),
+    ('m8', '["recL1"]', NULL, '2026-05-08');
+"""
+
+MULTI_READERS = {  # role -> tables in base_airtable_multi it may read
+    "role_m_live": ("checks", "live"),
+    "role_m_elim": ("checks", "eliminated"),
+    "role_m_checks": ("checks",),
+}
+
+
+def _multi() -> dict:
+    link = {"key": "record_id", "ref_shape": "single_element_array", "email": "email"}
+    return {
+        "spec_version": 2,
+        "program": "multi",
+        "sources": {
+            "base_airtable_multi.checks": {
+                "key": "record_id",
+                "entities": {},
+                "participant_via": [
+                    {**link, "relation": "base_airtable_multi.live", "ref": "project"},
+                    {**link, "relation": "base_airtable_multi.eliminated", "ref": "project_eliminated"},
+                ],
+                "events": {"check_done": {"at": "created_at"}},
+            },
+        },
+    }
+
+
+def test_plan_accepts_an_ordered_list_of_links():
+    plan = spec.plan(_multi())
+    (source,) = plan.sources
+    assert [v.relation for v in source.vias] == ["base_airtable_multi.live", "base_airtable_multi.eliminated"]
+    assert plan.email_link(source) == "via"
+    req = plan.requirements()
+    assert set(req["base_airtable_multi.checks"]) == {"record_id", "project", "project_eliminated", "created_at"}
+    assert set(req["base_airtable_multi.eliminated"]) == {"record_id", "email"}
+    # One object and a one-item list are the same link.
+    single = _demo()
+    listed = _demo()
+    via = listed["sources"]["base_orchard_demo.transitions"]["participant_via"]
+    listed["sources"]["base_orchard_demo.transitions"]["participant_via"] = [via]
+    assert spec.plan(single).sources == spec.plan(listed).sources
+
+
+@pytest.mark.parametrize("links, message", [
+    ([], "list of 1-3 objects"),
+    ("base_airtable_multi.live", "list of 1-3 objects"),
+    ([{"relation": "base_airtable_multi.live", "key": "record_id", "ref": "project", "email": "email"}] * 2,
+     "one parent and ref twice"),
+    ([{"relation": f"base_airtable_multi.t{i}", "key": "record_id", "ref": "project", "email": "email"}
+      for i in range(4)], "list of 1-3 objects"),
+    ([{"relation": "base_airtable_multi.live", "key": "record_id", "ref": "project"}], r"\[0\] needs exactly one"),
+])
+def test_plan_rejects_bad_link_lists(links, message):
+    doc = _multi()
+    doc["sources"]["base_airtable_multi.checks"]["participant_via"] = links
+    with pytest.raises(spec.SpecError, match=message):
+        spec.plan(doc)
+    # A user_ref link anywhere in the list needs the participant table.
+    doc = _multi()
+    doc["sources"]["base_airtable_multi.checks"]["participant_via"][1] = {
+        "relation": "base_airtable_multi.eliminated", "key": "record_id", "ref": "project_eliminated",
+        "ref_shape": "single_element_array", "user_ref": "email"}
+    with pytest.raises(spec.SpecError, match="needs the mapping's participants table"):
+        spec.plan(doc)
+
+
+MULTI_FPS = {
+    "base_airtable_multi.checks": {"record_id": "text", "project": "jsonb", "project_eliminated": "jsonb",
+                                   "created_at": "timestamp without time zone"},
+    "base_airtable_multi.live": {"record_id": "text", "email": "text"},
+    "base_airtable_multi.eliminated": {"record_id": "text", "email": "text"},
+}
+
+
+def _gate_of(table: str) -> str:
+    return (f"marts_timeline.relation_ready('base_airtable_multi', '{table}', "
+            "ARRAY['email', 'record_id']::text[], ARRAY['text', 'text']::text[])")
+
+
+def test_compiled_links_coalesce_in_order_and_fall_back_per_readable_parent():
+    plan = spec.plan(_multi())
+    fps = {relation: compiler.fingerprint(cols) for relation, cols in MULTI_FPS.items()}
+    (checks,) = compiler.compile_plan(plan, fps)
+    live, elim = _gate_of("live"), _gate_of("eliminated")
+    assert checks.email_gates == (live, elim)
+    assert "coalesce(tl_via.value, tl_via_2.value) AS email" in checks.query
+    assert '"base_airtable_multi"."live" v' in checks.query and '"base_airtable_multi"."eliminated" v' in checks.query
+    # Only the second parent readable, then only the first: each query names only its gated tables.
+    assert [g for g, _ in checks.partial] == [(live,), (elim,)]
+    only_live, only_elim = (q for _, q in checks.partial)
+    assert "eliminated" not in only_live and "tl_via.value AS email" in only_live
+    assert '"live"' not in only_elim and "tl_via_2.value AS email" in only_elim
+    assert "eliminated" not in checks.plain and '"live"' not in checks.plain
+    body = compiler.function_body([("multi", [checks])])
+    assert body.count("RETURN QUERY") == 4 and body.count("ELSIF") == 2
+
+
+def test_three_links_with_a_participant_table_dedupe_its_gate():
+    doc = _demo()
+    doc["sources"]["base_orchard_demo.transitions"]["participant_via"] = [
+        {"relation": "base_orchard_demo.submissions", "key": "id", "ref": "submission_id", "user_ref": "user_id"},
+        {"relation": "base_orchard_shop.orders", "key": "id", "ref": "submission_id", "user_ref": "user_id"},
+        {"relation": "base_airtable_demo.projects", "key": "record_id", "ref": "submission_id", "email": "email"},
+    ]
+    plan = spec.plan(doc)
+    compiled = {s.name: c for s, c in zip(plan.sources, compiler.compile_plan(plan, _fps()))}
+    transitions = compiled["base_orchard_demo.transitions"]
+    assert len(transitions.email_gates) == 4  # three parents and the participant table once
+    assert len(transitions.partial) == 6  # 2**3 - 1 subsets, the full one first
+    # Each pair: two parents and users. The projects-only link has no users gate.
+    assert [len(g) for g, _ in transitions.partial] == [3, 3, 3, 2, 2, 1]
+    assert "coalesce(tl_participant.email, tl_participant_2.email, tl_via_3.value) AS email" in transitions.query
+    assert transitions.query.count("LEFT JOIN LATERAL") == 2
+
+
+@pytest.fixture(scope="module")
+def applied_multi(pg, applied):
+    pg.q(MULTI_SQL)
+    lines = []
+    for role, tables in MULTI_READERS.items():
+        lines += [f"CREATE ROLE {role} LOGIN", f"GRANT USAGE ON SCHEMA marts_timeline TO {role}",
+                  f"GRANT SELECT ON {EVENTS} TO {role}", f"GRANT USAGE ON SCHEMA base_airtable_multi TO {role}",
+                  f"GRANT SELECT ON {', '.join('base_airtable_multi.' + t for t in tables)} TO {role}"]
+    pg.q(";\n".join(lines))
+    result = _apply(pg, _multi())
+    assert result["applied"]
+    return result
+
+
+def _multi_emails(pg: Pg, user: str) -> dict[str, str | None]:
+    rows = pg.q(f"SELECT source_pk ->> 'record_id', email FROM {EVENTS} WHERE program = 'multi'", user=user)
+    assert len(rows) == len({r[0] for r in rows})  # one row per event, whatever the reader can read
+    return dict(rows)
+
+
+def test_ordered_links_fall_back_and_the_first_wins(pg, applied_multi):
+    assert applied_multi["counts"]["check_done"] == {"before": 0, "after": 8, "change": 8, "after_with_email": 6}
+    assert _multi_emails(pg, "role_all") == {
+        "m1": "live1@example.com", "m2": "elim1@example.com", "m3": "elim2@example.com",
+        "m4": "elim2@example.com", "m5": None, "m6": "elim1@example.com", "m7": None, "m8": "live1@example.com"}
+
+
+def test_each_parent_is_gated_on_its_own(pg, applied_multi):
+    assert _multi_emails(pg, "role_m_live") == {
+        "m1": "live1@example.com", "m2": None, "m3": None, "m4": None, "m5": None, "m6": None, "m7": None,
+        "m8": "live1@example.com"}
+    assert _multi_emails(pg, "role_m_elim") == {
+        "m1": "elim1@example.com", "m2": "elim1@example.com", "m3": "elim2@example.com",
+        "m4": "elim2@example.com", "m5": None, "m6": "elim1@example.com", "m7": None, "m8": None}
+    assert _multi_emails(pg, "role_m_checks") == {f"m{i}": None for i in range(1, 9)}
+    assert _multi_emails(pg, "wh_u_demo") == {}  # no USAGE on the schema: no events at all
+    # The demo program is unchanged by a second mapping.
+    assert pg.q(f"SELECT count(*) FROM {EVENTS} WHERE program = 'demo'", user="role_all") == [(25,)]
+
+
+def test_a_changed_first_parent_falls_through_to_the_second(pg, applied_multi):
+    pg.q("ALTER TABLE base_airtable_multi.live RENAME COLUMN email TO email_old")
+    try:
+        emails = _multi_emails(pg, "role_all")
+        assert emails["m1"] == "elim1@example.com" and emails["m8"] is None
+    finally:
+        pg.q("ALTER TABLE base_airtable_multi.live RENAME COLUMN email_old TO email")
+    assert _multi_emails(pg, "role_all")["m1"] == "live1@example.com"

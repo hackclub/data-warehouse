@@ -51,9 +51,13 @@ parent's ``email`` column is used as it is (exactly one of the two). With
 ``"ref_shape": "single_element_array"`` the ref is a ``jsonb`` array (an
 Airtable link field) and only a one-element array links. A ref that matches no
 parent row or more than one gives a NULL email: an uncertain match is never
-guessed. The link only sets ``email``; ``user_ref`` stays as mapped. A source
-with a direct link (its own email, or ``user_ref`` with a participant table)
-cannot also name one, nor can an adapter source.
+guessed. ``participant_via`` can also be a list of up to three links, tried
+in order: the email is the first one that is not NULL (an Airtable spotcheck
+links a live project or, failing that, an eliminated one). Each parent is
+gated on its own, so a parent the reader cannot read is skipped and the next
+link still applies. The link only sets ``email``; ``user_ref`` stays as
+mapped. A source with a direct link (its own email, or ``user_ref`` with a
+participant table) cannot also name one, nor can an adapter source.
 
 Everything named here is a column name, a kind or a short label, checked by
 pattern; :func:`plan` turns a document into the column requirements the live
@@ -102,6 +106,9 @@ EMAIL_FAMILIES = (TEXT,)
 # How a participant_via ref holds the parent key: the value itself, or a jsonb
 # array that links when it has exactly one element (an Airtable link field).
 REF_SHAPES = {"value": KEYLIKE, "single_element_array": (JSONB,)}
+# A source tries at most this many participant_via links; the compiler emits a
+# query per readable subset of them (2**MAX_VIAS at most).
+MAX_VIAS = 3
 
 
 class SpecError(ValueError):
@@ -227,7 +234,7 @@ class Source:
     refs: dict[str, str]  # extra ref name -> column
     events: tuple[Event, ...]
     email: str | None = None  # a column on the source's own rows with the participant's email
-    via: Via | None = None  # an indirect participant link through a parent row
+    vias: tuple[Via, ...] = ()  # indirect participant links through a parent row, tried in order
 
     def columns(self) -> dict[str, tuple[str, ...]]:
         cols: dict[str, set[str] | None] = {}
@@ -248,8 +255,8 @@ class Source:
             need(col, KEYLIKE)
         if self.email:
             need(self.email, EMAIL_FAMILIES)
-        if self.via:
-            need(self.via.ref, REF_SHAPES[self.via.shape])
+        for via in self.vias:
+            need(via.ref, REF_SHAPES[via.shape])
         for event in self.events:
             for col, fams in event.columns():
                 need(col, fams)
@@ -284,7 +291,7 @@ class Plan:
             return "row"
         if self.participants is not None and "user_ref" in source.entities:
             return "participants"
-        if source.via is not None:
+        if source.vias:
             return "via"
         return None
 
@@ -308,8 +315,8 @@ class Plan:
                 out.setdefault(relation, {}).update(
                     {c: tuple(sorted(types_of(f))) for c, f in cols.items()})
         for source in self.sources:
-            if source.via is not None:
-                merge(source.via.relation, source.via.columns())
+            for via in source.vias:
+                merge(via.relation, via.columns())
         if self.participants is not None:
             merge(self.participants.relation, self.participants.columns())
         return out
@@ -366,8 +373,20 @@ def _participants(raw: Any) -> Participants:
     return Participants(raw["relation"], schema, table, key, email)
 
 
-def _via(raw: Any, where: str, source: str) -> Via:
+def _vias(raw: Any, where: str, source: str) -> tuple[Via, ...]:
+    """One link (an object) or up to MAX_VIAS of them (a list), tried in order."""
     where = f"{where}.participant_via"
+    if isinstance(raw, dict):
+        return (_via(raw, where, source),)
+    require(isinstance(raw, list) and 0 < len(raw) <= MAX_VIAS,
+            f"{where} must be an object or a list of 1-{MAX_VIAS} objects")
+    vias = tuple(_via(item, f"{where}[{i}]", source) for i, item in enumerate(raw))
+    seen = [(v.relation, v.ref) for v in vias]
+    require(len(set(seen)) == len(seen), f"{where} names one parent and ref twice")
+    return vias
+
+
+def _via(raw: Any, where: str, source: str) -> Via:
     raw = _keys(raw, where, {"relation", "key", "ref"}, {"ref_shape", "user_ref", "email"})
     schema, table = split_relation(raw["relation"], f"{where}.relation")
     require(raw["relation"] != source, f"{where}.relation must be another table than the source")
@@ -428,27 +447,27 @@ def plan(doc: Any) -> Plan:
             kinds.append(kind)
             events.append(_event(kind, event, f"{where}.events.{kind}"))
         require(len(kinds) <= MAX_EVENTS, f"at most {MAX_EVENTS} kinds")
-        via = None
+        vias: tuple[Via, ...] = ()
         if "participant_via" in raw:
             require(adapter is None, f"{where}: an adapter source cannot name participant_via")
             require(email is None, f"{where}: a source with its own email cannot name participant_via")
-            via = _via(raw["participant_via"], where, name)
-        source = Source(name, schema, table, adapter, key, entities, refs, tuple(events), email, via)
+            vias = _vias(raw["participant_via"], where, name)
+        source = Source(name, schema, table, adapter, key, entities, refs, tuple(events), email, vias)
         if adapter is not None:
             for col in source.columns():
                 require(col in adapter.outputs, f"{where}: adapter {adapter.name} has no column {col!r}")
         sources.append(source)
     participants = _participants(doc["participants"]) if "participants" in doc else None
     for source in sources:
-        if source.via is None:
+        if not source.vias:
             continue
         where = f"sources[{source.name!r}].participant_via"
         require(not (participants is not None and "user_ref" in source.entities),
                 f"{where}: the source already links its participant directly by user_ref")
-        require(source.via.email or participants is not None,
+        require(all(v.email for v in source.vias) or participants is not None,
                 f"{where}.user_ref needs the mapping's participants table")
     if participants is not None:
-        require(any(("user_ref" in s.entities and not s.email) or (s.via and s.via.user_ref)
+        require(any(("user_ref" in s.entities and not s.email) or any(v.user_ref for v in s.vias)
                     for s in sources),
                 "participants is set but no source maps user_ref without its own email")
     return Plan(program, tuple(sources), tuple(sorted(kinds)), participants)

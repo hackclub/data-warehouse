@@ -220,7 +220,8 @@ def normalized_email(expr: str) -> str:
     return f"NULLIF(lower(btrim({expr}::text)), '')"
 
 
-def _participant_join(plan: Plan, user: str, user_type: str, fps: dict[str, dict[str, Any]]) -> str:
+def _participant_join(plan: Plan, user: str, user_type: str, fps: dict[str, dict[str, Any]],
+                      alias: str = PARTICIPANT_ALIAS) -> str:
     """LEFT JOIN the participant row whose key equals ``user`` (an expression of ``user_type``)."""
     part = plan.participants
     key = f"pp.{ident(part.key)}"
@@ -230,24 +231,26 @@ def _participant_join(plan: Plan, user: str, user_type: str, fps: dict[str, dict
             f"    SELECT {normalized_email(f'pp.{ident(part.email)}')} AS email\n"
             f"    FROM {qualified(part.relation)} pp WHERE {key} = {user}\n"
             f"    ORDER BY 1 NULLS LAST LIMIT 1\n"
-            f") {PARTICIPANT_ALIAS} ON true\n")
+            f") {alias} ON true\n")
 
 
-def _via_sql(plan: Plan, source: Source, fps: dict[str, dict[str, Any]]) -> tuple[str, str]:
-    """(email expression, join clauses) for a ``participant_via`` link.
+def _via_sql(plan: Plan, source: Source, index: int, fps: dict[str, dict[str, Any]]) -> tuple[str, str]:
+    """(email expression, join clauses) for the source's ``participant_via`` link ``index``.
 
     The parent table is grouped by its key and only keys with exactly one row
     are kept, so a ref matching no row or several rows gives a NULL email and
     never repeats an event. The grouped subquery is joined (not LATERAL), so
     the planner can hash it without an index on the parent key.
     """
-    via = source.via
+    via = source.vias[index]
+    suffix = f"_{index + 1}" if index else ""  # the first link keeps the plain aliases
+    via_alias, part_alias = VIA_ALIAS + suffix, PARTICIPANT_ALIAS + suffix
     parent = fps[via.relation]["columns"]
     if via.user_ref:
         value, value_type = f"v.{ident(via.user_ref)}", parent[via.user_ref]
     else:
         value, value_type = normalized_email(f"v.{ident(via.email)}"), "text"
-    key = f"{VIA_ALIAS}.key"
+    key = f"{via_alias}.key"
     ref = f"r.{ident(via.ref)}"
     if via.shape == "single_element_array":
         ref = (f"CASE WHEN jsonb_typeof({ref}) = 'array' AND jsonb_array_length({ref}) = 1 "
@@ -259,10 +262,43 @@ def _via_sql(plan: Plan, source: Source, fps: dict[str, dict[str, Any]]) -> tupl
             f"    SELECT v.{ident(via.key)} AS key, (array_agg({value}))[1] AS value\n"
             f"    FROM {qualified(via.relation)} v WHERE v.{ident(via.key)} IS NOT NULL\n"
             f"    GROUP BY v.{ident(via.key)} HAVING count(*) = 1\n"
-            f") {VIA_ALIAS} ON {key} = {ref}\n")
+            f") {via_alias} ON {key} = {ref}\n")
     if via.email:
-        return f"{VIA_ALIAS}.value", join
-    return f"{PARTICIPANT_ALIAS}.email", join + _participant_join(plan, f"{VIA_ALIAS}.value", value_type, fps)
+        return f"{via_alias}.value", join
+    return f"{part_alias}.email", join + _participant_join(plan, f"{via_alias}.value", value_type, fps, part_alias)
+
+
+def _via_gates(plan: Plan, source: Source, index: int, fps: dict[str, dict[str, Any]]) -> tuple[str, ...]:
+    """The gates link ``index`` needs: its parent, and the participant table for a ``user_ref``."""
+    via = source.vias[index]
+    gates = (_gate(via.relation, via.columns(), fps),)
+    if via.user_ref:
+        part = plan.participants
+        gates += (_gate(part.relation, (part.key, part.email), fps),)
+    return gates
+
+
+def _via_variants(plan: Plan, source: Source, fps: dict[str, dict[str, Any]]
+                  ) -> list[tuple[tuple[str, ...], tuple[str, str]]]:
+    """(gates, (email expression, joins)) for every non-empty subset of the source's links.
+
+    Largest subsets first, so the first variant whose gates all pass uses every
+    link the reader may read. A query never names a table outside its gates:
+    PostgreSQL checks privileges on every table a query names, read or not.
+    The email is the first link's that is not NULL, in mapping order.
+    """
+    n = len(source.vias)
+    subsets = sorted((tuple(i for i in range(n) if mask >> i & 1) for mask in range(1, 2 ** n)),
+                     key=lambda subset: (-len(subset), subset))
+    out = []
+    for subset in subsets:
+        gates: list[str] = []
+        for i in subset:
+            gates += [g for g in _via_gates(plan, source, i, fps) if g not in gates]
+        parts = [_via_sql(plan, source, i, fps) for i in subset]
+        expr = parts[0][0] if len(parts) == 1 else f"coalesce({', '.join(p[0] for p in parts)})"
+        out.append((tuple(gates), (expr, "".join(p[1] for p in parts))))
+    return out
 
 
 def _email_sql(plan: Plan, source: Source, fps: dict[str, dict[str, Any]]) -> tuple[str, str] | None:
@@ -271,7 +307,7 @@ def _email_sql(plan: Plan, source: Source, fps: dict[str, dict[str, Any]]) -> tu
     if link == "row":
         return normalized_email(f"r.{ident(source.email)}"), ""
     if link == "via":
-        return _via_sql(plan, source, fps)
+        return _via_variants(plan, source, fps)[0][1]  # every link
     if link != "participants":
         return None
     part = plan.participants
@@ -355,15 +391,18 @@ def _gate(relation: str, columns: Iterable[str], fps: dict[str, dict[str, Any]])
 class CompiledSource:
     """One source's SQL. ``query`` yields the function's columns.
 
-    With a participant-table email, ``query`` joins that table and runs only
-    when ``email_gates`` pass; otherwise ``plain`` (the same rows, email NULL)
-    runs. Without one, ``email_gates`` is empty and ``plain`` is None.
+    With a participant-table or ``participant_via`` email, ``query`` joins
+    those tables and runs only when ``email_gates`` pass; otherwise the first
+    of ``partial`` (gates, query) whose gates pass runs (fewer ``participant_via``
+    links), else ``plain`` (the same rows, email NULL). Without one,
+    ``email_gates`` is empty and ``plain`` is None.
     """
 
     gates: tuple[str, ...]
     query: str
     email_gates: tuple[str, ...] = ()
     plain: str | None = None
+    partial: tuple[tuple[tuple[str, ...], str], ...] = ()
 
 
 def compile_plan(plan: Plan, fingerprints: dict[str, dict[str, Any]]) -> list[CompiledSource]:
@@ -383,17 +422,19 @@ def compile_plan(plan: Plan, fingerprints: dict[str, dict[str, Any]]) -> list[Co
                                           for e in source.events)
             return f"{prefix}SELECT e.* FROM (\n{events}\n) e"
 
-        email = _email_sql(plan, source, fingerprints)
         link = plan.email_link(source)
-        if link in ("participants", "via"):
-            email_gates: tuple[str, ...] = ()
-            if link == "via":
-                email_gates += (_gate(source.via.relation, source.via.columns(), fingerprints),)
-            if link == "participants" or source.via.user_ref:
-                part = plan.participants
-                email_gates += (_gate(part.relation, (part.key, part.email), fingerprints),)
-            out.append(CompiledSource(gates, query(email), email_gates, query(None)))
+        if link == "via":
+            variants = _via_variants(plan, source, fingerprints)
+            (full_gates, full), rest = variants[0], variants[1:]
+            out.append(CompiledSource(gates, query(full), full_gates, query(None),
+                                      tuple((g, query(e)) for g, e in rest)))
+        elif link == "participants":
+            part = plan.participants
+            email_gates = (_gate(part.relation, (part.key, part.email), fingerprints),)
+            out.append(CompiledSource(gates, query(_email_sql(plan, source, fingerprints)),
+                                      email_gates, query(None)))
         else:
+            email = _email_sql(plan, source, fingerprints)
             out.append(CompiledSource(gates, query(email)))
     return out
 
@@ -431,6 +472,9 @@ def function_body(compiled: list[tuple[str, list[CompiledSource]]]) -> str:
             else:
                 lines.append(f"        IF {' AND '.join(source.email_gates)} THEN")
                 lines += _return_query(source.query, 12)
+                for gates, query in source.partial:
+                    lines.append(f"        ELSIF {' AND '.join(gates)} THEN")
+                    lines += _return_query(query, 12)
                 lines.append("        ELSE")
                 lines += _return_query(source.plain, 12)
                 lines.append("        END IF;")

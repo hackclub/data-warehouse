@@ -271,6 +271,11 @@ NULL email, never a guess. The parent (and the participant table, for
 `user_ref`) is gated like the participant table: a reader who cannot read it
 gets the events with a NULL email. The link sets `email` only, not `user_ref`.
 
+`participant_via` can also be a list of up to three such links, tried in
+order: the email is the first one that is not NULL (for example a spotcheck's
+live project, then its eliminated project). Each parent is gated on its own,
+so a reader who may read only the second parent still gets its address.
+
 Each program has one mapping in `ops.timeline_mappings` (history in
 `ops.timeline_mapping_history`): a version 2 JSON document that names tables,
 columns and event kinds, and never SQL. Cross-source joins are reviewed
