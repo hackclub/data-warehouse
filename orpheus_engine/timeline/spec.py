@@ -98,6 +98,8 @@ REF_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,30}$")
 COLUMN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 SCHEMA_RE = re.compile(r"^(base|derived)_[a-z0-9_]{1,58}$")
 TABLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
+LABEL_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
+UNIT_RE = re.compile(r"^[a-z][a-z_]{0,19}$")
 # Schemas a mapping may never read, checked here rather than left to the client
 # or the reviewer. Each family is the schema itself and every schema named
 # <family>_...: HCB, Slack and finance data (and what dbt derives from them) are
@@ -112,14 +114,6 @@ TIMELINE_DENIED_SCHEMA_FAMILIES: tuple[str, ...] = (
     "derived_finance",
     "base_quickbooks",
 )
-
-
-def timeline_denied(schema: str) -> bool:
-    """Whether a mapping is refused for reading ``schema``."""
-    schema = schema.lower()
-    return any(schema == f or schema.startswith(f + "_") for f in TIMELINE_DENIED_SCHEMA_FAMILIES)
-LABEL_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
-UNIT_RE = re.compile(r"^[a-z][a-z_]{0,19}$")
 
 ENTITY_FIELDS = ("user_ref", "project_ref", "actor_ref")
 EMAIL_FAMILIES = (TEXT,)
@@ -181,6 +175,12 @@ def sha256(doc: dict) -> str:
 def types_of(families: tuple[str, ...]) -> set[str]:
     """The PostgreSQL base type names in these families."""
     return set().union(*(FAMILIES[f] for f in families)) if families else set()
+
+
+def timeline_denied(schema: str) -> bool:
+    """Whether a mapping is refused for reading ``schema``."""
+    schema = schema.lower()
+    return any(schema == f or schema.startswith(f + "_") for f in TIMELINE_DENIED_SCHEMA_FAMILIES)
 
 
 def split_relation(name: Any, where: str = "source") -> tuple[str, str]:
