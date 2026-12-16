@@ -42,12 +42,11 @@ note with the equivalent events_for call, which filters before building events.
 
 from __future__ import annotations
 
+import logging
+import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
-
-import logging
-import re
 
 import psycopg
 
