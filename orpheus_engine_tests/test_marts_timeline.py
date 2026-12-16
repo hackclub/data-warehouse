@@ -366,7 +366,7 @@ def test_the_schema_comment_lists_the_active_programs(pg, applied):
 
 
 def test_the_view_comment_explains_programs_and_refs():
-    text = install.VIEW_COMMENT
+    text = compiler.VIEW_COMMENT
     assert "Macondo first" not in text
     assert "ops.timeline_mappings" in text
     assert "events_for(p_program, p_user_ref, p_since)" in text

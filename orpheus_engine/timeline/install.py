@@ -22,10 +22,6 @@ READER_ROLES = (
     "hc_warehouse_scoped_select",
 )
 
-# Kept here for callers that read them from the install module.
-VIEW_COMMENT = compiler.VIEW_COMMENT
-COLUMN_COMMENTS = compiler.COLUMN_COMMENTS
-
 
 def _literal(value: str) -> str:
     return compiler.literal(value)
@@ -68,12 +64,12 @@ def render_statements(owner: str, readers: tuple[str, ...] = READER_ROLES) -> li
         f"CREATE OR REPLACE VIEW {compiler.VIEW} WITH (security_invoker = true) AS "
         f"SELECT * FROM {compiler.FUNCTION}();",
         f"ALTER VIEW {compiler.VIEW} OWNER TO {o};",
-        f"COMMENT ON VIEW {compiler.VIEW} IS {_literal(VIEW_COMMENT)};",
+        f"COMMENT ON VIEW {compiler.VIEW} IS {_literal(compiler.VIEW_COMMENT)};",
     ]
     # A function compiled before a column was added keeps its columns until the
     # Ops API's next apply rebuilds it (manage.recompile), so comment only those.
     lines += [_if_column(name, f"COMMENT ON COLUMN {compiler.VIEW}.{name} IS {_literal(text)}")
-              for name, text in COLUMN_COMMENTS.items()]
+              for name, text in compiler.COLUMN_COMMENTS.items()]
     for role in readers:
         r = compiler.ident(role)
         for statement in (
