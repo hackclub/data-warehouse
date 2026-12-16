@@ -205,10 +205,27 @@ def test_apply_installs_the_mapping_as_the_ops_login(client, keys, pg):
 def test_pending_detects_orchard_airtable_and_derived_drift(client, keys, pg):
     url, hdr = "/api/ops/timeline/pending", h(keys["reader"])
     assert client.get(url, headers=hdr).json()["count"] == 0
+    # A mapped derived_* table (its own program) next to an unmapped one.
+    pg.q("CREATE SCHEMA derived_demo;"
+         "CREATE TABLE derived_demo.milestones (milestone_key text, person text, reached_at timestamp,"
+         " note text, score int);"
+         "INSERT INTO derived_demo.milestones VALUES ('m1', 'ana', '2026-02-01 10:00', 'x', 1),"
+         " ('m2', 'ben', '2026-02-02 11:00', NULL, 2);"
+         "CREATE TABLE derived_demo.events (id int, at timestamp);")
+    demo = {"spec_version": 2, "program": "demo", "sources": {"derived_demo.milestones": {
+        "key": "milestone_key", "entities": {"user_ref": "person"},
+        "events": {"milestone_reached": {"at": "reached_at"}}}}}
+    resp = client.post("/api/ops/timeline/apply", headers=h(keys["agent"]),
+                       json={"mapping": demo, "ops_run_ref": RUN_REF, "reason": "derived demo"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["counts"] == {"milestone_reached": {"before": 0, "after": 2, "change": 2}}
+    assert client.get(url, headers=hdr).json()["count"] == 1  # derived_demo.events, unmapped
     pg.q("ALTER TABLE base_orchard_macondo.ships ADD COLUMN repo_url text;"
          "ALTER TABLE base_orchard_ari.\"Review\" ALTER COLUMN decision TYPE varchar(20);"
          "ALTER TABLE base_airtable_ysws_macondo.ysws_project_submission DROP COLUMN automation_ysws_record_id;"
-         "CREATE SCHEMA derived_demo; CREATE TABLE derived_demo.events (id int, at timestamp);")
+         "ALTER TABLE derived_demo.milestones ADD COLUMN source text;"
+         "ALTER TABLE derived_demo.milestones DROP COLUMN note;"
+         "ALTER TABLE derived_demo.milestones ALTER COLUMN score TYPE bigint;")
     try:
         result = client.get(url, headers=hdr).json()
         items = {(i["schema"], i["table"]): i for i in result["items"]}
@@ -221,8 +238,23 @@ def test_pending_detects_orchard_airtable_and_derived_drift(client, keys, pg):
         assert review["breaks_mapping"]
         airtable = items[("base_airtable_ysws_macondo", "ysws_project_submission")]
         assert airtable["drift_diff"]["removed"] == ["automation_ysws_record_id"] and airtable["breaks_mapping"]
-        derived = client.get(url, headers=hdr, params={"schema": "derived_demo"}).json()["items"]
-        assert [(i["table"], i["status"]) for i in derived] == [("events", "unmapped")]
+        derived = {i["table"]: i for i in
+                   client.get(url, headers=hdr, params={"schema": "derived_demo"}).json()["items"]}
+        assert derived["events"]["status"] == "unmapped"
+        milestones = derived["milestones"]
+        assert milestones["status"] == "drifted" and not milestones["breaks_mapping"]
+        assert milestones["drift_diff"] == {"added": ["source"], "removed": ["note"], "type_changed": [
+            {"column": "score", "from": "integer", "to": "bigint"}]}
+        assert milestones["mappings"][0]["program"] == "demo"
+        assert items[("derived_demo", "milestones")]["drift_diff"] == milestones["drift_diff"]
+        # Retyping a mapped column breaks the source: pending says so and readers skip it silently.
+        pg.q("ALTER TABLE derived_demo.milestones ALTER COLUMN reached_at TYPE text")
+        broken = client.get(url, headers=hdr, params={"schema": "derived_demo", "table": "milestones"}).json()
+        assert broken["items"][0]["breaks_mapping"] and broken["items"][0]["broken_columns"] == ["reached_at"]
+        assert {"column": "reached_at", "from": "timestamp without time zone", "to": "text"} in \
+            broken["items"][0]["drift_diff"]["type_changed"]
+        assert pg.q("SELECT count(*) FROM marts_timeline.events_for('demo')",
+                    user=QUERY_ROLE, password=QUERY_PASSWORD) == [(0,)]
         one = client.get(url, headers=hdr, params={"schema": "base_orchard_macondo", "table": "ships"}).json()
         assert [i["table"] for i in one["items"]] == ["ships"]
         assert client.get(url, headers=hdr, params={"schema": "private"}).status_code == 400
@@ -231,7 +263,9 @@ def test_pending_detects_orchard_airtable_and_derived_drift(client, keys, pg):
         kinds = {r[0] for r in pg.q(f"SELECT DISTINCT kind FROM {compiler.VIEW}",
                                     user=QUERY_ROLE, password=QUERY_PASSWORD)}
         assert "review_decided" not in kinds and "ysws_approved" not in kinds and "ship_submitted" in kinds
-        assert client.get("/api/ops/timeline/status", headers=hdr).json()["mappings"][0]["health"] == "broken"
+        health = {m["program"]: m["health"] for m in
+                  client.get("/api/ops/timeline/status", headers=hdr).json()["mappings"]}
+        assert health == {"demo": "broken", "macondo": "broken"}
     finally:
         pg.q("ALTER TABLE base_orchard_macondo.ships DROP COLUMN repo_url;"
              "ALTER TABLE base_orchard_ari.\"Review\" ALTER COLUMN decision TYPE text;"

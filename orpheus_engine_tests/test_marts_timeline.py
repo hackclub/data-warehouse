@@ -391,3 +391,156 @@ def test_the_ops_login_cannot_read_mirrors_or_the_experiment(pg, applied):
             with pytest.raises(psycopg2.errors.InsufficientPrivilege):
                 cur.execute(sql)
     assert provision.verify(pg.server.dsn(user=OPS_ROLE)) == []
+
+
+# Programs over arbitrary base_* and derived_* tables
+
+HEARTBEAT_1 = "11111111-1111-4111-8111-111111111111"
+HEARTBEAT_2 = "22222222-2222-4222-8222-222222222222"
+HEARTBEAT_3 = "33333333-3333-4333-8333-333333333333"
+HEARTBEAT_4 = "44444444-4444-4444-8444-444444444444"
+
+
+def _hackatime() -> dict:
+    return {"spec_version": 2, "program": "hackatime", "sources": {"base_hackatime.heartbeats": {
+        "entities": {"user_ref": "user_name", "project_ref": "project"},
+        "events": {
+            "heartbeat_written": {"at": "sent_at", "when": {"is_true": "is_write"},
+                                  "summary": {"quantity": {"column": "lines", "unit": "lines"}}},
+            "heartbeat_seen": {"at": "sent_at", "when": {"not_null": "project"}},
+        },
+    }}}
+
+
+def _signups() -> dict:
+    return {"spec_version": 2, "program": "signups", "sources": {"derived_demo.signups": {
+        "key": "signup_key",
+        "entities": {"user_ref": "person", "actor_ref": "referred_by"},
+        "events": {"signed_up": {"day": "signed_on"}},
+    }}}
+
+
+def _events(pg: Pg, user: str, program: str) -> list[tuple]:
+    with closing(pg.connect(user)) as conn, conn.cursor() as cur:
+        cur.execute("SET TimeZone = 'America/New_York'")  # the conversion must not depend on it
+        cur.execute(f"SELECT event_id, kind, occurred_on, occurred_at::text, user_ref, project_ref, actor_ref, "
+                    f"summary, source_schema, source_table, source_pk FROM {compiler.FUNCTION}(%s) "
+                    f"ORDER BY event_id", (program,))
+        rows = cur.fetchall()
+        assert conn.notices == []
+    return rows
+
+
+def test_other_programs_over_base_and_derived_tables(pg, applied):
+    import datetime as dt
+
+    pg.q(f"""
+        CREATE SCHEMA base_hackatime;
+        CREATE TABLE base_hackatime.heartbeats(id uuid, user_name text, project text, sent_at timestamptz,
+                                               is_write boolean, lines int, machine text);
+        INSERT INTO base_hackatime.heartbeats VALUES
+            ('{HEARTBEAT_1}', 'ana', 'proj', '2026-03-01 23:30:00-05', true, 12, 'm'),
+            ('{HEARTBEAT_2}', 'ana', NULL, '2026-03-01 10:00:00-05', true, 3, 'm'),
+            ('{HEARTBEAT_3}', 'ben', 'p2', '2026-03-02 01:00:00+00', NULL, NULL, 'm'),
+            ('{HEARTBEAT_4}', 'ben', 'p2', NULL, true, 1, 'm');
+        CREATE SCHEMA IF NOT EXISTS derived_demo;
+        CREATE TABLE derived_demo.signups(signup_key text, person text, signed_on date, referred_by text,
+                                          note varchar(20), plan text);
+        INSERT INTO derived_demo.signups VALUES ('S-1', 'ana', '2026-02-01', 'ben', NULL, 'free'),
+            ('S-2', 'ben', '2026-02-02', NULL, NULL, NULL), ('S-3', 'cy', NULL, NULL, NULL, NULL);
+        CREATE ROLE role_hack LOGIN; CREATE ROLE role_demo LOGIN;
+        GRANT USAGE ON SCHEMA marts_timeline TO role_hack, role_demo;
+        GRANT SELECT ON {EVENTS} TO role_hack, role_demo;
+        GRANT USAGE ON SCHEMA base_hackatime TO role_hack;
+        GRANT SELECT ON base_hackatime.heartbeats TO role_hack;
+        GRANT USAGE ON SCHEMA derived_demo TO role_demo;
+        GRANT SELECT ON derived_demo.signups TO role_demo;
+    """)
+
+    dry = _apply(pg, _hackatime(), dry_run=True)
+    assert dry["dry_run"] and dry["counts"] == {
+        "heartbeat_seen": {"before": 0, "after": 2, "change": 2},
+        "heartbeat_written": {"before": 0, "after": 2, "change": 2}}
+    assert pg.q(f"SELECT count(*) FROM {manage.MAPPINGS_TABLE} WHERE program = 'hackatime'") == [(0,)]
+    assert _events(pg, "role_full", "hackatime") == []
+
+    hack = _apply(pg, _hackatime())
+    assert hack["applied"] and hack["version"] == 1 and hack["totals"] == {"before": 0, "after": 4}
+    demo_dry = _apply(pg, _signups(), dry_run=True)
+    assert demo_dry["counts"] == {"signed_up": {"before": 0, "after": 2, "change": 2}}
+    demo = _apply(pg, _signups())
+    assert demo["applied"] and demo["counts"] == demo_dry["counts"]
+
+    hack_rows = _events(pg, "role_full", "hackatime")
+    # timestamptz becomes the UTC wall clock: 23:30 at -05 is 04:30 the next day.
+    assert hack_rows[0] == (
+        f"hackatime:heartbeat_seen:{HEARTBEAT_1}", "heartbeat_seen", dt.date(2026, 3, 2), "2026-03-02 04:30:00",
+        "ana", "proj", None, "heartbeat seen", "base_hackatime", "heartbeats", {"id": HEARTBEAT_1})
+    written = {r[0]: r for r in hack_rows if r[1] == "heartbeat_written"}
+    assert written[f"hackatime:heartbeat_written:{HEARTBEAT_2}"][3] == "2026-03-01 15:00:00"
+    assert written[f"hackatime:heartbeat_written:{HEARTBEAT_1}"][7] == "heartbeat written 12 lines"
+    assert f"hackatime:heartbeat_seen:{HEARTBEAT_3}" in {r[0] for r in hack_rows}  # NULL is_write: seen only
+    assert len(hack_rows) == 4
+    assert _events(pg, "role_full", "signups") == [
+        ("signups:signed_up:S-1", "signed_up", dt.date(2026, 2, 1), None, "ana", None, "ben", "signed up",
+         "derived_demo", "signups", {"signup_key": "S-1"}),
+        ("signups:signed_up:S-2", "signed_up", dt.date(2026, 2, 2), None, "ben", None, None, "signed up",
+         "derived_demo", "signups", {"signup_key": "S-2"}),
+    ]
+
+    # Each reader sees only the program whose table it may read; no error, no notice.
+    assert _kinds(pg, "role_hack") == {"heartbeat_seen": 2, "heartbeat_written": 2}
+    assert _kinds(pg, "role_demo") == {"signed_up": 2}
+    assert _events(pg, "role_hack", "signups") == [] and _events(pg, "role_demo", "hackatime") == []
+    assert set(_kinds(pg, "role_a")) == MACONDO_ONLY_KINDS
+    full = _kinds(pg, "role_full")
+    assert {"heartbeat_seen", "signed_up", "review_decided"} <= set(full)
+
+    with closing(pg.connect(OPS_ROLE)) as conn:
+        state = manage.status(conn)
+        assert state["compiled"]["in_sync"] and {m["program"] for m in state["mappings"]} >= {"hackatime", "signups"}
+        assert [i for i in manage.pending(conn)["items"]
+                if i["schema"] in ("base_hackatime", "derived_demo") and i["status"] != "unmapped"] == []
+
+        # Add, drop and retype on both tables. Only heartbeats.lines is mapped (a quantity).
+        pg.q("ALTER TABLE base_hackatime.heartbeats ADD COLUMN editor text;"
+             "ALTER TABLE base_hackatime.heartbeats DROP COLUMN machine;"
+             "ALTER TABLE base_hackatime.heartbeats ALTER COLUMN lines TYPE numeric;"
+             "ALTER TABLE derived_demo.signups ADD COLUMN source text;"
+             "ALTER TABLE derived_demo.signups DROP COLUMN plan;"
+             "ALTER TABLE derived_demo.signups ALTER COLUMN note TYPE text;")
+        items = {(i["schema"], i["table"]): i for i in manage.pending(conn)["items"]}
+        heartbeats, signups = items[("base_hackatime", "heartbeats")], items[("derived_demo", "signups")]
+        # numeric is still a number, but not the recorded type, so the source stops until reapplied.
+        assert heartbeats["drift_diff"] == {"added": ["editor"], "removed": ["machine"], "type_changed": [
+            {"column": "lines", "from": "integer", "to": "numeric"}]}
+        assert heartbeats["status"] == "drifted" and heartbeats["breaks_mapping"]
+        assert heartbeats["broken_columns"] == ["lines"] and heartbeats["mappings"][0]["program"] == "hackatime"
+        assert signups["drift_diff"] == {"added": ["source"], "removed": ["plan"], "type_changed": [
+            {"column": "note", "from": "character varying", "to": "text"}]}
+        assert signups["status"] == "drifted" and not signups["breaks_mapping"]
+        assert _kinds(pg, "role_demo") == {"signed_up": 2}
+        # The broken source is skipped silently, for every reader; the others are untouched.
+        assert _kinds(pg, "role_hack") == {}
+        assert "heartbeat_seen" not in _kinds(pg, "role_full") and "signed_up" in _kinds(pg, "role_full")
+
+        # A mapped column of the derived table changes type: it breaks too.
+        pg.q("ALTER TABLE derived_demo.signups ALTER COLUMN signed_on TYPE text")
+        signups = {(i["schema"], i["table"]): i for i in manage.pending(conn)["items"]}[("derived_demo", "signups")]
+        assert signups["breaks_mapping"] and signups["broken_columns"] == ["signed_on"]
+        assert {"column": "signed_on", "from": "date", "to": "text"} in signups["drift_diff"]["type_changed"]
+        assert _kinds(pg, "role_demo") == {} and set(_kinds(pg, "role_a")) == MACONDO_ONLY_KINDS
+        health = {m["program"]: m["health"] for m in manage.status(conn)["mappings"]}
+        assert health["hackatime"] == "broken" and health["signups"] == "broken"
+
+        # Dropping the table is also silent, and pending reports it missing.
+        pg.q("DROP TABLE derived_demo.signups")
+        missing = [i for i in manage.pending(conn)["items"] if i["table"] == "signups"]
+        assert [(i["status"], i["breaks_mapping"]) for i in missing] == [("missing", True)]
+        assert _kinds(pg, "role_demo") == {}
+
+    # Reapplying against the new columns brings the base_* program back.
+    current = hack["spec_sha256"]
+    again = _apply(pg, _hackatime(), expected_sha256=current)
+    assert again["changed"] and again["version"] == 2
+    assert _kinds(pg, "role_hack") == {"heartbeat_seen": 2, "heartbeat_written": 2}
