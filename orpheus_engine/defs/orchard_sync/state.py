@@ -841,19 +841,31 @@ def record_discovery_run(
 
 
 def load_discovery_state(conn: Any) -> DiscoveryState | None:
-    """Read the singleton ``ops.orchard_discovery_state`` row, or None if missing/empty/unreadable."""
+    """Read the singleton ``ops.orchard_discovery_state`` row, or None if missing/empty.
+
+    Raises ``PermissionError`` when the table exists but the current login lacks
+    ``SELECT`` privilege on it, so callers can report an error instead of a
+    harmless ``unknown``.
+    """
     with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT CASE
-                WHEN to_regclass(%s) IS NULL THEN FALSE
-                ELSE has_table_privilege(to_regclass(%s), 'SELECT')
-            END
+            SELECT
+                to_regclass(%s) IS NOT NULL,
+                CASE
+                    WHEN to_regclass(%s) IS NULL THEN FALSE
+                    ELSE has_table_privilege(to_regclass(%s), 'SELECT')
+                END
             """,
-            (DISCOVERY_STATE_TABLE, DISCOVERY_STATE_TABLE),
+            (DISCOVERY_STATE_TABLE, DISCOVERY_STATE_TABLE, DISCOVERY_STATE_TABLE),
         )
-        if not cur.fetchone()[0]:
+        exists, can_select = cur.fetchone()
+        if not exists:
             return None
+        if not can_select:
+            raise PermissionError(
+                f"cannot read {DISCOVERY_STATE_TABLE} (missing SELECT privilege)"
+            )
         cur.execute(
             f"""
             SELECT

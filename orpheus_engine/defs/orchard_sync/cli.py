@@ -259,13 +259,6 @@ def discover_and_upsert_targets(
     whether discovery succeeds, has per-database errors, or raises an exception.
     """
     should_record = (database_ids is None) if record_state is None else bool(record_state)
-    sling_managed = (
-        frozenset() if include_sling_managed else load_sling_managed_orchard_schemas(catalog_path)
-    )
-    ensure_orchard_sync_schema(conn)
-    pins = load_pinned_orchard_schemas(catalog_path)
-    claimed = dict(load_claimed_orchard_schemas(conn))
-    held_schemas = _schemas_held_for_excluded_databases(conn)
     skipped_sling_managed = 0
     held_back = 0
     skipped: list[dict[str, Any]] = []
@@ -273,6 +266,14 @@ def discover_and_upsert_targets(
     enrolled: list[dict[str, Any]] = []
 
     try:
+        sling_managed = (
+            frozenset() if include_sling_managed else load_sling_managed_orchard_schemas(catalog_path)
+        )
+        ensure_orchard_sync_schema(conn)
+        pins = load_pinned_orchard_schemas(catalog_path)
+        claimed = dict(load_claimed_orchard_schemas(conn))
+        held_schemas = _schemas_held_for_excluded_databases(conn)
+
         if database_ids:
             target_ids = list(dict.fromkeys(database_ids))
             summary_slug_counts: dict[str, int] = {}
@@ -1165,7 +1166,23 @@ def evaluate_discovery_status(
 
 def orchard_discovery_status(conn: Any, *, now: datetime | None = None) -> dict[str, Any]:
     """Read ``ops.orchard_discovery_state`` and evaluate its health (read-only)."""
-    return evaluate_discovery_status(load_discovery_state(conn), now=now)
+    try:
+        state = load_discovery_state(conn)
+    except PermissionError as exc:
+        return {
+            "status": "error",
+            "is_error": True,
+            "error_reason": str(exc),
+            "last_run_at": None,
+            "last_success_at": None,
+            "enrolled_count": 0,
+            "skipped_count": 0,
+            "error_count": 0,
+            "consecutive_failures": 0,
+            "last_error": str(exc),
+            "stale_after_seconds": DISCOVERY_STALE_AFTER_SECONDS,
+        }
+    return evaluate_discovery_status(state, now=now)
 
 
 def _cmd_status(args: argparse.Namespace) -> int:

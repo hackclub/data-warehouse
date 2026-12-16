@@ -235,9 +235,10 @@ def orchard_target_discovery(context: dg.AssetExecutionContext) -> dg.Materializ
     try:
         discovery_started = False
         try:
+            org_id = _org_id()
             with OrchardApiClient.from_env() as client:
                 discovery_started = True
-                summary = discover_and_upsert_targets(client, conn, encryption_key, org_id=_org_id())
+                summary = discover_and_upsert_targets(client, conn, encryption_key, org_id=org_id)
         except Exception as exc:
             if not discovery_started:
                 try:

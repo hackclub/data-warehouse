@@ -447,6 +447,17 @@ def test_orchard_flow_catalog_review_sample_approve_status(client, pg, keys):
     assert disc_ok["status"] == "ok" and disc_ok["is_error"] is False
     assert disc_ok["consecutive_failures"] == 0 and disc_ok["last_error"] is None
 
+    # Table exists, but hc_warehouse_ops lacks SELECT -> must report error, not harmless unknown.
+    try:
+        pg.q(f"REVOKE SELECT ON ops.orchard_discovery_state FROM {OPS_ROLE}")
+        resp = client.get("/api/ops/orchard/status", headers=agent)
+        assert resp.status_code == 200
+        disc_denied = resp.json()["discovery"]
+        assert disc_denied["status"] == "error" and disc_denied["is_error"] is True
+        assert "ops.orchard_discovery_state" in (disc_denied["error_reason"] or "")
+    finally:
+        pg.q(f"GRANT SELECT ON ops.orchard_discovery_state TO {OPS_ROLE}")
+
     # Unknown database: the error is reported, not a crash.
     resp = client.post("/api/ops/orchard/sample-table", headers=agent,
                        json={"database_id": UNKNOWN_DB, "schema": "public", "table": "users"})

@@ -293,3 +293,24 @@ def test_targeted_discovery_does_not_overwrite_global_state(warehouse, tmp_path,
     after = _run_status_cli(url, capsys)["discovery"]
     assert after["enrolled_count"] == 2
     assert after["last_run_at"] == before["last_run_at"]
+
+
+def test_setup_failure_in_load_claimed_schemas_is_recorded(warehouse, tmp_path, monkeypatch, capsys):
+    conn, url = warehouse
+    key = generate_encryption_key()
+
+    def _boom(_conn):
+        with _conn.cursor() as cur:
+            cur.execute("SELECT 1/0")
+
+    monkeypatch.setattr(orchard_cli, "load_claimed_orchard_schemas", _boom)
+    with pytest.raises(psycopg2.errors.DivisionByZero):
+        discover_and_upsert_targets(
+            _Client(HEALTHY), conn, key, catalog_path=_empty_catalog(tmp_path)
+        )
+
+    disc = _run_status_cli(url, capsys)["discovery"]
+    assert disc["consecutive_failures"] == 1
+    assert disc["status"] == "error"
+    assert disc["is_error"] is True
+    assert "DivisionByZero" in (disc["last_error"] or "")
