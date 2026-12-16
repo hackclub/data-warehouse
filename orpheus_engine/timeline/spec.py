@@ -277,8 +277,8 @@ class Source:
     entities: dict[str, str]  # user_ref/project_ref/actor_ref -> column
     refs: dict[str, str]  # extra ref name -> column
     events: tuple[Event, ...]
-    email: str | None = None  # a column on the source's own rows with the participant's email
-    vias: tuple[Via, ...] = ()  # indirect participant links through a parent row, tried in order
+    email: str | None = None  # a column on the source's own rows with the actor's email (every event)
+    vias: tuple[Via, ...] = ()  # indirect actor links through a parent row, tried in order
 
     def columns(self) -> dict[str, tuple[str, ...]]:
         cols: dict[str, set[str] | None] = {}

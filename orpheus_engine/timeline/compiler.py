@@ -399,13 +399,15 @@ def _gate(relation: str, columns: Iterable[str], fps: dict[str, dict[str, Any]])
 
 @dataclass(frozen=True)
 class CompiledSource:
-    """One source's SQL. ``query`` yields the function's columns.
+    """The SQL for one source's events (a source whose events use different
+    indirect links compiles to one of these per link group). ``query`` yields
+    the function's columns.
 
-    With a participant-table or ``participant_via`` email, ``query`` joins
-    those tables and runs only when ``email_gates`` pass; otherwise the first
-    of ``partial`` (gates, query) whose gates pass runs (fewer ``participant_via``
-    links), else ``plain`` (the same rows, email NULL). Without one,
-    ``email_gates`` is empty and ``plain`` is None.
+    With a participant-table or indirect (``email_via`` / ``participant_via``)
+    email, ``query`` joins those tables and runs only when ``email_gates``
+    pass; otherwise the first of ``partial`` (gates, query) whose gates pass
+    runs (fewer indirect links), else ``plain`` (the same rows, email NULL).
+    Without one, ``email_gates`` is empty and ``plain`` is None.
     """
 
     gates: tuple[str, ...]
