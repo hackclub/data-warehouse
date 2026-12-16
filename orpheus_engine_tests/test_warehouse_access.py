@@ -763,3 +763,51 @@ def test_dry_run_from_another_login_after_a_reconcile_plans_nothing(wh, tmp_path
     assert dry.main(["--env-file", str(env_file), "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["planned_role_changes"] == {} and result["planned_select_grants"] == {}
+
+
+def test_reconcile_fails_when_public_executable_function_exists_outside_pg_catalog(wh):
+    _grant_everyone(wh)
+    wh.run(
+        """
+        CREATE FUNCTION public.util_schema_markdown(p_schema text, p_sample int DEFAULT 3, p_max int DEFAULT 200)
+        RETURNS text LANGUAGE plpgsql SECURITY INVOKER AS $$ BEGIN RETURN p_schema; END; $$;
+        CREATE FUNCTION public.util_introspect_schema(p_schema text, p_sample int DEFAULT 3)
+        RETURNS text LANGUAGE plpgsql SECURITY INVOKER AS $$ BEGIN RETURN p_schema; END; $$;
+        """
+    )
+    with pytest.raises(ra.PrerequisiteError, match="util_schema_markdown"):
+        wh.reconcile()
+
+    # The provisioning SQL revokes EXECUTE from PUBLIC on both legacy helpers.
+    wh.run(provision.render_setup_sql(None))
+    assert wh.reconcile().status == "success"
+    assert wh.query(
+        """
+        SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'public' AND p.proname LIKE 'util\\_%'
+          AND has_function_privilege('public', p.oid, 'EXECUTE')
+        """
+    ) == [(0,)]
+
+    # Another non-extension PUBLIC-executable function in public also fails the invariant.
+    wh.run("CREATE FUNCTION public.custom_helper() RETURNS int LANGUAGE sql AS 'SELECT 1'")
+    with pytest.raises(ra.PrerequisiteError, match="custom_helper"):
+        wh.reconcile()
+    wh.run("REVOKE EXECUTE ON FUNCTION public.custom_helper() FROM PUBLIC")
+    assert wh.reconcile().status == "success"
+
+    # A PUBLIC-executable function in another PUBLIC-usable schema also fails.
+    wh.run(
+        "CREATE SCHEMA other_public; GRANT USAGE ON SCHEMA other_public TO PUBLIC; "
+        "CREATE FUNCTION other_public.leak() RETURNS int LANGUAGE sql AS 'SELECT 1'"
+    )
+    with pytest.raises(ra.PrerequisiteError, match="other_public.leak"):
+        wh.reconcile()
+    wh.run("REVOKE USAGE ON SCHEMA other_public FROM PUBLIC")
+    assert wh.reconcile().status == "success"
+
+
+def test_allowlisted_extension_functions_in_public_pass_prerequisites(wh):
+    _grant_everyone(wh)
+    wh.run("CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA public")
+    assert wh.reconcile().status == "success"

@@ -30,6 +30,12 @@ def check(sql: str) -> None:
     "/* warehouse-mcp Example Member */ SELECT 1",
     "SELECT * FROM base_orchard_alpha.projects ORDER BY id FETCH FIRST 3 ROWS ONLY",
     "SELECT s.n FROM (SELECT 1 AS n) s",
+    "SELECT COALESCE(a, 0), NULLIF(b, ''), GREATEST(1, 2), LEAST(1, 2), EXTRACT(EPOCH FROM now()), CAST(1 AS numeric(10, 2)) FROM base_orchard_alpha.projects",
+    "SELECT lower(trim(id::varchar(20))), count(*) FILTER (WHERE id > 0) OVER (PARTITION BY id) FROM base_orchard_alpha.projects",
+    "WITH cte(a, b) AS (SELECT 1, 2), cte2(c) AS (SELECT 3) SELECT a, b, c FROM cte, cte2",
+    "SELECT u.val FROM unnest(ARRAY[1, 2]) AS u(val)",
+    "SELECT s.n FROM (SELECT 1) s(n)",
+    "SELECT * FROM base_orchard_alpha.projects WHERE id IN (1, 2) AND EXISTS (SELECT 1)",
 ])
 def test_plain_reads_of_allowed_schemas_pass(sql):
     check(sql)
@@ -77,6 +83,12 @@ def test_plain_reads_of_allowed_schemas_pass(sql):
     "SELECT nextval('base_hcb.seq')",
     "SELECT pg_relation_size('base_hcb.t')",
     "SELECT row_security_active('base_hcb.t')",
+    "SELECT util_schema_markdown('base_hcb')",
+    "SELECT util_introspect_schema('base_hcb', 5)",
+    'SELECT "util_schema_markdown"(\'base_hcb\')',
+    "SELECT custom_public_helper('base_hcb')",
+    "SELECT * FROM custom_table_fn('base_hcb')",
+    "SELECT (ARRAY[1, 2])[1:custom_public_helper('base_hcb')]",
 ])
 def test_session_catalog_and_text_execution_escapes_are_refused(sql):
     with pytest.raises(SQLValidationError):
@@ -99,6 +111,8 @@ def test_session_catalog_and_text_execution_escapes_are_refused(sql):
     "SELECT x FROM base_orchard_alpha.projects WHERE id IN (SELECT id FROM base_nonexistent.t)",
     "SELECT NULL::base_hcb.t",
     "SELECT base_hcb.f()",
+    "SELECT public.util_schema_markdown('base_hcb')",
+    "SELECT some_other_schema.f('base_hcb')",
 ])
 def test_schemas_outside_the_scope_read_as_not_found(sql):
     with pytest.raises(ScopedNotPermitted) as caught:

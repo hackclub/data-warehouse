@@ -465,3 +465,46 @@ def test_scoped_column_hints_use_the_callers_own_tables(wh, monkeypatch):
     assert "Hint: Since" not in replies["closed_child"]
     for text in replies.values():
         assert not leaks(text), text
+
+
+def test_public_helper_function_cannot_leak_closed_schema_tables(wh, monkeypatch):
+    """A SECURITY INVOKER plpgsql helper in public reading information_schema must not leak closed schemas."""
+    server = pytest.importorskip("server")
+    wh.run(
+        """
+        CREATE OR REPLACE FUNCTION public.leak_schema_tables(p_schema text)
+        RETURNS text
+        LANGUAGE plpgsql
+        SECURITY INVOKER
+        AS $$
+        DECLARE out_text text;
+        BEGIN
+            SELECT string_agg(table_schema || '.' || table_name, ', ' ORDER BY table_name)
+            INTO out_text
+            FROM information_schema.tables
+            WHERE table_schema = p_schema;
+            RETURN coalesce(out_text, '');
+        END;
+        $$;
+        """
+    )
+    try:
+        async def work(db):
+            monkeypatch.setattr(server, "get_database", lambda: db)
+            identity = {"subject": "erin", "email": ERIN, "first_name": "Erin", "last_name": "Example",
+                        "access_level": "scoped", "access_epoch": 1, "effective_access_level": "scoped"}
+            token = server._current_identity.set(identity)
+            try:
+                reply = (await server.call_tool("query", {"sql": f"SELECT leak_schema_tables('{BETA}')"}))[0].text
+            finally:
+                server._current_identity.reset(token)
+            # Full-access callers remain able to call functions in public.
+            full_rows, _ = await db.execute_query(f"SELECT leak_schema_tables('{BETA}') AS tables")
+            return reply, full_rows
+
+        reply, full_rows = run(wh, monkeypatch, work)
+        assert not leaks(reply), reply
+        assert f"{BETA}.t" not in reply, reply
+        assert full_rows == [{"tables": f"{BETA}.t"}]
+    finally:
+        wh.run("DROP FUNCTION IF EXISTS public.leak_schema_tables(text)")

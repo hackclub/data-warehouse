@@ -41,6 +41,7 @@ from scoped import (
     ROLE_RE,
     RUNS_TABLE,
     SCOPE_CACHE_SECONDS,
+    SCOPED_BUILTIN_FUNCTIONS,
     SHARED_SCHEMAS,
     ScopedAccess,
     ScopedAccessDenied,
@@ -706,6 +707,73 @@ SCOPED_FORBIDDEN_NAMES = frozenset({
 _PRIVILEGE_FUNCTION = re.compile(r"^has_[a-z_]*privilege$")
 # A qualifier with one of these shapes names a schema; outside the scope it is refused.
 SCOPED_SCHEMA_SHAPED = re.compile(r"^(base|marts|derived|ops|pg)_|^(ops|private|internal|public)$")
+# Unquoted SQL keywords that can precede "(" without being a function call.
+SCOPED_NON_CALL_KEYWORDS = frozenset({
+    'all', 'and', 'any', 'array', 'as', 'at', 'between', 'by', 'case', 'check',
+    'collate', 'constraint', 'cube', 'default', 'distinct', 'else', 'escape',
+    'except', 'exclude', 'exists', 'false', 'fetch', 'filter', 'for', 'foreign',
+    'from', 'group', 'groups', 'having', 'ilike', 'in', 'index', 'intersect',
+    'into', 'is', 'join', 'lateral', 'like', 'limit', 'not', 'null', 'nulls',
+    'of', 'offset', 'on', 'only', 'or', 'order', 'ordinality', 'over',
+    'partition', 'primary', 'range', 'recursive', 'references', 'returning',
+    'returns', 'rollup', 'row', 'rows', 'select', 'set', 'sets', 'similar',
+    'some', 'table', 'then', 'true', 'union', 'unique', 'using', 'values',
+    'variadic', 'when', 'where', 'window', 'with', 'within', 'zone',
+})
+# Standard SQL data types that accept a parenthesized type modifier (e.g. ::varchar(255)).
+SCOPED_TYPE_MODIFIER_NAMES = frozenset({
+    'bit', 'bpchar', 'char', 'character', 'decimal', 'float', 'interval',
+    'numeric', 'time', 'timestamp', 'timestamptz', 'timetz', 'varbit', 'varchar',
+})
+
+
+def _is_cte_column_list(tokens: list, open_idx: int) -> bool:
+    """True when ``name(...)`` at ``open_idx`` is a CTE header: ``name(a, b) AS [NOT] [MATERIALIZED] (``."""
+    depth = 0
+    j = open_idx
+    while j < len(tokens):
+        kind, text = tokens[j]
+        if kind == 'punct' and text == '(':
+            depth += 1
+        elif kind == 'punct' and text == ')':
+            depth -= 1
+            if depth == 0:
+                break
+        j += 1
+    else:
+        return False
+    nxt = j + 1
+    if nxt >= len(tokens) or tokens[nxt] != ('word', 'as'):
+        return False
+    nxt += 1
+    if nxt < len(tokens) and tokens[nxt] == ('word', 'not'):
+        nxt += 1
+    if nxt < len(tokens) and tokens[nxt] == ('word', 'materialized'):
+        nxt += 1
+    return nxt < len(tokens) and tokens[nxt] == ('punct', '(')
+
+
+def _is_alias_column_list(tokens: list, i: int) -> bool:
+    """True when ``tokens[i]`` is a table/subquery alias with a column list, e.g. ``) s(n)`` or ``FROM t p(a, b)``."""
+    if i == 0:
+        return False
+    prev_kind, prev_text = tokens[i - 1]
+    if prev_kind == 'word' and prev_text == 'as':
+        return True
+    if prev_kind == 'punct' and prev_text == ')':
+        return True
+    # Bare alias after a table name: ``FROM schema.tbl alias(col1, col2)``.
+    if prev_kind == 'quoted' or (prev_kind == 'word' and prev_text not in SCOPED_NON_CALL_KEYWORDS):
+        # Verify the parenthesized list holds only column identifiers and commas.
+        j = i + 2
+        while j < len(tokens):
+            k, t = tokens[j]
+            if k == 'punct' and t == ')':
+                return j > i + 2
+            if not (k in ('word', 'quoted') or (k == 'punct' and t == ',')):
+                return False
+            j += 1
+    return False
 
 
 def _scoped_forbidden_name(name: str) -> bool:
@@ -754,6 +822,42 @@ def validate_scoped_sql(sql: str, allowed_schemas: frozenset) -> None:
             continue
         if SCOPED_SCHEMA_SHAPED.search(text.lower()):
             raise ScopedNotPermitted()
+    # Every function call must resolve to a built-in (unqualified) or a schema in
+    # allowed_schemas (qualified). Checked from the query text alone so the guard
+    # never answers whether a function exists in public or another schema.
+    for i, (kind, text) in enumerate(tokens[:-1]):
+        if kind not in ('word', 'quoted') or tokens[i + 1] != ('punct', '('):
+            continue
+        if i > 0 and tokens[i - 1] == ('punct', '.'):
+            schema_tok = tokens[i - 2] if i >= 2 else None
+            if schema_tok and schema_tok[0] in ('word', 'quoted') and schema_tok[1] in allowed_schemas:
+                continue
+            raise ScopedNotPermitted()
+        if kind == 'word' and text in SCOPED_NON_CALL_KEYWORDS:
+            continue
+        if _is_alias_column_list(tokens, i) or _is_cte_column_list(tokens, i + 1):
+            continue
+        if (
+            kind == 'word'
+            and text in SCOPED_TYPE_MODIFIER_NAMES
+            and i >= 2
+            and tokens[i - 2] == ('punct', ':')
+            and tokens[i - 1] == ('punct', ':')
+        ):
+            continue
+        if (
+            kind == 'word'
+            and text == 'varying'
+            and i > 0
+            and tokens[i - 1][0] == 'word'
+            and tokens[i - 1][1] in ('character', 'bit')
+        ):
+            continue
+        if text not in SCOPED_BUILTIN_FUNCTIONS:
+            raise SQLValidationError(
+                "Scoped access allows only built-in SQL functions or schema-qualified "
+                f"functions in your allowed schemas: {text}"
+            )
 
 
 def _forbidden_statement(word: str) -> SQLValidationError:

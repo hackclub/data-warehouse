@@ -58,6 +58,7 @@ from orpheus_engine.defs.warehouse_access.reconcile import (
     ROLE_RE,
     SELECT_ROLE,
     SHARED_SCHEMAS,
+    find_unexpected_public_functions,
 )
 from orpheus_engine.warehouse_catalog import HIDDEN_SCHEMAS
 from scripts.provision_warehouse_agent_login import (
@@ -83,8 +84,29 @@ URL_ENV_VAR = "WAREHOUSE_MCP_SCOPED_URL"
 # The same pool as hc_warehouse_mcp: warehouse-mcp opens both.
 LOGIN = Login(LOGIN_ROLE, connection_limit=LOGINS["mcp"].connection_limit)
 NEVER_GRANTED = ("pg_read_all_data", "pg_write_all_data", "pg_read_all_stats")
+# Legacy SECURITY INVOKER helpers in public that read information_schema (replaced by describe_schema).
+# Scoped roles inherit hc_warehouse_scoped_select's SELECT grants, so EXECUTE for PUBLIC lets them
+# list tables and columns in schemas they have no USAGE on.
+PUBLIC_HELPER_FUNCTIONS = ("util_schema_markdown", "util_introspect_schema")
 MANAGED_LABEL = "a base_orchard_ or base_airtable_ schema"
 NO_POWERS = "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+
+
+def render_public_helper_revokes() -> list[str]:
+    """Revoke EXECUTE from PUBLIC on legacy public.* introspection helpers (all overloads, idempotent)."""
+    names = ", ".join(_quote_literal(name) for name in PUBLIC_HELPER_FUNCTIONS)
+    return [
+        "DO $$ DECLARE sig regprocedure; BEGIN",
+        "  FOR sig IN",
+        "    SELECT p.oid::regprocedure",
+        "    FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace",
+        f"    WHERE n.nspname = 'public' AND p.proname IN ({names})",
+        "      AND has_function_privilege('public', p.oid, 'EXECUTE')",
+        "  LOOP",
+        "    EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', sig);",
+        "  END LOOP;",
+        "END $$;",
+    ]
 
 
 def _create_if_missing(role: str) -> list[str]:
@@ -146,6 +168,7 @@ def render_setup_sql(scram_verifier: str | None, owner_role: str = OWNER_ROLE) -
     ]
     lines += render_hidden_schema_revokes(SELECT_ROLE)
     lines += render_hidden_schema_revokes(LOGIN.role)
+    lines += render_public_helper_revokes()
     lines.append("COMMIT;")
     return "\n".join(lines) + "\n"
 
@@ -266,6 +289,13 @@ def verify_login(url: str) -> list[str]:
                 return failures
             failures += hidden_schema_failures(cur, LOGIN.role)
             failures += hidden_schema_failures(cur, SELECT_ROLE)
+            unexpected_fns = find_unexpected_public_functions(cur)
+            if unexpected_fns:
+                sample = ", ".join(sig for _, sig, _ in unexpected_fns[:5])
+                failures.append(
+                    f"PUBLIC can execute {len(unexpected_fns)} non-allowlisted function(s) "
+                    f"outside pg_catalog: {sample}"
+                )
             closed = {
                 "ops": _one_table(cur, "n.nspname = 'ops'"),
                 "private": _one_table(cur, "n.nspname = 'private'"),

@@ -80,6 +80,15 @@ MANAGED_SCHEMA_RE = re.compile(r"^base_(orchard|airtable)_[a-z0-9_]+$")
 MANAGED_SCHEMA_SQL_RE = "^base_(orchard|airtable)_[a-z0-9_]+$"
 # Defence in depth: never grant these, whatever a row says.
 DENIED_SCHEMAS = frozenset(HIDDEN_SCHEMAS) | {"base_hcb", "base_slack", "public"}
+# Extensions whose functions in public may stay executable by PUBLIC. Any other
+# PUBLIC-executable function outside pg_catalog in a PUBLIC-usable schema fails
+# check_prerequisites: a SECURITY INVOKER helper reading information_schema would
+# expose table and column names from every mirrored schema through hc_warehouse_scoped_select.
+ALLOWED_PUBLIC_FUNCTION_EXTENSIONS: frozenset[str] = frozenset({
+    "pgcrypto",
+    "rowhash",
+    "xxhash",
+})
 
 # A plain address: no colon (invite_link:…, group:…, user:…, public:share_link) and no spaces.
 EMAIL_RE = re.compile(
@@ -671,6 +680,37 @@ class PrerequisiteError(RuntimeError):
     """A role the reconcile needs is missing, or this login cannot act for it."""
 
 
+UNEXPECTED_PUBLIC_FUNCTIONS_SQL = """
+SELECT n.nspname, p.oid::regprocedure::text, e.extname
+FROM pg_proc p
+JOIN pg_namespace n ON n.oid = p.pronamespace
+LEFT JOIN pg_depend d
+  ON d.classid = 'pg_proc'::regclass
+ AND d.objid = p.oid
+ AND d.deptype = 'e'
+LEFT JOIN pg_extension e ON e.oid = d.refobjid
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND has_schema_privilege('public', n.oid, 'USAGE')
+  AND has_function_privilege('public', p.oid, 'EXECUTE')
+ORDER BY n.nspname, p.oid::regprocedure::text
+"""
+
+
+def find_unexpected_public_functions(
+    cur: Any,
+    allowed_extensions: frozenset[str] = ALLOWED_PUBLIC_FUNCTION_EXTENSIONS,
+) -> list[tuple[str, str, str | None]]:
+    """PUBLIC-executable routines outside pg_catalog in PUBLIC-usable schemas,
+    excluding allow-listed extensions installed in ``public``."""
+    cur.execute(UNEXPECTED_PUBLIC_FUNCTIONS_SQL)
+    unexpected: list[tuple[str, str, str | None]] = []
+    for schema, signature, extname in cur.fetchall():
+        if schema == "public" and extname in allowed_extensions:
+            continue
+        unexpected.append((schema, signature, extname))
+    return unexpected
+
+
 def check_prerequisites(conn: Any, config: AccessConfig) -> list[str]:
     with conn.cursor() as cur:
         cur.execute(
@@ -697,6 +737,7 @@ def check_prerequisites(conn: Any, config: AccessConfig) -> list[str]:
             (config.select_role,),
         )
         admin_on_select = cur.fetchone()[0]
+        unexpected_public_fns = find_unexpected_public_functions(cur)
     conn.rollback()
     problems = []
     for role in (config.owner_role, config.select_role, config.login_role):
@@ -713,6 +754,13 @@ def check_prerequisites(conn: Any, config: AccessConfig) -> list[str]:
             problems.append("this login lacks CREATEROLE")
         if config.select_role in found and not admin_on_select:
             problems.append(f"this login lacks ADMIN OPTION on {config.select_role}")
+    if unexpected_public_fns:
+        sample = ", ".join(sig for _, sig, _ in unexpected_public_fns[:5])
+        suffix = f" (+{len(unexpected_public_fns) - 5} more)" if len(unexpected_public_fns) > 5 else ""
+        problems.append(
+            f"PUBLIC can execute {len(unexpected_public_fns)} non-allowlisted function(s) "
+            f"outside pg_catalog in a PUBLIC-usable schema: {sample}{suffix}"
+        )
     return problems
 
 

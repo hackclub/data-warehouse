@@ -9,7 +9,7 @@
 #
 # Getting Started:
 # 1. List schemas: SELECT schema_name FROM information_schema.schemata;
-# 2. Explore a schema: SELECT util_schema_markdown('schema_name');
+# 2. Explore a schema: \dt schema_name.* (or use warehouse-mcp's describe_schema tool)
 #
 # Quick Reference:
 # • Key schemas: base_loops (user truth), marts_unified (events + hack_clubbers),
