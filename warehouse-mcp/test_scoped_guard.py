@@ -165,8 +165,8 @@ def test_session_catalog_and_text_execution_escapes_are_refused(sql):
     "SELECT * FROM base_orchard_alpha.projects JOIN finance_2026.major_gifts ON true",
     "SELECT * FROM warehouse.finance_2026.major_gifts",
     "SELECT finance_2026.f()",
-    "SELECT * FROM warehouse_metadata.freshness",
-    "SELECT * FROM public_loops_analytics.t",
+    "SELECT * FROM review.t",
+    "SELECT * FROM _fivetran_log.t",
     "SELECT * FROM ops_metabase_uploads.t",
 ])
 def test_schemas_outside_the_scope_read_as_not_found(sql):

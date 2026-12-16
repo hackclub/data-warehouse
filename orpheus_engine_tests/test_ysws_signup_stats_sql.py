@@ -88,6 +88,9 @@ def test_no_code_reads_public_loops_analytics():
             if "public_loops_analytics" in text or "loops_analytics/" in text:
                 offenders.append(str(path.relative_to(REPO_ROOT)))
     # The Phase 1 landing script drops the schema, so it names it.
-    offenders = [o for o in offenders if o != "scripts/phase1_schema_prep.py"]
+    # warehouse-mcp's scoped guard lists every catalog schema without a layer prefix
+    # so it can refuse them, this one included.
+    allowed = {"scripts/phase1_schema_prep.py", "warehouse-mcp/db.py"}
+    offenders = [o for o in offenders if o not in allowed]
     assert not offenders, offenders
     assert not (REPO_ROOT / "orpheus_engine_dbt/models/loops_analytics").exists()
