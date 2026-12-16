@@ -246,7 +246,6 @@ def discover_and_upsert_targets(
     include_db_label: bool = False,
     include_sling_managed: bool = False,
     catalog_path: Path | None = None,
-    record_state: bool | None = None,
 ) -> dict[str, Any]:
     """Discover Orchard Postgres databases via the Orchard REST API and upsert targets.
 
@@ -254,11 +253,11 @@ def discover_and_upsert_targets(
     a Sling mirror in ``warehouse_catalog.json`` is skipped, so the two syncs never
     write the same schema. Set it only when moving that schema off Sling.
 
-    When ``record_state`` is True (the default for full discovery runs, i.e.
-    ``database_ids is None``), records the run's outcome in ``ops.orchard_discovery_state``
-    whether discovery succeeds, has per-database errors, or raises an exception.
+    A full run (no ``database_ids``) records its outcome in ``ops.orchard_discovery_state``
+    whether it succeeds, has per-database errors, or raises. A targeted run does not,
+    so it never overwrites the scheduled run's counts.
     """
-    should_record = (database_ids is None) if record_state is None else bool(record_state)
+    should_record = not database_ids
     skipped_sling_managed = 0
     held_back = 0
     skipped: list[dict[str, Any]] = []
@@ -1169,19 +1168,9 @@ def orchard_discovery_status(conn: Any, *, now: datetime | None = None) -> dict[
     try:
         state = load_discovery_state(conn)
     except PermissionError as exc:
-        return {
-            "status": "error",
-            "is_error": True,
-            "error_reason": str(exc),
-            "last_run_at": None,
-            "last_success_at": None,
-            "enrolled_count": 0,
-            "skipped_count": 0,
-            "error_count": 0,
-            "consecutive_failures": 0,
-            "last_error": str(exc),
-            "stale_after_seconds": DISCOVERY_STALE_AFTER_SECONDS,
-        }
+        payload = evaluate_discovery_status(None)
+        payload.update(status="error", is_error=True, error_reason=str(exc), last_error=str(exc))
+        return payload
     return evaluate_discovery_status(state, now=now)
 
 
