@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import unquote, urlsplit
@@ -51,11 +52,17 @@ from .orchard_api import OrchardApiClient
 from .permissions import sync_orchard_permissions
 from .state import (
     DB_STATE_TABLE,
+    DISCOVERY_ERROR_FAILURE_THRESHOLD,
+    DISCOVERY_STALE_AFTER_SECONDS,
+    DISCOVERY_STATE_TABLE,
     TARGETS_TABLE,
+    DiscoveryState,
     ensure_orchard_sync_schema,
     load_all_db_states,
+    load_discovery_state,
     load_enabled_targets,
     load_table_states,
+    record_discovery_run,
     upsert_sync_target,
 )
 from .tunnel import SshRelayTunnel, resolve_ssh_relay_command
@@ -203,6 +210,32 @@ def _recover_aborted_transaction(conn: Any) -> None:
         conn.rollback()
 
 
+def _format_first_discovery_error(errors: list[dict[str, Any]]) -> str | None:
+    if not errors:
+        return None
+    first = errors[0]
+    parts: list[str] = []
+    db_id = first.get("database_id")
+    schema = first.get("target_schema")
+    if db_id and schema:
+        parts.append(f"{db_id} ({schema})")
+    elif db_id:
+        parts.append(str(db_id))
+    elif schema:
+        parts.append(str(schema))
+    err_type = first.get("error_type")
+    err_msg = first.get("error") or ""
+    if err_type and err_msg and not str(err_msg).startswith(f"{err_type}:"):
+        detail = f"{err_type}: {err_msg}"
+    elif err_msg:
+        detail = str(err_msg)
+    elif err_type:
+        detail = str(err_type)
+    else:
+        detail = "discovery error"
+    return f"{': '.join(parts)}: {detail}" if parts else detail
+
+
 def discover_and_upsert_targets(
     client: OrchardApiClient,
     conn: Any,
@@ -213,13 +246,19 @@ def discover_and_upsert_targets(
     include_db_label: bool = False,
     include_sling_managed: bool = False,
     catalog_path: Path | None = None,
+    record_state: bool | None = None,
 ) -> dict[str, Any]:
     """Discover Orchard Postgres databases via the Orchard REST API and upsert targets.
 
     Unless ``include_sling_managed`` is set, a database whose target schema is already
     a Sling mirror in ``warehouse_catalog.json`` is skipped, so the two syncs never
     write the same schema. Set it only when moving that schema off Sling.
+
+    When ``record_state`` is True (the default for full discovery runs, i.e.
+    ``database_ids is None``), records the run's outcome in ``ops.orchard_discovery_state``
+    whether discovery succeeds, has per-database errors, or raises an exception.
     """
+    should_record = (database_ids is None) if record_state is None else bool(record_state)
     sling_managed = (
         frozenset() if include_sling_managed else load_sling_managed_orchard_schemas(catalog_path)
     )
@@ -231,114 +270,138 @@ def discover_and_upsert_targets(
     held_back = 0
     skipped: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
-
-    if database_ids:
-        target_ids = list(dict.fromkeys(database_ids))
-        summary_slug_counts: dict[str, int] = {}
-    else:
-        summaries = client.list_databases(org_id=org_id)
-        summary_slug_counts = {}
-        target_ids = []
-        for row in summaries:
-            status = str(row.get("status") or "").lower()
-            if status and status not in _READY_DB_STATUSES:
-                skipped.append({"database_id": row.get("id"), "status": status})
-                continue
-            proj = row.get("project") or {}
-            slug = (proj.get("slug") or proj.get("name") or "").lower()
-            summary_slug_counts[slug] = summary_slug_counts.get(slug, 0) + 1
-            if row.get("id"):
-                target_ids.append(str(row["id"]))
-
-    records: list[tuple[dict[str, Any], dict[str, Any]]] = []
-    for db_id in target_ids:
-        try:
-            meta = client.get_database(db_id, fast=True)
-            conn_payload = client.get_database_connection(db_id)
-            records.append((meta, conn_payload))
-        except Exception as exc:
-            err_msg = sanitize_error_message(exc)
-            logger.warning("Orchard discovery failed for database %s: %s", db_id, err_msg)
-            errors.append({"database_id": db_id, "error": err_msg})
-
-    # Include the DB label in schema names whenever two DBs share a project slug.
-    slug_counts = dict(summary_slug_counts)
-    if database_ids:
-        for payload, _conn_payload in records:
-            proj = payload.get("project") or {}
-            slug = (proj.get("slug") or proj.get("name") or "").lower()
-            slug_counts[slug] = slug_counts.get(slug, 0) + 1
-
     enrolled: list[dict[str, Any]] = []
-    for payload, conn_payload in records:
-        db_id = str(payload.get("id") or "")
-        target_schema: str | None = None
-        try:
-            proj = payload.get("project") or {}
-            slug = (proj.get("slug") or proj.get("name") or "").lower()
-            target = build_target_from_orchard_payload(
-                payload,
-                connection=conn_payload,
-                include_db_label=include_db_label or slug_counts.get(slug, 0) > 1,
-                pins=pins,
-                claimed=claimed,
-            )
-            target_schema = target.target_schema
-            claim_target_schema(claimed, target.target_schema, target.database_id)
-            held = held_schemas.get(target.database_id) if target.database_id in pins else None
-            if held is not None and held != target.target_schema:
-                logger.info(
-                    "Keeping Orchard database %s in %s (excluded); sling-cutover moves it to %s",
-                    target.database_id,
-                    held,
-                    target.target_schema,
+
+    try:
+        if database_ids:
+            target_ids = list(dict.fromkeys(database_ids))
+            summary_slug_counts: dict[str, int] = {}
+        else:
+            summaries = client.list_databases(org_id=org_id)
+            summary_slug_counts = {}
+            target_ids = []
+            for row in summaries:
+                status = str(row.get("status") or "").lower()
+                if status and status not in _READY_DB_STATUSES:
+                    skipped.append({"database_id": row.get("id"), "status": status})
+                    continue
+                proj = row.get("project") or {}
+                slug = (proj.get("slug") or proj.get("name") or "").lower()
+                summary_slug_counts[slug] = summary_slug_counts.get(slug, 0) + 1
+                if row.get("id"):
+                    target_ids.append(str(row["id"]))
+
+        records: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for db_id in target_ids:
+            try:
+                meta = client.get_database(db_id, fast=True)
+                conn_payload = client.get_database_connection(db_id)
+                records.append((meta, conn_payload))
+            except Exception as exc:
+                err_msg = sanitize_error_message(exc)
+                logger.warning("Orchard discovery failed for database %s: %s", db_id, err_msg)
+                errors.append({"database_id": db_id, "error": err_msg})
+
+        # Include the DB label in schema names whenever two DBs share a project slug.
+        slug_counts = dict(summary_slug_counts)
+        if database_ids:
+            for payload, _conn_payload in records:
+                proj = payload.get("project") or {}
+                slug = (proj.get("slug") or proj.get("name") or "").lower()
+                slug_counts[slug] = slug_counts.get(slug, 0) + 1
+
+        for payload, conn_payload in records:
+            db_id = str(payload.get("id") or "")
+            target_schema: str | None = None
+            try:
+                proj = payload.get("project") or {}
+                slug = (proj.get("slug") or proj.get("name") or "").lower()
+                target = build_target_from_orchard_payload(
+                    payload,
+                    connection=conn_payload,
+                    include_db_label=include_db_label or slug_counts.get(slug, 0) > 1,
+                    pins=pins,
+                    claimed=claimed,
                 )
-                target = dataclasses.replace(target, target_schema=held)
-                target_schema = held
-                held_back += 1
-            if target.target_schema in sling_managed:
-                logger.warning(
-                    "Skipping Orchard database %s (project %s): %s is a Sling mirror in "
-                    "warehouse_catalog.json; pass --include-sling-managed to migrate it",
-                    target.database_id,
-                    target.project_slug,
-                    target.target_schema,
-                )
-                skipped.append({
+                target_schema = target.target_schema
+                claim_target_schema(claimed, target.target_schema, target.database_id)
+                held = held_schemas.get(target.database_id) if target.database_id in pins else None
+                if held is not None and held != target.target_schema:
+                    logger.info(
+                        "Keeping Orchard database %s in %s (excluded); sling-cutover moves it to %s",
+                        target.database_id,
+                        held,
+                        target.target_schema,
+                    )
+                    target = dataclasses.replace(target, target_schema=held)
+                    target_schema = held
+                    held_back += 1
+                if target.target_schema in sling_managed:
+                    logger.warning(
+                        "Skipping Orchard database %s (project %s): %s is a Sling mirror in "
+                        "warehouse_catalog.json; pass --include-sling-managed to migrate it",
+                        target.database_id,
+                        target.project_slug,
+                        target.target_schema,
+                    )
+                    skipped.append({
+                        "database_id": target.database_id,
+                        "project_slug": target.project_slug,
+                        "target_schema": target.target_schema,
+                        "reason": SKIP_REASON_SLING_MANAGED,
+                    })
+                    skipped_sling_managed += 1
+                    continue
+                upsert_sync_target(conn, target, encryption_key)
+                enrolled.append({
                     "database_id": target.database_id,
                     "project_slug": target.project_slug,
                     "target_schema": target.target_schema,
-                    "reason": SKIP_REASON_SLING_MANAGED,
+                    "internal_host": target.internal_host,
+                    "replicas": target.replicas,
                 })
-                skipped_sling_managed += 1
-                continue
-            upsert_sync_target(conn, target, encryption_key)
-            enrolled.append({
-                "database_id": target.database_id,
-                "project_slug": target.project_slug,
-                "target_schema": target.target_schema,
-                "internal_host": target.internal_host,
-                "replicas": target.replicas,
-            })
-        except Exception as exc:
-            # upsert_sync_target rolls back its own savepoint; this catches an
-            # aborted transaction left by anything else, so one database's error
-            # never fails the rest with InFailedSqlTransaction.
+            except Exception as exc:
+                # upsert_sync_target rolls back its own savepoint; this catches an
+                # aborted transaction left by anything else, so one database's error
+                # never fails the rest with InFailedSqlTransaction.
+                _recover_aborted_transaction(conn)
+                err_msg = sanitize_error_message(exc)
+                logger.error(
+                    "Failed enrolling Orchard database %s (target schema %s): %s: %s",
+                    db_id,
+                    target_schema or "unknown",
+                    type(exc).__name__,
+                    err_msg,
+                )
+                errors.append({
+                    "database_id": db_id,
+                    "target_schema": target_schema,
+                    "error_type": type(exc).__name__,
+                    "error": err_msg,
+                })
+    except Exception as exc:
+        if should_record:
             _recover_aborted_transaction(conn)
-            err_msg = sanitize_error_message(exc)
-            logger.error(
-                "Failed enrolling Orchard database %s (target schema %s): %s: %s",
-                db_id,
-                target_schema or "unknown",
-                type(exc).__name__,
-                err_msg,
-            )
-            errors.append({
-                "database_id": db_id,
-                "target_schema": target_schema,
-                "error_type": type(exc).__name__,
-                "error": err_msg,
-            })
+            try:
+                record_discovery_run(
+                    conn,
+                    enrolled_count=len(enrolled),
+                    skipped_count=len(skipped),
+                    error_count=max(len(errors), 1),
+                    first_error=f"{type(exc).__name__}: {sanitize_error_message(exc)}",
+                )
+            except Exception:
+                logger.warning("Failed recording Orchard discovery failure state", exc_info=True)
+        raise
+
+    if should_record:
+        record_discovery_run(
+            conn,
+            enrolled_count=len(enrolled),
+            skipped_count=len(skipped),
+            error_count=len(errors),
+            first_error=_format_first_discovery_error(errors),
+        )
 
     return {
         "discovered": len(target_ids),
@@ -474,6 +537,7 @@ def _cmd_init_schema(args: argparse.Namespace) -> int:
                 "ops.orchard_sync_state",
                 "ops.orchard_table_sync_state",
                 "ops.orchard_chunked_copy_progress",
+                DISCOVERY_STATE_TABLE,
                 "ops.orchard_catalog_databases",
                 "ops.orchard_catalog_columns",
                 "ops.orchard_catalog_events",
@@ -1034,11 +1098,87 @@ def extract_sample_rules(
     )
 
 
+def evaluate_discovery_status(
+    state: DiscoveryState | None,
+    *,
+    now: datetime | None = None,
+    stale_after_seconds: int = DISCOVERY_STALE_AFTER_SECONDS,
+    failure_threshold: int = DISCOVERY_ERROR_FAILURE_THRESHOLD,
+) -> dict[str, Any]:
+    """Summarize ``ops.orchard_discovery_state`` for ``status``.
+
+    Marks discovery as an error when ``consecutive_failures >= failure_threshold``
+    or when ``last_success_at`` is missing (after at least one run) or older than
+    ``stale_after_seconds`` (2 discovery intervals).
+    """
+    if state is None:
+        return {
+            "status": "unknown",
+            "is_error": False,
+            "error_reason": None,
+            "last_run_at": None,
+            "last_success_at": None,
+            "enrolled_count": 0,
+            "skipped_count": 0,
+            "error_count": 0,
+            "consecutive_failures": 0,
+            "last_error": None,
+            "stale_after_seconds": stale_after_seconds,
+        }
+
+    now_dt = now or datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+
+    reasons: list[str] = []
+    if state.consecutive_failures >= failure_threshold:
+        reasons.append(
+            f"{state.consecutive_failures} consecutive failures (threshold {failure_threshold})"
+        )
+    if state.last_success_at is None:
+        reasons.append("no successful discovery run recorded")
+    else:
+        last_ok = state.last_success_at
+        if last_ok.tzinfo is None:
+            last_ok = last_ok.replace(tzinfo=timezone.utc)
+        age_s = (now_dt - last_ok).total_seconds()
+        if age_s > stale_after_seconds:
+            reasons.append(
+                f"last success was {int(age_s)}s ago (stale after {stale_after_seconds}s)"
+            )
+
+    is_error = bool(reasons)
+    return {
+        "status": "error" if is_error else "ok",
+        "is_error": is_error,
+        "error_reason": "; ".join(reasons) if reasons else None,
+        "last_run_at": state.last_run_at,
+        "last_success_at": state.last_success_at,
+        "enrolled_count": state.enrolled_count,
+        "skipped_count": state.skipped_count,
+        "error_count": state.error_count,
+        "consecutive_failures": state.consecutive_failures,
+        "last_error": state.last_error,
+        "stale_after_seconds": stale_after_seconds,
+    }
+
+
+def orchard_discovery_status(conn: Any, *, now: datetime | None = None) -> dict[str, Any]:
+    """Read ``ops.orchard_discovery_state`` and evaluate its health (read-only)."""
+    return evaluate_discovery_status(load_discovery_state(conn), now=now)
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
     warehouse_url = resolve_warehouse_url(args.warehouse_url)
     conn = psycopg2.connect(warehouse_url, options=default_warehouse_session_options())
     try:
-        payload = orchard_status_payload(conn)
+        databases = orchard_status_payload(conn)
+        discovery = orchard_discovery_status(conn)
+        payload = {
+            "count": len(databases),
+            "databases": databases,
+            "discovery": discovery,
+        }
     finally:
         conn.close()
     print(json.dumps(payload, indent=2, default=str))

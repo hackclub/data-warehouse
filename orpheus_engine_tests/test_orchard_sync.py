@@ -322,6 +322,10 @@ def test_discover_and_upsert_targets_filters_stopped_and_disambiguates(monkeypat
         "orpheus_engine.defs.orchard_sync.cli.upsert_sync_target",
         lambda _conn, target, _key: upserted.append(target),
     )
+    monkeypatch.setattr(
+        "orpheus_engine.defs.orchard_sync.cli.record_discovery_run",
+        lambda _conn, **_kwargs: None,
+    )
 
     summary = discover_and_upsert_targets(_FakeClient(), object(), generate_encryption_key())  # type: ignore[arg-type]
     assert summary["discovered"] == 3
@@ -414,6 +418,10 @@ def _patch_state(monkeypatch):
     monkeypatch.setattr(
         "orpheus_engine.defs.orchard_sync.cli.upsert_sync_target",
         lambda _conn, target, _key: upserted.append(target),
+    )
+    monkeypatch.setattr(
+        "orpheus_engine.defs.orchard_sync.cli.record_discovery_run",
+        lambda _conn, **_kwargs: None,
     )
     return upserted
 

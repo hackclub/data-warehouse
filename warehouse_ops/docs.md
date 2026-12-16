@@ -83,8 +83,11 @@ retyped column is incompatible drift: the table is `drift_paused` and
 
 ### `GET /api/ops/orchard/status` (`orchard:read`)
 
-`ops.orchard_sync_state` per database. Query: `database_id` (repeatable),
-`include_tables=true` for per-table strategies and watermarks.
+`ops.orchard_sync_state` per database, plus a `discovery` section from
+`ops.orchard_discovery_state` (`status`, `is_error`, `error_reason`,
+`last_run_at`, `last_success_at`, `consecutive_failures`, `last_error`). Query:
+`database_id` (repeatable), `include_tables=true` for per-table strategies and
+watermarks.
 
 ### `POST /api/ops/orchard/sample-table` (`orchard:sample`)
 

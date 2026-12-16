@@ -76,6 +76,8 @@ from .state import (
     TARGETS_TABLE,
     DbSyncState,
     cycle_advisory_lock_key,
+    ensure_orchard_sync_schema,
+    record_discovery_run,
 )
 
 GROUP_NAME = "orchard_sync"
@@ -231,8 +233,25 @@ def orchard_target_discovery(context: dg.AssetExecutionContext) -> dg.Materializ
 
     conn = _connect_warehouse(resolve_warehouse_url())
     try:
-        with OrchardApiClient.from_env() as client:
-            summary = discover_and_upsert_targets(client, conn, encryption_key, org_id=_org_id())
+        discovery_started = False
+        try:
+            with OrchardApiClient.from_env() as client:
+                discovery_started = True
+                summary = discover_and_upsert_targets(client, conn, encryption_key, org_id=_org_id())
+        except Exception as exc:
+            if not discovery_started:
+                try:
+                    ensure_orchard_sync_schema(conn)
+                    record_discovery_run(
+                        conn,
+                        enrolled_count=0,
+                        skipped_count=0,
+                        error_count=1,
+                        first_error=f"{type(exc).__name__}: {sanitize_error_message(exc)}",
+                    )
+                except Exception:
+                    context.log.warning("Failed recording Orchard discovery startup failure")
+            raise
     finally:
         conn.close()
 

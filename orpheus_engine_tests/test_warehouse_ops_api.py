@@ -418,6 +418,34 @@ def test_orchard_flow_catalog_review_sample_approve_status(client, pg, keys):
 
     resp = client.get("/api/ops/orchard/status?include_tables=true", headers=agent)
     assert resp.status_code == 200 and resp.json()["count"] == 0  # nothing enrolled for row sync
+    assert resp.json()["discovery"]["status"] == "unknown"
+    assert resp.json()["discovery"]["is_error"] is False
+
+    # Recording a failing discovery shows up through the restricted hc_warehouse_ops login.
+    from orpheus_engine.defs.orchard_sync.state import record_discovery_run
+
+    with pg.admin() as admin_conn:
+        record_discovery_run(
+            admin_conn,
+            enrolled_count=1,
+            skipped_count=0,
+            error_count=1,
+            first_error="db-synth (base_orchard_synth): UniqueViolation: duplicate key",
+        )
+    resp = client.get("/api/ops/orchard/status", headers=agent)
+    assert resp.status_code == 200
+    disc = resp.json()["discovery"]
+    assert disc["status"] == "error" and disc["is_error"] is True
+    assert disc["consecutive_failures"] == 1
+    assert "UniqueViolation" in (disc["last_error"] or "")
+
+    with pg.admin() as admin_conn:
+        record_discovery_run(admin_conn, enrolled_count=2, skipped_count=0, error_count=0)
+    resp = client.get("/api/ops/orchard/status", headers=agent)
+    assert resp.status_code == 200
+    disc_ok = resp.json()["discovery"]
+    assert disc_ok["status"] == "ok" and disc_ok["is_error"] is False
+    assert disc_ok["consecutive_failures"] == 0 and disc_ok["last_error"] is None
 
     # Unknown database: the error is reported, not a crash.
     resp = client.post("/api/ops/orchard/sample-table", headers=agent,

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from orpheus_engine.defs.secret_columns.purge import ensure_row_security
@@ -18,6 +18,28 @@ TABLE_STATE_TABLE = "ops.orchard_table_sync_state"
 # Progress of a chunked copy (a large table copied in primary-key ranges, one
 # transaction per range) that may span several sync runs. See engine.py.
 CHUNK_PROGRESS_TABLE = "ops.orchard_chunked_copy_progress"
+# Latest outcome of orchard_target_discovery (singleton row), read by status.
+DISCOVERY_STATE_TABLE = "ops.orchard_discovery_state"
+
+# orchard_metadata_schedule runs every 15 minutes (*/15 * * * *).
+DISCOVERY_INTERVAL_SECONDS = 900
+DISCOVERY_STALE_AFTER_SECONDS = 2 * DISCOVERY_INTERVAL_SECONDS
+DISCOVERY_ERROR_FAILURE_THRESHOLD = 2
+DISCOVERY_ERROR_MAX_CHARS = 500
+
+_DISCOVERY_STATE_DDL = f"""
+    CREATE TABLE IF NOT EXISTS {DISCOVERY_STATE_TABLE} (
+        singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+        last_run_at TIMESTAMPTZ NOT NULL,
+        last_success_at TIMESTAMPTZ,
+        enrolled_count INTEGER NOT NULL DEFAULT 0,
+        skipped_count INTEGER NOT NULL DEFAULT 0,
+        error_count INTEGER NOT NULL DEFAULT 0,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+"""
 
 _CHUNK_PROGRESS_DDL = f"""
     CREATE TABLE IF NOT EXISTS {CHUNK_PROGRESS_TABLE} (
@@ -36,6 +58,17 @@ _CHUNK_PROGRESS_DDL = f"""
         PRIMARY KEY (database_id, source_schema, table_name)
     )
 """
+
+
+@dataclass(frozen=True)
+class DiscoveryState:
+    last_run_at: datetime
+    last_success_at: datetime | None
+    enrolled_count: int
+    skipped_count: int
+    error_count: int
+    consecutive_failures: int
+    last_error: str | None
 
 
 @dataclass(frozen=True)
@@ -94,14 +127,23 @@ def ensure_orchard_sync_schema(conn: Any) -> None:
                 to_regclass(%s) IS NOT NULL,
                 to_regclass(%s) IS NOT NULL,
                 to_regclass(%s) IS NOT NULL,
+                to_regclass(%s) IS NOT NULL,
                 to_regclass(%s) IS NOT NULL
             """,
-            (TARGETS_TABLE, DB_STATE_TABLE, TABLE_STATE_TABLE, CHUNK_PROGRESS_TABLE),
+            (
+                TARGETS_TABLE,
+                DB_STATE_TABLE,
+                TABLE_STATE_TABLE,
+                CHUNK_PROGRESS_TABLE,
+                DISCOVERY_STATE_TABLE,
+            ),
         )
-        has_targets, has_db_state, has_tbl_state, has_progress = cur.fetchone()
+        has_targets, has_db_state, has_tbl_state, has_progress, has_discovery = cur.fetchone()
         if has_targets and has_db_state and has_tbl_state:
             if not has_progress:
                 cur.execute(_CHUNK_PROGRESS_DDL)
+            if not has_discovery:
+                cur.execute(_DISCOVERY_STATE_DDL)
             # Read-only check unless RLS is somehow off; raises on FORCE or stray policy.
             ensure_row_security(cur, "private", "orchard_sync_targets")
             cur.execute(
@@ -204,6 +246,7 @@ def ensure_orchard_sync_schema(conn: Any) -> None:
             """
         )
         cur.execute(_CHUNK_PROGRESS_DDL)
+        cur.execute(_DISCOVERY_STATE_DDL)
     conn.commit()
 
 
@@ -698,4 +741,137 @@ def delete_chunked_copy_progress(cur: Any, database_id: str, source_schema: str,
     cur.execute(
         f"DELETE FROM {CHUNK_PROGRESS_TABLE} WHERE database_id = %s AND source_schema = %s AND table_name = %s",
         (database_id, source_schema, table_name),
+    )
+
+
+def _truncate_discovery_error(text: str | None, max_chars: int = DISCOVERY_ERROR_MAX_CHARS) -> str | None:
+    if text is None:
+        return None
+    cleaned = " ".join(str(text).split()).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(1, max_chars - 3)].rstrip() + "..."
+
+
+def record_discovery_run(
+    conn: Any,
+    *,
+    enrolled_count: int,
+    skipped_count: int,
+    error_count: int,
+    first_error: str | None = None,
+    ran_at: datetime | None = None,
+) -> DiscoveryState:
+    """Record the outcome of one ``orchard_target_discovery`` run into ``ops.orchard_discovery_state``.
+
+    A run with ``error_count == 0`` and no ``first_error`` updates ``last_success_at``,
+    resets ``consecutive_failures`` to 0, and clears ``last_error``. A failing run
+    preserves ``last_success_at``, increments ``consecutive_failures``, and stores
+    the truncated first error.
+    """
+    now = ran_at or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    failed = int(error_count) > 0 or bool(first_error)
+    effective_errors = max(int(error_count), 1) if failed else 0
+    truncated = _truncate_discovery_error(first_error) if failed else None
+    if failed and not truncated:
+        truncated = f"{effective_errors} discovery error(s)"
+    initial_success_at = None if failed else now
+    initial_failures = 1 if failed else 0
+
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (DISCOVERY_STATE_TABLE,))
+        if not cur.fetchone()[0]:
+            cur.execute("CREATE SCHEMA IF NOT EXISTS ops")
+            cur.execute(_DISCOVERY_STATE_DDL)
+        cur.execute(
+            f"""
+            INSERT INTO {DISCOVERY_STATE_TABLE} (
+                singleton, last_run_at, last_success_at,
+                enrolled_count, skipped_count, error_count,
+                consecutive_failures, last_error, updated_at
+            ) VALUES (
+                TRUE, %s, %s,
+                %s, %s, %s,
+                %s, %s, NOW()
+            )
+            ON CONFLICT (singleton) DO UPDATE SET
+                last_run_at = EXCLUDED.last_run_at,
+                last_success_at = CASE
+                    WHEN EXCLUDED.error_count = 0 THEN EXCLUDED.last_success_at
+                    ELSE {DISCOVERY_STATE_TABLE}.last_success_at
+                END,
+                enrolled_count = EXCLUDED.enrolled_count,
+                skipped_count = EXCLUDED.skipped_count,
+                error_count = EXCLUDED.error_count,
+                consecutive_failures = CASE
+                    WHEN EXCLUDED.error_count = 0 THEN 0
+                    ELSE {DISCOVERY_STATE_TABLE}.consecutive_failures + 1
+                END,
+                last_error = EXCLUDED.last_error,
+                updated_at = NOW()
+            RETURNING
+                last_run_at, last_success_at, enrolled_count, skipped_count,
+                error_count, consecutive_failures, last_error
+            """,
+            (
+                now,
+                initial_success_at,
+                int(enrolled_count),
+                int(skipped_count),
+                effective_errors,
+                initial_failures,
+                truncated,
+            ),
+        )
+        row = cur.fetchone()
+    conn.commit()
+    return DiscoveryState(
+        last_run_at=row[0],
+        last_success_at=row[1],
+        enrolled_count=int(row[2]),
+        skipped_count=int(row[3]),
+        error_count=int(row[4]),
+        consecutive_failures=int(row[5]),
+        last_error=row[6],
+    )
+
+
+def load_discovery_state(conn: Any) -> DiscoveryState | None:
+    """Read the singleton ``ops.orchard_discovery_state`` row, or None if missing/empty/unreadable."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT CASE
+                WHEN to_regclass(%s) IS NULL THEN FALSE
+                ELSE has_table_privilege(to_regclass(%s), 'SELECT')
+            END
+            """,
+            (DISCOVERY_STATE_TABLE, DISCOVERY_STATE_TABLE),
+        )
+        if not cur.fetchone()[0]:
+            return None
+        cur.execute(
+            f"""
+            SELECT
+                last_run_at, last_success_at, enrolled_count, skipped_count,
+                error_count, consecutive_failures, last_error
+            FROM {DISCOVERY_STATE_TABLE}
+            WHERE singleton = TRUE
+            """
+        )
+        row = cur.fetchone()
+    if row is None:
+        return None
+    return DiscoveryState(
+        last_run_at=row[0],
+        last_success_at=row[1],
+        enrolled_count=int(row[2]),
+        skipped_count=int(row[3]),
+        error_count=int(row[4]),
+        consecutive_failures=int(row[5]),
+        last_error=row[6],
     )

@@ -176,6 +176,10 @@ def _discover(monkeypatch, tmp_path, held, pins=None):
         "orpheus_engine.defs.orchard_sync.cli.upsert_sync_target",
         lambda _c, target, _k: upserted.append(target),
     )
+    monkeypatch.setattr(
+        "orpheus_engine.defs.orchard_sync.cli.record_discovery_run",
+        lambda _c, **_k: None,
+    )
     summary = discover_and_upsert_targets(
         _FakeClient([PINNED_DB]),
         object(),  # type: ignore[arg-type]

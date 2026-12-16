@@ -25,6 +25,7 @@ from orpheus_engine.defs.orchard_sync.catalog import load_pending_reviews, sync_
 from orpheus_engine.defs.orchard_sync.cli import (
     build_target_from_orchard_payload,
     extract_sample_rules,
+    orchard_discovery_status,
     orchard_status_payload,
     sample_source_table,
 )
@@ -157,8 +158,9 @@ def orchard_pending_reviews(conn: Any, ids: list[str] | None) -> dict[str, Any]:
 
 def orchard_status(conn: Any, ids: list[str] | None, include_tables: bool) -> dict[str, Any]:
     databases = orchard_status_payload(conn, ids, include_tables=include_tables)
+    discovery = orchard_discovery_status(conn)
     conn.commit()
-    return {"count": len(databases), "databases": databases}
+    return {"count": len(databases), "databases": databases, "discovery": discovery}
 
 
 def orchard_apply_approval(conn: Any, spec: dict[str, Any]) -> dict[str, Any]:

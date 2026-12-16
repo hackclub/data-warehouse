@@ -48,6 +48,7 @@ READ_TABLES = (
     "ops.orchard_sync_table_status",
     "ops.orchard_sync_state",
     "ops.orchard_table_sync_state",
+    "ops.orchard_discovery_state",
     "ops.airtable_catalog_bases",
     "ops.airtable_catalog_tables",
     "ops.airtable_catalog_fields",
