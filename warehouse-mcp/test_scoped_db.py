@@ -270,12 +270,27 @@ def test_missing_and_unpermitted_schemas_fail_identically_through_the_server(wh,
                 "SELECT * FROM no_such_table",
             ):
                 replies.append((await server.call_tool("query", {"sql": sql}))[0].text)
+            # Object-identifier array types look names (or OIDs) up in the catalog
+            # without a privilege check; the guard refuses them from the text alone.
+            for sql in (
+                "SELECT '{base_hcb}'::_regnamespace",
+                "SELECT '{base_no_such_schema}'::_regnamespace",
+                "SELECT ARRAY[16384]::oid[]::_regnamespace",
+                "SELECT '{wh_u_0000000000000000}'::_regrole",
+            ):
+                refused.append((await server.call_tool("query", {"sql": sql}))[0].text)
         finally:
             server._current_identity.reset(token)
 
+    refused = []
     run(wh, monkeypatch, work)
     assert len(set(replies)) == 1, replies
     assert SCOPED_NOT_FOUND in replies[0]
+    assert all(reply.startswith("SQL validation error: ") for reply in refused), refused
+    # Closed, missing and by-OID lookups get the same refusal.
+    assert len(set(refused[:3])) == 1, refused
+    for reply in refused:
+        assert "base_hcb" not in reply and "base_no_such_schema" not in reply, reply
 
 
 # --- Discovery -------------------------------------------------------------------------------

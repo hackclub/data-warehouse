@@ -705,6 +705,11 @@ SCOPED_FORBIDDEN_NAMES = frozenset({
     'row_security_active', 'nextval', 'currval', 'setval', 'lastval',
 })
 _PRIVILEGE_FUNCTION = re.compile(r"^has_[a-z_]*privilege$")
+# Object-identifier types and their arrays (_regclass, ...): casting '{name}' or an
+# OID array to one looks names up in the catalog without a privilege check.
+_OBJECT_IDENTIFIER_TYPE = re.compile(
+    r"^_?reg(class|namespace|role|proc|procedure|oper|operator|type|config|dictionary|collation)$"
+)
 # A qualifier with one of these shapes names a schema; outside the scope it is refused.
 SCOPED_SCHEMA_SHAPED = re.compile(r"^(base|marts|derived|ops|pg)_|^(ops|private|internal|public)$")
 # Unquoted SQL keywords that can precede "(" without being a function call.
@@ -1059,6 +1064,7 @@ def _scoped_forbidden_name(name: str) -> bool:
         or low in SCOPED_FORBIDDEN_NAMES
         or low.startswith(('pg_', 'to_reg'))
         or bool(_PRIVILEGE_FUNCTION.match(low))
+        or bool(_OBJECT_IDENTIFIER_TYPE.match(low))
     )
 
 

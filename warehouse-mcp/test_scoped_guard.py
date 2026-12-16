@@ -156,6 +156,40 @@ def test_schemas_outside_the_scope_read_as_not_found(sql):
     assert str(caught.value) == SCOPED_NOT_FOUND
 
 
+OID_ARRAY_TYPES = (
+    "_regclass", "_regnamespace", "_regrole", "_regproc", "_regprocedure", "_regoper",
+    "_regoperator", "_regtype", "_regconfig", "_regdictionary", "_regcollation",
+)
+
+
+@pytest.mark.parametrize("name", OID_ARRAY_TYPES)
+@pytest.mark.parametrize("template", [
+    "SELECT '{{base_hcb}}'::{name}",
+    "SELECT '{{16384}}'::{name}",
+    "SELECT ARRAY[16384]::oid[]::{name}",
+    "SELECT CAST('{{base_hcb}}' AS {name})",
+    "SELECT '{{base_hcb}}'::\"{name}\"",
+    "SELECT ARRAY[16384]::oid[]::\"{name}\"",
+    "SELECT '{{base_hcb}}'::{upper}",
+])
+def test_object_identifier_array_types_are_refused(template, name):
+    # The array of an object-identifier type looks names up like the type itself.
+    with pytest.raises(SQLValidationError):
+        check(template.format(name=name, upper=name.upper()))
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT _region FROM base_orchard_alpha.projects",
+    'SELECT "_region" FROM base_orchard_alpha.projects',
+    "SELECT _registered_at FROM base_orchard_alpha.projects",
+    'SELECT "_registered_at" FROM base_orchard_alpha.projects',
+    "SELECT p._region, p._registered_at FROM base_orchard_alpha.projects p",
+    "SELECT region, registered_at, regular FROM base_orchard_alpha.projects",
+])
+def test_columns_that_start_like_an_object_identifier_type_are_allowed(sql):
+    check(sql)
+
+
 def test_a_real_and_a_made_up_unpermitted_schema_fail_identically():
     errors = []
     for sql in ("SELECT * FROM base_hcb.transactions", "SELECT * FROM base_no_such_thing.transactions"):
