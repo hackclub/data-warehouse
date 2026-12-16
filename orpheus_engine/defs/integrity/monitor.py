@@ -97,6 +97,7 @@ def evaluate(
                 orchard_tables=inputs.orchard_tables.height,
                 orchard_databases=inputs.orchard_databases.height,
                 live_schemas=inputs.live_schemas.height,
+                permission_sync_sources=inputs.permission_syncs.height,
             )
         return state["warehouse"]
 
@@ -113,7 +114,7 @@ def evaluate(
             inputs.chunk_progress,
             now=now,
             thresholds=thresholds,
-        )
+        ) + checks.detect_stale_permission_syncs(inputs.permission_syncs, now=now, thresholds=thresholds)
 
     def stale_models() -> list[Finding]:
         return checks.detect_stale_reporting_models(warehouse().freshness, now=now, thresholds=thresholds)

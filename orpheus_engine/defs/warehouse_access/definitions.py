@@ -12,6 +12,8 @@ which owns the mirrored tables and has CREATEROLE
   ran.
 
 A run that finds another holding the advisory lock records ``skipped`` and passes.
+A run fails, applying nothing, while the Orchard or Airtable permission sync is
+stale (``upstream_stale:<source>``; ``reconcile.PERMISSION_SYNC_MAX_AGE``).
 """
 
 import json

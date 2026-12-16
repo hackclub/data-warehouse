@@ -25,6 +25,7 @@ from orpheus_engine.defs.integrity.checks import (
     MATERIALIZATIONS_SCHEMA,
     ORCHARD_DATABASES_SCHEMA,
     ORCHARD_TABLES_SCHEMA,
+    PERMISSION_SYNCS_SCHEMA,
     RUNS_SCHEMA,
     STEP_FAILURES_SCHEMA,
     CatalogEntry,
@@ -284,6 +285,36 @@ def test_orchard_database_with_only_excluded_tables_is_not_overdue():
         checks.empty(AIRTABLE_TABLES_SCHEMA), orchard, checks.empty(ORCHARD_DATABASES_SCHEMA),
         checks.empty(CHUNK_PROGRESS_SCHEMA), now=NOW,
     ) == []
+
+
+def test_stale_or_missing_permission_syncs_are_critical():
+    syncs = frame(
+        [
+            {"source_system": "orchard", "last_ok_at": ago(hours=3)},
+            {"source_system": "airtable", "last_ok_at": ago(minutes=20)},
+        ],
+        PERMISSION_SYNCS_SCHEMA,
+    )
+    found = checks.detect_stale_permission_syncs(syncs, now=NOW)
+    assert [(f.check, f.subject, f.severity) for f in found] == [
+        ("reconciliation.permission_sync_stale", "orchard", CRITICAL)
+    ]
+    assert found[0].details == {"source_system": "orchard", "last_ok_at": ago(hours=3).isoformat(), "age_hours": 3.0}
+    assert "warehouse_access_reconcile_job" in found[0].remediation
+
+    only_orchard = frame([{"source_system": "orchard", "last_ok_at": ago(minutes=5)}], PERMISSION_SYNCS_SCHEMA)
+    missing = checks.detect_stale_permission_syncs(only_orchard, now=NOW)
+    assert [f.subject for f in missing] == ["airtable"]
+    assert missing[0].details["last_ok_at"] is None and "never" in missing[0].summary
+
+    fresh = frame(
+        [{"source_system": s, "last_ok_at": ago(hours=2)} for s in ("orchard", "airtable")]
+        + [{"source_system": "slack", "last_ok_at": ago(days=30)}],  # not a source the reconcile reads
+        PERMISSION_SYNCS_SCHEMA,
+    )
+    assert checks.detect_stale_permission_syncs(fresh, now=NOW) == []
+    both = checks.detect_stale_permission_syncs(checks.empty(PERMISSION_SYNCS_SCHEMA), now=NOW)
+    assert [f.subject for f in both] == ["orchard", "airtable"]
 
 
 # ---------------------------------------------------------------------------
@@ -745,6 +776,41 @@ def test_collect_warehouse_reads_the_syncs_real_tables_in_a_read_only_session(pg
     assert found["stale_models.dbt"][0].details["model_count"] == 1
 
 
+def test_collect_warehouse_reads_the_newest_ok_permission_sync_per_source(pg):
+    from orpheus_engine import permission_grants
+
+    _create_database(pg, "wh_perm")
+    admin = psycopg2.connect(pg.dsn("wh_perm"))
+    try:
+        permission_grants.ensure_permission_schema(admin)
+        with admin.cursor() as cur:
+            for source, status, age in (
+                ("orchard", "ok", "3 hours"),
+                ("orchard", "error", "1 minute"),  # a failed run never counts
+                ("orchard", "running", "0 minutes"),
+                ("airtable", "ok", "2 days"),
+                ("airtable", "ok", "10 minutes"),
+            ):
+                cur.execute(
+                    "INSERT INTO ops.permission_sync_runs (sync_run_id, source_system, status, started_at, finished_at)"
+                    " VALUES (gen_random_uuid(), %s, %s, now() - %s::interval, now() - %s::interval)",
+                    (source, status, age, age),
+                )
+        admin.commit()
+    finally:
+        admin.close()
+
+    conn = psycopg2.connect(pg.dsn("wh_perm"), options=monitor.WAREHOUSE_SESSION_OPTIONS)
+    conn.autocommit = True
+    try:
+        inputs = collect.collect_warehouse(conn)
+    finally:
+        conn.close()
+    assert sorted(inputs.permission_syncs["source_system"].to_list()) == ["airtable", "orchard"]
+    found = checks.detect_stale_permission_syncs(inputs.permission_syncs, now=datetime.now(timezone.utc))
+    assert [f.subject for f in found] == ["orchard"]
+
+
 def test_collect_warehouse_tolerates_missing_sync_tables(pg):
     conn = connect(pg)
     conn.autocommit = True
@@ -918,6 +984,9 @@ def test_one_failing_area_becomes_a_finding_and_the_others_still_run(monkeypatch
     assert set(result.seconds) == {"job_failures", "reconciliation", "stale_models", "source_coverage"}
     # Coverage still ran: the live catalog schemas are all missing from the empty warehouse.
     assert any(f.check == "source_coverage.catalog_schema_missing" for f in result.findings)
+    # Reconciliation reads the permission syncs too: with no ok run, both are stale.
+    stale = sorted(f.subject for f in result.findings if f.check == "reconciliation.permission_sync_stale")
+    assert stale == ["airtable", "orchard"]
 
 
 # ---------------------------------------------------------------------------

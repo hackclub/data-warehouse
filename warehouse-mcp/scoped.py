@@ -100,10 +100,13 @@ DENIED_NOT_SET_UP = (
     "Your warehouse access is scoped to the Orchard databases and Airtable bases you can "
     "open, but the warehouse has not set up scoped access yet. Ask a warehouse admin."
 )
+# What is measured: the newest successful access reconcile. The reconcile itself
+# fails while the Orchard or Airtable permission sync is stale, so this also covers them.
 DENIED_STALE = (
-    "Scoped warehouse access is paused: the permission sync has not finished in the last "
-    f"{RECONCILE_MAX_AGE_SECONDS // 60} minutes, so your access could be out of date. "
-    "Try again later, or ask a warehouse admin."
+    "Scoped warehouse access is paused: the warehouse has not refreshed who can read what "
+    f"in the last {RECONCILE_MAX_AGE_SECONDS // 60} minutes (it waits for current Orchard "
+    "and Airtable permissions), so your access could be out of date. Try again later, or "
+    "ask a warehouse admin."
 )
 DENIED_NO_ROLE = (
     "No warehouse data is shared with your account yet: the warehouse found no Orchard "

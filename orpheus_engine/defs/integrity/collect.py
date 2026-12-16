@@ -9,7 +9,7 @@ data.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
@@ -26,6 +26,7 @@ from orpheus_engine.defs.integrity.checks import (
     MATERIALIZATIONS_SCHEMA,
     ORCHARD_DATABASES_SCHEMA,
     ORCHARD_TABLES_SCHEMA,
+    PERMISSION_SYNCS_SCHEMA,
     RUNS_SCHEMA,
     STEP_FAILURES_SCHEMA,
     CatalogEntry,
@@ -195,6 +196,14 @@ SELECT database_id, source_schema || '.' || table_name AS table_name, updated_at
 FROM ops.orchard_chunked_copy_progress
 """
 
+# The newest ok run per permission sync source (bounded: one row per source).
+PERMISSION_SYNCS_SQL = """
+SELECT source_system, max(finished_at) AS last_ok_at
+FROM ops.permission_sync_runs
+WHERE status = 'ok' AND finished_at IS NOT NULL
+GROUP BY source_system
+"""
+
 # Catalog statistics only: relation counts and planner row estimates, no data reads.
 LIVE_SCHEMAS_SQL = """
 SELECT n.nspname AS schema_name,
@@ -219,6 +228,8 @@ class WarehouseInputs:
     chunk_progress: pl.DataFrame
     live_schemas: pl.DataFrame
     registered_dynamic: frozenset[str]
+    # Empty (so both sources read as stale) when ops.permission_sync_runs is missing.
+    permission_syncs: pl.DataFrame = field(default_factory=lambda: checks.empty(PERMISSION_SYNCS_SCHEMA))
 
 
 def _optional(cur: Any, relation: str, sql: str, schema: Mapping[str, pl.DataType]) -> pl.DataFrame:
@@ -253,6 +264,7 @@ def collect_warehouse(conn: Any) -> WarehouseInputs:
             chunk_progress=_optional(cur, "ops.orchard_chunked_copy_progress", CHUNK_PROGRESS_SQL, CHUNK_PROGRESS_SCHEMA),
             live_schemas=_query(cur, LIVE_SCHEMAS_SQL, LIVE_SCHEMAS_SCHEMA),
             registered_dynamic=registered_dynamic_schemas(cur),
+            permission_syncs=_optional(cur, "ops.permission_sync_runs", PERMISSION_SYNCS_SQL, PERMISSION_SYNCS_SCHEMA),
         )
     conn.commit()
     return inputs

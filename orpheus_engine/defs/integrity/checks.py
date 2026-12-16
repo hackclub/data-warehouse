@@ -18,7 +18,9 @@ The four areas:
     whose runs keep skipping (lock held, config missing) or succeed with
     locked, errored or deferred tables or a tripped delete circuit breaker; and
     sync state whose per-table reconcile clock has fallen behind, or whose
-    errors keep repeating, even though every run is green.
+    errors keep repeating, even though every run is green; and an Orchard or
+    Airtable permission sync with no ``ok`` run in the window scoped access
+    needs (the access reconcile stops until it recovers).
 ``stale_models``
     dbt reporting models (``derived_*`` tables and their ``marts_*`` views)
     whose last successful build is past their schedule's stale window, and the
@@ -44,6 +46,7 @@ from orpheus_engine.defs.integrity.findings import (
     Finding,
     error_headline,
 )
+from orpheus_engine.defs.warehouse_access.reconcile import PERMISSION_SYNC_MAX_AGE, UPSTREAM_SOURCES
 
 UTC_DT = pl.Datetime("us", "UTC")
 
@@ -119,6 +122,11 @@ CHUNK_PROGRESS_SCHEMA = {
     "table_name": pl.Utf8,
     "updated_at": UTC_DT,
 }
+# One row per permission sync source: when its newest ``ok`` run finished.
+PERMISSION_SYNCS_SCHEMA = {
+    "source_system": pl.Utf8,
+    "last_ok_at": UTC_DT,
+}
 LIVE_SCHEMAS_SCHEMA = {
     "schema_name": pl.Utf8,
     "table_count": pl.Int64,  # ordinary and partitioned tables
@@ -158,6 +166,8 @@ class Thresholds:
     reconcile_overdue_critical: timedelta = timedelta(days=7)
     persistent_errors: int = 3
     chunked_copy_stalled: timedelta = timedelta(hours=24)
+    # Past this, warehouse_access_reconcile_job refuses to run (the same constant).
+    permission_sync_stale: timedelta = PERMISSION_SYNC_MAX_AGE
     # stale_models
     model_stale_critical: timedelta = timedelta(hours=48)
     freshness_snapshot_stale: timedelta = timedelta(hours=1)
@@ -560,6 +570,55 @@ def detect_reconcile_backlog(
                     "family": "orchard",
                     "stalled_count": stalled.height,
                     "oldest_progress_at": _iso(stalled["updated_at"].min()),
+                },
+            )
+        )
+    return findings
+
+
+def detect_stale_permission_syncs(
+    permission_syncs: pl.DataFrame,
+    *,
+    now: datetime,
+    thresholds: Thresholds = DEFAULT_THRESHOLDS,
+) -> list[Finding]:
+    """An Orchard or Airtable permission sync with no ``ok`` run within ``permission_sync_stale``.
+
+    ``warehouse_access_reconcile_job`` refuses to run then, so grants revoked
+    upstream never close, and warehouse-mcp refuses every scoped caller about
+    30 minutes later. Critical: both are visible to people.
+    """
+    last_ok = {
+        row["source_system"]: row["last_ok_at"]
+        for row in permission_syncs.iter_rows(named=True)
+        if row["source_system"] in UPSTREAM_SOURCES
+    }
+    findings: list[Finding] = []
+    for source in UPSTREAM_SOURCES:
+        at = last_ok.get(source)
+        age = (now - at) if at is not None else None
+        if age is not None and age <= thresholds.permission_sync_stale:
+            continue
+        findings.append(
+            Finding(
+                check="reconciliation.permission_sync_stale",
+                subject=source,
+                severity=CRITICAL,
+                summary=(
+                    f"{source} permission sync: "
+                    + (f"last ok run {_hours(age)} h ago" if age is not None else "never finished ok")
+                    + f" (limit {_hours(thresholds.permission_sync_stale)} h); scoped warehouse access is not "
+                    "being updated"
+                ),
+                remediation=(
+                    f"Fix the {source}_permissions_sync asset (its runs and ops.permission_sync_runs errors). Until "
+                    "it finishes ok, warehouse_access_reconcile_job fails with upstream_stale and warehouse-mcp "
+                    "refuses scoped callers."
+                ),
+                details={
+                    "source_system": source,
+                    "last_ok_at": _iso(at),
+                    "age_hours": _hours(age) if age is not None else None,
                 },
             )
         )

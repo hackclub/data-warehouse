@@ -190,6 +190,37 @@ def test_a_stale_reconcile_denies_scoped_callers(wh, monkeypatch):
         wh.run("UPDATE ops.warehouse_access_reconcile_runs SET finished_at = finished_at + interval '31 minutes'")
 
 
+def test_stale_upstream_denies_scoped_callers(wh, monkeypatch):
+    # The Orchard permission sync last succeeded three hours ago, and the last
+    # successful reconcile is past 30 minutes old: the next reconcile must not
+    # record a fresh success, so scoped callers are refused.
+    from orpheus_engine.defs.warehouse_access import reconcile as ra
+
+    runs = "ops.warehouse_access_reconcile_runs"
+    syncs = "ops.permission_sync_runs"
+    wh.run(f"UPDATE {runs} SET finished_at = finished_at - interval '31 minutes' WHERE status = 'success'")
+    wh.run(f"UPDATE {syncs} SET finished_at = finished_at - interval '3 hours' WHERE source_system = 'orchard'")
+    try:
+        with pytest.raises(ra.UpstreamStaleError, match="upstream_stale:orchard"):
+            wh.reconcile()
+
+        async def work(db):
+            with pytest.raises(ScopedAccessDenied) as caught:
+                await db.resolve_scope(ERIN)
+            assert str(caught.value) == DENIED_STALE
+            # It names what is measured: the access refresh, not the permission sync.
+            assert "refreshed" in DENIED_STALE and "sync has not finished" not in DENIED_STALE
+            # Full-access callers are unaffected.
+            rows = await db.execute_query(f"SELECT count(*) AS n FROM {ALPHA}.t")
+            assert rows
+
+        run(wh, monkeypatch, work)
+    finally:
+        wh.run(f"UPDATE {syncs} SET finished_at = finished_at + interval '3 hours' WHERE source_system = 'orchard'")
+        wh.run(f"UPDATE {runs} SET finished_at = finished_at + interval '31 minutes' WHERE status = 'success'")
+    assert wh.reconcile().status == "success"
+
+
 def test_a_caller_with_no_reconciled_role_is_denied(wh, monkeypatch):
     async def work(db):
         for email in ("nobody@example.com", "dan@example.org"):

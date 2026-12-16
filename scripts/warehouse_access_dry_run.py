@@ -62,6 +62,7 @@ def dry_run(conn: Any, config: ra.AccessConfig = ra.AccessConfig()) -> dict[str,
         cur.execute("SELECT count(*) FROM ops.airtable_sync_state")
         sync_state_rows = cur.fetchone()[0]
     conn.rollback()
+    ages = ra.load_permission_sync_ages(conn)
     per_person = sorted(len(s) for s in desired.people.values())
     ysws = "base_airtable_unified_ysws_projects_db"
     return {
@@ -85,6 +86,11 @@ def dry_run(conn: Any, config: ra.AccessConfig = ra.AccessConfig()) -> dict[str,
         "planned_statements": len(changes) + len(gaps),
         "planned_select_grants": ra._count(gaps),
         "relations_other_owner": ungrantable,
+        # A reconcile would fail with upstream_stale:<source> for each listed source.
+        "permission_sync_age_seconds": {
+            s: None if age is None else int(age.total_seconds()) for s, age in ages.items()
+        },
+        "upstream_stale": ra.stale_upstream_sources(ages),
     }
 
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+from datetime import timedelta
 
 import dagster as dg
 import psycopg2
@@ -180,6 +181,16 @@ class Warehouse:
                 (email, resource_id),
             )
 
+    def sync_run(self, source: str, *, status: str = "ok", age: str = "0 minutes") -> None:
+        """One finished ``ops.permission_sync_runs`` row for ``source``, ``age`` ago."""
+        self.run_params(
+            """
+            INSERT INTO ops.permission_sync_runs (sync_run_id, source_system, status, started_at, finished_at)
+            VALUES (gen_random_uuid(), %s, %s, NOW() - %s::interval - interval '1 minute', NOW() - %s::interval)
+            """,
+            (source, status, age, age),
+        )
+
     def run_params(self, statement, params):
         conn = self.connect(OWNER_ROLE)
         try:
@@ -252,6 +263,9 @@ def _setup(pg: local_postgres.LocalPostgres, *, provisioned: bool = True) -> War
                 cur.execute("INSERT INTO ops.airtable_sync_state VALUES (%s, %s, %s)", (base_id, table_id, schema))
     conn.commit()
     conn.close()
+    # Both permission syncs just finished: the reconcile refuses to run on stale ones.
+    for source in (ra.ORCHARD, ra.AIRTABLE):
+        wh.sync_run(source)
     if provisioned:
         wh.run(provision.render_setup_sql(_scram_sha256_verifier("unused-local-password")))
         # What orpheus_engine/timeline/install.py grants the select role, as the schema's owner.
@@ -446,6 +460,82 @@ def test_drift_is_revoked(wh):
     assert wh.usage(SELECT_ROLE) == {SHARED}
     assert not wh.read_as(f"{YSWS}.t", alice) and not wh.read_as(f"{BETA}.t", alice)
     assert wh.reconcile().changes == 0
+
+
+# --- Upstream permission syncs --------------------------------------------------------------
+
+
+def test_stale_upstream_sources_is_pure():
+    max_age = ra.PERMISSION_SYNC_MAX_AGE
+    assert ra.stale_upstream_sources({"orchard": timedelta(minutes=5), "airtable": timedelta(0)}) == []
+    assert ra.stale_upstream_sources({"orchard": max_age + timedelta(seconds=1), "airtable": None}) == [
+        "orchard", "airtable",
+    ]
+    assert ra.stale_upstream_sources({"orchard": max_age}) == ["airtable"]  # at the limit is fresh; a missing source is stale
+
+
+def test_stale_permission_sync_fails_the_reconcile(wh):
+    _grant_everyone(wh)
+    assert wh.reconcile().status == "success"
+    alice = role_name_for(ALICE)
+    wh.revoke(ALICE, "appOne")
+    # The newest ok Orchard run is three hours old; a later failed run does not count.
+    wh.run_params("DELETE FROM ops.permission_sync_runs WHERE source_system = 'orchard'", None)
+    wh.sync_run(ra.ORCHARD, age="3 hours")
+    wh.sync_run(ra.ORCHARD, status="error")
+    with pytest.raises(ra.UpstreamStaleError, match="upstream_stale:orchard"):
+        wh.reconcile()
+    latest = wh.query(f"SELECT status, error, stats FROM {RUNS_TABLE} ORDER BY started_at DESC LIMIT 1")[0]
+    assert latest[:2] == ("failed", "upstream_stale:orchard")
+    assert set(latest[2]["permission_sync_age_seconds"]) == {"orchard", "airtable"}
+    assert wh.query(f"SELECT count(*) FROM {RUNS_TABLE} WHERE status = 'success'") == [(1,)]
+    # Nothing is dropped or emptied: warehouse-mcp refuses scoped callers once the
+    # last success is too old instead.
+    assert wh.usage(alice) == {ALPHA, ONE}
+    assert wh.person_rows()[ALICE] == sorted([ALPHA, ONE])
+
+    # A fresh Orchard run lets the reconcile apply the revoke.
+    wh.sync_run(ra.ORCHARD)
+    assert wh.reconcile().status == "success"
+    assert wh.usage(alice) == {ALPHA}
+
+
+def test_a_source_that_never_synced_fails_the_reconcile(wh):
+    wh.run_params("DELETE FROM ops.permission_sync_runs WHERE source_system = 'airtable'", None)
+    with pytest.raises(ra.UpstreamStaleError) as raised:
+        wh.reconcile()
+    assert str(raised.value) == "upstream_stale:airtable"
+    wh.run_params("DELETE FROM ops.permission_sync_runs", None)
+    with pytest.raises(ra.UpstreamStaleError) as raised:
+        wh.reconcile()
+    assert str(raised.value) == "upstream_stale:orchard,airtable"
+    assert [r[0] for r in wh.query(f"SELECT status FROM {RUNS_TABLE}")] == ["failed", "failed"]
+
+
+def test_a_locked_reconcile_skips_even_with_stale_upstream(wh):
+    wh.run_params("DELETE FROM ops.permission_sync_runs", None)
+    holder = wh.connect(OWNER_ROLE)
+    with holder.cursor() as cur:
+        cur.execute("SELECT pg_advisory_lock(%s)", (ra.lock_key(),))
+    try:
+        assert wh.reconcile().status == "skipped"
+    finally:
+        holder.close()
+
+
+def test_job_fails_on_stale_upstream(wh, monkeypatch):
+    from orpheus_engine.defs.warehouse_access import definitions as access_defs
+
+    wh.run_params("UPDATE ops.permission_sync_runs SET finished_at = finished_at - interval '3 hours'", None)
+    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", wh.server.dsn("wh", user=OWNER_ROLE))
+    monkeypatch.delenv(access_defs.OWNER_ROLE_ENV, raising=False)
+    result = access_defs.warehouse_access_reconcile_job.execute_in_process(
+        instance=dg.DagsterInstance.ephemeral(), raise_on_error=False
+    )
+    assert not result.success
+    assert wh.query(f"SELECT status, error FROM {RUNS_TABLE} WHERE run_id = %s", (result.run_id,)) == [
+        ("failed", "upstream_stale:orchard,airtable")
+    ]
 
 
 # --- Table and schema churn ----------------------------------------------------------------
@@ -743,6 +833,7 @@ def test_dry_run_script_prints_counts_and_changes_nothing(wh, tmp_path, capsys):
     assert result["unified_ysws_projects_db"] == {"schema_exists": True, "people": 1}
     assert result["shared_schemas_present"] == [SHARED]
     assert result["planned_role_changes"]["create_role"] == 2
+    assert result["upstream_stale"] == [] and set(result["permission_sync_age_seconds"]) == {"orchard", "airtable"}
     included = {(r["source_system"], r["grant_source"]) for r in result["grant_breakdown"] if r["included"]}
     assert ("airtable", "invite_link") not in included and ("orchard", "org_membership") not in included
     assert wh.query("SELECT count(*) FROM pg_roles WHERE rolname LIKE 'wh\\_u\\_%'") == [(0,)]

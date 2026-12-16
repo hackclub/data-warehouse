@@ -32,6 +32,12 @@ Who may read what comes only from ``ops.permission_effective_grants``:
 * only real email principals, and only schemas that exist and match the
   source's own prefix.
 
+A run fails without applying anything (``upstream_stale:<source>``) unless both
+the Orchard and the Airtable permission sync finished ``ok`` within
+``PERMISSION_SYNC_MAX_AGE``: ``ops.permission_effective_grants`` would still hold
+grants revoked since. It never drops roles for that; warehouse-mcp refuses scoped
+callers once the last successful reconcile is too old.
+
 Each run, under an advisory lock, computes the desired roles and grants,
 diffs them against the live catalog, applies the difference, checks that a
 second plan is empty, and records the result in
@@ -49,6 +55,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any, Callable, Iterable, Mapping
 
 from psycopg2 import errors, sql
@@ -76,6 +83,12 @@ ORCHARD_GRANT_SOURCES = ("project_member", "org_admin")
 ORCHARD_EXCLUDED_ROLES = ("guest",)
 AIRTABLE_GRANT_SOURCES = ("base_collaborator", "workspace_collaborator", "group_workspace_collaborator")
 SCHEMA_PREFIX = {ORCHARD: "base_orchard_", AIRTABLE: "base_airtable_"}
+# The permission syncs that fill ops.permission_effective_grants. A reconcile fails
+# unless each finished ``ok`` within PERMISSION_SYNC_MAX_AGE.
+UPSTREAM_SOURCES: tuple[str, ...] = (ORCHARD, AIRTABLE)
+PERMISSION_SYNC_RUNS_TABLE = "ops.permission_sync_runs"
+PERMISSION_SYNC_MAX_AGE = timedelta(hours=2)
+UPSTREAM_STALE_PREFIX = "upstream_stale:"
 MANAGED_SCHEMA_RE = re.compile(r"^base_(orchard|airtable)_[a-z0-9_]+$")
 MANAGED_SCHEMA_SQL_RE = "^base_(orchard|airtable)_[a-z0-9_]+$"
 # Defence in depth: never grant these, whatever a row says.
@@ -680,6 +693,43 @@ class PrerequisiteError(RuntimeError):
     """A role the reconcile needs is missing, or this login cannot act for it."""
 
 
+class UpstreamStaleError(RuntimeError):
+    """A permission sync has not finished ``ok`` recently; its message is the recorded error."""
+
+    def __init__(self, sources: Iterable[str]):
+        self.sources = list(sources)
+        super().__init__(UPSTREAM_STALE_PREFIX + ",".join(self.sources))
+
+
+# Ages from the database clock, the same clock the syncs stamp finished_at with.
+PERMISSION_SYNC_AGES_SQL = f"""
+SELECT source_system, now() - max(finished_at)
+FROM {PERMISSION_SYNC_RUNS_TABLE}
+WHERE status = 'ok' AND finished_at IS NOT NULL AND source_system = ANY(%s)
+GROUP BY source_system
+"""
+
+
+def stale_upstream_sources(
+    ages: Mapping[str, timedelta | None], max_age: timedelta = PERMISSION_SYNC_MAX_AGE
+) -> list[str]:
+    """Sources in ``UPSTREAM_SOURCES`` order whose newest ``ok`` run is missing or older than ``max_age``."""
+    return [s for s in UPSTREAM_SOURCES if ages.get(s) is None or ages[s] > max_age]
+
+
+def load_permission_sync_ages(conn: Any) -> dict[str, timedelta | None]:
+    """How long ago each upstream permission sync last finished ``ok`` (None: never, or no table)."""
+    ages: dict[str, timedelta | None] = {s: None for s in UPSTREAM_SOURCES}
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (PERMISSION_SYNC_RUNS_TABLE,))
+        if cur.fetchone()[0]:
+            cur.execute(PERMISSION_SYNC_AGES_SQL, (list(UPSTREAM_SOURCES),))
+            for source, age in cur.fetchall():
+                ages[source] = age
+    conn.rollback()
+    return ages
+
+
 UNEXPECTED_PUBLIC_FUNCTIONS_SQL = """
 SELECT n.nspname, p.oid::regprocedure::text, e.extname
 FROM pg_proc p
@@ -842,6 +892,16 @@ def reconcile(
         problems = check_prerequisites(conn, config)
         if problems:
             raise PrerequisiteError("; ".join(problems))
+        # 0. Grants revoked upstream while a permission sync is down would stay open:
+        #    apply nothing. Existing roles stay; warehouse-mcp refuses scoped callers
+        #    once the last success is too old.
+        ages = load_permission_sync_ages(conn)
+        report.stats["permission_sync_age_seconds"] = {
+            s: None if age is None else int(age.total_seconds()) for s, age in ages.items()
+        }
+        stale = stale_upstream_sources(ages)
+        if stale:
+            raise UpstreamStaleError(stale)
 
         # 1. SELECT for the select role first: harmless without USAGE, and the person
         #    grants below then open complete schemas.
@@ -888,6 +948,7 @@ def reconcile(
         leftover = plan_role_changes(desired.roles(), live_after, config)
         leftover_gaps, _ = load_select_gaps(conn, live_after, config)
         report.stats = {
+            **report.stats,
             **desired.stats,
             "managed_schemas": len(live.managed_schemas),
             "shared_schemas_present": sorted(live.shared_present),
@@ -908,7 +969,10 @@ def reconcile(
     except Exception as exc:  # noqa: BLE001 - recorded, then re-raised
         conn.rollback()
         report.status = "failed"
-        report.error = f"{type(exc).__name__}: {exc}"[:2000]
+        if isinstance(exc, UpstreamStaleError):
+            report.error = str(exc)  # upstream_stale:<source>[,<source>]
+        else:
+            report.error = f"{type(exc).__name__}: {exc}"[:2000]
         raise
     finally:
         report.stats["duration_ms"] = int((time.monotonic() - started) * 1000)
