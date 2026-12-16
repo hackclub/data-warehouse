@@ -30,6 +30,7 @@ from superseded import (
     OrphanSchema,
     classify as classify_orphan,
 )
+from pg_builtins import SCOPED_BUILTIN_FUNCTIONS
 from scoped import (
     DENIED_NO_ROLE,
     DENIED_NOT_CONFIGURED,
@@ -41,7 +42,6 @@ from scoped import (
     ROLE_RE,
     RUNS_TABLE,
     SCOPE_CACHE_SECONDS,
-    SCOPED_BUILTIN_FUNCTIONS,
     SHARED_SCHEMAS,
     ScopedAccess,
     ScopedAccessDenied,
@@ -731,13 +731,11 @@ _FROM_END_KEYWORDS = frozenset({
     'where', 'group', 'having', 'window', 'union', 'intersect', 'except',
     'order', 'limit', 'offset', 'fetch', 'for',
 })
-_JOIN_START_KEYWORDS = frozenset({
+# Words after a FROM item that are never a bare alias (JOIN sequences are matched by _consume_join_start).
+_FROM_NON_ALIAS_KEYWORDS = _FROM_END_KEYWORDS | frozenset({
     'join', 'inner', 'left', 'right', 'full', 'cross', 'natural', 'lateral', 'only',
+    'on', 'using', 'as', 'tablesample', 'with', 'ordinality',
 })
-_FROM_NON_ALIAS_KEYWORDS = (
-    _FROM_END_KEYWORDS | _JOIN_START_KEYWORDS
-    | frozenset({'on', 'using', 'as', 'tablesample', 'with', 'ordinality'})
-)
 # Unquoted SQL reserved/expression keywords that cannot be a table name in a FROM item.
 _FROM_RESERVED_TABLE_KEYWORDS = _FROM_NON_ALIAS_KEYWORDS | frozenset({
     'all', 'and', 'any', 'array', 'between', 'both', 'case', 'cast', 'default',

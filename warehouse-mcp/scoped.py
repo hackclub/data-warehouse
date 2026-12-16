@@ -145,6 +145,3 @@ def redact_schema_names(text: Optional[str], visible: Callable[[str], bool]) -> 
     return _SCHEMA_WORD.sub(
         lambda m: m.group(0) if visible(m.group(0)) else REDACTED_SCHEMA, text
     )
-
-
-from pg_builtins import SCOPED_BUILTIN_FUNCTIONS  # noqa: F401 - re-exported for db.py
