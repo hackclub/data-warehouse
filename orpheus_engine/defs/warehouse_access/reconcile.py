@@ -6,10 +6,12 @@ because it never relies on row-level security on the mirrored tables:
 * ``hc_warehouse_scoped_select`` (NOLOGIN) has ``SELECT`` on every table in
   every ``base_orchard_*`` and ``base_airtable_*`` schema, and default
   privileges so the owner's new tables there get it too. It has no ``USAGE``
-  on any schema, so on its own it reads nothing.
+  on any of those schemas, so on its own it reads none of them. It may hold
+  ``USAGE`` on a shared schema (``marts_timeline``), which that schema's owner
+  grants (``orpheus_engine/timeline/install.py``): every person reads it.
 * ``wh_u_<sha256(lower(trim(email)))[:16]>`` (NOLOGIN, INHERIT), one per
   person, is a member of ``hc_warehouse_scoped_select`` and has ``USAGE`` on
-  only that person's schemas. The name never holds an email: ``pg_roles`` is
+  only that person's schemas (and, through the select role, the shared ones). The name never holds an email: ``pg_roles`` is
   readable by every login.
 * ``hc_warehouse_mcp_scoped`` (LOGIN, NOINHERIT) holds every ``wh_u_*`` role
   ``WITH INHERIT FALSE, SET TRUE``: it reads nothing as itself, and
@@ -56,7 +58,8 @@ from orpheus_engine.warehouse_catalog import HIDDEN_SCHEMAS
 OWNER_ROLE = "hc_warehouse_dagster"
 SELECT_ROLE = "hc_warehouse_scoped_select"
 LOGIN_ROLE = "hc_warehouse_mcp_scoped"
-# Read by every person's role when it exists. Not in the warehouse yet.
+# Read by every person's role through the select role's USAGE, which the schema's
+# owner (hc_warehouse_ops, not this job) grants. The job never grants it per person.
 SHARED_SCHEMAS: tuple[str, ...] = ("marts_timeline",)
 
 PERSON_SCHEMAS_TABLE = "ops.warehouse_access_person_schemas"
@@ -270,9 +273,10 @@ def load_live(conn: Any, config: AccessConfig) -> LiveState:
             JOIN pg_roles u ON u.oid = m.member
             WHERE (g.rolname LIKE %(like)s OR u.rolname LIKE %(like)s)
               -- A CREATEROLE login holds ADMIN on each role it creates: how it manages them.
-              AND u.rolname <> current_user
+              -- The owner too, so a dry run from another login sees the same plan.
+              AND u.rolname <> current_user AND u.rolname <> %(owner)s
             """,
-            {"like": ROLE_SQL_LIKE},
+            {"like": ROLE_SQL_LIKE, "owner": config.owner_role},
         )
         select_m: dict[str, tuple[bool, bool, bool]] = {}
         login_m: dict[str, tuple[bool, bool, bool]] = {}
@@ -374,9 +378,12 @@ def plan_role_changes(desired_roles: Mapping[str, frozenset[str]], live: LiveSta
     grant_pairs: dict[str, set[str]] = {}
 
     # The select and login roles must never hold a schema privilege of their own:
-    # every person's role inherits the select role.
+    # every person's role inherits the select role. The one exception is USAGE on a
+    # shared schema for the select role, which its owner grants so everyone reads it.
     for holder in (config.select_role, config.login_role):
-        for schema in sorted(live.schema_privileges.get(holder, {})):
+        for schema, privileges in sorted(live.schema_privileges.get(holder, {}).items()):
+            if holder == config.select_role and schema in live.shared_present and privileges == {"USAGE"}:
+                continue
             changes.append(Change(
                 "revoke_holder_schema", holder,
                 sql.SQL("REVOKE ALL ON SCHEMA {} FROM {}").format(_id(schema), _id(holder)), schema,
@@ -388,7 +395,8 @@ def plan_role_changes(desired_roles: Mapping[str, frozenset[str]], live: LiveSta
         ))
 
     for role in sorted(desired_roles):
-        want = set(desired_roles[role]) | live.shared_present
+        # Shared schemas come through the select role; a person's own grant there is not ours.
+        want = set(desired_roles[role]) - live.shared_present
         r = _id(role)
         attrs = live.roles.get(role)
         if attrs is None:
@@ -427,7 +435,7 @@ def plan_role_changes(desired_roles: Mapping[str, frozenset[str]], live: LiveSta
                 "grant_login_membership", role,
                 sql.SQL("GRANT {} TO {} WITH ADMIN FALSE, INHERIT FALSE, SET TRUE").format(r, login_role),
             ))
-        have = live.schema_privileges.get(role, {})
+        have = {s: p for s, p in live.schema_privileges.get(role, {}).items() if s not in live.shared_present}
         for schema in set(have) - want:
             revoke_pairs.setdefault(schema, set()).add(role)
         for schema in want & set(have):

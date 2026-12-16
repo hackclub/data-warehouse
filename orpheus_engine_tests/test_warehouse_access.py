@@ -46,6 +46,8 @@ ONE = "base_airtable_one"
 YSWS = "base_airtable_unified_ysws_projects_db"
 AUDIT = "base_airtable_audit_logs"
 SHARED = "marts_timeline"
+# Owns the shared schema, as hc_warehouse_ops owns marts_timeline in production.
+SHARED_OWNER = "timeline_owner"
 CLOSED = ("ops", "private", "base_hcb", "marts_finance")
 MANAGED = (ALPHA, BETA, ONE, YSWS, AUDIT)
 BASES = {"appOne": ONE, "appYsws": YSWS}
@@ -223,15 +225,21 @@ def _setup(pg: local_postgres.LocalPostgres, *, provisioned: bool = True) -> War
     with admin.cursor() as cur:
         cur.execute("CREATE DATABASE wh")
         cur.execute(f"CREATE ROLE {OWNER_ROLE} LOGIN")
+        cur.execute(f"CREATE ROLE {SHARED_OWNER} LOGIN")
     admin.close()
-    wh.run(f"GRANT CREATE ON DATABASE wh TO {OWNER_ROLE}")
+    wh.run(f"GRANT CREATE ON DATABASE wh TO {OWNER_ROLE}, {SHARED_OWNER}")
     # The sync login owns every mirrored and hidden schema, as in production.
     statements = []
-    for schema in (*MANAGED, *CLOSED, SHARED):
+    for schema in (*MANAGED, *CLOSED):
         statements.append(f"CREATE SCHEMA {schema}; CREATE TABLE {schema}.t (id int); INSERT INTO {schema}.t VALUES (1);")
     statements.append("ALTER TABLE private.t ENABLE ROW LEVEL SECURITY;")
-    statements.append(f"CREATE FUNCTION {SHARED}.events() RETURNS SETOF int LANGUAGE sql AS 'SELECT 1';")
     wh.run("\n".join(statements), user=OWNER_ROLE)
+    # Another login owns the shared schema; the sync login cannot grant on it.
+    wh.run(
+        f"CREATE SCHEMA {SHARED}; CREATE TABLE {SHARED}.t (id int); INSERT INTO {SHARED}.t VALUES (1);"
+        f"CREATE FUNCTION {SHARED}.events() RETURNS SETOF int LANGUAGE sql AS 'SELECT 1';",
+        user=SHARED_OWNER,
+    )
     conn = wh.connect(OWNER_ROLE)
     permission_grants.ensure_permission_schema(conn)
     with conn.cursor() as cur:
@@ -246,6 +254,13 @@ def _setup(pg: local_postgres.LocalPostgres, *, provisioned: bool = True) -> War
     conn.close()
     if provisioned:
         wh.run(provision.render_setup_sql(_scram_sha256_verifier("unused-local-password")))
+        # What orpheus_engine/timeline/install.py grants the select role, as the schema's owner.
+        wh.run(
+            f"GRANT USAGE ON SCHEMA {SHARED} TO {SELECT_ROLE};"
+            f"GRANT SELECT ON {SHARED}.t TO {SELECT_ROLE};"
+            f"GRANT EXECUTE ON FUNCTION {SHARED}.events() TO {SELECT_ROLE};",
+            user=SHARED_OWNER,
+        )
     return wh
 
 
@@ -316,11 +331,12 @@ def test_reconcile_grants_only_allow_listed_schemas(wh):
     assert report.status == "success"
     alice, bob = role_name_for(ALICE), role_name_for(BOB)
     assert wh.person_rows() == {ALICE: sorted([ALPHA, ONE]), "bob@example.org": [YSWS]}
-    assert wh.usage(alice) == {ALPHA, ONE, SHARED}
-    assert wh.usage(bob) == {YSWS, SHARED}
+    # Each reads the shared schema through the select role's USAGE, not a grant of its own.
+    assert wh.usage(alice) == {ALPHA, ONE}
+    assert wh.usage(bob) == {YSWS}
     roles = {r[0] for r in wh.query("SELECT rolname FROM pg_roles WHERE rolname LIKE 'wh\\_u\\_%'")}
     assert roles == {alice, bob}  # everyone else holds only excluded grants
-    assert wh.usage(SELECT_ROLE) == set() and wh.usage(LOGIN_ROLE) == set()
+    assert wh.usage(SELECT_ROLE) == {SHARED} and wh.usage(LOGIN_ROLE) == set()
     stats = report.stats
     assert stats["people"] == 2
     assert stats["rows_rejected_principal"] == 1  # user:usr9, a base collaborator with no email
@@ -388,7 +404,7 @@ def test_revoked_grants_close_on_the_next_reconcile_and_drop_the_role(wh):
     alice = role_name_for(ALICE)
     wh.revoke(ALICE, "appOne")
     assert wh.reconcile().status == "success"
-    assert wh.usage(alice) == {ALPHA, SHARED}
+    assert wh.usage(alice) == {ALPHA}
     assert not wh.read_as(f"{ONE}.t", alice)
     assert wh.person_rows()[ALICE] == [ALPHA]
 
@@ -426,8 +442,8 @@ def test_drift_is_revoked(wh):
     report = wh.reconcile()
     # CREATE on an allowed schema: revoke all, then grant USAGE again (two statements).
     assert report.status == "success" and report.changes == 6, report.stats
-    assert wh.usage(alice) == {ALPHA, ONE, SHARED}
-    assert wh.usage(SELECT_ROLE) == set()
+    assert wh.usage(alice) == {ALPHA, ONE}
+    assert wh.usage(SELECT_ROLE) == {SHARED}
     assert not wh.read_as(f"{YSWS}.t", alice) and not wh.read_as(f"{BETA}.t", alice)
     assert wh.reconcile().changes == 0
 
@@ -708,8 +724,8 @@ def test_dry_run_works_before_provisioning_from_another_login(pg, tmp_path, caps
     assert dry.main(["--env-file", str(env_file), "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["desired"]["people"] == 2
-    assert result["relations_other_owner"] == 0
-    assert result["planned_select_grants"]["table_select"] == len(MANAGED) + 1
+    assert result["relations_other_owner"] == 2  # the shared schema's table and function: its owner grants them
+    assert result["planned_select_grants"]["table_select"] == len(MANAGED)
     assert result["planned_select_grants"]["default_tables"] == len(MANAGED) + 1
 
 
@@ -732,3 +748,18 @@ def test_dry_run_script_prints_counts_and_changes_nothing(wh, tmp_path, capsys):
     assert wh.query("SELECT count(*) FROM pg_roles WHERE rolname LIKE 'wh\\_u\\_%'") == [(0,)]
     assert dry.main(["--env-file", str(env_file)]) == 0
     assert "@" not in capsys.readouterr().out
+
+
+def test_dry_run_from_another_login_after_a_reconcile_plans_nothing(wh, tmp_path, capsys):
+    # The owner's ADMIN on the roles it created is how it manages them, not drift,
+    # even when the dry run logs in as someone else.
+    from scripts import warehouse_access_dry_run as dry
+
+    _grant_everyone(wh)
+    assert wh.reconcile().status == "success"
+    wh.run("CREATE ROLE reader LOGIN; GRANT pg_read_all_data TO reader")
+    env_file = tmp_path / "agent.env"
+    env_file.write_text(f"WAREHOUSE_COOLIFY_URL={wh.server.dsn('wh', user='reader')}\n")
+    assert dry.main(["--env-file", str(env_file), "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["planned_role_changes"] == {} and result["planned_select_grants"] == {}

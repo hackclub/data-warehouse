@@ -9,7 +9,8 @@ query to that person's schemas. warehouse_access_reconcile_job
 script makes the fixed roles it relies on:
 
 - hc_warehouse_scoped_select (NOLOGIN): SELECT on the mirrored tables, no
-  USAGE anywhere. Each wh_u_ role inherits it.
+  USAGE on their schemas. Each wh_u_ role inherits it. Its only USAGE is on a
+  shared schema (marts_timeline), granted by that schema's owner.
 - hc_warehouse_mcp_scoped (LOGIN, NOINHERIT), with the same settings and
   connection limit as hc_warehouse_mcp.
 - CREATEROLE for the sync login (--owner-role, hc_warehouse_dagster), and
@@ -197,11 +198,14 @@ def _attribute_failures(cur) -> list[str]:
     cur.execute(
         """
         SELECT r.rolcanlogin, r.rolsuper OR r.rolcreaterole OR r.rolbypassrls,
-               (SELECT count(*) FROM pg_namespace n, aclexplode(n.nspacl) a WHERE a.grantee = r.oid),
+               (SELECT count(*) FROM pg_namespace n, aclexplode(n.nspacl) a
+                WHERE a.grantee = r.oid
+                  -- USAGE on a shared schema is how every person reads it.
+                  AND NOT (n.nspname = ANY(%s) AND a.privilege_type = 'USAGE')),
                (SELECT count(*) FROM pg_auth_members m WHERE m.member = r.oid)
         FROM pg_roles r WHERE r.rolname = %s
         """,
-        (SELECT_ROLE,),
+        (list(SHARED_SCHEMAS), SELECT_ROLE),
     )
     row = cur.fetchone()
     if row is None:
@@ -211,7 +215,9 @@ def _attribute_failures(cur) -> list[str]:
         if canlogin or powers:
             failures.append(f"{SELECT_ROLE} can log in or has a power attribute")
         if schema_grants:
-            failures.append(f"{SELECT_ROLE} holds a privilege on {schema_grants} schema(s); it must hold none")
+            failures.append(
+                f"{SELECT_ROLE} holds {schema_grants} schema privilege(s); it may hold only USAGE on a shared schema"
+            )
         if memberships:
             failures.append(f"{SELECT_ROLE} is a member of another role")
     return failures
