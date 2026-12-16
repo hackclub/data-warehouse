@@ -36,6 +36,12 @@ def check(sql: str) -> None:
     "SELECT u.val FROM unnest(ARRAY[1, 2]) AS u(val)",
     "SELECT s.n FROM (SELECT 1) s(n)",
     "SELECT * FROM base_orchard_alpha.projects WHERE id IN (1, 2) AND EXISTS (SELECT 1)",
+    "SELECT date(now()), int4('1'), text(123)",
+    "SELECT json_extract_path_text('{\"a\": 1}'::json, 'a'), jsonb_extract_path('{\"a\": 1}'::jsonb, 'a'), jsonb_extract_path_text('{\"a\": 1}'::jsonb, 'a')",
+    "SELECT * FROM base_orchard_alpha.projects TABLESAMPLE SYSTEM (10)",
+    "SELECT * FROM base_orchard_alpha.projects TABLESAMPLE BERNOULLI (10)",
+    "SELECT * FROM base_orchard_alpha.projects p(id, created_at)",
+    "SELECT * FROM (SELECT 1) s(n) JOIN (SELECT 1) t(m) ON s.n = t.m",
 ])
 def test_plain_reads_of_allowed_schemas_pass(sql):
     check(sql)
@@ -89,6 +95,21 @@ def test_plain_reads_of_allowed_schemas_pass(sql):
     "SELECT custom_public_helper('base_hcb')",
     "SELECT * FROM custom_table_fn('base_hcb')",
     "SELECT (ARRAY[1, 2])[1:custom_public_helper('base_hcb')]",
+    "SELECT overlay('' PLACING util_schema_markdown(s) FROM 1) FROM (SELECT 'x' s) q",
+    "SELECT 'a' BETWEEN SYMMETRIC util_schema_markdown(s) AND 'z' FROM (SELECT 'x' s) q",
+    "SELECT 'x' SIMILAR TO util_schema_markdown(s) FROM (SELECT 'x' s) q",
+    "SELECT trim(BOTH util_schema_markdown(s) FROM 'x') FROM (SELECT 'x' s) q",
+    "SELECT trim(LEADING util_schema_markdown(s) FROM 'x') FROM (SELECT 'x' s) q",
+    "SELECT trim(TRAILING util_schema_markdown(s) FROM 'x') FROM (SELECT 'x' s) q",
+    "SELECT * FROM base_orchard_alpha.projects FETCH FIRST util_schema_markdown(s) ROWS ONLY",
+    "SELECT (1) util_x(1)",
+    "SELECT * FROM leak_rows('base_hcb') AS (t text)",
+    "SELECT * FROM base_orchard_alpha.projects JOIN base_orchard_alpha.t ON util_schema_markdown(s) = 'x'",
+    "SELECT * FROM base_orchard_alpha.projects TABLESAMPLE custom_sample(10)",
+    # Extension functions in public (pgcrypto, xxhash, rowhash) are intentionally
+    # refused for scoped callers (only pg_catalog + allowed_schemas are permitted).
+    "SELECT digest('abc', 'sha256')",
+    "SELECT xxh64('abc')",
 ])
 def test_session_catalog_and_text_execution_escapes_are_refused(sql):
     with pytest.raises(SQLValidationError):

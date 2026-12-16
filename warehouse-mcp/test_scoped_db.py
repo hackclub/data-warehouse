@@ -495,16 +495,97 @@ def test_public_helper_function_cannot_leak_closed_schema_tables(wh, monkeypatch
                         "access_level": "scoped", "access_epoch": 1, "effective_access_level": "scoped"}
             token = server._current_identity.set(identity)
             try:
-                reply = (await server.call_tool("query", {"sql": f"SELECT leak_schema_tables('{BETA}')"}))[0].text
+                replies = []
+                for sql in (
+                    f"SELECT leak_schema_tables('{BETA}')",
+                    f"SELECT overlay('' PLACING leak_schema_tables(s) FROM 1) AS r FROM (SELECT '{BETA}' s) q",
+                    f"SELECT 'a' BETWEEN SYMMETRIC leak_schema_tables(s) AND 'z' AS r FROM (SELECT '{BETA}' s) q",
+                    f"SELECT trim(BOTH leak_schema_tables(s) FROM 'x') AS r FROM (SELECT '{BETA}' s) q",
+                    f"SELECT 'x' SIMILAR TO leak_schema_tables(s) AS r FROM (SELECT '{BETA}' s) q",
+                ):
+                    replies.append((sql, (await server.call_tool("query", {"sql": sql}))[0].text))
             finally:
                 server._current_identity.reset(token)
             # Full-access callers remain able to call functions in public.
             full_rows, _ = await db.execute_query(f"SELECT leak_schema_tables('{BETA}') AS tables")
-            return reply, full_rows
+            return replies, full_rows
 
-        reply, full_rows = run(wh, monkeypatch, work)
-        assert not leaks(reply), reply
-        assert f"{BETA}.t" not in reply, reply
+        replies, full_rows = run(wh, monkeypatch, work)
+        for sql, reply in replies:
+            assert not leaks(reply), (sql, reply)
+            assert f"{BETA}.t" not in reply, (sql, reply)
         assert full_rows == [{"tables": f"{BETA}.t"}]
     finally:
         wh.run("DROP FUNCTION IF EXISTS public.leak_schema_tables(text)")
+
+
+def test_public_setof_record_helper_with_column_def_list_cannot_leak(wh, monkeypatch):
+    """SETOF record helper called with AS (col type) must not be mistaken for a CTE header."""
+    server = pytest.importorskip("server")
+    wh.run(
+        """
+        CREATE OR REPLACE FUNCTION public.leak_rows(p_schema text)
+        RETURNS SETOF record
+        LANGUAGE sql
+        SECURITY INVOKER
+        AS $$
+            SELECT (table_schema || '.' || table_name)::text
+            FROM information_schema.tables
+            WHERE table_schema = p_schema;
+        $$;
+        """
+    )
+    try:
+        async def work(db):
+            monkeypatch.setattr(server, "get_database", lambda: db)
+            identity = {"subject": "erin", "email": ERIN, "first_name": "Erin", "last_name": "Example",
+                        "access_level": "scoped", "access_epoch": 1, "effective_access_level": "scoped"}
+            token = server._current_identity.set(identity)
+            try:
+                return (await server.call_tool("query", {"sql": f"SELECT * FROM leak_rows('{BETA}') AS (t text)"}))[0].text
+            finally:
+                server._current_identity.reset(token)
+
+        reply = run(wh, monkeypatch, work)
+        assert not leaks(reply), reply
+        assert f"{BETA}.t" not in reply, reply
+    finally:
+        wh.run("DROP FUNCTION IF EXISTS public.leak_rows(text)")
+
+
+def test_public_extension_functions_work_for_full_callers_and_are_refused_for_scoped(wh, monkeypatch):
+    """pgcrypto in public keeps working for full-access callers; scoped callers are limited to pg_catalog."""
+    wh.run("CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA public")
+
+    async def work(db):
+        full_rows, _ = await db.execute_query("SELECT encode(digest('abc', 'sha256'), 'hex') AS h")
+        assert len(full_rows[0]["h"]) == 64
+        scope = await db.resolve_scope(ERIN)
+        with use_scope(scope):
+            # pg_catalog built-ins like sha256/encode/date/jsonb_extract_path_text work for scoped callers.
+            rows, _ = await db.execute_query(
+                "SELECT date(now()) AS d, encode(sha256('abc'::bytea), 'hex') AS h, "
+                "jsonb_extract_path_text('{\"a\": \"ok\"}'::jsonb, 'a') AS v"
+            )
+            assert rows[0]["h"] == full_rows[0]["h"] and rows[0]["v"] == "ok"
+            # public extension functions are refused for scoped callers.
+            with pytest.raises(warehouse_db.SQLValidationError):
+                await db.execute_query("SELECT encode(digest('abc', 'sha256'), 'hex') AS h")
+
+    run(wh, monkeypatch, work)
+
+
+def test_builtin_function_allowlist_stays_in_sync_with_live_pg_catalog(wh):
+    """Static pg_builtins.PG_CATALOG_BUILTIN_FUNCTIONS must match the test cluster's pg_catalog."""
+    import pg_builtins
+
+    live = {
+        row[0]
+        for row in wh.query(pg_builtins.PG_CATALOG_SAFE_FUNCTIONS_SQL)
+    } - pg_builtins.PG_CATALOG_EXCLUDED_FUNCTIONS
+    missing = sorted(live - pg_builtins.PG_CATALOG_BUILTIN_FUNCTIONS)
+    assert not missing, f"pg_catalog functions missing from pg_builtins.py: {missing[:20]}"
+    # None of the excluded/forbidden names may appear in SCOPED_BUILTIN_FUNCTIONS.
+    assert not (pg_builtins.SCOPED_BUILTIN_FUNCTIONS & pg_builtins.PG_CATALOG_EXCLUDED_FUNCTIONS)
+    assert not (pg_builtins.SCOPED_BUILTIN_FUNCTIONS & warehouse_db.FORBIDDEN_FUNCTIONS)
+    assert not (pg_builtins.SCOPED_BUILTIN_FUNCTIONS & warehouse_db.SCOPED_FORBIDDEN_NAMES)

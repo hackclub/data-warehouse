@@ -725,55 +725,279 @@ SCOPED_TYPE_MODIFIER_NAMES = frozenset({
     'bit', 'bpchar', 'char', 'character', 'decimal', 'float', 'interval',
     'numeric', 'time', 'timestamp', 'timestamptz', 'timetz', 'varbit', 'varchar',
 })
+# Built-in TABLESAMPLE sampling methods (not user functions).
+SCOPED_TABLESAMPLE_METHODS = frozenset({'system', 'bernoulli'})
+_FROM_END_KEYWORDS = frozenset({
+    'where', 'group', 'having', 'window', 'union', 'intersect', 'except',
+    'order', 'limit', 'offset', 'fetch', 'for',
+})
+_JOIN_START_KEYWORDS = frozenset({
+    'join', 'inner', 'left', 'right', 'full', 'cross', 'natural', 'lateral', 'only',
+})
+_FROM_NON_ALIAS_KEYWORDS = (
+    _FROM_END_KEYWORDS | _JOIN_START_KEYWORDS
+    | frozenset({'on', 'using', 'as', 'tablesample', 'with', 'ordinality'})
+)
 
 
-def _is_cte_column_list(tokens: list, open_idx: int) -> bool:
-    """True when ``name(...)`` at ``open_idx`` is a CTE header: ``name(a, b) AS [NOT] [MATERIALIZED] (``."""
+def _matching_paren(tokens: list, open_idx: int) -> Optional[int]:
+    """Index of the ')' matching '(' at ``open_idx``, or None if unbalanced."""
     depth = 0
-    j = open_idx
-    while j < len(tokens):
+    for j in range(open_idx, len(tokens)):
         kind, text = tokens[j]
         if kind == 'punct' and text == '(':
             depth += 1
         elif kind == 'punct' and text == ')':
             depth -= 1
             if depth == 0:
-                break
+                return j
+    return None
+
+
+def _is_ident_list_parens(tokens: list, open_idx: int) -> Optional[int]:
+    """If ``tokens[open_idx]`` is ``(ident, ident, ...)``, return the closing ')' index, else None."""
+    if open_idx >= len(tokens) or tokens[open_idx] != ('punct', '('):
+        return None
+    j = open_idx + 1
+    expect_ident = True
+    count = 0
+    while j < len(tokens):
+        kind, text = tokens[j]
+        if kind == 'punct' and text == ')':
+            return j if (count > 0 and not expect_ident) else None
+        if expect_ident:
+            if kind not in ('word', 'quoted'):
+                return None
+            count += 1
+            expect_ident = False
+        else:
+            if (kind, text) != ('punct', ','):
+                return None
+            expect_ident = True
         j += 1
-    else:
-        return False
-    nxt = j + 1
-    if nxt >= len(tokens) or tokens[nxt] != ('word', 'as'):
-        return False
-    nxt += 1
-    if nxt < len(tokens) and tokens[nxt] == ('word', 'not'):
-        nxt += 1
-    if nxt < len(tokens) and tokens[nxt] == ('word', 'materialized'):
-        nxt += 1
-    return nxt < len(tokens) and tokens[nxt] == ('punct', '(')
+    return None
 
 
-def _is_alias_column_list(tokens: list, i: int) -> bool:
-    """True when ``tokens[i]`` is a table/subquery alias with a column list, e.g. ``) s(n)`` or ``FROM t p(a, b)``."""
-    if i == 0:
-        return False
-    prev_kind, prev_text = tokens[i - 1]
-    if prev_kind == 'word' and prev_text == 'as':
-        return True
-    if prev_kind == 'punct' and prev_text == ')':
-        return True
-    # Bare alias after a table name: ``FROM schema.tbl alias(col1, col2)``.
-    if prev_kind == 'quoted' or (prev_kind == 'word' and prev_text not in SCOPED_NON_CALL_KEYWORDS):
-        # Verify the parenthesized list holds only column identifiers and commas.
-        j = i + 2
-        while j < len(tokens):
-            k, t = tokens[j]
-            if k == 'punct' and t == ')':
-                return j > i + 2
-            if not (k in ('word', 'quoted') or (k == 'punct' and t == ',')):
-                return False
+def _cte_header_indices(tokens: list, offset: int = 0) -> set[int]:
+    """Exact token indices of CTE names that have a column list: ``WITH [RECURSIVE] name(a, b) AS (...)``.
+
+    Matches only real CTE headers after ``WITH``/``RECURSIVE`` or a comma between CTEs,
+    never a function call with a column definition list like ``FROM f('x') AS (t text)``.
+    """
+    headers: set[int] = set()
+    n = len(tokens)
+    i = 0
+    while i < n:
+        if tokens[i] != ('word', 'with'):
+            i += 1
+            continue
+        if i > 0 and tokens[i - 1][0] == 'word' and tokens[i - 1][1] in ('time', 'timestamp', 'without'):
+            i += 1
+            continue
+        j = i + 1
+        if j < n and tokens[j] == ('word', 'recursive'):
             j += 1
-    return False
+        if j >= n or tokens[j][0] not in ('word', 'quoted'):
+            i += 1
+            continue
+        while j < n:
+            if tokens[j][0] not in ('word', 'quoted'):
+                break
+            name_idx = j
+            j += 1
+            has_cols = False
+            if j < n and tokens[j] == ('punct', '('):
+                close_cols = _matching_paren(tokens, j)
+                if close_cols is None:
+                    break
+                has_cols = True
+                j = close_cols + 1
+            if j >= n or tokens[j] != ('word', 'as'):
+                break
+            j += 1
+            if j < n and tokens[j] == ('word', 'not'):
+                j += 1
+            if j < n and tokens[j] == ('word', 'materialized'):
+                j += 1
+            if j >= n or tokens[j] != ('punct', '('):
+                break
+            close_body = _matching_paren(tokens, j)
+            if close_body is None:
+                break
+            if has_cols:
+                headers.add(offset + name_idx)
+            headers.update(_cte_header_indices(tokens[j + 1:close_body], offset + j + 1))
+            j = close_body + 1
+            while j < n and tokens[j][0] == 'word' and tokens[j][1] in ('search', 'cycle'):
+                end_word = 'set' if tokens[j][1] == 'search' else 'using'
+                while j < n and tokens[j] != ('word', end_word):
+                    j += 1
+                j += 2
+            if j < n and tokens[j] == ('punct', ','):
+                j += 1
+                continue
+            break
+        i = j if j > i else i + 1
+    return headers
+
+
+def _from_non_call_indices(tokens: list, offset: int = 0) -> set[int]:
+    """Exact token indices of ``alias(col, ...)`` and ``TABLESAMPLE SYSTEM/BERNOULLI (...)``
+    in actual ``FROM``/``JOIN`` item positions.
+
+    Never matches function calls in ``SELECT``, ``WHERE``, ``ON``, ``HAVING``, ``FETCH``,
+    ``OVERLAY(... PLACING ...)``, ``BETWEEN SYMMETRIC``, ``SIMILAR TO``, ``TRIM(BOTH ...)``,
+    or arbitrary ``(1) f(1)`` expressions.
+    """
+    exempt: set[int] = set()
+    n = len(tokens)
+    saw_select = False
+    mode = 'other'  # 'other' | 'from_expect' | 'from_after_ref' | 'from_after_alias' | 'on_expr'
+    i = 0
+    while i < n:
+        kind, text = tokens[i]
+        if kind == 'punct' and text == '(':
+            close = _matching_paren(tokens, i)
+            if close is None:
+                break
+            exempt.update(_from_non_call_indices(tokens[i + 1:close], offset + i + 1))
+            if mode == 'from_expect':
+                mode = 'from_after_ref'
+            i = close + 1
+            continue
+
+        if kind == 'word' and text == 'select':
+            saw_select = True
+            mode = 'other'
+            i += 1
+            continue
+
+        if mode == 'other':
+            if kind == 'word' and text == 'from' and saw_select:
+                mode = 'from_expect'
+            i += 1
+            continue
+
+        # Inside a FROM / JOIN clause (from_expect, from_after_ref, from_after_alias, on_expr).
+        if kind == 'word' and text in _FROM_END_KEYWORDS:
+            mode = 'other'
+            i += 1
+            continue
+        if (kind == 'word' and text in _JOIN_START_KEYWORDS) or (kind == 'punct' and text == ','):
+            mode = 'from_expect'
+            i += 1
+            continue
+
+        if mode == 'on_expr':
+            i += 1
+            continue
+
+        if mode == 'from_expect':
+            if kind in ('word', 'quoted'):
+                # Consume [catalog.][schema.]name.
+                j = i
+                while j + 2 < n and tokens[j + 1] == ('punct', '.') and tokens[j + 2][0] in ('word', 'quoted'):
+                    j += 2
+                # If followed by "(", this is a table function call: recurse into its args,
+                # do NOT exempt the function name itself, and move to from_after_ref.
+                if j + 1 < n and tokens[j + 1] == ('punct', '('):
+                    close = _matching_paren(tokens, j + 1)
+                    if close is None:
+                        break
+                    exempt.update(_from_non_call_indices(tokens[j + 2:close], offset + j + 2))
+                    mode = 'from_after_ref'
+                    i = close + 1
+                    continue
+                mode = 'from_after_ref'
+                i = j + 1
+                continue
+            i += 1
+            continue
+
+        if mode == 'from_after_ref':
+            if kind == 'word' and text == 'on':
+                mode = 'on_expr'
+                i += 1
+                continue
+            if kind == 'word' and text == 'using':
+                if i + 1 < n and tokens[i + 1] == ('punct', '('):
+                    close = _matching_paren(tokens, i + 1)
+                    if close is None:
+                        break
+                    mode = 'from_after_alias'
+                    i = close + 1
+                    continue
+                mode = 'on_expr'
+                i += 1
+                continue
+            if kind == 'word' and text == 'tablesample':
+                if (
+                    i + 2 < n
+                    and tokens[i + 1][0] == 'word'
+                    and tokens[i + 1][1] in SCOPED_TABLESAMPLE_METHODS
+                    and tokens[i + 2] == ('punct', '(')
+                ):
+                    close = _matching_paren(tokens, i + 2)
+                    if close is None:
+                        break
+                    exempt.add(offset + i + 1)
+                    exempt.update(_from_non_call_indices(tokens[i + 3:close], offset + i + 3))
+                    i = close + 1
+                    continue
+                i += 1
+                continue
+            if kind == 'word' and text == 'with' and i + 1 < n and tokens[i + 1] == ('word', 'ordinality'):
+                i += 2
+                continue
+            if kind == 'word' and text == 'as':
+                if i + 1 < n and tokens[i + 1][0] in ('word', 'quoted'):
+                    if i + 2 < n and tokens[i + 2] == ('punct', '('):
+                        close = _matching_paren(tokens, i + 2)
+                        if close is None:
+                            break
+                        exempt.add(offset + i + 1)
+                        mode = 'from_after_alias'
+                        i = close + 1
+                        continue
+                    mode = 'from_after_alias'
+                    i += 2
+                    continue
+                # AS (col type, ...) column definition list after a table function.
+                if i + 1 < n and tokens[i + 1] == ('punct', '('):
+                    close = _matching_paren(tokens, i + 1)
+                    if close is None:
+                        break
+                    mode = 'from_after_alias'
+                    i = close + 1
+                    continue
+                i += 1
+                continue
+            # Bare alias (no AS): ``FROM tbl alias(col1, col2)`` or ``FROM (SELECT 1) s(n)``.
+            if kind == 'quoted' or (kind == 'word' and text not in _FROM_NON_ALIAS_KEYWORDS):
+                if i + 1 < n and tokens[i + 1] == ('punct', '('):
+                    close = _is_ident_list_parens(tokens, i + 1)
+                    if close is not None:
+                        exempt.add(offset + i)
+                        mode = 'from_after_alias'
+                        i = close + 1
+                        continue
+                mode = 'from_after_alias'
+                i += 1
+                continue
+            i += 1
+            continue
+
+        # mode == 'from_after_alias'
+        if kind == 'word' and text == 'on':
+            mode = 'on_expr'
+        elif kind == 'word' and text == 'using' and i + 1 < n and tokens[i + 1] == ('punct', '('):
+            close = _matching_paren(tokens, i + 1)
+            if close is None:
+                break
+            i = close + 1
+            continue
+        i += 1
+    return exempt
 
 
 def _scoped_forbidden_name(name: str) -> bool:
@@ -822,9 +1046,10 @@ def validate_scoped_sql(sql: str, allowed_schemas: frozenset) -> None:
             continue
         if SCOPED_SCHEMA_SHAPED.search(text.lower()):
             raise ScopedNotPermitted()
-    # Every function call must resolve to a built-in (unqualified) or a schema in
-    # allowed_schemas (qualified). Checked from the query text alone so the guard
-    # never answers whether a function exists in public or another schema.
+    # Every function call must resolve to a pg_catalog built-in (unqualified) or a
+    # schema in allowed_schemas (qualified). Checked from the query text alone so the
+    # guard never answers whether a function exists in public or another schema.
+    non_call_positions = _cte_header_indices(tokens) | _from_non_call_indices(tokens)
     for i, (kind, text) in enumerate(tokens[:-1]):
         if kind not in ('word', 'quoted') or tokens[i + 1] != ('punct', '('):
             continue
@@ -833,16 +1058,17 @@ def validate_scoped_sql(sql: str, allowed_schemas: frozenset) -> None:
             if schema_tok and schema_tok[0] in ('word', 'quoted') and schema_tok[1] in allowed_schemas:
                 continue
             raise ScopedNotPermitted()
-        if kind == 'word' and text in SCOPED_NON_CALL_KEYWORDS:
+        if i in non_call_positions:
             continue
-        if _is_alias_column_list(tokens, i) or _is_cte_column_list(tokens, i + 1):
+        if kind == 'word' and text in SCOPED_NON_CALL_KEYWORDS:
             continue
         if (
             kind == 'word'
             and text in SCOPED_TYPE_MODIFIER_NAMES
-            and i >= 2
-            and tokens[i - 2] == ('punct', ':')
-            and tokens[i - 1] == ('punct', ':')
+            and (
+                (i >= 2 and tokens[i - 2] == ('punct', ':') and tokens[i - 1] == ('punct', ':'))
+                or (i >= 1 and tokens[i - 1] == ('word', 'as'))
+            )
         ):
             continue
         if (
