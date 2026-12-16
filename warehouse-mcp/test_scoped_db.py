@@ -502,6 +502,12 @@ def test_public_helper_function_cannot_leak_closed_schema_tables(wh, monkeypatch
                     f"SELECT 'a' BETWEEN SYMMETRIC leak_schema_tables(s) AND 'z' AS r FROM (SELECT '{BETA}' s) q",
                     f"SELECT trim(BOTH leak_schema_tables(s) FROM 'x') AS r FROM (SELECT '{BETA}' s) q",
                     f"SELECT 'x' SIMILAR TO leak_schema_tables(s) AS r FROM (SELECT '{BETA}' s) q",
+                    f"SELECT CASE WHEN 1 IS DISTINCT FROM CASE leak_schema_tables(s) WHEN '{BETA}.t' THEN 1 END THEN 'no' ELSE 'ORACLE_HIT' END AS r FROM (SELECT '{BETA}' s) q",
+                    f"SELECT 1 IS NOT DISTINCT FROM CASE leak_schema_tables(s)::int WHEN 1 THEN 1 END AS r FROM (SELECT '{BETA}' s) q",
+                    f"SELECT true IS DISTINCT FROM NOT leak_schema_tables(s)::bool AS r FROM (SELECT '{BETA}' s) q",
+                    f"SELECT 1 FROM (SELECT '{BETA}' s) q WHERE true IS NOT DISTINCT FROM NOT leak_schema_tables(s)::bool",
+                    f"SELECT 1 FROM (SELECT '{BETA}' s) q ORDER BY 1 IS DISTINCT FROM CASE leak_schema_tables(s) WHEN '{BETA}.t' THEN 1 END",
+                    f"SELECT (SELECT 1 IS DISTINCT FROM CASE leak_schema_tables(s) WHEN '{BETA}.t' THEN 1 END) FROM (SELECT '{BETA}' s) q",
                 ):
                     replies.append((sql, (await server.call_tool("query", {"sql": sql}))[0].text))
             finally:
@@ -514,6 +520,7 @@ def test_public_helper_function_cannot_leak_closed_schema_tables(wh, monkeypatch
         for sql, reply in replies:
             assert not leaks(reply), (sql, reply)
             assert f"{BETA}.t" not in reply, (sql, reply)
+            assert "ORACLE_HIT" not in reply and "invalid input" not in reply, (sql, reply)
         assert full_rows == [{"tables": f"{BETA}.t"}]
     finally:
         wh.run("DROP FUNCTION IF EXISTS public.leak_schema_tables(text)")

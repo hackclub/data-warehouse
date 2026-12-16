@@ -110,6 +110,17 @@ def test_plain_reads_of_allowed_schemas_pass(sql):
     # refused for scoped callers (only pg_catalog + allowed_schemas are permitted).
     "SELECT digest('abc', 'sha256')",
     "SELECT xxh64('abc')",
+    # IS [NOT] DISTINCT FROM must not open a FROM clause or treat CASE/NOT as a table.
+    "SELECT CASE WHEN 1 IS DISTINCT FROM CASE util_schema_markdown(s) WHEN 'x' THEN 1 END THEN 0 ELSE 1 END FROM (SELECT 'x' s) q",
+    "SELECT 1 IS NOT DISTINCT FROM CASE util_schema_markdown(s) WHEN 'x' THEN 1 END FROM (SELECT 'x' s) q",
+    "SELECT true IS DISTINCT FROM NOT util_schema_markdown(s)::bool FROM (SELECT 'x' s) q",
+    "SELECT true IS NOT DISTINCT FROM NOT util_schema_markdown(s)::bool FROM (SELECT 'x' s) q",
+    "SELECT 1 FROM base_orchard_alpha.projects WHERE 1 IS DISTINCT FROM CASE util_schema_markdown(s) WHEN 'x' THEN 1 END",
+    "SELECT 1 FROM base_orchard_alpha.projects ORDER BY 1 IS DISTINCT FROM NOT util_schema_markdown(s)::bool",
+    "SELECT (SELECT 1 IS DISTINCT FROM CASE util_schema_markdown(s) WHEN 'x' THEN 1 END) FROM (SELECT 'x' s) q",
+    # Excluded pg_catalog functions (loread, system_user).
+    "SELECT loread(0, 1)",
+    "SELECT system_user()",
 ])
 def test_session_catalog_and_text_execution_escapes_are_refused(sql):
     with pytest.raises(SQLValidationError):

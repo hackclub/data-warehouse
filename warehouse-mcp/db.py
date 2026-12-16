@@ -738,6 +738,23 @@ _FROM_NON_ALIAS_KEYWORDS = (
     _FROM_END_KEYWORDS | _JOIN_START_KEYWORDS
     | frozenset({'on', 'using', 'as', 'tablesample', 'with', 'ordinality'})
 )
+# Unquoted SQL reserved/expression keywords that cannot be a table name in a FROM item.
+_FROM_RESERVED_TABLE_KEYWORDS = _FROM_NON_ALIAS_KEYWORDS | frozenset({
+    'all', 'and', 'any', 'array', 'between', 'both', 'case', 'cast', 'default',
+    'distinct', 'else', 'end', 'exists', 'false', 'from', 'ilike', 'in', 'into',
+    'is', 'leading', 'like', 'not', 'null', 'or', 'placing', 'row', 'rows',
+    'select', 'similar', 'some', 'symmetric', 'then', 'to', 'trailing', 'true',
+    'values', 'when',
+})
+
+
+def _is_distinct_from(tokens: list, from_idx: int) -> bool:
+    """True when ``FROM`` at ``from_idx`` is part of ``IS [NOT] DISTINCT FROM``."""
+    if from_idx >= 2 and tokens[from_idx - 2:from_idx] == [('word', 'is'), ('word', 'distinct')]:
+        return True
+    if from_idx >= 3 and tokens[from_idx - 3:from_idx] == [('word', 'is'), ('word', 'not'), ('word', 'distinct')]:
+        return True
+    return False
 
 
 def _matching_paren(tokens: list, open_idx: int) -> Optional[int]:
@@ -851,7 +868,7 @@ def _from_non_call_indices(tokens: list, offset: int = 0) -> set[int]:
     """
     exempt: set[int] = set()
     n = len(tokens)
-    saw_select = False
+    can_start_from = False
     mode = 'other'  # 'other' | 'from_expect' | 'from_after_ref' | 'from_after_alias' | 'on_expr'
     i = 0
     while i < n:
@@ -867,13 +884,14 @@ def _from_non_call_indices(tokens: list, offset: int = 0) -> set[int]:
             continue
 
         if kind == 'word' and text == 'select':
-            saw_select = True
+            can_start_from = True
             mode = 'other'
             i += 1
             continue
 
         if mode == 'other':
-            if kind == 'word' and text == 'from' and saw_select:
+            if kind == 'word' and text == 'from' and can_start_from and not _is_distinct_from(tokens, i):
+                can_start_from = False
                 mode = 'from_expect'
             i += 1
             continue
@@ -894,6 +912,10 @@ def _from_non_call_indices(tokens: list, offset: int = 0) -> set[int]:
 
         if mode == 'from_expect':
             if kind in ('word', 'quoted'):
+                # Never treat an unquoted reserved/expression keyword as a table name.
+                if kind == 'word' and text in _FROM_RESERVED_TABLE_KEYWORDS:
+                    i += 1
+                    continue
                 # Consume [catalog.][schema.]name.
                 j = i
                 while j + 2 < n and tokens[j + 1] == ('punct', '.') and tokens[j + 2][0] in ('word', 'quoted'):
