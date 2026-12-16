@@ -3,8 +3,9 @@
 Standard library only. bin/warehouse-smoke imports this file for the selection and
 sends its text to the container's Python on stdin, with a call to container_main
 added at the end. Inside the container it talks to the Dagster webserver on
-localhost, launches one subset run, waits for it, and checks that every selected
-asset materialized. It never cancels or retries a run.
+localhost, launches one subset run (or one whole run of an allowed op job), waits
+for it, and checks that every selected asset materialized (an op job: that it
+ended SUCCESS). It never cancels or retries a run.
 """
 
 import base64
@@ -39,6 +40,14 @@ SMOKE_ENGINES = {
     "stardance_ahoy_warehouse_mirror": "sling",
     "finance_2026_analytics/metadata": "dbt",
 }
+
+# Op jobs (no assets) the smoke may launch whole, with no --asset. Launched whole,
+# the run carries the job's own tags (orpheus/serial-job, dagster/max_retries), and
+# it passes when it ends SUCCESS: there is no materialization to check.
+# warehouse_access_reconcile_job: per-person Postgres roles and grants
+# (orpheus_engine/defs/warehouse_access/). It is idempotent and advisory-locked,
+# so an extra run beside a scheduled one is skipped or a no-op.
+OP_JOBS = ("warehouse_access_reconcile_job",)
 
 TERMINAL = {"SUCCESS", "FAILURE", "CANCELED"}
 
@@ -79,13 +88,16 @@ query Status($runId: ID!) {
 
 
 def launch_params(job, assets, reason):
+    """An asset subset of job, or (no assets) the whole op job: no assetSelection at all."""
+    selector = {
+        "repositoryLocationName": LOCATION,
+        "repositoryName": REPOSITORY,
+        "jobName": job,
+    }
+    if assets:
+        selector["assetSelection"] = [{"path": list(path)} for path in assets]
     return {
-        "selector": {
-            "repositoryLocationName": LOCATION,
-            "repositoryName": REPOSITORY,
-            "jobName": job,
-            "assetSelection": [{"path": list(path)} for path in assets],
-        },
+        "selector": selector,
         "executionMetadata": {"tags": [{"key": "orpheus/smoke-reason", "value": reason}]},
     }
 
@@ -116,6 +128,12 @@ def container_main(payload_b64):
     job = payload["job"]
     assets = [tuple(path) for path in payload["assets"]]
     deadline = time.monotonic() + payload["timeout_seconds"]
+    if not assets and job not in OP_JOBS:
+        print(f"warehouse-smoke: {job} is not an allowed op job; name its assets", file=sys.stderr)
+        return 2
+    if assets and job in OP_JOBS:
+        print(f"warehouse-smoke: {job} is an op job with no assets; launch it without assets", file=sys.stderr)
+        return 2
 
     try:
         launched = _gql(LAUNCH, {"params": launch_params(job, assets, payload["reason"])})["launchRun"]
@@ -126,7 +144,8 @@ def container_main(payload_b64):
         print(f"warehouse-smoke: launch refused: {json.dumps(launched)[:500]}", file=sys.stderr)
         return 2
     run_id = launched["run"]["runId"]
-    _say(f"launched run {run_id} of {job} ({len(assets)} assets); waiting")
+    what = f"{len(assets)} assets" if assets else "op job, whole"
+    _say(f"launched run {run_id} of {job} ({what}); waiting")
 
     run = None
     last_status = None
@@ -161,5 +180,8 @@ def container_main(payload_b64):
             + (f"; not materialized: {', '.join(missing)}" if missing else "")
         )
         return 1
+    if not assets:
+        _say(f"PASSED: run {run_id} of op job {job} ended SUCCESS")
+        return 0
     _say(f"PASSED: run {run_id} materialized all {len(assets)} assets")
     return 0

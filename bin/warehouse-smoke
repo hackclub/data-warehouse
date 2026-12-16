@@ -16,6 +16,11 @@
         A targeted subset run, for a fix to one asset: name the asset(s) and the
         scheduled job that already selects them.
 
+    bin/warehouse-smoke --reason "why" run --job warehouse_access_reconcile_job
+        One whole run of an op job (no assets) on the allow-list in
+        _warehouse_smoke_container.OP_JOBS. --asset is refused for it, and it
+        passes when the run ends SUCCESS.
+
 The run is launched as a subset of a scheduled job, so it carries that job's
 orpheus/serial-job tag and Dagster queues it behind any run of the same job rather
 than syncing the same assets twice at once. It reaches Dagster through the app
@@ -56,9 +61,16 @@ def parse_asset(text: str) -> tuple[str, ...]:
 
 
 def selection(job: str | None, assets: list[str]) -> tuple[str, list[tuple[str, ...]]]:
+    if job in container.OP_JOBS:
+        if assets:
+            raise Refused(f"{job} is an op job with no assets: drop --asset")
+        return job, []
     if not assets:
         if job and job != container.SMOKE_JOB:
-            raise Refused("--job needs --asset; the default smoke runs on " + container.SMOKE_JOB)
+            raise Refused(
+                "--job needs --asset; the default smoke runs on " + container.SMOKE_JOB
+                + "; op jobs that run whole: " + ", ".join(container.OP_JOBS)
+            )
         return container.SMOKE_JOB, list(container.SMOKE_ASSETS)
     if not job:
         raise Refused("--asset needs --job: the scheduled job that already selects those assets")
@@ -66,6 +78,8 @@ def selection(job: str | None, assets: list[str]) -> tuple[str, list[tuple[str, 
 
 
 def describe(job: str, assets: list[tuple[str, ...]]) -> str:
+    if not assets:
+        return f"job: {job}\n  (op job: the whole job, no assets; passes when the run ends SUCCESS)"
     lines = [f"job: {job}"]
     for path in assets:
         key = "/".join(path)
@@ -93,7 +107,7 @@ def run(job: str, assets: list[tuple[str, ...]], reason: str, timeout_minutes: f
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Verify a deploy with one small Dagster run.",
-        usage='warehouse-smoke plan | warehouse-smoke --reason "<why>" run [--job J --asset a/b ...]',
+        usage='warehouse-smoke plan | warehouse-smoke --reason "<why>" run [--job J --asset a/b ... | --job OP_JOB]',
     )
     parser.add_argument("--reason", help="why this run is needed (required for run)")
     parser.add_argument("command", choices=["plan", "run"])

@@ -79,7 +79,7 @@ class FakeDagster:
                     data = {"launchRun": fake.launch_reply}
                 else:
                     status = fake.statuses.pop(0) if len(fake.statuses) > 1 else fake.statuses[0]
-                    selected = body and fake.requests[0]["variables"]["params"]["selector"]["assetSelection"]
+                    selected = fake.requests[0]["variables"]["params"]["selector"].get("assetSelection", [])
                     paths = fake.materialized if fake.materialized is not None else [a["path"] for a in selected]
                     data = {
                         "runOrError": {
@@ -176,6 +176,12 @@ def test_plan_prints_the_engines_and_touches_nothing(host):
         (["run"], "--reason is required"),
         (["--reason", "x", "run", "--asset", "a/b"], "--asset needs --job"),
         (["--reason", "x", "run", "--job", "materialize_all_assets_job"], "--job needs --asset"),
+        (["--reason", "x", "run", "--job", "warehouse_reader_grant_drift_job"], "--job needs --asset"),
+        (["plan", "--job", "materialize_all_assets_job"], "--job needs --asset"),
+        (
+            ["--reason", "x", "run", "--job", "warehouse_access_reconcile_job", "--asset", "a"],
+            "op job with no assets: drop --asset",
+        ),
         (["--reason", "x", "run", "--job", "j", "--asset", "a//b"], "is not an asset key"),
         (["--reason", "x", "run", "--timeout-minutes", "999"], "--timeout-minutes"),
     ],
@@ -247,6 +253,61 @@ def test_time_limit_leaves_the_run_running_and_exits_3(host, dagster):
 def test_refuses_when_the_app_container_is_not_unique(host):
     result = host.run("--reason", "x", "run", STUB_CONTAINERS=f"{APP_CONTAINER}-1,{APP_CONTAINER}-2")
     assert result.returncode == 2 and "expected one running container" in result.stderr
+
+
+OP_JOB = "warehouse_access_reconcile_job"
+
+
+def test_plan_of_an_op_job_touches_nothing(host):
+    result = host.run("plan", "--job", OP_JOB)
+    assert result.returncode == 0, result.stderr
+    assert f"job: {OP_JOB}" in result.stdout and "op job: the whole job, no assets" in result.stdout
+    assert host.logged() == ""
+
+
+def test_op_job_launches_whole_without_asset_selection_and_passes_on_success(host, dagster):
+    result = host.run("--reason", "access reconcile check", "run", "--job", OP_JOB, *FAST)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"PASSED: run run-1 of op job {OP_JOB} ended SUCCESS" in result.stdout
+    launch = dagster.requests[0]["variables"]["params"]
+    assert launch["selector"] == {
+        "repositoryLocationName": "orpheus_engine",
+        "repositoryName": "__repository__",
+        "jobName": OP_JOB,
+    }
+    # The reason is kept; the job's own serial tag applies because nothing overrides it.
+    assert launch["executionMetadata"]["tags"] == [{"key": "orpheus/smoke-reason", "value": "access-reconcile-check"}]
+    assert sum(line.startswith("ssh fake-relay ") for line in host.logged().splitlines()) == 1
+
+
+def test_op_job_fails_when_the_run_fails(host, dagster):
+    dagster.statuses = ["STARTED", "FAILURE"]
+    result = host.run("--reason", "x", "run", "--job", OP_JOB, *FAST)
+    assert result.returncode == 1
+    assert "ended FAILURE" in result.stdout
+
+
+def test_container_refuses_an_unlisted_op_job_and_assets_on_an_op_job(dagster, monkeypatch):
+    import base64
+
+    monkeypatch.setattr(smoke, "GRAPHQL_URL", dagster.url)
+    for job, assets in (("materialize_all_assets_job", []), (OP_JOB, [["a"]])):
+        payload = {"job": job, "assets": assets, "reason": "x", "timeout_seconds": 5, "poll_seconds": 2}
+        assert smoke.container_main(base64.b64encode(json.dumps(payload).encode()).decode()) == 2
+    assert dagster.requests == []
+    assert "assetSelection" not in smoke.launch_params(OP_JOB, [], "x")["selector"]
+    assert smoke.launch_params("j", [("a", "b")], "x")["selector"]["assetSelection"] == [{"path": ["a", "b"]}]
+
+
+def test_allowed_op_jobs_are_real_op_jobs_with_a_serial_tag():
+    from orpheus_engine.definitions import defs
+
+    repo = defs.get_repository_def()
+    for name in smoke.OP_JOBS:
+        job = repo.get_job(name)
+        assert not job.asset_layer.selected_asset_keys, name
+        assert job.tags.get("orpheus/serial-job") == name
+        assert job.tags.get("dagster/max_retries") == "0"
 
 
 def test_graphql_documents_match_dagsters_schema():
