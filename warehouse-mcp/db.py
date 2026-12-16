@@ -757,6 +757,28 @@ def _is_distinct_from(tokens: list, from_idx: int) -> bool:
     return False
 
 
+def _consume_join_start(tokens: list, i: int) -> Optional[int]:
+    """If ``tokens[i:]`` begins an actual JOIN keyword sequence, return the index after ``JOIN``.
+
+    Matches ``JOIN``, ``(INNER|CROSS) JOIN``, ``(LEFT|RIGHT|FULL) [OUTER] JOIN``,
+    and ``NATURAL [INNER|LEFT|RIGHT|FULL] [OUTER] JOIN``. Never matches bare
+    ``left(...)`` / ``right(...)`` function calls inside a JOIN ``ON`` expression.
+    """
+    n = len(tokens)
+    j = i
+    if j < n and tokens[j] == ('word', 'natural'):
+        j += 1
+    if j < n and tokens[j][0] == 'word' and tokens[j][1] in ('inner', 'cross'):
+        j += 1
+    elif j < n and tokens[j][0] == 'word' and tokens[j][1] in ('left', 'right', 'full'):
+        j += 1
+        if j < n and tokens[j] == ('word', 'outer'):
+            j += 1
+    if j < n and tokens[j] == ('word', 'join'):
+        return j + 1
+    return None
+
+
 def _matching_paren(tokens: list, open_idx: int) -> Optional[int]:
     """Index of the ')' matching '(' at ``open_idx``, or None if unbalanced."""
     depth = 0
@@ -901,7 +923,12 @@ def _from_non_call_indices(tokens: list, offset: int = 0) -> set[int]:
             mode = 'other'
             i += 1
             continue
-        if (kind == 'word' and text in _JOIN_START_KEYWORDS) or (kind == 'punct' and text == ','):
+        join_end = _consume_join_start(tokens, i)
+        if join_end is not None:
+            mode = 'from_expect'
+            i = join_end
+            continue
+        if (kind, text) == ('punct', ','):
             mode = 'from_expect'
             i += 1
             continue
@@ -911,6 +938,9 @@ def _from_non_call_indices(tokens: list, offset: int = 0) -> set[int]:
             continue
 
         if mode == 'from_expect':
+            if kind == 'word' and text in ('lateral', 'only'):
+                i += 1
+                continue
             if kind in ('word', 'quoted'):
                 # Never treat an unquoted reserved/expression keyword as a table name.
                 if kind == 'word' and text in _FROM_RESERVED_TABLE_KEYWORDS:
@@ -1006,6 +1036,8 @@ def _from_non_call_indices(tokens: list, offset: int = 0) -> set[int]:
                 mode = 'from_after_alias'
                 i += 1
                 continue
+            # Any other token (e.g. an operator such as || or =) ends alias position.
+            mode = 'from_after_alias'
             i += 1
             continue
 

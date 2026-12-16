@@ -121,6 +121,10 @@ def test_plain_reads_of_allowed_schemas_pass(sql):
     # Excluded pg_catalog functions (loread, system_user).
     "SELECT loread(0, 1)",
     "SELECT system_user()",
+    # left()/right() inside JOIN ON must not be misread as LEFT/RIGHT JOIN.
+    "SELECT 'x' FROM (SELECT 'a' s) q JOIN (SELECT 'y' t) r ON left(s, 0) || util_schema_markdown(s) = 'x'",
+    "SELECT 'x' FROM (SELECT 'a' s) q JOIN (SELECT 'y' t) r ON right(s, 0) || util_schema_markdown(s) = 'x'",
+    "SELECT 'x' FROM (SELECT 'a' s) q JOIN (SELECT 'y' t) r ON q.s = r.t || left(s, 1) || util_schema_markdown(s)",
 ])
 def test_session_catalog_and_text_execution_escapes_are_refused(sql):
     with pytest.raises(SQLValidationError):

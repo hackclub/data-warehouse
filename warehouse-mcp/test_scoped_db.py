@@ -508,6 +508,9 @@ def test_public_helper_function_cannot_leak_closed_schema_tables(wh, monkeypatch
                     f"SELECT 1 FROM (SELECT '{BETA}' s) q WHERE true IS NOT DISTINCT FROM NOT leak_schema_tables(s)::bool",
                     f"SELECT 1 FROM (SELECT '{BETA}' s) q ORDER BY 1 IS DISTINCT FROM CASE leak_schema_tables(s) WHEN '{BETA}.t' THEN 1 END",
                     f"SELECT (SELECT 1 IS DISTINCT FROM CASE leak_schema_tables(s) WHEN '{BETA}.t' THEN 1 END) FROM (SELECT '{BETA}' s) q",
+                    f"SELECT 'ORACLE_HIT' AS r FROM (SELECT '{BETA}' s) q JOIN (SELECT 'y' t) r ON left(s, 0) || leak_schema_tables(s) = '{BETA}.t'",
+                    f"SELECT 'ORACLE_HIT' AS r FROM (SELECT '{BETA}' s) q JOIN (SELECT 'y' t) r ON right(s, 0) || leak_schema_tables(s) = '{BETA}.t'",
+                    f"SELECT 'ORACLE_HIT' AS r FROM (SELECT '{BETA}' s) q JOIN (SELECT 'y' t) r ON q.s = r.t || left(s, 1) || leak_schema_tables(s)",
                 ):
                     replies.append((sql, (await server.call_tool("query", {"sql": sql}))[0].text))
             finally:
