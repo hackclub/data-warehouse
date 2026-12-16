@@ -166,7 +166,7 @@ def test_session_catalog_and_text_execution_escapes_are_refused(sql):
     "SELECT * FROM warehouse.finance_2026.major_gifts",
     "SELECT finance_2026.f()",
     "SELECT * FROM review.t",
-    "SELECT * FROM _fivetran_log.t",
+    "SELECT * FROM loops_staging.t",
     "SELECT * FROM ops_metabase_uploads.t",
 ])
 def test_schemas_outside_the_scope_read_as_not_found(sql):
