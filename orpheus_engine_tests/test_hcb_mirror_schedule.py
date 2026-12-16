@@ -94,11 +94,19 @@ REVIEWED_OP_JOBS = {
     "warehouse_secret_column_purge_job",
     # Reads Dagster and the warehouse read-only; writes only ops.warehouse_integrity_alerts.
     "warehouse_integrity_monitor_job",
+    # Changes only roles and grants on base_orchard_*, base_airtable_* and
+    # marts_timeline, and writes only ops.warehouse_access_*.
+    "warehouse_access_reconcile_job",
 }
 # Sensors reviewed for which jobs they launch:
 # - orchard_data_sync_sensor -> orchard_data_sync_job (writes only base_orchard_* and ops.orchard_*)
 # - airtable_hot_sync_sensor -> airtable_hot_sync_job (writes only base_airtable_* and ops.airtable_*)
-REVIEWED_SENSORS = {"orchard_data_sync_sensor", "airtable_hot_sync_sensor"}
+# - warehouse_access_after_permission_sync_sensor -> warehouse_access_reconcile_job (above)
+REVIEWED_SENSORS = {
+    "orchard_data_sync_sensor",
+    "airtable_hot_sync_sensor",
+    "warehouse_access_after_permission_sync_sensor",
+}
 
 
 def test_no_other_job_in_the_code_location_selects_the_hcb_mirror():
@@ -121,7 +129,11 @@ def test_no_other_job_in_the_code_location_selects_the_hcb_mirror():
     assert {s.name for s in sensors} == REVIEWED_SENSORS
     for sensor in sensors:
         for job in sensor.jobs:
-            assert HCB_KEY not in job.selection.resolve(graph, allow_missing=True), sensor.name
+            selection = getattr(job, "selection", None)
+            if selection is None:  # an op job, reviewed in REVIEWED_OP_JOBS
+                assert job.name in REVIEWED_OP_JOBS, sensor.name
+                continue
+            assert HCB_KEY not in selection.resolve(graph, allow_missing=True), sensor.name
     # The all-assets job lost it in the same change, so the two never overlap.
     assert HCB_KEY not in schedules.materialize_all_assets_job.selection.resolve(
         graph, allow_missing=True
