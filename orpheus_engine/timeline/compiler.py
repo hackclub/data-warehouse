@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
 from typing import Any, Iterable
 
 from .adapters import FAMILIES
@@ -133,13 +132,6 @@ def resolve(plan: Plan, live: dict[str, dict[str, str]]) -> dict[str, dict[str, 
 
 
 # SQL generation
-
-
-@dataclass(frozen=True)
-class Compiled:
-    program: str
-    gates: tuple[str, ...]  # relation_ready(...) calls
-    blocks: tuple[str, ...]  # one SELECT (with its adapter WITH) per source
 
 
 def _column_type(source: Source, column: str, fingerprints: dict[str, dict[str, Any]]) -> str:

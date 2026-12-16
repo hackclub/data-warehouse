@@ -19,7 +19,7 @@ import re
 from typing import Any, Callable, Iterable
 
 from . import compiler
-from .spec import PROGRAM_RE, SCHEMA_RE, TABLE_RE, Plan, SpecError, plan as plan_spec, sha256
+from .spec import SCHEMA_RE, TABLE_RE, Plan, SpecError, plan as plan_spec, sha256
 
 MAPPINGS_TABLE = "ops.timeline_mappings"
 HISTORY_TABLE = "ops.timeline_mapping_history"
@@ -416,9 +416,3 @@ def pending(conn: Any, *, schema: str | None = None, table: str | None = None,
         counts[item["status"]] = counts.get(item["status"], 0) + 1
     return {"count": len(items), "status_counts": counts, "schemas": schemas,
             "items": items[:MAX_PENDING_ITEMS], "truncated": truncated}
-
-
-def program_name(value: Any) -> str:
-    if not isinstance(value, str) or not PROGRAM_RE.match(value):
-        raise SpecError("program must be lowercase letters, digits and _")
-    return value

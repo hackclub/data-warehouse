@@ -271,6 +271,13 @@ def test_pending_detects_orchard_airtable_and_derived_drift(client, keys, pg):
              "ALTER TABLE base_orchard_ari.\"Review\" ALTER COLUMN decision TYPE text;"
              "ALTER TABLE base_airtable_ysws_macondo.ysws_project_submission "
              "ADD COLUMN automation_ysws_record_id text;")
+        # Leave only the macondo mapping, compiled, for the tests that follow.
+        with closing(psycopg2.connect(pg.url(OPS_ROLE, OPS_PASSWORD))) as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"DELETE FROM {manage.MAPPINGS_TABLE} WHERE program = 'demo'")
+                manage.recompile(cur, manage.active_entries(cur))
+            conn.commit()
+        pg.q("DROP SCHEMA derived_demo CASCADE")
 
 
 def test_ops_login_still_has_only_its_grants(pg):

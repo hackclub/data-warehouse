@@ -34,10 +34,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "validate":
-            plan = spec.plan(spec.loads(args.mapping.read_text()))
+            doc = spec.loads(args.mapping.read_text())
+            plan = spec.plan(doc)
             print(json.dumps({"program": plan.program, "kinds": list(plan.kinds),
                               "relations": list(plan.relations()),
-                              "spec_sha256": spec.sha256(spec.loads(args.mapping.read_text()))}, indent=2))
+                              "spec_sha256": spec.sha256(doc)}, indent=2))
         elif args.command == "convert-legacy":
             print(json.dumps(spec.from_legacy(spec.loads(args.legacy.read_text())), indent=2, sort_keys=True))
         else:
