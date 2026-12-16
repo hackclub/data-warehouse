@@ -209,7 +209,9 @@ def test_oauth_approval_token_exchange_and_audit(auth_database, monkeypatch):
             """, (invited_email,)).fetchone() == (1,)
 
         assert client.post("/admin", data={"action": "approve", "subject": "member"}).status_code == 403
-        assert client.post("/admin", data={"action": "approve", "subject": "member"}, headers=headers).status_code == 303
+        # Full access: this test's queries run on the full login (scoped ones are in test_scoped_*.py).
+        assert client.post("/admin", data={"action": "approve", "subject": "member", "access_level": "full"},
+                           headers=headers).status_code == 303
 
         completed = finish(start(), "member", user_email)
         assert completed.status_code == 303
@@ -376,6 +378,7 @@ def test_auth_migrations_adopt_existing_schema_and_are_idempotent(auth_database)
                 "0002_email_invites.sql",
                 "0003_refresh_tokens.sql",
                 "0004_refresh_token_ttl_90d.sql",
+                "0005_access_levels.sql",
             ]
             assert await apply_auth_migrations(conn) == expected
             assert await apply_auth_migrations(conn) == []

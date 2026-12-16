@@ -25,17 +25,23 @@ flagging any that are stale, paused or of unknown freshness.
 The views and status tables are readable by the tool's login
 (pg_read_all_data). Every lookup is read-only and best-effort: if one fails,
 the reply says freshness could not be checked rather than failing the query.
+
+For a scoped caller (scoped.py) the plan is made as their role, and only
+tables in their scope are reported: a view that reads another schema with its
+owner's rights never names that schema. Notes that name a schema outside the
+scope lose the name.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
 
 import psycopg
 
-from db import is_hidden_schema
+from db import is_hidden_schema, is_visible_schema, redact_for_caller
+from scoped import current_scope
 
 # How long the freshness lookup may take, at most, after the query itself.
 LOOKUP_SECONDS = 5.0
@@ -167,6 +173,7 @@ def _skipped_schema(schema: str) -> bool:
         lowered in SYSTEM_SCHEMAS
         or lowered.startswith(("pg_temp_", "pg_toast_temp_"))
         or is_hidden_schema(schema)
+        or not is_visible_schema(schema)
     )
 
 
@@ -368,6 +375,7 @@ async def lookup_freshness(
     airtable_rows = await _native_rows(db, AIRTABLE_TABLES_SQL, airtable)
     orchard_rows = await _native_rows(db, ORCHARD_TABLES_SQL, orchard)
     sources, checked_at = resolve_sources(relations, schema_rows, [*airtable_rows, *orchard_rows])
+    sources = [replace(source, note=redact_for_caller(source.note)) for source in sources]
     return FreshnessReport(sources, checked_at)
 
 
@@ -429,10 +437,11 @@ def _sort_key(source: SourceFreshness):
 
 def format_freshness(report: FreshnessReport) -> str:
     """The "Data freshness" section of a query reply."""
+    # Scoped callers cannot read marts_ops, so their reply does not point there.
+    scoped = current_scope() is not None
     if report.unavailable:
-        return (
-            f"Data freshness: not checked ({report.unavailable}). "
-            "marts_ops.mirror_freshness shows when each schema last synced."
+        return f"Data freshness: not checked ({report.unavailable})." + (
+            "" if scoped else " marts_ops.mirror_freshness shows when each schema last synced."
         )
     sources = sorted(report.sources, key=_sort_key)
     if not sources:
@@ -474,7 +483,7 @@ def format_freshness(report: FreshnessReport) -> str:
             "derived_* tables are what the marts_* views read; their time is the dbt "
             "model's last build, not when its own sources synced."
         )
-    if flagged:
+    if flagged and not scoped:
         lines.append(
             "Details: marts_ops.mirror_freshness (per schema) and marts_ops.asset_freshness "
             "(per asset)."

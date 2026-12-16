@@ -13,6 +13,7 @@ import time
 import unicodedata
 from typing import List, Dict, Any, Optional
 import psycopg
+from psycopg import sql as pgsql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
@@ -23,9 +24,30 @@ from discovery import (
 from superseded import (
     REPLACEMENT_HOLDS_DATA_STATUSES,
     SUPERSEDED_SCHEMAS_SQL,
+    VERDICT_NEEDS_REVIEW,
     OrphanEvidence,
     OrphanSchema,
     classify as classify_orphan,
+)
+from scoped import (
+    DENIED_NO_ROLE,
+    DENIED_NOT_CONFIGURED,
+    DENIED_NOT_SET_UP,
+    DENIED_STALE,
+    PERSON_SCHEMA_RE,
+    PERSON_SCHEMAS_TABLE,
+    RECONCILE_MAX_AGE_SECONDS,
+    ROLE_RE,
+    RUNS_TABLE,
+    SCOPE_CACHE_SECONDS,
+    SHARED_SCHEMAS,
+    ScopedAccess,
+    ScopedAccessDenied,
+    ScopedNotPermitted,
+    current_scope,
+    normalize_email,
+    redact_schema_names,
+    role_name_for,
 )
 
 # How long the orphaned-Orchard-copy verdicts are reused before the check runs
@@ -136,6 +158,25 @@ HIDDEN_SCHEMAS = frozenset({"ops", "ops_metabase_uploads", "private", "internal"
 def is_hidden_schema(schema_name: str) -> bool:
     """True for a hidden internal schema (compared case-insensitively)."""
     return (schema_name or "").lower() in HIDDEN_SCHEMAS
+
+
+def is_visible_schema(schema_name: str) -> bool:
+    """True if the current caller may see ``schema_name`` at all.
+
+    Hidden schemas never; for a scoped caller (scoped.current_scope()), only the
+    schemas in their scope, matched exactly as Postgres matches names.
+    """
+    if is_hidden_schema(schema_name):
+        return False
+    scope = current_scope()
+    return scope is None or schema_name in scope.schemas
+
+
+def redact_for_caller(text: Optional[str]) -> Optional[str]:
+    """Server-written ``text`` with names of schemas the caller may not see replaced."""
+    if current_scope() is None:
+        return text
+    return redact_schema_names(text, is_visible_schema)
 
 
 def filter_schemas(
@@ -341,6 +382,10 @@ class _LexResult:
         self.names = []         # every identifier, resolved the way PostgreSQL resolves it
         self.unicode_escape = False  # U&'...' or U&"..." (escapes can spell any name)
         self.parameter = False  # $1, $2, ...
+        # Every token in order, as (kind, text): "word" (an unquoted identifier or
+        # keyword, folded to lower case), "quoted" (a quoted identifier, exact),
+        # "string", "number", "parameter" or "punct" (one character).
+        self.tokens = []
 
 
 def _downcase_identifier(word: str) -> str:
@@ -411,12 +456,14 @@ def _lex(sql: str) -> _LexResult:
         if ch == "'":
             i = _skip_quoted(sql, i, "'", backslash_escapes=False)
             result.append(" '' ")
+            lex.tokens.append(("string", ""))
             continue
 
         # Quoted identifier: "..." (the name is the exact content, "" -> ")
         if ch == '"':
             j = _skip_quoted(sql, i, '"', backslash_escapes=False)
             lex.names.append(sql[i + 1:j - 1].replace('""', '"'))
+            lex.tokens.append(("quoted", lex.names[-1]))
             result.append(' _ident_ ')
             i = j
             continue
@@ -432,6 +479,7 @@ def _lex(sql: str) -> _LexResult:
                 tag = sql[i:j + 1]
                 end_pos = sql.find(tag, j + 1)
                 result.append(" '' ")
+                lex.tokens.append(("string", ""))
                 # Unterminated: PostgreSQL rejects the whole query.
                 i = n if end_pos == -1 else end_pos + len(tag)
                 continue
@@ -441,9 +489,11 @@ def _lex(sql: str) -> _LexResult:
                     j += 1
                 lex.parameter = True
                 result.append(sql[i:j])
+                lex.tokens.append(("parameter", sql[i:j]))
                 i = j
                 continue
             result.append(ch)
+            lex.tokens.append(("punct", ch))
             i += 1
             continue
 
@@ -452,6 +502,7 @@ def _lex(sql: str) -> _LexResult:
             if ch in 'Ee' and nxt == "'":
                 i = _skip_quoted(sql, i + 1, "'", backslash_escapes=True)
                 result.append(" '' ")
+                lex.tokens.append(("string", ""))
                 continue
             # Unicode escapes U&'...' / U&"...": a prefix only at token start.
             if ch in 'Uu' and nxt == '&' and i + 2 < n and sql[i + 2] in '\'"':
@@ -463,6 +514,7 @@ def _lex(sql: str) -> _LexResult:
                 j += 1
             word = sql[i:j]
             lex.names.append(_downcase_identifier(word))
+            lex.tokens.append(("word", lex.names[-1]))
             result.append(word)
             i = j
             continue
@@ -478,10 +530,13 @@ def _lex(sql: str) -> _LexResult:
             ):
                 j += 1
             result.append(sql[i:j])
+            lex.tokens.append(("number", sql[i:j]))
             i = j
             continue
 
         result.append(ch)
+        if not ch.isspace():
+            lex.tokens.append(("punct", ch))
         i += 1
 
     return lex
@@ -621,6 +676,85 @@ def leading_statement_keyword(sql: str) -> Optional[str]:
     return None
 
 
+# --- The stricter guard for scoped callers ------------------------------------------------
+#
+# A scoped caller's query runs as their wh_u_ role, so Postgres decides what it
+# reads. These checks add what privileges cannot: no session or role change, no
+# SQL run from text, no catalog reads (the catalog is readable by every role and
+# names every schema), and a reference to a schema outside the scope reads the
+# same as one that does not exist. Every check depends only on the query text,
+# never on what exists, so the guard itself answers no question about the catalog.
+
+SCOPED_STATEMENTS = frozenset({'select', 'with', 'values', 'table'})
+# Unquoted, these are commands, wherever they appear. Quote a column of that name.
+SCOPED_FORBIDDEN_WORDS = frozenset({
+    'set', 'reset', 'show', 'do', 'copy', 'explain', 'listen', 'notify', 'load',
+    'discard', 'call', 'prepare', 'execute', 'deallocate', 'declare',
+})
+# Names a scoped query may not use, quoted or not, besides FORBIDDEN_FUNCTIONS and
+# every pg_* name (catalog tables, views and functions) or to_reg* function.
+SCOPED_FORBIDDEN_NAMES = frozenset({
+    'information_schema',
+    # Object-identifier types: a cast turns a name into an OID or back.
+    'regclass', 'regnamespace', 'regrole', 'regproc', 'regprocedure', 'regoper',
+    'regoperator', 'regtype', 'regconfig', 'regdictionary', 'regcollation',
+    # Functions that look objects up by name or OID without the privileges a read needs.
+    'obj_description', 'col_description', 'shobj_description', 'format_type',
+    'row_security_active', 'nextval', 'currval', 'setval', 'lastval',
+})
+_PRIVILEGE_FUNCTION = re.compile(r"^has_[a-z_]*privilege$")
+# A qualifier with one of these shapes names a schema; outside the scope it is refused.
+SCOPED_SCHEMA_SHAPED = re.compile(r"^(base|marts|derived|ops|pg)_|^(ops|private|internal|public)$")
+
+
+def _scoped_forbidden_name(name: str) -> bool:
+    low = name.lower()
+    return (
+        low in FORBIDDEN_FUNCTIONS
+        or low in SCOPED_FORBIDDEN_NAMES
+        or low.startswith(('pg_', 'to_reg'))
+        or bool(_PRIVILEGE_FUNCTION.match(low))
+    )
+
+
+def validate_scoped_sql(sql: str, allowed_schemas: frozenset) -> None:
+    """Refuse what a scoped caller's query may not do (on top of validate_sql).
+
+    Raises SQLValidationError for a forbidden statement, word or name, and
+    ScopedNotPermitted for a schema outside ``allowed_schemas``.
+    """
+    validate_sql(sql)
+    tokens = _lex(sql).tokens
+    first = next((text for kind, text in tokens if not (kind == 'punct' and text == '(')), None)
+    if first not in SCOPED_STATEMENTS:
+        raise SQLValidationError(
+            "Scoped access runs only SELECT, WITH, VALUES or TABLE queries"
+        )
+    semicolons = [i for i, (kind, text) in enumerate(tokens) if kind == 'punct' and text == ';']
+    if semicolons and (len(semicolons) > 1 or semicolons[0] != len(tokens) - 1):
+        raise SQLValidationError("Only one SQL statement is allowed per query")
+    for kind, text in tokens:
+        if kind == 'word' and text in SCOPED_FORBIDDEN_WORDS:
+            raise SQLValidationError(
+                f"Scoped access does not allow {text.upper()} (to use a column with that"
+                f' name, double-quote it: "{text}")'
+            )
+        if kind in ('word', 'quoted') and _scoped_forbidden_name(text):
+            raise SQLValidationError(
+                f"Scoped access cannot read the system catalog or look objects up by name: "
+                f"{text}. Use list_schemas, list_tables, list_columns and search_catalog."
+            )
+    # Every name before a "." (schema.table, schema.function(), alias.column): one
+    # shaped like a schema must be in the scope.
+    for i, (kind, text) in enumerate(tokens[:-1]):
+        if kind not in ('word', 'quoted') or tokens[i + 1] != ('punct', '.'):
+            continue
+        if text in allowed_schemas:
+            continue
+        if SCOPED_SCHEMA_SHAPED.search(text.lower()):
+            raise ScopedNotPermitted()
+
+
 def _forbidden_statement(word: str) -> SQLValidationError:
     if word in PROCEDURAL_BLOCK_STATEMENTS:
         return SQLValidationError(
@@ -754,6 +888,20 @@ def get_connection_url() -> str:
     return url
 
 
+# Where hc_warehouse_mcp_scoped logs in. scripts/provision_warehouse_mcp_scoped_login.py
+# writes the second name; either works. Never the full login's URL.
+SCOPED_URL_ENV_VARS = ("WAREHOUSE_SCOPED_URL", "WAREHOUSE_MCP_SCOPED_URL")
+
+
+def get_scoped_connection_url() -> Optional[str]:
+    """The scoped login's URL, or None when it is not configured (scoped callers are refused)."""
+    for name in SCOPED_URL_ENV_VARS:
+        url = (os.environ.get(name) or "").strip()
+        if url:
+            return url
+    return None
+
+
 def make_readonly_url(url: str) -> str:
     """Enable read-only by default while preserving existing connection settings."""
     settings = conninfo_to_dict(url)
@@ -806,6 +954,16 @@ async def reset_session(conn: psycopg.AsyncConnection) -> None:
     """
     await conn.execute("RESET ALL")
     await conn.execute("SELECT pg_catalog.pg_advisory_unlock_all()")
+
+
+async def reset_scoped_session(conn: psycopg.AsyncConnection) -> None:
+    """The scoped pool's reset: as reset_session, and back to the login's own role.
+
+    Queries only ever SET LOCAL ROLE inside a rolled-back transaction, so this is
+    a second line: no connection goes back to the pool as a person's role.
+    """
+    await conn.execute("RESET ROLE")
+    await reset_session(conn)
 
 
 MAX_PG_IDENT_BYTES = 63  # PostgreSQL NAMEDATALEN - 1
@@ -904,6 +1062,27 @@ def like_pattern(text: str, contains: bool = True) -> str:
     return f"%{escaped}%" if contains else f"{escaped}%"
 
 
+def _privilege_role() -> Optional[str]:
+    """The role whose privileges catalog queries check: the scoped caller's, or None (the login's)."""
+    scope = current_scope()
+    return scope.role_name if scope is not None else None
+
+
+def _scoped_orphan(orphan: OrphanSchema) -> OrphanSchema:
+    """``orphan`` for a scoped caller: a verdict that names a schema they may not see loses the name."""
+    names = [orphan.replacement or "", *orphan.reasons]
+    if all(redact_for_caller(text) == text for text in names):
+        return orphan
+    return OrphanSchema(
+        schema_name=orphan.schema_name,
+        verdict=VERDICT_NEEDS_REVIEW,
+        replacement=None,
+        database_ids=orphan.database_ids,
+        relation_count=orphan.relation_count,
+        reasons=("no sync updates it any more",),
+    )
+
+
 class ColumnListResult(tuple):
     """2-tuple ``(columns, total)`` carrying the table's comment and optional
     Orchard/Airtable table status metadata."""
@@ -938,6 +1117,20 @@ class Database:
         self._pool: Optional[AsyncConnectionPool] = None
         self._orphans: Optional[Dict[str, OrphanSchema]] = None
         self._orphans_loaded_at = 0.0
+        # hc_warehouse_mcp_scoped: runs scoped callers' SQL as their wh_u_ role.
+        self._scoped_pool: Optional[AsyncConnectionPool] = None
+        # unconfigured (no URL), checking, ok, refused (the login can read too much) or error.
+        self._scoped_status = "unconfigured"
+        self._scoped_lock = asyncio.Lock()
+        # email -> (monotonic time read, ScopedAccess); and (time read, seconds the
+        # newest successful reconcile has left before it is stale).
+        self._scopes: Dict[str, tuple[float, ScopedAccess]] = {}
+        self._reconcile: Optional[tuple[float, float]] = None
+
+    @property
+    def scoped_status(self) -> str:
+        """The scoped pool's state, for /health and the startup log (no secrets)."""
+        return self._scoped_status
 
     async def open(self) -> None:
         """Open the connection pool."""
@@ -968,12 +1161,186 @@ class Database:
             },
         )
         await self._pool.open()
+        await self._open_scoped_pool()
+
+    async def _open_scoped_pool(self) -> None:
+        """Open the scoped login's pool if it is configured, and check the login.
+
+        Without a URL, scoped callers are refused: their SQL never falls back to
+        the full login. A failed check (unreachable now) is retried on the next
+        scoped call; a login that can read too much is refused for good.
+        """
+        url = get_scoped_connection_url()
+        if not url:
+            self._scoped_status = "unconfigured"
+            logger.warning(
+                "Scoped warehouse access is not configured (%s is unset); scoped callers "
+                "will be refused", SCOPED_URL_ENV_VARS[0],
+            )
+            return
+        self._scoped_pool = AsyncConnectionPool(
+            conninfo=make_readonly_url(url),
+            min_size=1,
+            max_size=5,
+            open=False,
+            check=AsyncConnectionPool.check_connection,
+            max_idle=300.0,
+            max_lifetime=1800.0,
+            reset=reset_scoped_session,
+            kwargs={
+                "autocommit": True,
+                "row_factory": dict_row,
+                "connect_timeout": 10,
+                **KEEPALIVE_KWARGS,
+            },
+        )
+        await self._scoped_pool.open()
+        self._scoped_status = "checking"
+        try:
+            await self._check_scoped_login()
+        except Exception as e:  # noqa: BLE001 - startup goes on; scoped callers wait
+            logger.warning("Scoped warehouse login check failed (%s); will retry", type(e).__name__)
+
+    async def _check_scoped_login(self) -> None:
+        """Make sure the scoped login reads nothing as itself; sets scoped_status."""
+        async with self._scoped_lock:
+            if self._scoped_status in ("ok", "refused") or self._scoped_pool is None:
+                return
+            try:
+                async with self._scoped_pool.connection(timeout=POOL_ACQUIRE_TIMEOUT_SECONDS) as conn:
+                    row = await (await conn.execute("""
+                        SELECT r.rolname, r.rolinherit, r.rolsuper, r.rolbypassrls,
+                               pg_catalog.pg_has_role(r.oid, 'pg_read_all_data', 'MEMBER') AS reads_all
+                        FROM pg_catalog.pg_roles r WHERE r.rolname = current_user
+                    """)).fetchone()
+            except Exception:
+                self._scoped_status = "error"
+                raise
+            problems = [
+                problem for problem, bad in (
+                    ("it inherits its roles' privileges (it must be NOINHERIT)", row["rolinherit"]),
+                    ("it is a superuser", row["rolsuper"]),
+                    ("it bypasses row-level security", row["rolbypassrls"]),
+                    ("it can read all data", row["reads_all"]),
+                ) if bad
+            ]
+            if problems:
+                self._scoped_status = "refused"
+                logger.error(
+                    "Scoped warehouse login %s refused: %s. Scoped callers will be refused.",
+                    row["rolname"], "; ".join(problems),
+                )
+                return
+            self._scoped_status = "ok"
+            logger.info("Scoped warehouse pool ready (login %s)", row["rolname"])
 
     async def close(self) -> None:
-        """Close the connection pool."""
+        """Close the connection pools."""
         if self._pool is not None:
             await self._pool.close()
             self._pool = None
+        if self._scoped_pool is not None:
+            await self._scoped_pool.close()
+            self._scoped_pool = None
+
+    async def _require_scoped_pool(self) -> AsyncConnectionPool:
+        """The checked scoped pool, or ScopedAccessDenied. Never the full login's pool."""
+        if self._scoped_pool is None or self._scoped_status == "unconfigured":
+            raise ScopedAccessDenied(DENIED_NOT_CONFIGURED)
+        if self._scoped_status != "ok":
+            try:
+                await self._check_scoped_login()
+            except Exception:  # noqa: BLE001 - logged by the caller's outcome
+                logger.warning("Scoped warehouse login is unreachable", exc_info=True)
+        if self._scoped_status != "ok":
+            raise ScopedAccessDenied(DENIED_NOT_CONFIGURED)
+        return self._scoped_pool
+
+    async def resolve_scope(self, email: str) -> ScopedAccess:
+        """The role and schemas a scoped caller with ``email`` reads, or ScopedAccessDenied.
+
+        Refused when the scoped login is not configured, when the newest successful
+        warehouse_access reconcile is older than RECONCILE_MAX_AGE_SECONDS, and when
+        the person has no row in ops.warehouse_access_person_schemas or no role.
+        The schemas are the row's base_orchard_* and base_airtable_* schemas plus
+        the shared ones (marts_timeline), each only if it exists and the role has
+        USAGE on it. Read with the full login; reused for SCOPE_CACHE_SECONDS.
+        """
+        await self._require_scoped_pool()
+        await self._require_fresh_reconcile()
+        key = normalize_email(email)
+        now = time.monotonic()
+        cached = self._scopes.get(key)
+        if cached is not None and now - cached[0] < SCOPE_CACHE_SECONDS:
+            return cached[1]
+        expected_role = role_name_for(key)
+        try:
+            rows, _ = await self._run(
+                f"""
+                SELECT p.role_name, p.allowed_schemas,
+                       pg_catalog.to_regrole(p.role_name) IS NOT NULL AS role_exists
+                FROM {PERSON_SCHEMAS_TABLE} p
+                WHERE p.principal_email = %s
+                """,
+                (key,), 2,
+            )
+        except (
+            psycopg.errors.UndefinedTable,
+            psycopg.errors.InvalidSchemaName,
+            psycopg.errors.InsufficientPrivilege,
+        ):
+            raise ScopedAccessDenied(DENIED_NOT_SET_UP) from None
+        if len(rows) != 1 or not rows[0]["role_exists"]:
+            raise ScopedAccessDenied(DENIED_NO_ROLE)
+        role = rows[0]["role_name"]
+        if role != expected_role or not ROLE_RE.match(role):
+            logger.error("ops.warehouse_access_person_schemas has an unexpected role for a person")
+            raise ScopedAccessDenied(DENIED_NO_ROLE)
+        candidates = sorted(
+            {s for s in rows[0]["allowed_schemas"] or () if PERSON_SCHEMA_RE.match(s or "")}
+            | set(SHARED_SCHEMAS)
+        )
+        usable, _ = await self._run(
+            """
+            SELECT n.nspname
+            FROM pg_catalog.pg_namespace n
+            WHERE n.nspname = ANY(%s::text[])
+              AND pg_catalog.has_schema_privilege(%s::name, n.oid, 'USAGE')
+            ORDER BY n.nspname
+            """,
+            (candidates, role), len(candidates) + 1,
+        )
+        scope = ScopedAccess(role, frozenset(
+            row["nspname"] for row in usable if not is_hidden_schema(row["nspname"])
+        ))
+        self._scopes[key] = (now, scope)
+        return scope
+
+    async def _require_fresh_reconcile(self) -> None:
+        """ScopedAccessDenied unless a reconcile succeeded in the last RECONCILE_MAX_AGE_SECONDS."""
+        now = time.monotonic()
+        if self._reconcile is None or now - self._reconcile[0] >= SCOPE_CACHE_SECONDS:
+            try:
+                rows, _ = await self._run(
+                    f"""
+                    SELECT EXTRACT(EPOCH FROM (now() - max(finished_at)))::float8 AS age_seconds
+                    FROM {RUNS_TABLE}
+                    WHERE status = 'success' AND finished_at IS NOT NULL
+                    """,
+                    None, 1,
+                )
+            except (
+                psycopg.errors.UndefinedTable,
+                psycopg.errors.InvalidSchemaName,
+                psycopg.errors.InsufficientPrivilege,
+            ):
+                raise ScopedAccessDenied(DENIED_NOT_SET_UP) from None
+            age = rows[0]["age_seconds"] if rows else None
+            left = -1.0 if age is None else RECONCILE_MAX_AGE_SECONDS - float(age)
+            self._reconcile = (now, left)
+        read_at, left = self._reconcile
+        if left - (now - read_at) <= 0:
+            raise ScopedAccessDenied(DENIED_STALE)
 
     async def check_auth_database_isolation(self) -> None:
         """Require the warehouse connection to use a different database."""
@@ -1004,11 +1371,19 @@ class Database:
             QueryRows: (rows as list of dicts, column names), with ``truncated``
             set when the query had more than ``max_rows`` rows.
 
+        Under a scope (scoped.use_scope), the query also passes validate_scoped_sql
+        and runs on the scoped login as the caller's wh_u_ role.
+
         Raises:
             SQLValidationError: If SQL contains forbidden statements
+            ScopedNotPermitted: A scoped query names a schema outside the scope
+            ScopedAccessDenied: A scoped query with no scoped login to run on
         """
+        scope = current_scope()
         # Validate user SQL before execution
         validate_sql(sql)
+        if scope is not None:
+            validate_scoped_sql(sql, scope.schemas)
 
         # Prefix SQL with single-line user attribution comment so Postgres
         # logs user=, client=, the caller comment, and the SQL on one line.
@@ -1017,8 +1392,10 @@ class Database:
             sql = f"{_format_attribution_comment(firstname, lastname)} {sql}"
             # Re-validate the final SQL text sent to PostgreSQL (defense in depth).
             validate_sql(sql)
+            if scope is not None:
+                validate_scoped_sql(sql, scope.schemas)
 
-        return await self._run(sql, None, max_rows)
+        return await self._run(sql, None, max_rows, scope=scope)
 
     async def execute_query_with_params(
         self,
@@ -1028,6 +1405,9 @@ class Database:
     ) -> QueryRows:
         """
         Execute a parameterized read-only SQL query and return results.
+
+        For the server's own catalog and status queries: always the full login,
+        whatever the caller's scope. Filter what it returns for the caller.
 
         Args:
             sql: The SQL query with %s placeholders
@@ -1052,7 +1432,12 @@ class Database:
         validated as execute_query validates it; queries that are themselves
         EXPLAIN or SHOW have no plan to read, so they return None.
         """
+        scope = current_scope()
         validate_sql(sql)
+        if scope is not None:
+            # Planned as the caller's role. The plan can still name tables a view
+            # reads with its owner's rights: freshness.py drops those.
+            validate_scoped_sql(sql, scope.schemas)
         if leading_statement_keyword(sql) not in ('SELECT', 'WITH', 'VALUES', 'TABLE'):
             return None
         explain = f"EXPLAIN (VERBOSE, FORMAT JSON) {sql}"
@@ -1060,7 +1445,7 @@ class Database:
             firstname, lastname = user_info
             explain = f"{_format_attribution_comment(firstname, lastname)} {explain}"
         validate_sql(explain)
-        rows, columns = await self._run(explain, None, 1)
+        rows, columns = await self._run(explain, None, 1, scope=scope)
         if not rows or not columns:
             return None
         plan = rows[0][columns[0]]
@@ -1071,6 +1456,8 @@ class Database:
         sql: str,
         params: Optional[tuple],
         max_rows: int,
+        *,
+        scope: Optional[ScopedAccess] = None,
     ) -> QueryRows:
         """
         Acquire a pooled connection and run a read-only query, retrying on a
@@ -1088,7 +1475,12 @@ class Database:
         for this transaction only, so PostgreSQL cancels a slow query itself
         (QueryCanceled, LockNotAvailable); QueryTimeout is raised if there is no
         time left to start, or the server never answers.
+
+        With ``scope``, the query runs on the scoped login's pool as
+        ``scope.role_name`` (ScopedAccessDenied if that pool is not usable), never
+        on the full login's.
         """
+        pool = self._pool if scope is None else await self._require_scoped_pool()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + QUERY_DEADLINE_SECONDS
         outer = _query_deadline.get()
@@ -1104,7 +1496,8 @@ class Database:
             try:
                 async with asyncio.timeout(remaining + CLIENT_TIMEOUT_GRACE_SECONDS):
                     return await self._run_once(
-                        sql, params, max_rows, deadline=deadline, loop=loop
+                        sql, params, max_rows, deadline=deadline, loop=loop,
+                        pool=pool, scope=scope,
                     )
             except TimeoutError as e:
                 if isinstance(e, QueryTimeout):
@@ -1137,14 +1530,26 @@ class Database:
         *,
         deadline: float,
         loop: asyncio.AbstractEventLoop,
+        pool: Optional[AsyncConnectionPool] = None,
+        scope: Optional[ScopedAccess] = None,
     ) -> QueryRows:
         """One attempt of _run on one pooled connection."""
+        pool = pool or self._pool
         acquire = min(POOL_ACQUIRE_TIMEOUT_SECONDS, max(deadline - loop.time(), 0.1))
-        async with self._pool.connection(timeout=acquire) as conn:
+        async with pool.connection(timeout=acquire) as conn:
             # READ ONLY, and always rolled back: anything the query
             # changes in the session (SET, set_config) is undone.
             async with conn.transaction(force_rollback=True):
                 await conn.execute("SET TRANSACTION READ ONLY")
+                if scope is not None:
+                    # The caller's own role for this transaction only; the
+                    # scoped login reads nothing as itself (NOINHERIT).
+                    await conn.execute(
+                        pgsql.SQL("SET LOCAL ROLE {}").format(pgsql.Identifier(scope.role_name))
+                    )
+                    who = await (await conn.execute("SELECT current_user AS who")).fetchone()
+                    if who is None or who["who"] != scope.role_name:
+                        raise RuntimeError("a scoped query did not run as the caller's role")
                 # This transaction's limits: what is left of the deadline,
                 # capped, so PostgreSQL cancels the query before the deadline.
                 remaining = deadline - loop.time()
@@ -1196,7 +1601,7 @@ class Database:
             ORDER BY target_schema, sync_status
         """
         try:
-            rows, _ = await self.execute_query(status_sql)
+            rows, _ = await self._run(status_sql, None, MAX_RESULT_ROWS)
         except (
             psycopg.errors.UndefinedTable,
             psycopg.errors.InvalidSchemaName,
@@ -1207,7 +1612,7 @@ class Database:
         counts_by_schema: dict[str, dict[str, int]] = {}
         for row in rows:
             schema = row["target_schema"]
-            if schema in materialized_schemas or is_hidden_schema(schema):
+            if schema in materialized_schemas or not is_visible_schema(schema):
                 continue
             counts_by_schema.setdefault(schema, {})[row["sync_status"]] = int(row["cnt"])
         return [
@@ -1237,7 +1642,18 @@ class Database:
 
         Cached for ORPHAN_CACHE_SECONDS. Empty if the Orchard sync's tables are
         missing or unreadable, or the check fails: then every schema is listed as before.
+        A scoped caller gets only the copies they may see, and a verdict that names
+        a schema they may not see comes back without that name.
         """
+        orphans = await self._all_orphan_orchard_schemas()
+        if current_scope() is None:
+            return orphans
+        return {
+            name: _scoped_orphan(orphan)
+            for name, orphan in orphans.items() if is_visible_schema(name)
+        }
+
+    async def _all_orphan_orchard_schemas(self) -> Dict[str, OrphanSchema]:
         now = time.monotonic()
         if self._orphans is not None and now - self._orphans_loaded_at < ORPHAN_CACHE_SECONDS:
             return self._orphans
@@ -1288,7 +1704,7 @@ class Database:
               AND s.schema_name NOT LIKE 'pg_toast_temp_%'
             ORDER BY s.schema_name
         """
-        rows, _ = await self.execute_query(sql)
+        rows, _ = await self._run(sql, None, MAX_RESULT_ROWS)
         orphans = await self.orphan_orchard_schemas()
         materialized = [
             SchemaEntry(
@@ -1297,7 +1713,7 @@ class Database:
                 orphan=orphans.get(row["schema_name"]),
             )
             for row in rows
-            if not is_hidden_schema(row["schema_name"])
+            if is_visible_schema(row["schema_name"])
         ]
         unmaterialized = await self._fetch_unmaterialized_orchard_schemas(
             {entry.name for entry in materialized}
@@ -1340,6 +1756,8 @@ class Database:
         table_name: str,
     ) -> Optional[Dict[str, Any]]:
         """Query ``ops.orchard_sync_table_status`` for one table, degrading cleanly if absent."""
+        if not is_visible_schema(schema_name):
+            return None
         status_sql = """
             SELECT source_schema,
                    table_name,
@@ -1371,6 +1789,8 @@ class Database:
 
     async def _fetch_orchard_table_statuses(self, schema_name: str) -> list[dict[str, Any]]:
         """Query ``ops.orchard_sync_table_status`` for ``schema_name``, degrading cleanly if absent."""
+        if not is_visible_schema(schema_name):
+            return []
         status_sql = """
             SELECT source_schema,
                    table_name,
@@ -1420,6 +1840,8 @@ class Database:
         table_name: str,
     ) -> Optional[Dict[str, Any]]:
         """Query ``ops.airtable_sync_table_status`` joined with ``ops.airtable_sync_state``, degrading cleanly."""
+        if not is_visible_schema(schema_name):
+            return None
         status_sql = """
             SELECT s.base_id,
                    s.table_id,
@@ -1452,6 +1874,8 @@ class Database:
 
     async def _fetch_airtable_table_statuses(self, schema_name: str) -> list[dict[str, Any]]:
         """Query ``ops.airtable_sync_table_status`` for ``schema_name``, degrading cleanly if absent."""
+        if not is_visible_schema(schema_name):
+            return []
         status_sql = """
             SELECT s.base_id,
                    s.table_id,
@@ -1526,7 +1950,7 @@ class Database:
         # Validate schema name format
         if not re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', schema_name):
             raise ValueError(f"Invalid schema name: {schema_name}")
-        if is_hidden_schema(schema_name):
+        if not is_visible_schema(schema_name):
             return f"Schema '{schema_name}' not found or has no tables."
 
         # Get all tables and views in schema, with their comments. Views are
@@ -1542,9 +1966,12 @@ class Database:
             JOIN pg_catalog.pg_class c
               ON c.relnamespace = n.oid AND c.relname = t.table_name
             WHERE t.table_schema = %s AND t.table_type IN ('BASE TABLE', 'VIEW')
+              AND pg_catalog.has_table_privilege(COALESCE(%s::name, current_user), c.oid, 'SELECT')
             ORDER BY t.table_name
         """
-        tables, _ = await self.execute_query_with_params(tables_sql, (schema_name,))
+        tables, _ = await self.execute_query_with_params(
+            tables_sql, (schema_name, _privilege_role())
+        )
         orchard_statuses = await self._fetch_orchard_table_statuses(schema_name)
         status_by_wh_table = {
             row["warehouse_table_name"]: row for row in orchard_statuses
@@ -1649,7 +2076,7 @@ class Database:
                     else:
                         table_block += "(no rows)\n"
                 except Exception as e:
-                    table_block += f"(error reading samples: {str(e)[:50]})\n"
+                    table_block += f"(error reading samples: {redact_for_caller(str(e)[:50])})\n"
 
             # Check if adding this table would exceed budget
             block_size = len(table_block.encode('utf-8'))
@@ -1713,8 +2140,20 @@ class Database:
             raise ValueError(f"Invalid schema name: {schema_name}")
         _validate_table_name(table_name)
         search = _validate_search(search)
-        if is_hidden_schema(schema_name):
+        if not is_visible_schema(schema_name):
             return ColumnListResult([], 0)
+        if current_scope() is not None:
+            readable, _ = await self.execute_query_with_params(
+                """
+                SELECT 1 AS readable FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = %s AND c.relname = %s
+                  AND pg_catalog.has_table_privilege(%s::name, c.oid, 'SELECT')
+                """,
+                (schema_name, table_name, _privilege_role()),
+            )
+            if not readable:
+                return ColumnListResult([], 0)
         pattern = like_pattern(search) if search else None
 
         # The comment is found by the table's oid and the column's attnum (ordinal_position).
@@ -1800,8 +2239,9 @@ class Database:
         """
         if not re.match(r'^[a-zA-Z_][a-zA-Z0-9_]*$', schema_name):
             raise ValueError(f"Invalid schema name: {schema_name}")
-        if is_hidden_schema(schema_name):
+        if not is_visible_schema(schema_name):
             return None
+        role = _privilege_role()
         sql = f"""
             SELECT c.relname AS table_name,
                    c.relkind::text AS kind,
@@ -1814,17 +2254,18 @@ class Database:
             WHERE n.nspname = %s
               AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
               AND NOT c.relispartition
-              AND pg_catalog.has_table_privilege(c.oid, 'SELECT')
+              AND pg_catalog.has_table_privilege(COALESCE(%s::name, current_user), c.oid, 'SELECT')
             ORDER BY c.relname
         """
         exists_sql = """
             SELECT 1 AS present FROM pg_catalog.pg_namespace
-            WHERE nspname = %s AND pg_catalog.has_schema_privilege(oid, 'USAGE')
+            WHERE nspname = %s
+              AND pg_catalog.has_schema_privilege(COALESCE(%s::name, current_user), oid, 'USAGE')
         """
-        present, _ = await self.execute_query_with_params(exists_sql, (schema_name,))
+        present, _ = await self.execute_query_with_params(exists_sql, (schema_name, role))
         if not present:
             return None
-        rows, _ = await self.execute_query_with_params(sql, (schema_name,), max_rows=SEARCH_FETCH_LIMIT)
+        rows, _ = await self.execute_query_with_params(sql, (schema_name, role), max_rows=SEARCH_FETCH_LIMIT)
         return rows
 
     async def search_catalog(
@@ -1864,8 +2305,9 @@ class Database:
             raise ValueError("prefix must be a string")
         if not isinstance(include_dlt, bool):
             raise ValueError("include_dlt must be true or false")
-        if schema_name is not None and is_hidden_schema(schema_name):
+        if schema_name is not None and not is_visible_schema(schema_name):
             return {"tables": [], "table_total": 0, "columns": [], "column_total": 0}
+        scope = current_scope()
 
         terms = search_terms(search)
         params = {
@@ -1891,6 +2333,9 @@ class Database:
             "dlt_columns": sorted(DLT_COLUMNS),
             "catalog_schemas": sorted(CATALOG_SCHEMAS),
             "fetch_limit": fetch_limit,
+            # A scoped caller searches only their schemas, with their role's privileges.
+            "allowed": sorted(scope.schemas) if scope is not None else None,
+            "role": _privilege_role(),
         }
         scope = """
             c.relkind IN ('r', 'p', 'v', 'm', 'f')
@@ -1901,8 +2346,9 @@ class Database:
             AND (%(schema)s::text IS NULL OR n.nspname = %(schema)s)
             AND (%(prefix)s::text IS NULL OR n.nspname ILIKE %(prefix)s)
             AND (%(include_dlt)s OR c.relname NOT LIKE '\\_dlt\\_%%')
-            AND pg_catalog.has_schema_privilege(n.oid, 'USAGE')
-            AND pg_catalog.has_table_privilege(c.oid, 'SELECT')
+            AND (%(allowed)s::text[] IS NULL OR n.nspname = ANY(%(allowed)s::text[]))
+            AND pg_catalog.has_schema_privilege(COALESCE(%(role)s::name, current_user), n.oid, 'USAGE')
+            AND pg_catalog.has_table_privilege(COALESCE(%(role)s::name, current_user), c.oid, 'SELECT')
         """
         # Coarse rank in SQL so the fetched rows are the best ones; server.py refines it.
         schema_tier = """

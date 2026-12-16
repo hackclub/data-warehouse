@@ -167,6 +167,10 @@ class _LexResult:
         self.names = []         # every identifier, resolved the way PostgreSQL resolves it
         self.unicode_escape = False  # U&'...' or U&"..." (escapes can spell any name)
         self.parameter = False  # $1, $2, ...
+        # Every token in order, as (kind, text): "word" (an unquoted identifier or
+        # keyword, folded to lower case), "quoted" (a quoted identifier, exact),
+        # "string", "number", "parameter" or "punct" (one character).
+        self.tokens = []
 
 
 def _downcase_identifier(word: str) -> str:
@@ -237,12 +241,14 @@ def _lex(sql: str) -> _LexResult:
         if ch == "'":
             i = _skip_quoted(sql, i, "'", backslash_escapes=False)
             result.append(" '' ")
+            lex.tokens.append(("string", ""))
             continue
 
         # Quoted identifier: "..." (the name is the exact content, "" -> ")
         if ch == '"':
             j = _skip_quoted(sql, i, '"', backslash_escapes=False)
             lex.names.append(sql[i + 1:j - 1].replace('""', '"'))
+            lex.tokens.append(("quoted", lex.names[-1]))
             result.append(' _ident_ ')
             i = j
             continue
@@ -258,6 +264,7 @@ def _lex(sql: str) -> _LexResult:
                 tag = sql[i:j + 1]
                 end_pos = sql.find(tag, j + 1)
                 result.append(" '' ")
+                lex.tokens.append(("string", ""))
                 # Unterminated: PostgreSQL rejects the whole query.
                 i = n if end_pos == -1 else end_pos + len(tag)
                 continue
@@ -267,9 +274,11 @@ def _lex(sql: str) -> _LexResult:
                     j += 1
                 lex.parameter = True
                 result.append(sql[i:j])
+                lex.tokens.append(("parameter", sql[i:j]))
                 i = j
                 continue
             result.append(ch)
+            lex.tokens.append(("punct", ch))
             i += 1
             continue
 
@@ -278,6 +287,7 @@ def _lex(sql: str) -> _LexResult:
             if ch in 'Ee' and nxt == "'":
                 i = _skip_quoted(sql, i + 1, "'", backslash_escapes=True)
                 result.append(" '' ")
+                lex.tokens.append(("string", ""))
                 continue
             # Unicode escapes U&'...' / U&"...": a prefix only at token start.
             if ch in 'Uu' and nxt == '&' and i + 2 < n and sql[i + 2] in '\'"':
@@ -289,6 +299,7 @@ def _lex(sql: str) -> _LexResult:
                 j += 1
             word = sql[i:j]
             lex.names.append(_downcase_identifier(word))
+            lex.tokens.append(("word", lex.names[-1]))
             result.append(word)
             i = j
             continue
@@ -304,10 +315,13 @@ def _lex(sql: str) -> _LexResult:
             ):
                 j += 1
             result.append(sql[i:j])
+            lex.tokens.append(("number", sql[i:j]))
             i = j
             continue
 
         result.append(ch)
+        if not ch.isspace():
+            lex.tokens.append(("punct", ch))
         i += 1
 
     return lex

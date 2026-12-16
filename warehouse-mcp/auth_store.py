@@ -11,6 +11,9 @@ from psycopg_pool import AsyncConnectionPool
 from migrate import apply_auth_migrations
 
 REFRESH_REUSE_GRACE_SECONDS = 90
+# mcp_auth.users.access_level and email_invites.access_level (scoped.py).
+ACCESS_LEVELS = ("scoped", "full")
+DEFAULT_ACCESS_LEVEL = "scoped"
 
 
 def digest(value: str) -> str:
@@ -109,16 +112,20 @@ class AuthStore:
             else:
                 if not (admin or user["approved"]):
                     invited = await (await conn.execute("""
-                        DELETE FROM mcp_auth.email_invites WHERE email = %s RETURNING email
+                        DELETE FROM mcp_auth.email_invites WHERE email = %s
+                        RETURNING email, access_level
                     """, (identity["email"],))).fetchone()
                     if not invited:
                         return False
                     await conn.execute("""
-                        UPDATE mcp_auth.users SET approved = true WHERE subject = %s
-                    """, (user["subject"],))
+                        UPDATE mcp_auth.users SET approved = true, access_level = %(level)s,
+                            access_epoch = access_epoch + (access_level <> %(level)s)::int
+                        WHERE subject = %(subject)s
+                    """, {"level": invited["access_level"], "subject": user["subject"]})
                     await self.write_audit(conn, {
                         "event": "mcp_email_invite_redeemed",
                         "caller_subject": user["subject"], "caller_email": identity["email"],
+                        "access_level": invited["access_level"],
                     })
                 await conn.execute("""
                     INSERT INTO mcp_auth.codes
@@ -217,12 +224,17 @@ class AuthStore:
         return await self.session_user_by_hash(digest(token), purpose, resource)
 
     async def session_user_by_hash(self, token_hash, purpose, resource):
+        """The session's user, with ``effective_access_level``: superadmins are always full."""
         return await self.fetch("""
-            SELECT u.* FROM mcp_auth.sessions s JOIN mcp_auth.users u USING (subject)
-            WHERE s.token_hash = %s AND s.purpose = %s AND s.resource = %s
+            SELECT u.*,
+                   CASE WHEN u.email = ANY(%(admins)s) THEN 'full' ELSE u.access_level END
+                       AS effective_access_level
+            FROM mcp_auth.sessions s JOIN mcp_auth.users u USING (subject)
+            WHERE s.token_hash = %(token)s AND s.purpose = %(purpose)s AND s.resource = %(resource)s
                 AND s.expires_at > now()
-                AND (u.email = ANY(%s) OR (s.purpose = 'mcp' AND u.approved))
-        """, (token_hash, purpose, resource, self._superadmin_email_list))
+                AND (u.email = ANY(%(admins)s) OR (s.purpose = 'mcp' AND u.approved))
+        """, {"token": token_hash, "purpose": purpose, "resource": resource,
+              "admins": self._superadmin_email_list})
 
     async def users(self):
         async with self.pool.connection() as conn:
@@ -233,7 +245,7 @@ class AuthStore:
     async def email_invites(self):
         async with self.pool.connection() as conn:
             return await (await conn.execute("""
-                SELECT email FROM mcp_auth.email_invites ORDER BY email
+                SELECT email, access_level FROM mcp_auth.email_invites ORDER BY email
             """)).fetchall()
 
     @staticmethod
@@ -260,17 +272,33 @@ class AuthStore:
         """, (digest(token),))).fetchone()
         return actor if session else None
 
-    async def set_access(self, token, resource, subject, approved):
+    async def _lock_user(self, conn, subject):
+        """An account other than a superadmin, locked for this transaction; None if absent."""
+        return await (await conn.execute("""
+            SELECT email, access_level, access_epoch FROM mcp_auth.users
+            WHERE subject = %s AND email <> ALL(%s) FOR UPDATE
+        """, (subject, self._superadmin_email_list))).fetchone()
+
+    async def set_access(self, token, resource, subject, approved, access_level=None):
+        """Approve or revoke an account; approving may also set its access level.
+
+        Approving without a level keeps the account's own (scoped for a new account).
+        """
+        if access_level is not None and access_level not in ACCESS_LEVELS:
+            raise ValueError("access_level must be scoped or full")
         async with self.pool.connection() as conn:
             actor = await self.lock_admin(conn, token, resource)
             if not actor:
                 return False
-            user = await (await conn.execute("""
-                UPDATE mcp_auth.users SET approved = %s WHERE subject = %s AND email <> ALL(%s)
-                RETURNING email
-            """, (approved, subject, self._superadmin_email_list))).fetchone()
+            user = await self._lock_user(conn, subject)
             if not user:
                 return True
+            level = access_level if approved and access_level else user["access_level"]
+            epoch = user["access_epoch"] + (level != user["access_level"])
+            await conn.execute("""
+                UPDATE mcp_auth.users SET approved = %s, access_level = %s, access_epoch = %s
+                WHERE subject = %s
+            """, (approved, level, epoch, subject))
             if not approved:
                 await self.revoke_credentials(conn, subject)
             await conn.execute("DELETE FROM mcp_auth.email_invites WHERE email = %s", (user["email"],))
@@ -278,29 +306,62 @@ class AuthStore:
                 "event": "mcp_access_changed", "caller_subject": actor["subject"],
                 "caller_email": actor["email"], "target_subject": subject,
                 "target_email": user["email"], "approved": approved,
+                "access_level": level, "access_epoch": epoch,
             }
+            if level != user["access_level"]:
+                record["access_level_from"] = user["access_level"]
             await self.write_audit(conn, record)
         return True
 
-    async def set_email_invite(self, token, resource, email, invited):
+    async def set_access_level(self, token, resource, subject, access_level):
+        """Change an account's access level; a change bumps access_epoch and is audited."""
+        if access_level not in ACCESS_LEVELS:
+            raise ValueError("access_level must be scoped or full")
+        async with self.pool.connection() as conn:
+            actor = await self.lock_admin(conn, token, resource)
+            if not actor:
+                return False
+            user = await self._lock_user(conn, subject)
+            if not user or user["access_level"] == access_level:
+                return True
+            epoch = user["access_epoch"] + 1
+            await conn.execute("""
+                UPDATE mcp_auth.users SET access_level = %s, access_epoch = %s WHERE subject = %s
+            """, (access_level, epoch, subject))
+            await self.write_audit(conn, {
+                "event": "mcp_access_level_changed", "caller_subject": actor["subject"],
+                "caller_email": actor["email"], "target_subject": subject,
+                "target_email": user["email"], "access_level_from": user["access_level"],
+                "access_level": access_level, "access_epoch": epoch,
+            })
+        return True
+
+    async def set_email_invite(self, token, resource, email, invited, access_level=DEFAULT_ACCESS_LEVEL):
+        if access_level not in ACCESS_LEVELS:
+            raise ValueError("access_level must be scoped or full")
         async with self.pool.connection() as conn:
             actor = await self.lock_admin(conn, token, resource)
             if not actor:
                 return False
             if invited:
+                # Inviting again with another level changes the invitation's level.
                 changed = await conn.execute("""
-                    INSERT INTO mcp_auth.email_invites (email)
-                    SELECT %s WHERE %s <> ALL(%s)
-                        AND NOT EXISTS (SELECT 1 FROM mcp_auth.users WHERE email = %s)
-                    ON CONFLICT DO NOTHING
-                """, (email, email, self._superadmin_email_list, email))
+                    INSERT INTO mcp_auth.email_invites (email, access_level)
+                    SELECT %(email)s, %(level)s WHERE %(email)s <> ALL(%(admins)s)
+                        AND NOT EXISTS (SELECT 1 FROM mcp_auth.users WHERE email = %(email)s)
+                    ON CONFLICT (email) DO UPDATE SET access_level = EXCLUDED.access_level
+                        WHERE mcp_auth.email_invites.access_level <> EXCLUDED.access_level
+                """, {"email": email, "level": access_level, "admins": self._superadmin_email_list})
             else:
                 changed = await conn.execute("DELETE FROM mcp_auth.email_invites WHERE email = %s", (email,))
             if changed.rowcount:
-                await self.write_audit(conn, {
+                record = {
                     "event": "mcp_email_invite_changed", "caller_subject": actor["subject"],
                     "caller_email": actor["email"], "target_email": email, "invited": invited,
-                })
+                }
+                if invited:
+                    record["access_level"] = access_level
+                await self.write_audit(conn, record)
         return True
 
     @staticmethod

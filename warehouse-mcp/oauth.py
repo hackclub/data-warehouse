@@ -15,7 +15,7 @@ import jwt
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from auth_store import AuthStore, digest, normalize_superadmin_emails
+from auth_store import ACCESS_LEVELS, DEFAULT_ACCESS_LEVEL, AuthStore, digest, normalize_superadmin_emails
 
 logger = logging.getLogger(__name__)
 ISSUER = "https://auth.hackclub.com"
@@ -25,6 +25,10 @@ PUBLIC_CLIENT_ID = re.compile(r"[A-Za-z0-9_-]{32}")
 VERIFIER = re.compile(r"[A-Za-z0-9._~-]{43,128}")
 CHALLENGE = re.compile(r"[A-Za-z0-9_-]{43}")
 NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+ACCESS_LEVEL_LABELS = {
+    "scoped": "Scoped (only the Orchard databases and Airtable bases they can open)",
+    "full": "Full access",
+}
 
 
 def pkce(verifier: str) -> str:
@@ -70,6 +74,23 @@ def page(title, content, status=200):
             "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; form-action 'self'",
         },
     )
+
+
+def access_level_select(selected=DEFAULT_ACCESS_LEVEL):
+    options = "".join(
+        f'<option value="{level}"{" selected" if level == selected else ""}>'
+        f"{escape(ACCESS_LEVEL_LABELS[level])}</option>"
+        for level in ACCESS_LEVELS
+    )
+    return f'<select name="access_level" aria-label="Access level">{options}</select>'
+
+
+def access_level_param(params, default=None):
+    """The access_level form field: scoped or full, ``default`` when absent."""
+    level = params.get("access_level", default)
+    if level is not None and level not in ACCESS_LEVELS:
+        raise InvalidRequest
+    return level
 
 
 def error(code, status=400):
@@ -402,9 +423,18 @@ class OAuth:
                     return page("Invalid email", '<p>Enter an email address. <a href="/admin">Back to access</a>.</p>', 400)
                 allowed = await self.store.set_email_invite(
                     token, self.origin, email, action == "invite_email",
+                    access_level_param(params, DEFAULT_ACCESS_LEVEL),
                 )
             elif action in {"approve", "revoke"} and params.get("subject"):
-                allowed = await self.store.set_access(token, self.origin, params["subject"], action == "approve")
+                allowed = await self.store.set_access(
+                    token, self.origin, params["subject"], action == "approve",
+                    access_level_param(params) if action == "approve" else None,
+                )
+            elif action == "set_access_level" and params.get("subject"):
+                level = access_level_param(params)
+                if level is None:
+                    raise InvalidRequest
+                allowed = await self.store.set_access_level(token, self.origin, params["subject"], level)
             else:
                 raise InvalidRequest
             if not allowed:
@@ -415,18 +445,26 @@ class OAuth:
                         'value="login">Sign in with Hack Club</button></form>')
         rows = []
         for user in await self.store.users():
-            action = "revoke" if user["approved"] else "approve"
-            status = "Approved" if user["approved"] else "No access"
-            rows.append(f'<li>{escape(user["email"])} · {escape(user["subject"])} · {status}'
-                        '<form method="post">'
-                        f'<input type="hidden" name="subject" value="{escape(user["subject"])}">'
-                        f'<button name="action" value="{action}">{action.title()}</button>'
-                        "</form></li>")
+            subject = escape(user["subject"])
+            level = user["access_level"]
+            hidden = f'<input type="hidden" name="subject" value="{subject}">'
+            if user["approved"]:
+                status = f"Approved · {escape(ACCESS_LEVEL_LABELS[level])}"
+                access = (f'<form method="post">{hidden}'
+                          '<button name="action" value="revoke">Revoke</button></form>'
+                          f'<form method="post">{hidden}{access_level_select(level)}'
+                          '<button name="action" value="set_access_level">Change access</button></form>')
+            else:
+                status = "No access"
+                access = (f'<form method="post">{hidden}{access_level_select(level)}'
+                          '<button name="action" value="approve">Approve</button></form>')
+            rows.append(f'<li>{escape(user["email"])} · {subject} · {status}{access}</li>')
         invitations = []
         for invite in await self.store.email_invites():
             email = escape(invite["email"])
+            label = escape(ACCESS_LEVEL_LABELS[invite["access_level"]])
             invitations.append(
-                f'<li><form method="post">{email}'
+                f'<li><form method="post">{email} · {label}'
                 f'<input type="hidden" name="email" value="{email}">'
                 '<button name="action" value="remove_invite">Remove invitation</button></form></li>'
             )
@@ -435,7 +473,10 @@ class OAuth:
             '<form method="post"><button name="action" value="logout">Sign out</button></form>'
             '<h2>Invite by email</h2><p>Access is granted when the person signs in through their MCP '
             'client with this verified Hack Club Auth email.</p>'
+            '<p>Scoped access reads only the Orchard databases and Airtable bases the person '
+            'can open there, plus the program timeline. Full access reads the whole warehouse.</p>'
             '<form method="post"><label>Email <input type="email" name="email" required maxlength="254"></label>'
+            f'{access_level_select()}'
             '<button name="action" value="invite_email">Invite</button></form>'
             '<h2>Pending invitations</h2>'
             + ("<ul>" + "".join(invitations) + "</ul>" if invitations else "<p>No pending invitations.</p>")

@@ -51,8 +51,21 @@ from db import (
     get_database,
     group_schemas,
     init_database,
+    is_hidden_schema,
+    is_visible_schema,
     query_deadline,
     query_time_left,
+)
+from scoped import (
+    ACCESS_FULL,
+    ACCESS_SCOPED,
+    NOT_PERMITTED_SQLSTATES,
+    SCOPED_NOT_FOUND,
+    ScopedAccessDenied,
+    ScopedNotPermitted,
+    current_scope,
+    redact_schema_names,
+    use_scope,
 )
 from discovery import (
     SEARCH_DEFAULT_LIMIT,
@@ -109,6 +122,29 @@ def _token_fingerprint(token: str) -> str:
     return digest(token)[:12]
 
 
+def _access_level(identity: dict[str, Any] | None) -> str:
+    """The caller's effective access level: full or scoped.
+
+    No identity means no authentication at all (local runs and tests), which has
+    always been full access. An identity without a recognised level is scoped.
+    """
+    if identity is None:
+        return ACCESS_FULL
+    return ACCESS_FULL if identity.get("effective_access_level") == ACCESS_FULL else ACCESS_SCOPED
+
+
+def _cache_access_key(identity: dict[str, Any] | None) -> tuple | None:
+    """What a cached result is bound to besides the subject (cache.AccessKey)."""
+    if identity is None:
+        return None
+    scope = current_scope()
+    return (
+        _access_level(identity),
+        identity.get("access_epoch"),
+        scope.fingerprint if scope is not None else None,
+    )
+
+
 def _format_caller(user_info: tuple[str, str] | None) -> str:
     if not user_info:
         return "unknown"
@@ -129,6 +165,8 @@ async def _emit_audit_log(
     error: str | None = None,
     event: str = "mcp_tool_call",
     request_id: str | None = None,
+    access_level: str | None = None,
+    scoped_role: str | None = None,
 ) -> None:
     record: dict[str, Any] = {
         "event": event,
@@ -145,6 +183,11 @@ async def _emit_audit_log(
     if identity:
         record["caller_subject"] = identity["subject"]
         record["caller_email"] = identity["email"]
+    if access_level is not None:
+        record["access_level"] = access_level
+    if scoped_role is not None:
+        # wh_u_ and a hash of the email: never the email itself.
+        record["scoped_role"] = scoped_role
     if tool == "query" and isinstance(arguments.get("sql"), str):
         sql = arguments["sql"]
         record["sql"] = sql[:AUDIT_SQL_MAX_CHARS]
@@ -202,6 +245,16 @@ FRESHNESS_HINT = (
     "marts_ops.mirror_freshness (one row per schema: status, last_synced_at, "
     "age_hours, is_stale) or marts_ops.asset_freshness (one row per asset). It shows "
     "sync time only: incremental mirrors may keep rows deleted at the source."
+)
+# For scoped callers, who cannot read the marts_ops freshness views.
+SCOPED_FRESHNESS_HINT = (
+    "Every query reply has a 'Data freshness' section: when each table the query "
+    "read last synced, flagging stale, paused or unknown ones even when the query "
+    "succeeds. Pass that on when you report results."
+)
+SCOPED_ACCESS_NOTE = (
+    "Your access is scoped: you see only the Orchard databases and Airtable bases you "
+    "can open there, plus marts_timeline. Ask a warehouse admin if something is missing."
 )
 
 # Agents used to read information_schema with the query tool to find tables and
@@ -284,11 +337,22 @@ ROUND_DOUBLE_HELP = (
 )
 
 
-def describe_db_error(error: psycopg.Error) -> tuple[str, str]:
-    """(audit outcome, reply text) for a PostgreSQL error, with a hint when one helps."""
+# A scoped caller's reply for a schema or table that is missing or not theirs.
+# Exactly the same text for both, so it answers no question about the catalog.
+SCOPED_NOT_FOUND_REPLY = f"Database error: {SCOPED_NOT_FOUND}.\n{MISSING_OBJECT_HELP}"
+
+
+def describe_db_error(error: psycopg.Error, scoped: bool = False) -> tuple[str, str]:
+    """(audit outcome, reply text) for a PostgreSQL error, with a hint when one helps.
+
+    For a scoped caller, a missing or forbidden schema or table (and any other
+    privilege error) reads as SCOPED_NOT_FOUND_REPLY, with no rename hint.
+    """
     diag = error.diag
     message = diag.message_primary if diag and diag.message_primary else str(error)
     state = error.sqlstate
+    if scoped and state in NOT_PERMITTED_SQLSTATES:
+        return "not_permitted", SCOPED_NOT_FOUND_REPLY
     if state == "57014":  # query_canceled
         if "statement timeout" in message:
             return "timeout", STATEMENT_TIMEOUT_HELP
@@ -359,12 +423,26 @@ def with_list_tables_hint(message: str) -> str:
 
 
 def format_schema_overview(
-    schemas: list[str], hidden_excluded: int = 0, hidden_superseded: int = 0
+    schemas: list[str], hidden_excluded: int = 0, hidden_superseded: int = 0,
+    scoped: bool = False,
 ) -> str:
-    """Unfiltered list_schemas reply: core schemas in full, per-base namespaces counted."""
+    """Unfiltered list_schemas reply: core schemas in full, per-base namespaces counted.
+
+    A scoped caller's few schemas are all listed, after a note on what scoped means.
+    """
     groups = group_schemas(schemas)
     orchard = groups["base_orchard_"]
     airtable = groups["base_airtable_"]
+    if scoped:
+        lines = [SCOPED_ACCESS_NOTE, "", f"Available schemas: {len(schemas)}."]
+        lines.extend(f"  - {name}" for name in schemas)
+        lines.append("")
+        lines.append(
+            "Next: list_tables(schema_name='...') for a schema's tables and row counts, or "
+            "search_catalog(search='...') to find a table or column by name."
+        )
+        lines.append(SCOPED_FRESHNESS_HINT)
+        return "\n".join(lines)
     lines = [
         f"Available schemas: {len(schemas)} total. "
         f"The {len(orchard)} base_orchard_* and {len(airtable)} base_airtable_* "
@@ -1010,6 +1088,17 @@ class _CallState:
     row_count: int | None = None
     query_id: str | None = None
     error: str | None = None
+    access_level: str = ACCESS_FULL
+    scoped_role: str | None = None
+    # The schemas a scoped caller may see, once resolved (for error replies).
+    scoped_schemas: frozenset[str] | None = None
+
+    def redact(self, text: str) -> str:
+        """``text`` for this caller: a scoped caller's loses names outside their scope."""
+        if self.access_level == ACCESS_FULL:
+            return text
+        allowed = self.scoped_schemas or frozenset()
+        return redact_schema_names(text, lambda name: name in allowed and not is_hidden_schema(name))
 
 
 @mcp.call_tool()
@@ -1018,7 +1107,8 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
     user_info = _current_user.get()
     token_fp = _current_token_fp.get()
     started = time.monotonic()
-    state = _CallState()
+    identity = _current_identity.get()
+    state = _CallState(access_level=_access_level(identity))
     request_id = uuid4().hex
     auth = _current_auth.get()
     session_hash = _current_session_hash.get()
@@ -1027,6 +1117,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
         await _emit_audit_log(
             tool=name, arguments=arguments, user_info=user_info, token_fp=token_fp,
             outcome="started", duration_ms=0, event="mcp_tool_started", request_id=request_id,
+            access_level=state.access_level,
         )
 
     try:
@@ -1034,7 +1125,22 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
         budget = TOOL_TIMEOUT_SECONDS - (time.monotonic() - started)
         async with asyncio.timeout(budget):
             with query_deadline(budget - QUERY_DEADLINE_MARGIN_SECONDS):
-                return await _dispatch(name, arguments, state)
+                scope = None
+                if state.access_level != ACCESS_FULL:
+                    # Fails closed: no scope, no tool.
+                    scope = await get_database().resolve_scope(identity["email"])
+                    state.scoped_role = scope.role_name
+                    state.scoped_schemas = scope.schemas
+                with use_scope(scope):
+                    return await _dispatch(name, arguments, state)
+    except ScopedAccessDenied as e:
+        state.outcome = "scope_denied"
+        state.error = str(e)
+        return [TextContent(type="text", text=str(e))]
+    except ScopedNotPermitted:
+        state.outcome = "not_permitted"
+        state.error = SCOPED_NOT_FOUND
+        return [TextContent(type="text", text=SCOPED_NOT_FOUND_REPLY)]
     except asyncio.CancelledError:
         state.outcome = "cancelled"
         raise
@@ -1062,10 +1168,10 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
         return [TextContent(type="text", text=POOL_TIMEOUT_HELP)]
     except psycopg.Error as e:
         # Safe to expose - PostgreSQL errors help users fix their queries
-        state.outcome, text = describe_db_error(e)
+        state.outcome, text = describe_db_error(e, scoped=state.access_level != ACCESS_FULL)
         diag = e.diag
         state.error = diag.message_primary if diag and diag.message_primary else str(e)
-        return [TextContent(type="text", text=text)]
+        return [TextContent(type="text", text=state.redact(text))]
     except Exception as e:
         state.outcome = "internal_error"
         state.error = type(e).__name__
@@ -1077,7 +1183,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
         await _finish_call(
             name, arguments, state,
             user_info=user_info, token_fp=token_fp, auth=auth, session_hash=session_hash,
-            started=started, request_id=request_id,
+            started=started, request_id=request_id, identity=identity,
         )
 
 
@@ -1092,6 +1198,7 @@ async def _finish_call(
     session_hash: str | None,
     started: float,
     request_id: str,
+    identity: dict[str, Any] | None = None,
 ) -> None:
     """Write the call's final audit record, even when the call was cancelled.
 
@@ -1108,9 +1215,17 @@ async def _finish_call(
         session_error = None
         if auth and session_hash and state.outcome != "cancelled":
             try:
-                if not await auth.store.session_user_by_hash(session_hash, "mcp", auth.origin):
+                current = await auth.store.session_user_by_hash(session_hash, "mcp", auth.origin)
+                if not current:
                     state.outcome = "access_expired_or_revoked"
                     session_error = "Warehouse authorization expired or was revoked"
+                elif identity is not None and (
+                    current.get("access_epoch") != identity.get("access_epoch")
+                    or _access_level(current) != _access_level(identity)
+                ):
+                    # Results read under the old level are not returned.
+                    state.outcome = "access_changed"
+                    session_error = "Your warehouse access changed during this call; run it again"
             except (psycopg.Error, PoolTimeout):
                 state.outcome = "authorization_unavailable"
                 session_error = "Warehouse authorization is temporarily unavailable"
@@ -1125,6 +1240,8 @@ async def _finish_call(
             query_id=state.query_id,
             error=state.error,
             request_id=request_id,
+            access_level=state.access_level if identity is not None else None,
+            scoped_role=state.scoped_role,
         )
         return session_error
 
@@ -1206,6 +1323,8 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any], state: _CallState
     user_info = _current_user.get()
     identity = _current_identity.get()
     subject = identity["subject"] if identity else None
+    access_key = _cache_access_key(identity)
+    scoped = current_scope() is not None
 
     if name == "query":
         sql = arguments.get("sql")
@@ -1219,7 +1338,9 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any], state: _CallState
         rows, columns = result
         truncated = bool(getattr(result, "truncated", False))
 
-        entry = cache.store(sql, rows, columns, subject=subject, truncated=truncated)
+        entry = cache.store(
+            sql, rows, columns, subject=subject, access_key=access_key, truncated=truncated,
+        )
         state.row_count = entry.row_count
         state.query_id = entry.query_id
 
@@ -1266,7 +1387,7 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any], state: _CallState
         query_id = arguments.get("query_id")
         if not isinstance(query_id, str):
             raise ValueError("query_id must be a string")
-        entry = cache.get(query_id, subject=subject)
+        entry = cache.get(query_id, subject=subject, access_key=access_key)
         if entry is None:
             state.outcome = "not_found"
             return [TextContent(
@@ -1279,7 +1400,9 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any], state: _CallState
             offset = _optional_int(arguments, "offset", 0)
             limit = _optional_int(arguments, "limit", 50, MAX_RESULT_ROWS)
             columns = _select_columns(arguments, entry.columns)
-            rows, total = cache.get_rows(query_id, offset, limit, subject=subject)
+            rows, total = cache.get_rows(
+                query_id, offset, limit, subject=subject, access_key=access_key,
+            )
             rendered = render_rows(rows, columns, max_cell_chars=max_cell_chars, fmt=fmt)
             state.row_count = rendered.rows_shown
             parts = [
@@ -1309,7 +1432,9 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any], state: _CallState
         if not isinstance(pattern, str):
             raise ValueError("pattern must be a string")
         limit = _optional_int(arguments, "limit", 100, MAX_RESULT_ROWS)
-        rows, total_matches = cache.grep_rows(query_id, pattern, limit, subject=subject)
+        rows, total_matches = cache.grep_rows(
+            query_id, pattern, limit, subject=subject, access_key=access_key,
+        )
         rendered = render_rows(rows, entry.columns, max_cell_chars=max_cell_chars, fmt=fmt)
         state.row_count = rendered.rows_shown
         parts = [
@@ -1347,7 +1472,7 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any], state: _CallState
             hidden_superseded = sum(1 for entry in entries if entry.superseded)
             return [TextContent(
                 type="text",
-                text=format_schema_overview(visible, hidden_excluded, hidden_superseded),
+                text=format_schema_overview(visible, hidden_excluded, hidden_superseded, scoped=scoped),
             )]
 
         # Rank every match so the reply can say how many were cut.
@@ -1379,7 +1504,7 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any], state: _CallState
         if not rows:
             state.row_count = 0
             statuses = []
-            if schema_name.lower().startswith("base_orchard_"):
+            if schema_name.lower().startswith("base_orchard_") and is_visible_schema(schema_name):
                 statuses = await db._fetch_orchard_table_statuses(schema_name)
             if statuses:
                 lines = [f"No tables in {schema_name} in the warehouse yet. Orchard source tables:"]
@@ -1538,13 +1663,24 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any], state: _CallState
         return [TextContent(type="text", text=f"Unknown tool: {name}")]
 
 
+def _scoped_access_status() -> str:
+    """The scoped pool's state for /health: ok, unconfigured, checking, refused or error."""
+    try:
+        status = get_database().scoped_status
+    except RuntimeError:
+        return "unavailable"
+    return status if isinstance(status, str) else "unknown"
+
+
 async def app(scope, receive, send):
     if scope["type"] != "http":
         return
     request = Request(scope, receive, send)
     path, method = scope["path"], scope["method"]
     if path == "/health" and method == "GET":
-        await JSONResponse({"status": "ok", "service": "warehouse-mcp"})(scope, receive, send)
+        await JSONResponse({
+            "status": "ok", "service": "warehouse-mcp", "scoped_access": _scoped_access_status(),
+        })(scope, receive, send)
         return
 
     auth = request.state.auth

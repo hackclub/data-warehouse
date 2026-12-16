@@ -6,7 +6,13 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
+
+# What a cached result was read under, besides who read it: (access_level,
+# access_epoch, scope fingerprint). A result is only returned under the same key,
+# so a caller downgraded from full to scoped (which bumps access_epoch), or whose
+# scoped schemas changed, cannot read results cached before.
+AccessKey = Optional[Tuple[Any, ...]]
 
 
 @dataclass
@@ -19,6 +25,7 @@ class CachedQuery:
     created_at: float
     row_count: int
     subject: str | None = None
+    access_key: AccessKey = None
     # True when the query returned more rows than were kept (the row limit).
     truncated: bool = False
     
@@ -60,6 +67,7 @@ class QueryCache:
         columns: List[str],
         *,
         subject: str | None = None,
+        access_key: AccessKey = None,
         truncated: bool = False,
     ) -> CachedQuery:
         """
@@ -86,12 +94,15 @@ class QueryCache:
             created_at=time.time(),
             row_count=len(rows),
             subject=subject,
+            access_key=access_key,
             truncated=truncated,
         )
         self._cache[query_id] = entry
         return entry
     
-    def get(self, query_id: str, *, subject: str | None = None) -> Optional[CachedQuery]:
+    def get(
+        self, query_id: str, *, subject: str | None = None, access_key: AccessKey = None,
+    ) -> Optional[CachedQuery]:
         """
         Get a cached query by ID.
         
@@ -102,7 +113,7 @@ class QueryCache:
             CachedQuery if found and not expired, None otherwise
         """
         entry = self._cache.get(query_id)
-        if entry is None or entry.subject != subject:
+        if entry is None or entry.subject != subject or entry.access_key != access_key:
             return None
         
         if entry.is_expired(self.ttl_seconds):
@@ -118,6 +129,7 @@ class QueryCache:
         limit: int = 50,
         *,
         subject: str | None = None,
+        access_key: AccessKey = None,
     ) -> Optional[tuple[List[Dict[str, Any]], int]]:
         """
         Get paginated rows from a cached query.
@@ -130,7 +142,7 @@ class QueryCache:
         Returns:
             Tuple of (rows, total_count) if found, None if not found
         """
-        entry = self.get(query_id, subject=subject)
+        entry = self.get(query_id, subject=subject, access_key=access_key)
         if entry is None:
             return None
         
@@ -144,6 +156,7 @@ class QueryCache:
         limit: int = 100,
         *,
         subject: str | None = None,
+        access_key: AccessKey = None,
     ) -> Optional[tuple[List[Dict[str, Any]], int]]:
         """
         Search for rows matching a regex pattern across all columns.
@@ -156,7 +169,7 @@ class QueryCache:
         Returns:
             Tuple of (matching_rows, total_matches) if found, None if query not found
         """
-        entry = self.get(query_id, subject=subject)
+        entry = self.get(query_id, subject=subject, access_key=access_key)
         if entry is None:
             return None
         

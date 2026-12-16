@@ -1,0 +1,146 @@
+"""The strict SQL guard for scoped callers (db.validate_scoped_sql), without a database."""
+
+import pytest
+
+pytest.importorskip("psycopg_pool")
+
+from db import SQLValidationError, validate_scoped_sql  # noqa: E402
+from scoped import SCOPED_NOT_FOUND, ScopedNotPermitted, redact_schema_names  # noqa: E402
+
+ALLOWED = frozenset({
+    "base_orchard_alpha", "base_airtable_unified_ysws_projects_db", "marts_timeline",
+})
+
+
+def check(sql: str) -> None:
+    validate_scoped_sql(sql, ALLOWED)
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT * FROM base_orchard_alpha.projects LIMIT 5",
+    'SELECT p."createdAt" FROM base_orchard_alpha."Projects" p WHERE p.id > 3',
+    'SELECT count(*) FROM "base_airtable_unified_ysws_projects_db".approved_projects',
+    "SELECT * FROM marts_timeline.events_for('orchard', 'u1', now() - interval '7 days')",
+    "WITH x AS (SELECT id FROM base_orchard_alpha.projects) SELECT x.id FROM x",
+    "TABLE base_orchard_alpha.projects",
+    "VALUES (1), (2)",
+    "SELECT 1;",
+    "SELECT 'pg_class; SET ROLE x' AS text_is_fine",
+    "SELECT 1 -- information_schema in a comment\n",
+    "/* warehouse-mcp Example Member */ SELECT 1",
+    "SELECT * FROM base_orchard_alpha.projects ORDER BY id FETCH FIRST 3 ROWS ONLY",
+    "SELECT s.n FROM (SELECT 1 AS n) s",
+])
+def test_plain_reads_of_allowed_schemas_pass(sql):
+    check(sql)
+
+
+@pytest.mark.parametrize("sql", [
+    "RESET ROLE",
+    "SET ROLE hc_warehouse_mcp_scoped",
+    "SET LOCAL ROLE wh_u_0123456789abcdef",
+    "SET search_path TO base_hcb",
+    "SELECT set_config('role', 'postgres', true)",
+    "SELECT pg_catalog.set_config('role', 'x', false)",
+    'SELECT "set_config"(\'role\', \'x\', true)',
+    "SHOW search_path",
+    "SHOW ALL",
+    "DO $$ BEGIN PERFORM 1; END $$",
+    "COPY base_orchard_alpha.projects TO STDOUT",
+    "SELECT query_to_xml('select * from base_hcb.t', true, true, '')",
+    "SELECT * FROM ts_stat('select v from base_hcb.t')",
+    "SELECT 1; SELECT 2",
+    "SELECT 1; RESET ROLE",
+    "SELECT 1;;",
+    "EXPLAIN SELECT * FROM marts_timeline.events",
+    "EXPLAIN ANALYZE SELECT 1",
+    "SELECT * FROM pg_namespace",
+    "SELECT * FROM pg_catalog.pg_namespace",
+    "SELECT rolname FROM pg_roles",
+    'SELECT * FROM "pg_class"',
+    "SELECT * FROM information_schema.schemata",
+    'SELECT * FROM "information_schema".tables',
+    "SELECT to_regclass('base_hcb.transactions')",
+    "SELECT to_regnamespace('base_hcb')",
+    "SELECT pg_catalog.to_regrole('postgres')",
+    "SELECT has_schema_privilege('base_hcb', 'USAGE')",
+    "SELECT has_table_privilege('base_hcb.t', 'SELECT')",
+    "SELECT pg_has_role('postgres', 'MEMBER')",
+    "SELECT 'base_hcb.t'::regclass",
+    "SELECT 'base_hcb'::regnamespace",
+    "SELECT CAST('base_hcb.t' AS regclass)",
+    "SELECT 'x'::text::\"regclass\"",
+    "SELECT 16384::oid::regclass",
+    "SELECT 'postgres'::regrole",
+    "SELECT obj_description(2200, 'pg_namespace')",
+    "SELECT format_type(16400, NULL)",
+    "SELECT nextval('base_hcb.seq')",
+    "SELECT pg_relation_size('base_hcb.t')",
+    "SELECT row_security_active('base_hcb.t')",
+])
+def test_session_catalog_and_text_execution_escapes_are_refused(sql):
+    with pytest.raises(SQLValidationError):
+        check(sql)
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT * FROM base_hcb.transactions",
+    "SELECT * FROM base_slack.messages",
+    "SELECT * FROM ops.warehouse_access_person_schemas",
+    "SELECT * FROM private.secrets",
+    "SELECT * FROM base_orchard_beta.projects",
+    "SELECT * FROM base_airtable_one.records",
+    "SELECT * FROM marts_finance.revenue",
+    "SELECT * FROM derived_finance.revenue",
+    "SELECT * FROM public.anything",
+    'SELECT * FROM "base_hcb"."transactions"',
+    "SELECT * FROM base_orchard_alpha.projects JOIN base_hcb.t ON true",
+    "SELECT * FROM warehouse.base_hcb.transactions",
+    "SELECT x FROM base_orchard_alpha.projects WHERE id IN (SELECT id FROM base_nonexistent.t)",
+    "SELECT NULL::base_hcb.t",
+    "SELECT base_hcb.f()",
+])
+def test_schemas_outside_the_scope_read_as_not_found(sql):
+    with pytest.raises(ScopedNotPermitted) as caught:
+        check(sql)
+    assert str(caught.value) == SCOPED_NOT_FOUND
+
+
+def test_a_real_and_a_made_up_unpermitted_schema_fail_identically():
+    errors = []
+    for sql in ("SELECT * FROM base_hcb.transactions", "SELECT * FROM base_no_such_thing.transactions"):
+        with pytest.raises(ScopedNotPermitted) as caught:
+            check(sql)
+        errors.append(str(caught.value))
+    assert errors[0] == errors[1] == SCOPED_NOT_FOUND
+
+
+def test_the_guard_does_not_depend_on_what_exists():
+    # An alias that looks like a schema is refused whether or not such a schema
+    # exists, so the guard can never answer "does base_x exist?".
+    with pytest.raises(ScopedNotPermitted):
+        check("SELECT base_x.n FROM (SELECT 1 AS n) base_x")
+
+
+def test_redaction_keeps_visible_names_and_hides_the_rest():
+    visible = ALLOWED.__contains__
+    text = "Superseded: use base_orchard_beta; base_orchard_alpha moved; see ops.foo and marts_timeline."
+    assert redact_schema_names(text, visible) == (
+        "Superseded: use [another schema]; base_orchard_alpha moved; see [another schema].foo "
+        "and marts_timeline."
+    )
+
+
+def test_scoped_url_comes_from_either_name_and_is_never_the_full_login(monkeypatch):
+    import db
+
+    for name in ("WAREHOUSE_SCOPED_URL", "WAREHOUSE_MCP_SCOPED_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgresql://full@127.0.0.1/wh")
+    assert db.get_scoped_connection_url() is None
+    monkeypatch.setenv("WAREHOUSE_SCOPED_URL", "  ")
+    assert db.get_scoped_connection_url() is None
+    monkeypatch.setenv("WAREHOUSE_MCP_SCOPED_URL", "postgresql://scoped@127.0.0.1/wh")
+    assert db.get_scoped_connection_url() == "postgresql://scoped@127.0.0.1/wh"
+    monkeypatch.setenv("WAREHOUSE_SCOPED_URL", "postgresql://scoped2@127.0.0.1/wh")
+    assert db.get_scoped_connection_url() == "postgresql://scoped2@127.0.0.1/wh"
