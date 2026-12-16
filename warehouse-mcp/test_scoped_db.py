@@ -388,3 +388,80 @@ def test_server_replies_name_no_closed_schema(wh, monkeypatch):
     assert "Data freshness" in replies["query"]
     assert ALPHA in replies["search"] and YSWS in replies["search"]
     assert "Schema 'base_hcb' not found" in replies["hidden_tables"]
+
+
+# --- The timeline's sources and the query error hints ------------------------------------
+
+
+def _seed_timeline(wh):
+    """events_for and its view in the shared schema, and mappings that read Erin's
+    schema and two closed ones."""
+    from orpheus_engine.timeline import compiler, manage
+
+    wh.run("CREATE SCHEMA IF NOT EXISTS ops;" + ";".join(manage.TABLE_DDL) + ";"
+           "DELETE FROM ops.timeline_mappings;")
+    wh.run(
+        "INSERT INTO ops.timeline_mappings (program, status, version, spec_json, spec_sha256, "
+        "schema_fingerprints, ops_run_ref, applied_by) VALUES "
+        f"""('demo', 'active', 1, '{{}}', repeat('a', 64),
+             '{{"{ALPHA}.projects": {{}}, "base_hcb.t": {{}}, "{SLACK}.t": {{}}}}', 'test', 'test')"""
+    )
+    sql, _ = compiler.compile_function([])
+    wh.run(
+        sql + ";"
+        f"CREATE OR REPLACE VIEW {compiler.VIEW} WITH (security_invoker = true) "
+        f"AS SELECT * FROM {compiler.FUNCTION}();"
+        f"GRANT SELECT ON {compiler.VIEW} TO {SELECT_ROLE};",
+        user=SHARED_OWNER,
+    )
+
+
+def test_a_scoped_timeline_query_reports_only_scoped_sources(wh, monkeypatch):
+    _seed_timeline(wh)
+
+    async def work(db):
+        scope = await db.resolve_scope(ERIN)
+        with use_scope(scope):
+            rows, _ = await db.execute_query("SELECT count(*) AS n FROM marts_timeline.events")
+            assert rows == [{"n": 0}]
+            report = await freshness.lookup_freshness(
+                db, "SELECT * FROM marts_timeline.events WHERE program = 'demo'")
+            text = freshness.format_freshness(report) + "\n".join(report.notes)
+        assert [s.name for s in report.sources] == [f"{ALPHA}.projects"]
+        assert "events_for('demo', NULL, NULL)" in text
+        assert not leaks(text), text
+        # A full caller sees every mapped source.
+        report = await freshness.lookup_freshness(db, "SELECT * FROM marts_timeline.events")
+        assert {s.name for s in report.sources} == {f"{ALPHA}.projects", "base_hcb.t", f"{SLACK}.t"}
+
+    run(wh, monkeypatch, work)
+
+
+def test_scoped_column_hints_use_the_callers_own_tables(wh, monkeypatch):
+    server = pytest.importorskip("server")
+    replies = {}
+
+    async def work(db):
+        monkeypatch.setattr(server, "get_database", lambda: db)
+        identity = {"subject": "erin", "email": ERIN, "first_name": "Erin", "last_name": "Example",
+                    "access_level": "scoped", "access_epoch": 1, "effective_access_level": "scoped"}
+        token = server._current_identity.set(identity)
+        try:
+            for key, sql in {
+                "own": f"SELECT nme FROM {ALPHA}.projects",
+                "closed": "SELECT nme FROM base_hcb.t",
+                "closed_child": f"SELECT * FROM {ONE}.projects__links",
+                "made_up_child": "SELECT * FROM base_airtable_made_up.projects__links",
+            }.items():
+                replies[key] = (await server.call_tool("query", {"sql": sql}))[0].text
+        finally:
+            server._current_identity.reset(token)
+
+    run(wh, monkeypatch, work)
+    assert "Hint: " in replies["own"] and f"{ALPHA}.projects has no column 'nme'" in replies["own"]
+    assert "createdAt" in replies["own"]
+    # Outside the scope: the same reply as for anything missing, and no hint.
+    assert replies["closed"] == replies["closed_child"] == replies["made_up_child"]
+    assert "Hint: Since" not in replies["closed_child"]
+    for text in replies.values():
+        assert not leaks(text), text

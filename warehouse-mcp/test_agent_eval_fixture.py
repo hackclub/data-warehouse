@@ -41,9 +41,14 @@ def _run(agent, questions, url, **kw):
     return asyncio.run(run_eval(agent, questions, url, label="test", **kw))
 
 
-def test_reference_agent_answers_every_question(fixture_url, monkeypatch):
+def test_reference_agent_answers_every_question(fixture_url, monkeypatch, caplog):
     monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgresql://caller-url")
+    caplog.set_level("WARNING")
     doc = _run(ReferenceAgent(), list(QUESTIONS), fixture_url)
+    # Every query's freshness lookup worked: the fixture's marts_ops views have
+    # the columns the tool reads, and the timeline's sources resolve.
+    assert "Freshness lookup failed" not in caplog.text
+    assert "Query error hint lookup failed" not in caplog.text
     # The run hands the environment back as it found it.
     assert os.environ["WAREHOUSE_COOLIFY_URL"] == "postgresql://caller-url"
     failed = {r["id"]: (r["failure_modes"], r["answer"], r["expected"])
@@ -119,3 +124,44 @@ def test_cli_refuses_a_tracked_output_dir(capsys):
     assert main(["run", "--ids", "ana-approved-in-2026", "--output-dir", str(tracked)]) == 2
     assert "not Git-ignored" in capsys.readouterr().err
     assert not tracked.exists()
+
+
+def test_the_fixture_freshness_views_have_the_columns_the_tool_reads(fixture_url):
+    """The production views' columns (orpheus_engine/defs/freshness/definitions.py)."""
+    import psycopg
+
+    with psycopg.connect(fixture_url) as conn:
+        def columns(view):
+            return [r[0] for r in conn.execute(
+                "SELECT attname FROM pg_attribute WHERE attrelid = %s::regclass AND attnum > 0 "
+                "ORDER BY attnum", (view,)).fetchall()]
+
+        asset = columns("marts_ops.asset_freshness")
+        mirror = columns("marts_ops.mirror_freshness")
+        sql = conn.execute("SELECT pg_get_viewdef('marts_timeline.events'::regclass)").fetchone()[0]
+    assert asset == [
+        "schema_name", "asset_key", "sync_type", "schedule_name", "tracking_status",
+        "untracked_reason", "last_synced_at", "age_hours", "expected_cadence_minutes",
+        "stale_after_minutes", "is_stale", "status", "drift_paused_table_count",
+        "pending_review_table_count", "error_table_count", "table_status_counts", "sync_note",
+        "recorded_at",
+    ]
+    assert mirror == [
+        "schema_name", "worst_asset_key", "sync_type", "schedule_name", "asset_count",
+        "stale_asset_count", "last_synced_at", "newest_synced_at", "age_hours",
+        "expected_cadence_minutes", "stale_after_minutes", "is_stale", "status",
+        "untracked_reason", "drift_paused_table_count", "pending_review_table_count",
+        "error_table_count", "table_status_counts", "sync_note", "recorded_at",
+    ]
+    assert "events_for()" in sql
+
+
+def test_timeline_questions_exercise_events_for_and_the_freshness_section(fixture_url):
+    questions = [q for q in QUESTIONS if "timeline" in q.tags]
+    assert len(questions) >= 3
+    assert any(q.reference.stale_from_reply for q in questions)
+    doc = _run(ReferenceAgent(), questions, fixture_url, include_responses=True)
+    assert doc["summary"]["overall"]["passed"] == len(questions)
+    for result in doc["results"]:
+        reply = result["trace"][-1]["response"]
+        assert "Data freshness" in reply and "marts_timeline builds its events" in reply

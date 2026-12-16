@@ -30,6 +30,14 @@ For a scoped caller (scoped.py) the plan is made as their role, and only
 tables in their scope are reported: a view that reads another schema with its
 owner's rights never names that schema. Notes that name a schema outside the
 scope lose the name.
+
+The timeline (marts_timeline.events, a view over the PL/pgSQL function
+marts_timeline.events_for) plans as one Function Scan that names no table. Its
+sources are the tables the active rows of ops.timeline_mappings read (the keys
+of each row's schema_fingerprints), narrowed to one program when the call or
+its filter names one. They are reported like any other table, with the same
+scope rule. A query that filters the view on program, user_ref or a date gets a
+note with the equivalent events_for call, which filters before building events.
 """
 
 from __future__ import annotations
@@ -37,6 +45,9 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
+
+import logging
+import re
 
 import psycopg
 
@@ -56,6 +67,30 @@ SYSTEM_SCHEMAS = frozenset({"pg_catalog", "information_schema", "pg_toast"})
 
 AIRTABLE_PREFIX = "base_airtable_"
 ORCHARD_PREFIX = "base_orchard_"
+
+logger = logging.getLogger(__name__)
+
+TIMELINE_SCHEMA = "marts_timeline"
+TIMELINE_FUNCTION = "events_for"
+# events_for's parameters in order, and the view columns each one filters.
+TIMELINE_PARAMETERS = (
+    ("p_program", ("program",)),
+    ("p_user_ref", ("user_ref",)),
+    ("p_since", ("occurred_on", "occurred_at")),
+)
+
+# Every relation the active timeline mappings read (adapters' joins included),
+# as schema.table keys of schema_fingerprints. %s: programs, or NULL for all.
+TIMELINE_SOURCES_SQL = """
+SELECT DISTINCT split_part(k.key, '.', 1) AS schema_name,
+       substr(k.key, strpos(k.key, '.') + 1) AS table_name
+FROM ops.timeline_mappings m
+CROSS JOIN LATERAL jsonb_object_keys(m.schema_fingerprints) AS k(key)
+WHERE m.status = 'active'
+  AND strpos(k.key, '.') > 0
+  AND (%s::text[] IS NULL OR m.program = ANY(%s::text[]))
+ORDER BY 1, 2
+"""
 
 # Statuses this module reports. Everything except FRESH is flagged.
 FRESH = "fresh"
@@ -165,6 +200,164 @@ def relations_from_plan(plan: Any) -> list[tuple[str, str]]:
 
     walk(plan)
     return found
+
+
+@dataclass(frozen=True)
+class TimelineScan:
+    """One Function Scan of marts_timeline.events_for in a plan."""
+
+    # The plan's text for the call and the scan's Filter ("" when none).
+    call: str
+    filter: str
+
+    @property
+    def arguments(self) -> list[str]:
+        """The call's arguments as the plan prints them, e.g. ["'x'::text", "NULL::text", ...]."""
+        match = re.search(r"\((.*)\)\s*$", self.call, re.S)
+        return _split_top_level(match.group(1)) if match else []
+
+    def argument_is_null(self, index: int) -> bool:
+        args = self.arguments
+        if index >= len(args):
+            return True
+        return re.fullmatch(r"NULL(::[\w .]+)?", args[index].strip()) is not None
+
+    @property
+    def program(self) -> Optional[str]:
+        """The one program this scan can return, if the call or its filter names one."""
+        args = self.arguments
+        if args:
+            named = _text_literal(args[0])
+            if named is not None:
+                return named
+        if self.filter and not _has_or(self.filter):
+            literal = _filter_equals(self.filter, "program")
+            if literal is not None:
+                return literal
+        return None
+
+    def filtered_columns(self) -> list[str]:
+        """View columns the Filter tests that a NULL events_for argument could have filtered."""
+        if not self.filter:
+            return []
+        names = set(re.findall(r"(?:\b\w+\.)?\b(\w+)\b", _without_literals(self.filter)))
+        found = []
+        for index, (_, columns) in enumerate(TIMELINE_PARAMETERS):
+            if not self.argument_is_null(index):
+                continue
+            found += [c for c in columns if c in names]
+        return found
+
+
+def _split_top_level(text: str) -> list[str]:
+    """``text`` split at commas outside brackets and quotes."""
+    parts, depth, quote, current = [], 0, None, []
+    for ch in text:
+        if quote:
+            current.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in "'\"":
+            quote = ch
+        elif ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append("".join(current).strip())
+            current = []
+            continue
+        current.append(ch)
+    if current or parts:
+        parts.append("".join(current).strip())
+    return parts
+
+
+_LITERAL = r"'((?:[^']|'')*)'"
+
+
+def _text_literal(text: str) -> Optional[str]:
+    match = re.fullmatch(_LITERAL + r"(::text)?", text.strip())
+    return match.group(1).replace("''", "'") if match else None
+
+
+def _without_literals(text: str) -> str:
+    return re.sub(_LITERAL, "''", text)
+
+
+def _has_or(text: str) -> bool:
+    return re.search(r"\bOR\b", _without_literals(text)) is not None
+
+
+def _filter_equals(text: str, column: str) -> Optional[str]:
+    """The literal in ``column = '...'`` in a plan Filter, if there is exactly one."""
+    found = re.findall(
+        r"(?:\b\w+\.)?\b" + column + r"\s*=\s*" + _LITERAL + r"(?:::text)?", text
+    )
+    return found[0].replace("''", "'") if len(found) == 1 else None
+
+
+def timeline_scans(plan: Any) -> list[TimelineScan]:
+    """Every Function Scan of marts_timeline.events_for in ``plan``."""
+    found: list[TimelineScan] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if (
+                node.get("Node Type") == "Function Scan"
+                and node.get("Schema") == TIMELINE_SCHEMA
+                and node.get("Function Name") == TIMELINE_FUNCTION
+            ):
+                found.append(TimelineScan(
+                    str(node.get("Function Call") or ""), str(node.get("Filter") or "")
+                ))
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(plan)
+    return found
+
+
+def timeline_programs(scans: list[TimelineScan]) -> Optional[list[str]]:
+    """The programs the scans can return, or None for every program."""
+    programs = [scan.program for scan in scans]
+    if not programs or any(p is None for p in programs):
+        return None
+    return sorted(set(programs))
+
+
+def _sql_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def timeline_filter_note(scans: list[TimelineScan]) -> Optional[str]:
+    """A note for a query that filters the view where events_for could filter first."""
+    for scan in scans:
+        columns = scan.filtered_columns()
+        if not columns:
+            continue
+        exact = not _has_or(scan.filter)
+        args = []
+        for index, (name, cols) in enumerate(TIMELINE_PARAMETERS):
+            if not any(c in columns for c in cols):
+                args.append("NULL")
+            elif name == "p_since":
+                args.append("<since timestamptz>")
+            else:
+                literal = _filter_equals(scan.filter, cols[0]) if exact else None
+                args.append(_sql_literal(literal) if literal is not None else f"<{cols[0]}>")
+        return (
+            f"Note: this query filtered marts_timeline.events on {', '.join(columns)}. The view "
+            "builds every event before filtering; marts_timeline.events_for(p_program, p_user_ref, "
+            "p_since) filters first and is much faster. Equivalent call: SELECT * FROM "
+            f"marts_timeline.events_for({', '.join(args)}) plus the rest of your WHERE "
+            "(p_since keeps events at or after that time, by occurred_at, else occurred_on)."
+        )
+    return None
 
 
 def _skipped_schema(schema: str) -> bool:
@@ -325,6 +518,10 @@ class FreshnessReport:
     checked_at: Optional[datetime]
     # Set when freshness could not be checked; says why.
     unavailable: Optional[str] = None
+    # The query read marts_timeline.events_for, so the sources are its mapped tables.
+    timeline: bool = False
+    # Notes for the reply after the freshness section (e.g. use events_for).
+    notes: tuple[str, ...] = ()
 
 
 def _pairs(relations: list[tuple[str, str]]) -> tuple[list[str], list[str]]:
@@ -365,7 +562,29 @@ async def lookup_freshness(
     if plan is None:
         return None
     relations = relations_from_plan(plan)
+    scans = timeline_scans(plan)
+    notes = tuple(n for n in (timeline_filter_note(scans),) if n)
+    if scans:
+        try:
+            programs = timeline_programs(scans)
+            rows, _ = await db.execute_query_with_params(TIMELINE_SOURCES_SQL, (programs, programs))
+        except (psycopg.Error, KeyError, TypeError) as e:
+            # Never fails the query: the reply says freshness was not checked.
+            logger.warning("Freshness lookup failed: timeline mappings: %s: %s", type(e).__name__, e)
+            return FreshnessReport(
+                [], None, unavailable="the timeline's source tables could not be looked up",
+                timeline=True, notes=notes,
+            )
+        seen = set(relations)
+        for row in rows:
+            key = (row["schema_name"], row["table_name"])
+            # Out of scope (or hidden): left out silently, as the timeline skips it.
+            if key not in seen and not _skipped_schema(key[0]):
+                seen.add(key)
+                relations.append(key)
     if not relations:
+        if scans:
+            return FreshnessReport([], None, timeline=True, notes=notes)
         return None
     airtable = [r for r in relations if r[0].startswith(AIRTABLE_PREFIX)]
     orchard = [r for r in relations if r[0].startswith(ORCHARD_PREFIX)]
@@ -376,7 +595,7 @@ async def lookup_freshness(
     orchard_rows = await _native_rows(db, ORCHARD_TABLES_SQL, orchard)
     sources, checked_at = resolve_sources(relations, schema_rows, [*airtable_rows, *orchard_rows])
     sources = [replace(source, note=redact_for_caller(source.note)) for source in sources]
-    return FreshnessReport(sources, checked_at)
+    return FreshnessReport(sources, checked_at, timeline=bool(scans), notes=notes)
 
 
 # --- Reply text ------------------------------------------------------------
@@ -445,6 +664,11 @@ def format_freshness(report: FreshnessReport) -> str:
         )
     sources = sorted(report.sources, key=_sort_key)
     if not sources:
+        if report.timeline:
+            return (
+                "Data freshness: the timeline read no source table whose freshness is "
+                "tracked for you, so it was not checked."
+            )
         return ""
     flagged = [s for s in sources if s.flagged]
     fresh = [s for s in sources if not s.flagged]
@@ -477,6 +701,11 @@ def format_freshness(report: FreshnessReport) -> str:
             f"- and {len(hidden)} more fresh table{'s' if len(hidden) != 1 else ''}"
             + (f", the oldest {_synced_text(oldest, report.checked_at)}" if oldest else "")
             + "."
+        )
+    if report.timeline:
+        lines.append(
+            "marts_timeline builds its events from these source tables when queried, so "
+            "it is as current as they are."
         )
     if any(s.schema_name.startswith("derived_") for s in sources):
         lines.append(

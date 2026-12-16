@@ -21,6 +21,7 @@ import db as warehouse_db  # noqa: E402
 import freshness  # noqa: E402
 import server as mcp_server  # noqa: E402
 from freshness import SourceFreshness  # noqa: E402
+from scoped import ScopedAccess, role_name_for, use_scope  # noqa: E402
 
 NOW = datetime(2026, 12, 12, 20, 30, tzinfo=timezone.utc)
 
@@ -271,6 +272,169 @@ def test_lookup_returns_none_without_a_plan_or_tables():
     assert asyncio.run(freshness.lookup_freshness(fake, "SHOW work_mem")) is None
     fake.explain_plan = AsyncMock(return_value=[{"Plan": {"Node Type": "Result"}}])
     assert asyncio.run(freshness.lookup_freshness(fake, "SELECT 1")) is None
+
+
+# The timeline: a view over a PL/pgSQL function, so its plan names no table
+
+
+def _timeline_scan(call="marts_timeline.events_for(NULL::text, NULL::text, NULL::timestamp with time zone)",
+                   filter=None):
+    node = {"Node Type": "Function Scan", "Function Name": "events_for", "Schema": "marts_timeline",
+            "Alias": "events_for", "Function Call": call}
+    if filter:
+        node["Filter"] = filter
+    return node
+
+
+TIMELINE_MAPPED = [
+    {"schema_name": "base_orchard_alpha", "table_name": "projects"},
+    {"schema_name": "base_orchard_beta", "table_name": "users"},
+    {"schema_name": "derived_hackatime", "table_name": "daily_activity"},
+    {"schema_name": "ops", "table_name": "never_reported"},
+]
+
+
+def _timeline_db(plan, mapped=TIMELINE_MAPPED, fail=None):
+    fake = MagicMock()
+    fake.explain_plan = AsyncMock(return_value=plan)
+    calls = []
+
+    async def params_query(sql, params):
+        calls.append((sql, params))
+        if sql is freshness.TIMELINE_SOURCES_SQL:
+            if fail:
+                raise fail
+            return mapped, []
+        if sql is freshness.SCHEMA_FRESHNESS_SQL:
+            schemas, tables = params
+            return [_schema_row(sc, t, schema_status="fresh", schema_stale_after_minutes=60,
+                                schema_last_synced_at=NOW - timedelta(minutes=5))
+                    for sc, t in zip(schemas, tables)], []
+        return [], []
+
+    fake.execute_query_with_params = params_query
+    return fake, calls
+
+
+def test_a_timeline_function_scan_reports_the_mapped_source_tables():
+    """marts_timeline.events plans as one Function Scan of events_for: no Relation Name."""
+    fake, calls = _timeline_db([{"Plan": {"Node Type": "Aggregate", "Plans": [_timeline_scan()]}}])
+    report = asyncio.run(freshness.lookup_freshness(fake, "SELECT count(*) FROM marts_timeline.events"))
+    assert report is not None and report.timeline
+    assert [s.name for s in report.sources] == [
+        "base_orchard_alpha.projects", "base_orchard_beta.users", "derived_hackatime.daily_activity",
+    ]
+    # Every program: no program named in the call or the filter.
+    assert dict(calls)[freshness.TIMELINE_SOURCES_SQL] == (None, None)
+    text = freshness.format_freshness(report)
+    assert text.startswith("Data freshness (checked ")
+    assert "- base_orchard_alpha.projects: fresh" in text
+    assert "marts_timeline builds its events from these source tables" in text
+    assert "ops.never_reported" not in text
+
+
+def test_a_scoped_timeline_query_reports_only_tables_in_scope():
+    fake, _ = _timeline_db([{"Plan": _timeline_scan()}])
+    scope = ScopedAccess(role_name_for("alice@example.com"),
+                         frozenset({"base_orchard_alpha", "marts_timeline"}))
+    with use_scope(scope):
+        report = asyncio.run(freshness.lookup_freshness(fake, "SELECT * FROM marts_timeline.events"))
+        text = freshness.format_freshness(report)
+    assert [s.name for s in report.sources] == ["base_orchard_alpha.projects"]
+    assert "base_orchard_beta" not in text and "derived_hackatime" not in text
+
+
+def test_a_scoped_timeline_query_with_nothing_in_scope_says_so_without_names():
+    fake, _ = _timeline_db([{"Plan": _timeline_scan()}])
+    scope = ScopedAccess(role_name_for("alice@example.com"), frozenset({"marts_timeline"}))
+    with use_scope(scope):
+        report = asyncio.run(freshness.lookup_freshness(fake, "SELECT * FROM marts_timeline.events"))
+        text = freshness.format_freshness(report)
+    assert report.sources == []
+    assert text.startswith("Data freshness: the timeline read no source table")
+    assert "base_" not in text and "derived_" not in text
+
+
+@pytest.mark.parametrize("call, filter, programs", [
+    ("marts_timeline.events_for('macondo'::text, NULL::text, NULL::timestamp with time zone)", None,
+     ["macondo"]),
+    ("marts_timeline.events_for(NULL::text, NULL::text, NULL::timestamp with time zone)",
+     "(events_for.program = 'ysws'::text)", ["ysws"]),
+    ("marts_timeline.events_for(NULL::text, NULL::text, NULL::timestamp with time zone)",
+     "((events_for.program = 'a'::text) OR (events_for.program = 'b'::text))", None),
+])
+def test_the_timeline_sources_narrow_to_a_named_program(call, filter, programs):
+    fake, calls = _timeline_db([{"Plan": _timeline_scan(call, filter)}])
+    asyncio.run(freshness.lookup_freshness(fake, "SELECT 1"))
+    assert dict(calls)[freshness.TIMELINE_SOURCES_SQL] == (programs, programs)
+
+
+def test_a_failed_mapping_lookup_says_not_checked(caplog):
+    fake, _ = _timeline_db([{"Plan": _timeline_scan()}],
+                           fail=warehouse_db.psycopg.errors.UndefinedTable("no timeline_mappings"))
+    report = asyncio.run(freshness.lookup_freshness(fake, "SELECT * FROM marts_timeline.events"))
+    assert report.unavailable and report.sources == []
+    assert freshness.format_freshness(report).startswith("Data freshness: not checked (")
+    assert "Freshness lookup failed" in caplog.text
+
+
+def test_a_timeline_scan_joined_to_a_table_reports_both():
+    plan = [{"Plan": {"Node Type": "Hash Join", "Plans": [
+        _scan("base_orchard_gamma", "users"), _timeline_scan()]}}]
+    fake, _ = _timeline_db(plan, mapped=TIMELINE_MAPPED[:1])
+    report = asyncio.run(freshness.lookup_freshness(fake, "SELECT 1"))
+    assert [s.name for s in report.sources] == ["base_orchard_gamma.users", "base_orchard_alpha.projects"]
+
+
+# The note that points a filtered view read at events_for
+
+VIEW_CALL = "marts_timeline.events_for(NULL::text, NULL::text, NULL::timestamp with time zone)"
+
+
+def test_a_view_read_filtered_by_program_gets_the_events_for_note():
+    scans = freshness.timeline_scans([{"Plan": _timeline_scan(VIEW_CALL, "(events_for.program = 'x'::text)")}])
+    note = freshness.timeline_filter_note(scans)
+    assert note.startswith("Note: this query filtered marts_timeline.events on program.")
+    assert "marts_timeline.events_for('x', NULL, NULL)" in note
+
+
+def test_the_note_names_every_filtered_parameter():
+    filter = ("((events_for.program = 'macondo'::text) AND (events_for.user_ref = 'u''1'::text) AND "
+              "(events_for.occurred_on >= '2026-12-01'::date))")
+    note = freshness.timeline_filter_note(freshness.timeline_scans([{"Plan": _timeline_scan(VIEW_CALL, filter)}]))
+    assert "on program, user_ref, occurred_on" in note
+    assert "events_for('macondo', 'u''1', <since timestamptz>)" in note
+
+
+@pytest.mark.parametrize("call, filter", [
+    # An events_for call that already filters.
+    ("marts_timeline.events_for('x'::text, NULL::text, (now() - '7 days'::interval))",
+     "(events_for.program = 'x'::text)"),
+    # An unfiltered count.
+    (VIEW_CALL, None),
+    # A filter on another column, or one whose literal only mentions a column name.
+    (VIEW_CALL, "(events_for.kind = 'program'::text)"),
+])
+def test_no_note_without_a_filter_events_for_could_apply(call, filter):
+    scans = freshness.timeline_scans([{"Plan": _timeline_scan(call, filter)}])
+    assert len(scans) == 1
+    assert freshness.timeline_filter_note(scans) is None
+
+
+def test_the_query_reply_carries_the_note_after_the_freshness_section(monkeypatch):
+    plan = [{"Plan": _timeline_scan(VIEW_CALL, "(events_for.program = 'x'::text)")}]
+    fake, _ = _timeline_db(plan)
+    fake.execute_query = AsyncMock(return_value=warehouse_db.QueryRows([{"n": 4}], ["n"]))
+    monkeypatch.setattr(mcp_server, "get_database", lambda: fake)
+    text = asyncio.run(mcp_server.call_tool(
+        "query", {"sql": "SELECT count(*) AS n FROM marts_timeline.events WHERE program = 'x'"}
+    ))[0].text
+    assert text.index("Data freshness") < text.index("Note: this query filtered") < text.index("Preview (")
+    fake.explain_plan = AsyncMock(return_value=[{"Plan": _timeline_scan(VIEW_CALL)}])
+    text = asyncio.run(mcp_server.call_tool(
+        "query", {"sql": "SELECT count(*) AS n FROM marts_timeline.events"}
+    ))[0].text
+    assert "Data freshness" in text and "Note: this query filtered" not in text
 
 
 # The reply text

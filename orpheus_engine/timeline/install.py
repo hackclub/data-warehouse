@@ -23,11 +23,16 @@ READER_ROLES = (
 )
 
 VIEW_COMMENT = (
-    "Cross-program timeline of source events (Macondo first): one row per action recorded in a "
-    "base_* or derived_* table. Filter by program and user_ref, or call "
-    "marts_timeline.events_for(p_program, p_user_ref, p_since) to filter early. Sort by occurred_on, "
-    "occurred_at, event_id. You see only events from tables you may read; others are left out silently, "
-    "so missing rows can mean missing access. Mappings are reviewed through the Ops API."
+    "Cross-program timeline of source events: one row per action recorded in a base_* or derived_* "
+    "table, for a person's or project's history across programs. The programs are the active rows of "
+    "ops.timeline_mappings (the marts_timeline schema comment lists them). To filter by program, user or "
+    "date, call marts_timeline.events_for(p_program, p_user_ref, p_since): the view builds every event "
+    "before a WHERE applies. Sort by occurred_on, occurred_at, event_id. user_ref is program-specific "
+    "(an email only for the ysws program), so joining people across programs needs a mapping between "
+    "their IDs. One Unified YSWS approval can appear as both macondo/ysws_approved and "
+    "ysws/ysws_project_approved, so cross-program counts must pick one. You see only events from tables "
+    "you may read; others are left out silently, so missing rows can mean missing access. Mappings are "
+    "reviewed through the Ops API."
 )
 COLUMN_COMMENTS = {
     "event_id": "Stable ID: program, kind and the source row key. Each kind has one source table.",
@@ -37,7 +42,8 @@ COLUMN_COMMENTS = {
     "occurred_on": "Source calendar day, including daily totals and date-only approvals.",
     "occurred_at": "Source wall clock, without timezone (timestamptz sources in UTC). NULL for day-only facts; "
                    "do not infer order within those days. Cross-source offsets are unverified.",
-    "user_ref": "The program's participant ID (text), not necessarily the actor. For reviews, the submitter.",
+    "user_ref": "The program's participant ID (text), not necessarily the actor. For reviews, the submitter. "
+                "Program-specific: an email only for the ysws program.",
     "project_ref": "The program's project ID (text) when linked directly.",
     "actor_ref": "The program's user ID of who performed the action, when mapped. A grant sender can differ "
                  "from its recipient.",
@@ -69,9 +75,11 @@ def render_statements(owner: str, readers: tuple[str, ...] = READER_ROLES) -> li
     lines += [
         f"CREATE SCHEMA IF NOT EXISTS {compiler.SCHEMA};",
         f"ALTER SCHEMA {compiler.SCHEMA} OWNER TO {o};",
-        f"COMMENT ON SCHEMA {compiler.SCHEMA} IS "
-        + _literal("Cross-program event timeline compiled from reviewed mappings (ops.timeline_mappings). "
-                   "Read events; rows appear only for source tables the reader may read.") + ";",
+        # The programs of the active mappings, as manage.recompile writes them.
+        "DO $comment$ BEGIN EXECUTE 'COMMENT ON SCHEMA " + compiler.SCHEMA + " IS ' || quote_literal("
+        + _literal(compiler.SCHEMA_COMMENT_PREFIX)
+        + f" || coalesce((SELECT string_agg(DISTINCT program, ', ' ORDER BY program) FROM {MAPPINGS_TABLE} "
+        + "WHERE status = 'active'), " + _literal(compiler.NO_PROGRAMS) + ") || '.'); END $comment$;",
         compiler.READY_SQL + ";",
         f"ALTER FUNCTION {compiler.READY_SIGNATURE} OWNER TO {o};",
         "DO $install$ BEGIN IF to_regprocedure(" + _literal(compiler.FUNCTION_SIGNATURE)

@@ -45,7 +45,8 @@ def fixture_database() -> Iterator[str]:
     """Yield the read-only login's URL for a fresh cluster with the fixture loaded."""
     local_postgres = local_postgres_module()
     with tempfile.TemporaryDirectory(prefix="agent-eval-pg-") as root:
-        server = local_postgres.start(Path(root))
+        # UTC, as in production, so dates and day windows do not depend on the host's zone.
+        server = local_postgres.start(Path(root), options="-c TimeZone=UTC")
         try:
             with psycopg.connect(server.dsn(), autocommit=True) as conn:
                 fixture.load(conn)

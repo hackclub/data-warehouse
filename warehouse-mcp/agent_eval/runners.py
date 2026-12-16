@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -28,6 +29,22 @@ import httpx
 from .grading import ANSWER_CONTRACT
 from .questions import FRESHNESS_OF, Question
 from .tools import ToolSession, parse_json_rows, server_instructions
+
+
+FRESHNESS_NOT_CHECKED = "Data freshness: not checked"
+_FLAGGED_SOURCE = re.compile(
+    r"^- ([a-z_][a-z0-9_]*)\.[^:\s]+: (STALE|NEVER_SYNCED|PAUSED|PARTIALLY_PAUSED|ERROR|UNKNOWN),",
+    re.M,
+)
+
+
+def flagged_schemas(reply: str) -> list[str]:
+    """Schemas of the sources a query reply's "Data freshness" section flags, in order."""
+    out: list[str] = []
+    for schema, _ in _FLAGGED_SOURCE.findall(reply):
+        if schema not in out:
+            out.append(schema)
+    return out
 
 
 @dataclass
@@ -105,6 +122,15 @@ class ReferenceAgent:
             if not call.ok:
                 return AgentResult(final_text=None, stop_reason="error", turns=1,
                                    error=f"reference SQL failed: {call.error}")
+            # A failed freshness lookup fails the run; a timeline query (which
+            # plans as a function scan) must still have a section.
+            if FRESHNESS_NOT_CHECKED in call.response or (
+                "marts_timeline." in ref.sql and "Data freshness" not in call.response
+            ):
+                return AgentResult(final_text=None, stop_reason="error", turns=1,
+                                   error="the reference query's reply has no checked freshness section")
+            if ref.stale_from_reply:
+                stale = flagged_schemas(call.response)
             values = [_scalar(row["answer"]) for row in parse_json_rows(call.response)]
             if question.answer.kind == "set":
                 answer = values

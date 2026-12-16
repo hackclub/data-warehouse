@@ -79,6 +79,7 @@ from discovery import (
 )
 from cache import get_cache
 import freshness
+import query_hints
 from results import (
     DEFAULT_PREVIEW_CELL_CHARS,
     FORMATS,
@@ -331,6 +332,13 @@ MISSING_OBJECT_HELP = (
     "Hint: find schemas with list_schemas(search='...'), tables with "
     "list_tables(schema_name='...'), or any table or column with search_catalog(search='...')."
 )
+# First line of list_columns and describe_schema for the timeline view: the view
+# builds every event before a WHERE applies, events_for filters first.
+TIMELINE_FILTER_HINT = (
+    "To filter by program, user or date, call "
+    "marts_timeline.events_for(p_program, p_user_ref, p_since)"
+)
+TIMELINE_VIEW = ("marts_timeline", "events")
 ROUND_DOUBLE_HELP = (
     "Hint: PostgreSQL has round(numeric, integer) but not round(double precision, "
     "integer): write round(x::numeric, 2)."
@@ -369,6 +377,9 @@ def describe_db_error(error: psycopg.Error, scoped: bool = False) -> tuple[str, 
     pg_hint = diag.message_hint if diag else None
     if pg_hint:
         lines.append(f"PostgreSQL hint: {pg_hint}")
+    hint = getattr(error, QUERY_HINT_ATTR, None)
+    if hint and state in query_hints.HINTED_SQLSTATES:
+        lines.append(hint)
     if state in MISSING_OBJECT_SQLSTATES:
         lines.append(rename_hint(state, message) or MISSING_OBJECT_HELP)
     elif state == "42883" and "round(double precision" in message:
@@ -699,7 +710,35 @@ async def _freshness_section(db: Any, sql: str, user_info: tuple[str, str] | Non
         )
     if report is None:
         return ""
-    return freshness.format_freshness(report)
+    parts = [freshness.format_freshness(report), *report.notes]
+    return "\n\n".join(part for part in parts if part)
+
+
+# The attribute a query's psycopg error carries its query_hints hint on.
+QUERY_HINT_ATTR = "_warehouse_query_hint"
+# At most this long for a failed query's hint lookup.
+QUERY_HINT_SECONDS = 3.0
+
+
+async def _query_error_hint(db: Any, sql: str, error: psycopg.Error) -> str | None:
+    """query_hints.error_hint for a failed query, or None. Never raises (bar cancellation)."""
+    if error.sqlstate not in query_hints.HINTED_SQLSTATES:
+        return None
+    left = query_time_left()
+    seconds = QUERY_HINT_SECONDS if left is None else min(QUERY_HINT_SECONDS, left - 1.0)
+    if seconds < 0.5:
+        return None
+    diag = error.diag
+    message = diag.message_primary if diag and diag.message_primary else str(error)
+    try:
+        async with asyncio.timeout(seconds + 0.5):
+            with query_deadline(seconds):
+                return await query_hints.error_hint(db, sql, error.sqlstate, message)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:  # noqa: BLE001 - a hint never changes the error itself
+        logger.warning("Query error hint lookup failed: %s: %s", type(e).__name__, e)
+        return None
 
 
 def _truncation_warning(row_limit: int) -> str:
@@ -1334,7 +1373,14 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any], state: _CallState
         max_cell_chars, fmt = _cell_args(arguments, DEFAULT_PREVIEW_CELL_CHARS)
 
         # Execute query with user attribution
-        result = await db.execute_query(sql, user_info=user_info)
+        try:
+            result = await db.execute_query(sql, user_info=user_info)
+        except psycopg.Error as e:
+            # Inside the caller's scope, so the hint uses their privileges.
+            hint = await _query_error_hint(db, sql, e)
+            if hint:
+                setattr(e, QUERY_HINT_ATTR, hint)
+            raise
         rows, columns = result
         truncated = bool(getattr(result, "truncated", False))
 
@@ -1569,6 +1615,8 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any], state: _CallState
     elif name == "describe_schema":
         schema_name = arguments["schema_name"]
         description = await db.describe_schema(schema_name)
+        if isinstance(schema_name, str) and schema_name.lower() == TIMELINE_VIEW[0]:
+            description = f"{TIMELINE_FILTER_HINT}.\n\n{description}"
         return [TextContent(type="text", text=description)]
 
     elif name == "list_columns":
@@ -1621,6 +1669,8 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any], state: _CallState
                 f"{unfiltered_total} columns in all):"
             )
         lines = [header]
+        if (str(schema_name).lower(), str(table_name).lower()) == TIMELINE_VIEW:
+            lines.insert(0, f"{TIMELINE_FILTER_HINT}.")
         table_comment = getattr(result, "table_comment", None)
         if table_comment:
             lines.append(table_comment)

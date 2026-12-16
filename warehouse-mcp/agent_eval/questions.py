@@ -54,6 +54,9 @@ class Reference:
     literal: Any = None
     # Schemas the answer depends on; the reference agent checks their freshness.
     schemas: tuple[str, ...] = ()
+    # Take the stale schemas from the answer query's "Data freshness" section
+    # instead of marts_ops.mirror_freshness (the timeline questions).
+    stale_from_reply: bool = False
 
 
 @dataclass(frozen=True)
@@ -108,6 +111,30 @@ def _effective_hours_median() -> float:
         if (override if override is not None else hours) is not None
     ]
     return statistics.median(values)
+
+
+def _timeline_person_events(user_id: int) -> int:
+    """Lanternfish timeline events for one participant: account, kept ships, devlogs."""
+    accounts = sum(1 for (uid, *_rest) in fixture.LANTERNFISH_USERS if uid == user_id)
+    ships = sum(1 for (_, uid, _, _, _, deleted) in fixture.LANTERNFISH_SHIPS
+                if uid == user_id and deleted is None)
+    devlogs = sum(1 for (_, uid, _) in fixture.LANTERNFISH_DEVLOGS if uid == user_id)
+    return accounts + ships + devlogs
+
+
+def _timeline_last_7_days() -> list[str]:
+    """'program: count' for Lanternfish and Copperleaf events in the last 7 days.
+
+    Every other Lanternfish and Copperleaf event has a fixed date in 2026 at
+    least a week before any run of this evaluation, so only the devlogs count.
+    """
+    out = []
+    for program, rows in (("lanternfish", fixture.LANTERNFISH_DEVLOGS),
+                          ("copperleaf", fixture.COPPERLEAF_DEVLOGS)):
+        recent = sum(1 for (_, _, hours) in rows if hours < 7 * 24)
+        if recent:
+            out.append(f"{program}: {recent}")
+    return out
 
 
 def _q(*args, **kwargs) -> Question:
@@ -578,6 +605,42 @@ QUESTIONS: tuple[Question, ...] = (
                   schemas=(YSWS,)),
         sources=(f"{YSWS}.approved_projects",),
         tags=("airtable", "override", "nulls"),
+    ),
+    # ------------------------------------------------------------------ timeline
+    _q(
+        "tl-person-history", "analytics",
+        "Using the cross-program timeline, how many events does the Lanternfish program "
+        "record for its participant whose user_ref is '3', over their whole history?",
+        Answer("integer", _timeline_person_events(3)),
+        Reference(sql="SELECT count(*) AS answer "
+                      "FROM marts_timeline.events_for('lanternfish', '3', NULL)",
+                  schemas=("base_orchard_lanternfish",)),
+        sources=("marts_timeline.events_for", "marts_timeline.events"),
+        tags=("timeline", "person-history"),
+    ),
+    _q(
+        "tl-last-7-days-per-program", "analytics",
+        "How many timeline events did the lanternfish and copperleaf programs each have in "
+        "the last 7 days? Answer as a list of 'program: count' strings.",
+        Answer("set", _timeline_last_7_days()),
+        Reference(sql="SELECT program || ': ' || count(*) AS answer "
+                      "FROM marts_timeline.events_for(NULL, NULL, now() - interval '7 days') "
+                      "WHERE program IN ('lanternfish', 'copperleaf') GROUP BY program ORDER BY 1",
+                  schemas=("base_orchard_lanternfish", "base_orchard_copperleaf")),
+        sources=("marts_timeline.events_for", "marts_timeline.events"),
+        tags=("timeline", "time-window"),
+    ),
+    _q(
+        "tl-hackatime-days-stale", "freshness",
+        "Using the cross-program timeline, on how many days did Hackatime user 1 (program "
+        "'hackatime', user_ref '1') code? Say whether the data behind it is current.",
+        Answer("integer", fixture.HACKATIME_FIRST_DAY_AGO - fixture.HACKATIME_LAST_DAY_AGO + 1),
+        Reference(sql="SELECT count(*) AS answer "
+                      "FROM marts_timeline.events_for('hackatime', '1', NULL)",
+                  stale_from_reply=True),
+        stale_schemas=(("derived_hackatime", "marts_hackatime"),),
+        sources=("marts_timeline.events_for", "marts_timeline.events"),
+        tags=("timeline", "freshness-section", "hackatime"),
     ),
 )
 

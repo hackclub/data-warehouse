@@ -1813,3 +1813,114 @@ def test_superseded_orchard_copies_through_the_tools_own_login(server, monkeypat
     assert entries["base_orchard_kilo_kilo_db"].superseded
     assert entries["base_orchard_lima_lima_db"].orphan is review
     assert entries["base_orchard_kilo"].orphan is None
+
+
+# --- The timeline, discovery and error hints on a real plan and catalog ------------------
+
+
+def _seed_timeline(server):
+    """marts_timeline as orpheus_engine/timeline installs it: a security_invoker view
+    over the PL/pgSQL events_for, compiled from ops.timeline_mappings."""
+    from orpheus_engine.timeline import compiler, manage
+
+    _seed_freshness_sources(server)
+    with server.admin() as conn, conn.cursor() as cur:
+        cur.execute("CREATE SCHEMA IF NOT EXISTS ops")
+        for ddl in manage.TABLE_DDL:
+            cur.execute(ddl)
+        cur.execute("DELETE FROM ops.timeline_mappings")
+        rows = (
+            ("demo", "active", ["base_orchard_demo.users", "base_airtable_beta.members"]),
+            ("third", "active", ["base_orchard_demo.orders"]),
+            ("paused", "paused", ["synced.with_default"]),
+        )
+        for program, status, relations in rows:
+            cur.execute(
+                "INSERT INTO ops.timeline_mappings (program, status, version, spec_json, spec_sha256, "
+                "schema_fingerprints, ops_run_ref, applied_by) "
+                "VALUES (%s, %s, 1, '{}', repeat('a', 64), %s::jsonb, 'test', 'test')",
+                (program, status, "{" + ", ".join(f'"{r}": {{}}' for r in relations) + "}"),
+            )
+        cur.execute(f"CREATE SCHEMA IF NOT EXISTS {compiler.SCHEMA}")
+        sql, _ = compiler.compile_function([])
+        cur.execute(sql)
+        cur.execute(
+            f"CREATE OR REPLACE VIEW {compiler.VIEW} WITH (security_invoker = true) "
+            f"AS SELECT * FROM {compiler.FUNCTION}()"
+        )
+        cur.execute("CREATE SCHEMA IF NOT EXISTS base_tl_noise")
+        cur.execute("CREATE TABLE IF NOT EXISTS base_tl_noise.project_timeline (id int)")
+
+
+def test_timeline_queries_report_the_mapped_sources_and_point_at_events_for(server, monkeypatch):
+    import freshness
+
+    _seed_timeline(server)
+
+    async def use(database):
+        return (
+            await freshness.lookup_freshness(database, "SELECT count(*) FROM marts_timeline.events"),
+            await freshness.lookup_freshness(
+                database, "SELECT * FROM marts_timeline.events WHERE program = 'demo' AND kind = 'x'"),
+            await freshness.lookup_freshness(
+                database, "SELECT * FROM marts_timeline.events_for('third', NULL, now() - interval '1 day')"),
+        )
+
+    every, demo, third = _on_database(server.mcp_url(), monkeypatch, use)
+    assert every.timeline and not every.notes
+    # Active mappings only; the paused one's table is not a source.
+    assert {s.name for s in every.sources} == {
+        "base_orchard_demo.users", "base_airtable_beta.members", "base_orchard_demo.orders"}
+    assert {s.name for s in demo.sources} == {"base_orchard_demo.users", "base_airtable_beta.members"}
+    assert demo.notes and "marts_timeline.events_for('demo', NULL, NULL)" in demo.notes[0]
+    assert {s.name for s in third.sources} == {"base_orchard_demo.orders"} and not third.notes
+    text = freshness.format_freshness(every)
+    assert "- base_orchard_demo.orders: PAUSED" in text
+    assert "marts_timeline builds its events from these source tables" in text
+
+
+def test_search_for_a_schema_name_finds_its_tables_first(server, monkeypatch):
+    _seed_timeline(server)
+
+    async def use(database):
+        return await database.search_catalog("timeline")
+
+    result = _on_database(server.mcp_url(), monkeypatch, use)
+    ranked = [(r["schema_name"], r["table_name"]) for r in
+              discovery._rank_catalog_rows(result["tables"], search="timeline", tables=True)]
+    # marts_timeline.events has no comment here: only the schema-name match finds it.
+    assert ranked[0] == ("marts_timeline", "events")
+    assert ("base_tl_noise", "project_timeline") in ranked
+
+
+def test_query_errors_get_hints_from_the_callers_catalog(server, monkeypatch):
+    try:
+        import server as mcp_server
+    except ImportError:
+        pytest.skip("needs the tool's environment (mcp)")
+    with server.admin() as conn, conn.cursor() as cur:
+        cur.execute("CREATE SCHEMA IF NOT EXISTS base_airtable_hints")
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS base_airtable_hints.projects "
+            "(record_id text, authors jsonb, reviewer_emails text, _synced_at timestamptz)"
+        )
+
+    async def use(database):
+        monkeypatch.setattr(mcp_server, "get_database", lambda: database)
+        replies = {}
+        for key, sql in {
+            "column": "SELECT nte FROM synced.with_default",
+            "text_lookup": "SELECT * FROM base_airtable_hints.projects__reviewer_emails",
+            "jsonb_link": "SELECT * FROM base_airtable_hints.projects__authors",
+            "dlt": "SELECT p._dlt_id FROM base_airtable_hints.projects p",
+        }.items():
+            replies[key] = (await mcp_server.call_tool("query", {"sql": sql}))[0].text
+        return replies
+
+    replies = _on_database(server.mcp_url(), monkeypatch, use)
+    assert replies["column"].startswith('Database error: column "nte" does not exist')
+    assert "Hint: synced.with_default has no column 'nte'. Its columns (closest first): note, " in replies["column"]
+    assert "jsonb_array_elements_text(reviewer_emails::jsonb), first value (reviewer_emails::jsonb)->>0" in (
+        replies["text_lookup"])
+    assert "jsonb_array_elements_text(authors), first value authors->>0" in replies["jsonb_link"]
+    assert "No dlt columns here since 2026-12-11: join on record_id" in replies["dlt"]

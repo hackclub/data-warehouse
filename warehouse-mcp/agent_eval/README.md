@@ -1,6 +1,6 @@
 # Agent evaluation for warehouse-mcp
 
-43 representative Hack Club warehouse questions with known answers. Run an
+46 representative Hack Club warehouse questions with known answers. Run an
 agent on them before and after a warehouse change (tool descriptions, catalog
 ranking, column docs, freshness views, server instructions) to measure the
 change's effect on:
@@ -14,7 +14,9 @@ change's effect on:
 The answers are about a **synthetic fixture**, never production. `fixture.py`
 copies the warehouse's shape (`base_*`, `derived_*` and `marts_*` layers, Airtable
 and Orchard mirrors, HCB amounts in cents, soft deletes, Postgres comments as
-documentation, `marts_ops.mirror_freshness`) with invented programs, handles
+documentation, `marts_ops.mirror_freshness` and `asset_freshness` with the
+production columns, and `marts_timeline`: a view over the PL/pgSQL `events_for`
+compiled from `ops.timeline_mappings`) with invented programs, handles
 (`student_001`) and `example.org` emails. `run` loads it into a throwaway local
 Postgres (from `orpheus_engine_tests/local_postgres.py`) and calls warehouse-mcp's
 tools in process through `server.call_tool`, so an agent sees the same tool
@@ -27,8 +29,8 @@ descriptions, limits and error messages as over HTTP.
 | Category | Count | What it tests |
 |---|---|---|
 | discovery | 10 | Finding a schema, table or column from business words; avoiding a dated copy or a raw table behind a mart. |
-| freshness | 11 | Stale, never-synced and untracked mirrors: check `marts_ops.mirror_freshness`, report stale schemas with a caveat, abstain when data is missing, and tell an empty-but-fresh table from a stale one. |
-| analytics | 22 | Aggregations, joins, cents to dollars, soft deletes, NULLs, reviewer overrides, case-insensitive deduplication, rates and time windows. |
+| freshness | 12 | Stale, never-synced and untracked mirrors: check `marts_ops.mirror_freshness` (or a query reply's "Data freshness" section), report stale schemas with a caveat, abstain when data is missing, and tell an empty-but-fresh table from a stale one. |
+| analytics | 24 | Aggregations, joins, cents to dollars, soft deletes, NULLs, reviewer overrides, case-insensitive deduplication, rates and time windows, and a person's timeline history through `marts_timeline.events_for`. |
 
 The agent ends with a JSON object (`grading.ANSWER_CONTRACT`):
 `{"answer": ..., "stale_schemas": [...], "caveat": "...", "sources": [...]}`.
@@ -55,7 +57,8 @@ question's `--timeout`.
 From `warehouse-mcp/`, in the tool's own environment (needs `initdb` and `pg_ctl`):
 
 ```sh
-# Deterministic reference agent: must score 43/43. CI runs it (test_agent_eval_fixture.py).
+# Deterministic reference agent: must score 46/46. CI runs it (test_agent_eval_fixture.py).
+# A query reply whose freshness lookup failed fails the run.
 uv run python -m agent_eval run --runner reference
 
 # A real model, before and after a change (ANTHROPIC_API_KEY in the environment).

@@ -164,6 +164,14 @@ LANTERNFISH_SHIPS = (
     (15, 2, True, 3.0, "2026-09-09", None),
 )
 
+# Devlogs, written relative to the load time: (id, user_id, hours before the
+# load). The timeline maps them; none is within 12 hours of a 7-day window's edge.
+LANTERNFISH_DEVLOGS = (
+    (1, 3, 12), (2, 1, 36), (3, 3, 60), (4, 5, 108), (5, 2, 156),
+    (6, 3, 200), (7, 1, 320), (8, 6, 500),
+)
+COPPERLEAF_DEVLOGS = ((1, 2, 30), (2, 4, 130), (3, 1, 260))
+
 # Slack and Hackatime rows are generated relative to the load date. The
 # formulas are mirrored in questions.py so expected answers are computed, not
 # copied from a database.
@@ -233,6 +241,122 @@ def _comments(table: str, table_comment: str, columns: dict[str, str]) -> str:
     for column, text in columns.items():
         out.append(f"COMMENT ON COLUMN {table}.{column} IS {_lit(text)};")
     return "\n".join(out) + "\n"
+
+
+# The timeline: marts_timeline.events, a view over the PL/pgSQL function
+# events_for, as orpheus_engine/timeline installs it, compiled from the active
+# rows of ops.timeline_mappings. (program, kind, schema, table, SELECT of
+# event_id, occurred_at (timestamptz) or occurred_on (date), user_ref, source key.)
+TIMELINE_SOURCES = (
+    ("lanternfish", "account_created", "base_orchard_lanternfish", "users",
+     "SELECT 'lanternfish:account_created:' || s.id, s.created_at, NULL::date, s.id::text, s.id::text "
+     "FROM base_orchard_lanternfish.users s"),
+    ("lanternfish", "project_shipped", "base_orchard_lanternfish", "ships",
+     "SELECT 'lanternfish:project_shipped:' || s.id, s.shipped_at, NULL::date, s.user_id::text, s.id::text "
+     "FROM base_orchard_lanternfish.ships s WHERE s.deleted_at IS NULL"),
+    ("lanternfish", "devlog_posted", "base_orchard_lanternfish", "devlogs",
+     "SELECT 'lanternfish:devlog_posted:' || s.id, s.posted_at, NULL::date, s.user_id::text, s.id::text "
+     "FROM base_orchard_lanternfish.devlogs s"),
+    ("copperleaf", "account_created", "base_orchard_copperleaf", "users",
+     "SELECT 'copperleaf:account_created:' || s.id, s.created_at, NULL::date, s.id::text, s.id::text "
+     "FROM base_orchard_copperleaf.users s"),
+    ("copperleaf", "devlog_posted", "base_orchard_copperleaf", "devlogs",
+     "SELECT 'copperleaf:devlog_posted:' || s.id, s.posted_at, NULL::date, s.user_id::text, s.id::text "
+     "FROM base_orchard_copperleaf.devlogs s"),
+    ("ysws", "ysws_project_approved", "base_airtable_unified_ysws_projects_db", "approved_projects",
+     "SELECT 'ysws:ysws_project_approved:' || s.record_id, s.approved_at, NULL::date, lower(s.email), "
+     "s.record_id FROM base_airtable_unified_ysws_projects_db.approved_projects s"),
+    ("hackatime", "coded", "derived_hackatime", "daily_activity",
+     "SELECT 'hackatime:coded:' || s.user_id || ':' || s.activity_date, NULL::timestamptz, "
+     "s.activity_date, s.user_id::text, s.user_id || ':' || s.activity_date "
+     "FROM derived_hackatime.daily_activity s"),
+)
+# A paused mapping: not compiled into events_for, so not a source of the timeline.
+PAUSED_TIMELINE_MAPPINGS = (("driftwood", ("base_orchard_driftwood.ships",)),)
+
+
+def timeline_sql() -> str:
+    """ops.timeline_mappings, marts_timeline.events_for and the marts_timeline.events view."""
+    columns = (
+        "event_id text, program text, kind text, occurred_on date, "
+        "occurred_at timestamp without time zone, user_ref text, project_ref text, "
+        "actor_ref text, summary text, source_schema text, source_table text, "
+        "source_pk jsonb, refs jsonb"
+    )
+    blocks = []
+    for program, kind, schema, table, select in TIMELINE_SOURCES:
+        relation = f"{schema}.{table}"
+        blocks.append(f"""
+    IF (p_program IS NULL OR p_program = {_lit(program)})
+       AND to_regclass({_lit(relation)}) IS NOT NULL
+       AND has_schema_privilege({_lit(schema)}, 'USAGE')
+       AND has_table_privilege({_lit(relation)}, 'SELECT') THEN
+        RETURN QUERY
+        SELECT e.event_id, {_lit(program)}::text, {_lit(kind)}::text,
+               coalesce(e.on_day, (e.at_ts AT TIME ZONE 'UTC')::date),
+               e.at_ts AT TIME ZONE 'UTC', e.user_ref, NULL::text, e.user_ref, {_lit(kind)}::text,
+               {_lit(schema)}::text, {_lit(table)}::text, jsonb_build_object('id', e.pk), '{{}}'::jsonb
+        FROM ({select}) AS e(event_id, at_ts, on_day, user_ref, pk)
+        WHERE (p_user_ref IS NULL OR e.user_ref = p_user_ref)
+          AND (v_since IS NULL OR coalesce(e.at_ts AT TIME ZONE 'UTC', e.on_day::timestamp) >= v_since);
+    END IF;""")
+    active: dict[str, list[str]] = {}
+    for program, _, schema, table, _ in TIMELINE_SOURCES:
+        active.setdefault(program, []).append(f"{schema}.{table}")
+    mapping_rows = [
+        (program, "active", relations) for program, relations in sorted(active.items())
+    ] + [(program, "paused", list(relations)) for program, relations in PAUSED_TIMELINE_MAPPINGS]
+    values = ",\n".join(
+        f"({_lit(program)}, {_lit(status)}, '{{}}'::jsonb, "
+        + "jsonb_build_object("
+        + ", ".join(f"{_lit(r)}, '{{}}'::jsonb" for r in relations)
+        + "))"
+        for program, status, relations in mapping_rows
+    )
+    programs = ", ".join(sorted(active))
+    return (
+        _schema("marts_timeline", "Cross-program event timeline compiled from reviewed mappings "
+                                  "(ops.timeline_mappings). Read events, or events_for(p_program, "
+                                  "p_user_ref, p_since) to filter by program, user or date; rows appear "
+                                  "only for source tables the reader may read. user_ref is "
+                                  f"program-specific. Programs: {programs}.")
+        + f"""
+CREATE TABLE ops.timeline_mappings (
+    program text PRIMARY KEY, status text NOT NULL, spec_json jsonb NOT NULL,
+    schema_fingerprints jsonb NOT NULL);
+INSERT INTO ops.timeline_mappings VALUES
+{values};
+CREATE FUNCTION marts_timeline.events_for(
+    p_program text DEFAULT NULL, p_user_ref text DEFAULT NULL, p_since timestamptz DEFAULT NULL
+) RETURNS TABLE ({columns})
+LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+AS $timeline$
+#variable_conflict use_column
+DECLARE
+    v_since timestamp := p_since AT TIME ZONE 'UTC';
+BEGIN{''.join(blocks)}
+    RETURN;
+END
+$timeline$;
+CREATE VIEW marts_timeline.events WITH (security_invoker = true) AS
+SELECT * FROM marts_timeline.events_for();
+"""
+        + _comments("marts_timeline.events",
+                    "Cross-program timeline of source events: one row per action recorded in a "
+                    "base_* or derived_* table, for a person's or project's history across programs. "
+                    "To filter by program, user or date, call "
+                    "marts_timeline.events_for(p_program, p_user_ref, p_since): the view builds every "
+                    "event before a WHERE applies. user_ref is program-specific (an email only for the "
+                    "ysws program). You see only events from tables you may read.", {
+                        "program": "Program the refs belong to (the mapping's program name).",
+                        "kind": "Action recorded by the source, e.g. devlog_posted.",
+                        "occurred_on": "Source calendar day.",
+                        "occurred_at": "Source wall clock in UTC, without timezone. NULL for day-only facts.",
+                        "user_ref": "The program's participant ID (text): users.id for Orchard programs, "
+                                    "the lower-cased email for ysws, the Hackatime user_id for the hackatime program.",
+                    })
+    )
 
 
 def fixture_sql() -> str:
@@ -420,6 +544,18 @@ CREATE TABLE base_orchard_copperleaf.shop_orders (
 """)
     add(_comments("base_orchard_copperleaf.shop_orders", "Prize shop orders. The shop opens in "
                                                          "January 2027, so this is empty for now.", {}))
+    for schema, rows in (("base_orchard_lanternfish", LANTERNFISH_DEVLOGS),
+                         ("base_orchard_copperleaf", COPPERLEAF_DEVLOGS)):
+        values = ", ".join(
+            f"({i}, {user}, now() - interval '{hours} hours')" for i, user, hours in rows
+        )
+        add(f"""
+CREATE TABLE {schema}.devlogs (id bigint PRIMARY KEY, user_id bigint, posted_at timestamptz);
+INSERT INTO {schema}.devlogs VALUES {values};
+""")
+        add(_comments(f"{schema}.devlogs", "Progress posts (devlogs) participants wrote.", {
+            "user_id": "users.id of the author.",
+        }))
     add(_schema("base_orchard_driftwood", "Orchard program database for Driftwood (YSWS)."))
     add("""
 CREATE TABLE base_orchard_driftwood.users (id bigint PRIMARY KEY, email text, created_at timestamptz);
@@ -456,29 +592,74 @@ CREATE TABLE ops.asset_sync_status (
     tracking_status text, sync_note text);
 INSERT INTO ops.asset_sync_status VALUES
 """ + ",\n".join(sync_rows) + """;
+-- The columns of the production views (orpheus_engine/defs/freshness/definitions.py),
+-- in their order: warehouse-mcp's freshness lookup reads several of them.
 CREATE VIEW marts_ops.asset_freshness AS
-SELECT asset_key, schema_name, tracking_status, last_synced_at,
-       CASE WHEN last_synced_at IS NULL THEN NULL
+WITH s AS (
+    SELECT *,
+           CASE WHEN tracking_status = 'untracked' THEN 'untracked'
+                WHEN last_synced_at IS NULL THEN 'never_synced'
+                WHEN now() - last_synced_at > stale_after_hours * interval '1 hour' THEN 'stale'
+                ELSE 'fresh' END AS computed_status
+    FROM ops.asset_sync_status
+)
+SELECT schema_name,
+       asset_key,
+       CASE WHEN asset_key LIKE 'dbt/%' THEN 'dbt'
+            WHEN asset_key LIKE 'airtable/%' THEN 'airtable_sync'
+            WHEN asset_key LIKE 'orchard/%' THEN 'orchard_sync'
+            WHEN asset_key IS NOT NULL THEN 'sling' END AS sync_type,
+       NULL::text AS schedule_name,
+       tracking_status,
+       CASE WHEN tracking_status = 'untracked' THEN sync_note END AS untracked_reason,
+       last_synced_at,
+       CASE WHEN tracking_status = 'untracked' OR last_synced_at IS NULL THEN NULL
             ELSE round((extract(epoch FROM now() - last_synced_at) / 3600)::numeric, 2) END AS age_hours,
-       stale_after_hours,
-       CASE WHEN tracking_status = 'untracked' THEN 'untracked'
-            WHEN last_synced_at IS NULL THEN 'never_synced'
-            WHEN now() - last_synced_at > stale_after_hours * interval '1 hour' THEN 'stale'
-            ELSE 'fresh' END AS status,
-       sync_note
-FROM ops.asset_sync_status;
+       (stale_after_hours * 30)::integer AS expected_cadence_minutes,
+       (stale_after_hours * 60)::integer AS stale_after_minutes,
+       CASE WHEN computed_status = 'untracked' THEN NULL
+            ELSE computed_status <> 'fresh' END AS is_stale,
+       computed_status AS status,
+       0 AS drift_paused_table_count,
+       0 AS pending_review_table_count,
+       0 AS error_table_count,
+       NULL::jsonb AS table_status_counts,
+       sync_note,
+       now() AS recorded_at
+FROM s;
+-- One asset per schema here, so a schema's row is its asset's.
 CREATE VIEW marts_ops.mirror_freshness AS
-SELECT schema_name, status, status NOT IN ('fresh', 'untracked') AS is_stale,
-       last_synced_at, age_hours, asset_key AS worst_asset_key, sync_note
+SELECT schema_name,
+       asset_key AS worst_asset_key,
+       sync_type,
+       schedule_name,
+       CASE WHEN tracking_status = 'untracked' THEN 0 ELSE 1 END AS asset_count,
+       CASE WHEN is_stale THEN 1 ELSE 0 END AS stale_asset_count,
+       last_synced_at,
+       last_synced_at AS newest_synced_at,
+       age_hours,
+       expected_cadence_minutes,
+       stale_after_minutes,
+       is_stale,
+       status,
+       untracked_reason,
+       drift_paused_table_count,
+       pending_review_table_count,
+       error_table_count,
+       table_status_counts,
+       sync_note,
+       recorded_at
 FROM marts_ops.asset_freshness;
 """)
     add(_comments("marts_ops.mirror_freshness", "One row per warehouse schema: when it last synced "
                                                 "and whether it is stale. Check before trusting recent data.", {
         "status": "fresh, stale, never_synced or untracked.",
-        "is_stale": "True when the schema is stale or has never synced. NULL-free.",
+        "is_stale": "True when the schema is stale or has never synced; NULL when untracked.",
         "age_hours": "Hours since the last successful sync.",
     }))
     add(_comments("marts_ops.asset_freshness", "One row per sync asset with its freshness.", {}))
+
+    add(timeline_sql())
 
     # Statistics, so list_tables shows row counts as it does in production; then
     # the read-only login the evaluated agent's tools use.

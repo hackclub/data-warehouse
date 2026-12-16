@@ -29,6 +29,21 @@ READY_FUNCTION = f"{SCHEMA}.relation_ready"
 READY_SIGNATURE = f"{READY_FUNCTION}(text, text, text[], text[])"
 VIEW = f"{SCHEMA}.events"
 
+# The schema's comment, which lists the programs of the active mappings. The
+# installer and every recompile write it.
+SCHEMA_COMMENT_PREFIX = (
+    "Cross-program event timeline compiled from reviewed mappings (ops.timeline_mappings). "
+    "Read events, or events_for(p_program, p_user_ref, p_since) to filter by program, user or date; "
+    "rows appear only for source tables the reader may read. user_ref is program-specific. Programs: "
+)
+NO_PROGRAMS = "none yet"
+
+
+def schema_comment(programs: Iterable[str]) -> str:
+    """The marts_timeline schema comment for the active mappings' programs."""
+    names = sorted(set(programs))
+    return SCHEMA_COMMENT_PREFIX + (", ".join(names) if names else NO_PROGRAMS) + "."
+
 COLUMNS = (
     ("event_id", "text"),
     ("program", "text"),

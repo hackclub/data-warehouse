@@ -26,7 +26,12 @@ name matches:
 5. not synced: an Orchard target schema with no tables in the warehouse
 6. superseded: a frozen copy of an Orchard database that now syncs into another
    schema (superseded.py). list_schemas and search_catalog leave these out
-   unless asked, and name the schema to use instead.
+   unless asked, and name the schema to use instead. A schema another one
+   replaced (SUPERSEDED_SCHEMAS, e.g. the timeline experiment) ranks here too,
+   but is still listed and searched.
+
+search_catalog treats a search that is a schema's name, less its layer prefix
+('timeline' for marts_timeline), as a name match for that schema's tables.
 """
 
 from __future__ import annotations
@@ -206,6 +211,18 @@ class SchemaEntry:
         return bool(self.orphan is not None and self.orphan.superseded)
 
 
+# Schemas (less their layer prefix) another schema replaced: they rank last, as
+# superseded, but are not dropped from listings or searches.
+SUPERSEDED_SCHEMAS = {
+    "one_off_timeline_experiment": "marts_timeline",
+}
+
+
+def replaced_by(name: str) -> Optional[str]:
+    """The schema that replaced ``name`` (SUPERSEDED_SCHEMAS), or None."""
+    return SUPERSEDED_SCHEMAS.get(strip_layer_prefix(name))
+
+
 def _tokens(name: str) -> list[str]:
     return [t for t in name.lower().split("_") if t]
 
@@ -253,6 +270,9 @@ def classify_schema(entry: SchemaEntry) -> tuple[int, str]:
         if entry.superseded:
             return TIER_SUPERSEDED, f"superseded: use {entry.orphan.replacement}"
         return TIER_SECONDARY, "secondary: orphaned Orchard copy, needs review"
+    replacement = replaced_by(entry.name)
+    if replacement:
+        return TIER_SUPERSEDED, f"superseded: use {replacement}"
     tier, label = _base_tier(entry)
     if label == CANONICAL_LABEL:
         # The catalog declares it: never a copy, whatever its name says.
@@ -623,9 +643,34 @@ def _catalog_entry(row: dict, orphans: Optional[dict]) -> SchemaEntry:
     )
 
 
-def _rank_catalog_rows(rows: list[dict], orphans: Optional[dict] = None) -> list[dict]:
+def schema_name_matches(schema_name: str, search: Optional[str]) -> bool:
+    """True if ``search`` is ``schema_name`` less its layer prefix ('timeline', marts_timeline)."""
+    if not search:
+        return False
+    return strip_layer_prefix(schema_name) == search_terms(search).name
+
+
+def _rank_catalog_rows(
+    rows: list[dict],
+    orphans: Optional[dict] = None,
+    search: Optional[str] = None,
+    tables: bool = False,
+) -> list[dict]:
     """Best first: name matches before description matches, then by schema tier, then
-    how well the name matches, root tables before dlt child tables, then schema and table."""
+    how well the name matches, root tables before dlt child tables, then schema and table.
+
+    For ``tables``, a ``search`` that is the schema's name (schema_name_matches)
+    counts as a word match on each of its tables' names.
+    """
+    if tables and search:
+        rows = [
+            dict(row, quality=MATCH_WORD_START)
+            if schema_name_matches(row["schema_name"], search)
+            and row.get("quality", MATCH_CONTAINS) > MATCH_WORD_START
+            else row
+            for row in rows
+        ]
+
     def key(item):
         index, row = item
         tier, _ = classify_schema(_catalog_entry(row, orphans))
@@ -670,7 +715,7 @@ def format_search_reply(
     ``orphans`` (schema -> superseded.OrphanSchema) labels orphaned Orchard copies;
     ``superseded_left_out`` is how many superseded schemas the search skipped.
     """
-    tables = _rank_catalog_rows(result["tables"], orphans)[:limit]
+    tables = _rank_catalog_rows(result["tables"], orphans, search=search, tables=True)[:limit]
     columns = _rank_catalog_rows(result["columns"], orphans)[:limit]
     table_total = result["table_total"]
     column_total = result["column_total"]
@@ -724,7 +769,8 @@ def format_search_reply(
             "into another schema). Pass include_superseded=true to search them."
         )
     notes.append(
-        "Ranked: name matches (exact names first), then (description) matches on the table or column "
+        "Ranked: name matches (exact names first; a search for a schema's name matches its "
+        "tables), then (description) matches on the table or column "
         "comment; within each, [mart], then [canonical source] and [core source], then "
         "per-base/per-program syncs, then [secondary] copies."
     )

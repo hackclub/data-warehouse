@@ -280,6 +280,27 @@ def test_list_columns_search_with_no_match(monkeypatch):
     assert text == "No columns of base_loops.audience match search='zzz' (1457 columns in all)."
 
 
+def test_list_columns_of_the_timeline_view_leads_with_events_for(monkeypatch):
+    fake = _columns_db([_column("program"), _column("user_ref")], 2, 2)
+    text = _call(monkeypatch, "list_columns", {"schema_name": "marts_timeline", "table_name": "events"}, fake)
+    assert text.splitlines()[0] == (
+        "To filter by program, user or date, call "
+        "marts_timeline.events_for(p_program, p_user_ref, p_since)."
+    )
+    other = _call(monkeypatch, "list_columns", {"schema_name": "marts_x", "table_name": "events"}, fake)
+    assert "events_for" not in other
+
+
+def test_describe_schema_of_the_timeline_leads_with_events_for(monkeypatch):
+    fake = MagicMock()
+    fake.describe_schema = AsyncMock(return_value="Schema: marts_timeline\n...")
+    text = _call(monkeypatch, "describe_schema", {"schema_name": "marts_timeline"}, fake)
+    assert text.startswith("To filter by program, user or date, call "
+                           "marts_timeline.events_for(p_program, p_user_ref, p_since).\n\nSchema:")
+    fake.describe_schema = AsyncMock(return_value="Schema: marts_hcb")
+    assert _call(monkeypatch, "describe_schema", {"schema_name": "marts_hcb"}, fake) == "Schema: marts_hcb"
+
+
 # search_catalog
 
 
@@ -484,6 +505,49 @@ def test_search_catalog_ranks_name_matches_before_description_matches(monkeypatc
         "  - marts_hackatime.daily_activity.hackatime_hours numeric [mart] (description): "
         "Coding hours that day, rounded to 0.01.",
     ]
+
+
+TIMELINE_RESULT = {
+    # Shaped like db.search_catalog's answer to 'timeline' before the schema-name
+    # match: per-base *_timeline tables match by name; marts_timeline.events and the
+    # experiment's events only by their comments.
+    "tables": [
+        {"schema_name": "base_airtable_x", "table_name": "project_timeline", "kind": "r",
+         "approx_rows": 5.0, "column_count": 2, "schema_description": AIRTABLE_COMMENT,
+         "quality": discovery.MATCH_WORD_START, "description": None},
+        {"schema_name": "base_orchard_y", "table_name": "timeline", "kind": "r",
+         "approx_rows": 5.0, "column_count": 2, "schema_description": None,
+         "quality": discovery.MATCH_EXACT, "description": None},
+        {"schema_name": "marts_one_off_timeline_experiment", "table_name": "events", "kind": "v",
+         "approx_rows": None, "column_count": 9, "schema_description": "One-off Macondo timeline experiment.",
+         "quality": discovery.MATCH_DESCRIPTION, "description": "Macondo timeline events."},
+        {"schema_name": "marts_timeline", "table_name": "events", "kind": "v",
+         "approx_rows": None, "column_count": 13, "schema_description": "Cross-program event timeline.",
+         "quality": discovery.MATCH_DESCRIPTION, "description": "Cross-program timeline of source events."},
+    ],
+    "table_total": 4,
+    "columns": [],
+    "column_total": 0,
+}
+
+
+def test_search_for_timeline_ranks_the_timeline_mart_first(monkeypatch):
+    text = _call(monkeypatch, "search_catalog", {"search": "timeline"}, _search_db(TIMELINE_RESULT))
+    lines = text.splitlines()
+    assert lines[1].startswith("  - marts_timeline.events (view, 13 cols) [mart]: Cross-program")
+    # The experiment is kept, but ranked last as superseded.
+    assert lines[4].startswith(
+        "  - marts_one_off_timeline_experiment.events (view, 9 cols) [superseded: use marts_timeline]"
+    )
+
+
+def test_schema_name_matches_less_the_layer_prefix():
+    assert discovery.schema_name_matches("marts_timeline", "timeline")
+    assert discovery.schema_name_matches("marts_timeline", " Timeline ")
+    assert not discovery.schema_name_matches("marts_one_off_timeline_experiment", "timeline")
+    assert not discovery.schema_name_matches("marts_timeline", "time")
+    assert discovery.replaced_by("marts_one_off_timeline_experiment") == "marts_timeline"
+    assert discovery.replaced_by("marts_timeline") is None
 
 
 def test_search_catalog_cuts_long_descriptions():

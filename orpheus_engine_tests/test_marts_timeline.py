@@ -346,6 +346,34 @@ def test_pausing_removes_events_and_keeps_the_mapping(pg, applied):
     assert set(_kinds(pg, "role_full")) == MACONDO_ONLY_KINDS | THESEUS_KINDS | ARI_KINDS | YSWS_KINDS
 
 
+def test_the_schema_comment_lists_the_active_programs(pg, applied):
+    def comment():
+        return pg.q(f"SELECT obj_description('{compiler.SCHEMA}'::regnamespace, 'pg_namespace')")[0][0]
+
+    # Every recompile writes it; the installer writes the same text from the live rows.
+    assert comment() == compiler.schema_comment(["macondo"])
+    assert comment().endswith("Programs: macondo.")
+    pg.q(install.render_sql(OPS_ROLE))
+    assert comment() == compiler.schema_comment(["macondo"])
+    with closing(pg.connect(OPS_ROLE)) as conn:
+        current = manage.status(conn)["mappings"][0]["spec_sha256"]
+    _apply(pg, _macondo(), status="paused", expected_sha256=current)
+    assert comment().endswith("Programs: none yet.")
+    pg.q(install.render_sql(OPS_ROLE))
+    assert comment().endswith("Programs: none yet.")
+    _apply(pg, _macondo(), expected_sha256=current)
+    assert comment() == compiler.schema_comment(["macondo"])
+
+
+def test_the_view_comment_explains_programs_and_refs():
+    text = install.VIEW_COMMENT
+    assert "Macondo first" not in text
+    assert "ops.timeline_mappings" in text
+    assert "events_for(p_program, p_user_ref, p_since)" in text
+    assert "an email only for the ysws program" in text
+    assert "macondo/ysws_approved" in text and "ysws/ysws_project_approved" in text
+
+
 def test_pending_finds_unmapped_and_drifted_tables_anywhere(pg, applied):
     pg.q("CREATE SCHEMA IF NOT EXISTS derived_demo; CREATE TABLE derived_demo.things (id int, made_at timestamp)")
     with closing(pg.connect(OPS_ROLE)) as conn:

@@ -19,7 +19,8 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 from discovery import (
-    CATALOG_SCHEMAS, DLT_COLUMNS, MATCH_DESCRIPTION, SchemaEntry, search_terms, word_start_regex,
+    CATALOG_SCHEMAS, DLT_COLUMNS, LAYER_PREFIXES, MATCH_DESCRIPTION, SchemaEntry, search_terms,
+    word_start_regex,
 )
 from superseded import (
     REPLACEMENT_HOLDS_DATA_STATUSES,
@@ -989,6 +990,8 @@ def _validate_table_name(table_name: str) -> None:
 
 # Most rows a catalog search or table listing fetches. The replies show far fewer.
 SEARCH_FETCH_LIMIT = 2000
+# discovery.strip_layer_prefix as a PostgreSQL regular expression.
+STRIP_LAYER_REGEX = "^(" + "|".join(LAYER_PREFIXES) + ")"
 
 
 # Approximate rows of pg_class row ``c`` in pg_namespace row ``n``, from statistics
@@ -2376,12 +2379,21 @@ class Database:
         has_words = "cardinality(%(words)s::text[]) > 0"
         has_description_words = "cardinality(%(description_words)s::text[]) > 0"
 
-        def quality(column: str, description: str) -> str:
-            """The discovery.MATCH_* a row matched by; NULL if it does not match."""
+        def quality(column: str, description: str, schema_match: bool = False) -> str:
+            """The discovery.MATCH_* a row matched by; NULL if it does not match.
+
+            With ``schema_match`` (tables), a search that is the schema's name less
+            its layer prefix (discovery.schema_name_matches) is a word match.
+            """
+            schema_line = (
+                f"WHEN regexp_replace(lower(n.nspname), '{STRIP_LAYER_REGEX}', '') = %(exact)s THEN 1"
+                if schema_match else ""
+            )
             return f"""
                 CASE
                     WHEN lower({column}) = %(exact)s THEN 0
                     WHEN {column} ILIKE %(word)s OR {column} ILIKE %(word_inside)s THEN 1
+                    {schema_line}
                     WHEN {column} ILIKE %(pattern)s THEN 2
                     WHEN %(phrase)s AND {has_words} AND {column} ILIKE ALL(%(words)s::text[]) THEN 3
                     WHEN {has_description_words} AND {description} ~* ALL(%(description_words)s::text[])
@@ -2405,7 +2417,7 @@ class Database:
             {schema_description}
             LEFT JOIN pg_catalog.pg_description td
               ON td.objoid = c.oid AND td.classoid = 'pg_catalog.pg_class'::regclass AND td.objsubid = 0
-            CROSS JOIN LATERAL (SELECT {quality('c.relname', 'td.description')} AS quality) m
+            CROSS JOIN LATERAL (SELECT {quality('c.relname', 'td.description', schema_match=True)} AS quality) m
             WHERE {scope}
               AND m.quality IS NOT NULL
             ORDER BY m.quality >= %(description_quality)s, {schema_tier}, m.quality, n.nspname, c.relname

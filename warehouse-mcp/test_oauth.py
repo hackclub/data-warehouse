@@ -56,7 +56,11 @@ def _auth_database_url(tmp_path_factory):
     local_postgres = _load_local_postgres()
     if not local_postgres.available():
         pytest.skip("Requires a disposable test Postgres database (or initdb/pg_ctl)")
-    with local_postgres.start(tmp_path_factory.mktemp("mcp_auth_pg")) as cluster:
+    # UTC, as in production: in a zone with daylight saving time, now() + 90 days
+    # can cross a clock change and the stored expiry is an hour off.
+    with local_postgres.start(
+        tmp_path_factory.mktemp("mcp_auth_pg"), options="-c TimeZone=UTC"
+    ) as cluster:
         with psycopg.connect(cluster.dsn(), autocommit=True) as conn:
             conn.execute("CREATE DATABASE warehouse_mcp_test")
         yield cluster.dsn("warehouse_mcp_test")

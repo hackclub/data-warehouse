@@ -102,9 +102,13 @@ def compiled_sha256(cur: Any) -> str | None:
 
 
 def recompile(cur: Any, entries: Iterable[tuple[Plan, dict[str, Any]]]) -> str:
-    """Replace events_for with the given mappings. Returns the body's digest."""
+    """Replace events_for with the given mappings and list their programs in the schema
+    comment. Returns the body's digest."""
+    entries = list(entries)
     sql, digest = compiler.compile_function(entries)
     cur.execute(sql)
+    cur.execute(f"COMMENT ON SCHEMA {compiler.SCHEMA} IS %s",
+                (compiler.schema_comment(plan.program for plan, _ in entries),))
     cur.execute(f"COMMENT ON FUNCTION {compiler.FUNCTION_SIGNATURE} IS %s",
                 (f"Compiled from the active rows of {MAPPINGS_TABLE}; body sha256 {digest}. "
                  f"Read through {compiler.VIEW}; change it with POST /api/ops/timeline/apply.",))
