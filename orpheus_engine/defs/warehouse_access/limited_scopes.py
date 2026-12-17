@@ -319,6 +319,9 @@ class Relation:
             raise ValueError(f"duplicate column in {self.name}")
         if any(n.startswith(OWN_PREFIX) for n in names):
             raise ValueError(f"column names may not start with {OWN_PREFIX}")
+        if self.kind == "view" and (self.own is not None or self.lookups):
+            # A plain view stays one flat SELECT so filters reach the table's indexes.
+            raise ValueError("a view relation cannot have own values or lookups")
 
     @property
     def function_name(self) -> str:
@@ -339,6 +342,20 @@ class Relation:
         inner = [f"({c.expression})::{c.type} AS {c.name}" for c in self.columns]
         if not self.guarded:
             return "SELECT\n    " + ",\n    ".join(inner) + "\n" + self._from_sql()
+        if self.kind == "view":
+            # One flat SELECT: each guard is a CASE on its own column, so the
+            # planner still pushes filters on other columns (time, user_id) down
+            # to the source table's indexes, and a withheld label leaves the rest
+            # of the row as it is.
+            flat = []
+            for c in self.columns:
+                value = f"({c.expression})::{c.type}"
+                conditions = guard_conditions(value, c.guard)
+                flat.append(
+                    f"CASE WHEN {' OR '.join(conditions)} THEN NULL ELSE {value} END AS {c.name}"
+                    if conditions else f"{value} AS {c.name}"
+                )
+            return "SELECT\n    " + ",\n    ".join(flat) + "\n" + self._from_sql()
         own = self.own.inner_columns() if self.own else []
         inner += [f"{expression} AS {name}" for name, expression in own]
         worded = [c for c in self.columns if c.guard and c.own_check] if self.own else []
@@ -439,6 +456,9 @@ GITHUB_HANDLE_SQL = (
     r"'^(https?://)?(www\.)?github\.com/|^@', '', 'i'), '/+$', '')"
 )
 WITHHELD_NOTE = " NULL when it looked like contact details (an email, a street address) or the person's own address."
+HEARTBEAT_WITHHELD_NOTE = (
+    " NULL when it held an email or a street address (the rest of the heartbeat is kept)."
+)
 NAME_COMMENT = "{}; NULL when it holds a digit or an \"@\" (not a name)."
 COUNTRY_CODE_COMMENT = "ISO 3166-1 alpha-2 country code; NULL when the entry is not a known country."
 COUNTRY_COMMENT = "Country (ISO 3166-1 English short name); NULL when the entry is not a known country."
@@ -463,7 +483,8 @@ def _ai_education_research() -> LimitedScope:
             "Hackatime coding heartbeats (one row per editor event), with the AI-assistance fields. "
             "Join user_id to hackatime_users and hackatime_user_person_keys. File paths, machine "
             "names, branches, IP addresses, user agents, TLS fingerprints and raw payloads are "
-            "not exposed. time is Unix epoch seconds."
+            "not exposed; a project, dependency list or AI session label holding an email or a "
+            "street address is NULL. time is Unix epoch seconds: filter on time and user_id."
         ),
         columns=(
             _c("id", "bigint", "Heartbeat ID."),
@@ -472,11 +493,11 @@ def _ai_education_research() -> LimitedScope:
             _c("created_at", "timestamp without time zone", "When Hackatime stored the heartbeat (UTC)."),
             _c("category", "text", "Activity category reported by the editor plugin (e.g. coding, ai coding)."),
             _c("type", "text", "What the heartbeat is about (file, app, domain)."),
-            _c("project", "text", "Project name the plugin reported."),
+            _t("project", "Project name the plugin reported." + HEARTBEAT_WITHHELD_NOTE),
             _c("language", "text", "Programming language."),
             _c("editor", "text", "Editor or IDE."),
             _c("operating_system", "text", "Operating system."),
-            _c("dependencies", "text", "Libraries the plugin detected in the file."),
+            _t("dependencies", "Libraries the plugin detected in the file." + HEARTBEAT_WITHHELD_NOTE),
             _c(
                 "entity_extension", "text",
                 "Lower-case extension of the file the event was in (the path itself is not exposed).",
@@ -490,7 +511,7 @@ def _ai_education_research() -> LimitedScope:
             _c("ysws_program", "integer", "YSWS program the heartbeat was attributed to (Hackatime enum)."),
             _c("deleted_at", "timestamp without time zone", "Set when Hackatime deleted the heartbeat; NULL otherwise."),
             _c("ai_model", "text", "AI model the plugin reported."),
-            _c("ai_session", "text", "AI session identifier the plugin reported."),
+            _t("ai_session", "AI session identifier the plugin reported." + HEARTBEAT_WITHHELD_NOTE),
             _c("ai_subscription_plan", "text", "AI subscription plan the plugin reported."),
             _c("ai_input_tokens", "bigint", "AI input tokens."),
             _c("ai_output_tokens", "bigint", "AI output tokens."),
@@ -656,6 +677,16 @@ SCOPES_BY_NAME = {s.name: s for s in SCOPES}
 # Location columns by name, scanned for digits even when unguarded (a postal code or a
 # house number in a state or country field).
 LOCATION_NAME_RE = re.compile(r"state|province|country")
+
+
+def must_be_clean(relation: Relation, label: str) -> bool:
+    """Whether a ``leak_scan_sql`` count must be 0: every count of a function
+    relation, and the counts of the guarded columns of a view (the heartbeat
+    view's other columns are editor names and enums, reported only)."""
+    if relation.kind == "function":
+        return True
+    column = label.split(":", 1)[0]
+    return any(c.name == column and c.guard for c in relation.columns)
 
 
 def leak_scan_sql(relation: Relation, *, extra_where: str = "") -> tuple[str, list[str]]:

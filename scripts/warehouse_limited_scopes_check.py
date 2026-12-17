@@ -13,9 +13,9 @@ prints, in a read-only session:
 * with ``--leaks``, per relation, how many rows' *projected* values look like an
   email, a street address, a postal code or digits in a location column, or
   contain the row's own address, postal code or city (``leak_scan_sql``; counts
-  only). Every relation but the heartbeat view must have none; the heartbeat
-  view's raw editor text (``project``, ``dependencies``, ``ai_session`` ...) is
-  scanned over the last ``--days`` and reported;
+  only). Every relation must have none, except the heartbeat view's unguarded
+  columns (editor names and enums), which are reported only; the heartbeat
+  view is scanned over the last ``--days``;
 * the isolation problems ``check_isolation`` finds for the scope's role (before
   the first apply: "role ... does not exist"), whether ``ops.warehouse_limited_scopes``
   says it is ready, and whether the definition applied is the one in this code
@@ -23,9 +23,9 @@ prints, in a read-only session:
 
     PYTHONPATH=. .venv/bin/python scripts/warehouse_limited_scopes_check.py --env-file <file with WAREHOUSE_COOLIFY_URL> [--count] [--leaks [--days N]] [--json]
 
-The agents' login can run it. Exit status 1 when a relation does not compile or
-an applied scope is not isolated or not this code's definition, or (with --leaks) a relation
-other than the heartbeat view shows an offending value.
+The agents' login can run it. Exit status 1 when a relation does not compile,
+an applied scope is not isolated or not this code's definition, or (with
+--leaks) a count that must be 0 is not.
 """
 
 from __future__ import annotations
@@ -61,9 +61,10 @@ def _relation_sql(relation: ls.Relation, recent_only: bool) -> str:
 def leak_counts(conn: Any, relation: ls.Relation, *, days: int = 1) -> dict[str, Any]:
     """Run ``ls.leak_scan_sql`` for one relation: counts only, never a value.
 
-    The heartbeat view is scanned over its last ``days`` days; it is reported but
-    not required to be clean (its text is what editor plugins send). Every other
-    relation must have no offending row.
+    The heartbeat view is scanned over its last ``days`` days. Every count in
+    ``failing`` must be 0 (``ls.must_be_clean``: every check of a function
+    relation, and the guarded columns of the heartbeat view); the heartbeat
+    view's other columns are reported only.
     """
     window = (
         f"src.time >= extract(epoch FROM now() - interval '{int(days)} days')"
@@ -81,6 +82,7 @@ def leak_counts(conn: Any, relation: ls.Relation, *, days: int = 1) -> dict[str,
         "window_days": int(days) if window else None,
         "checks": len(labels),
         "offending": {k: v for k, v in counts.items() if v},
+        "failing": {k: v for k, v in counts.items() if v and ls.must_be_clean(relation, k)},
         "strict": relation.kind == "function",
         "seconds": round(time.monotonic() - started, 2),
     }
@@ -141,7 +143,7 @@ def check(conn: Any, *, count: bool = False, leaks: bool = False, days: int = 1)
     out["ok"] = all(
         all(r["compiles"] for r in s["relations"])
         and (not s["applied"] or (not s["isolation_problems"] and s["recorded"]["definition_matches"]))
-        and not any(r.get("leaks", {}).get("strict") and r["leaks"]["offending"] for r in s["relations"])
+        and not any(r.get("leaks", {}).get("failing") for r in s["relations"])
         for s in out["scopes"]
     )
     return out
@@ -163,7 +165,9 @@ def _print(result: dict[str, Any]) -> None:
                 lk = r["leaks"]
                 scope_of = f"last {lk['window_days']} day(s), " if lk["window_days"] else ""
                 found = ", ".join(f"{k}={v}" for k, v in sorted(lk["offending"].items())) or "none"
-                kind = "must be none" if lk["strict"] else "reported only"
+                kind = "must be none" if lk["strict"] else "guarded columns must be none, others reported"
+                if lk["failing"]:
+                    kind += "; FAILING: " + ", ".join(f"{k}={v}" for k, v in sorted(lk["failing"].items()))
                 print(f"    leak scan ({scope_of}{lk['rows']} rows, {lk['checks']} checks, {lk['seconds']} s; {kind}): {found}")
         problems = s["isolation_problems"]
         print("  isolation: " + ("ok" if not problems else "; ".join(problems)))

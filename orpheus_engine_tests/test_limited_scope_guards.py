@@ -170,6 +170,9 @@ def test_every_text_column_people_type_is_guarded():
     assert guards["playable_url"] == guards["code_url"] == "url"
     assert guards["github_username"] == "handle" and guards["description"] == "text"
     assert projects.own is not None and projects.lookups
+    beats = RELATIONS["hackatime_heartbeats"]
+    assert {c.name for c in beats.columns if c.guard} == {"project", "dependencies", "ai_session"}
+    assert beats.kind == "view" and beats.own is None and not beats.lookups
 
 
 def test_guards_need_text_and_known_kinds():
@@ -343,17 +346,104 @@ def test_check_script_leak_scan_passes_and_fails(guarded):
         for relation in scope["relations"]:
             assert relation["leaks"]["offending"] == {}, relation["name"]
             assert relation["leaks"]["strict"] == (relation["kind"] == "function")
-        # A heartbeat project named like an email is reported, not fatal.
+        # A heartbeat project named like an email is withheld, so the scan stays clean.
+        # An email in an unguarded heartbeat column (an editor name) is reported, not fatal.
         guarded.wh.run(
-            "INSERT INTO base_hackatime.heartbeats (id, user_id, time, project) "
-            "VALUES (102, 7, extract(epoch FROM now()), 'x@mail.example')", user=OWNER_ROLE,
+            "INSERT INTO base_hackatime.heartbeats (id, user_id, time, project, editor) "
+            "VALUES (102, 7, extract(epoch FROM now()), 'x@mail.example', 'y@mail.example')", user=OWNER_ROLE,
         )
         result = check_script.check(conn, leaks=True)
         beats = [r for r in result["scopes"][0]["relations"] if r["name"] == "hackatime_heartbeats"][0]
-        assert beats["leaks"]["offending"] == {"project:email": 1}
+        assert beats["leaks"]["offending"] == {"editor:email": 1}
+        assert beats["leaks"]["failing"] == {}
         assert result["ok"]
     finally:
         conn.close()
+
+
+def test_leaks_in_guarded_heartbeat_columns_would_fail_the_check():
+    beats = RELATIONS["hackatime_heartbeats"]
+    for label in ("project:email", "project:street", "dependencies:email", "ai_session:email"):
+        assert ls.must_be_clean(beats, label), label
+    for label in ("editor:email", "language:street", "ai_model:email"):
+        assert not ls.must_be_clean(beats, label), label
+    projects = RELATIONS["ysws_approved_projects"]
+    assert ls.must_be_clean(projects, "record_id:email")
+
+
+# --- Heartbeat labels ------------------------------------------------------------------------
+
+HEARTBEAT_COLUMNS = (
+    "id, user_id, time, created_at, category, language, project, dependencies, ai_session, ai_model, "
+    "ai_input_tokens, ai_output_tokens, ai_line_changes, human_line_changes, line_additions, lines, is_write"
+)
+# id -> (project, dependencies, ai_session); every other field is the same on each row.
+HEARTBEAT_LABELS = {
+    200: ("sam.sample@mail.example", "react,lodash", "sess-1"),
+    201: ("Project for sam@mail.example", "react", "sess-2"),
+    202: ("42 Example Lane robot", "react", "sess-3"),
+    203: ("my-cool-app", "x@mail.example", "sam@mail.example"),
+    # Ordinary names, kept exactly as sent.
+    204: ("my-cool-app", "react,lodash", "sess-4"),
+    205: ("foo_bar", "@org/pkg,@types/node", "sess-5"),
+    206: ("@scope/pkg", "numpy", "sess-6"),
+    207: ("hackclub/site", "django", "sess-7"),
+    208: ("v2.0 rewrite", "left-pad@1.3.0", "a1b2c3"),
+    209: ("2048 game", "three@0.160.0", "sess-9"),
+    210: ("me@home", "react", "sess-10"),
+}
+
+
+def _insert_heartbeats(wh) -> None:
+    _insert(wh, "base_hackatime.heartbeats", [
+        {"id": hid, "user_id": 7, "time": 1735700000 + hid, "created_at": "2025-01-01",
+         "category": "ai coding", "language": "Python", "project": project, "dependencies": deps,
+         "ai_session": session, "ai_model": "model-x", "ai_input_tokens": 120, "ai_output_tokens": 45,
+         "ai_line_changes": 7, "human_line_changes": 2, "line_additions": 9, "lines": 300, "is_write": True,
+         "entity": "workspace/fake_secret_dir/app.py", "machine": "fake-laptop"}
+        for hid, (project, deps, session) in HEARTBEAT_LABELS.items()
+    ])
+
+
+def test_contact_like_heartbeat_labels_are_null_and_the_heartbeat_is_kept(guarded):
+    _insert_heartbeats(guarded.wh)
+    rows = guarded.as_role(
+        f"SELECT {HEARTBEAT_COLUMNS} FROM {SCHEMA}.hackatime_heartbeats WHERE id >= 200 ORDER BY id"
+    )
+    assert [r[0] for r in rows] == sorted(HEARTBEAT_LABELS)  # every heartbeat is still there
+    by_id = {r[0]: r for r in rows}
+    for hid, row in by_id.items():
+        # Time, user, AI fields and metrics are untouched.
+        assert row[1] == 7 and row[2] == 1735700000 + hid
+        assert row[4:6] == ("ai coding", "Python")
+        assert row[9:] == ("model-x", 120, 45, 7, 2, 9, 300, True)
+    labels = {hid: by_id[hid][6:9] for hid in by_id}
+    assert labels[200] == (None, "react,lodash", "sess-1")
+    assert labels[201] == (None, "react", "sess-2")
+    assert labels[202] == (None, "react", "sess-3")
+    assert labels[203] == ("my-cool-app", None, None)
+    for hid in range(204, 211):
+        assert labels[hid] == HEARTBEAT_LABELS[hid], hid
+    assert "mail.example" not in repr(rows) and "example lane" not in repr(rows).lower()
+
+
+def test_heartbeat_filters_on_time_and_user_reach_the_table(guarded):
+    _insert_heartbeats(guarded.wh)
+    guarded.wh.run(
+        "CREATE INDEX heartbeats_user_time ON base_hackatime.heartbeats (user_id, time);"
+        "ANALYZE base_hackatime.heartbeats;", user=OWNER_ROLE,
+    )
+    beats = RELATIONS["hackatime_heartbeats"]
+    # One flat SELECT over the table: no subquery the planner would have to scan first.
+    assert "OFFSET" not in beats.select_sql() and beats.select_sql().count("FROM") == 1
+    query = (f"SELECT count(*), sum(ai_line_changes) FROM {SCHEMA}.hackatime_heartbeats "
+             "WHERE user_id = 7 AND time >= 1735700200 AND time < 1735700206")
+    plan = "\n".join(r[0] for r in guarded.as_role("SET LOCAL enable_seqscan = off; EXPLAIN " + query))
+    assert "heartbeats_user_time" in plan, plan
+    assert "Index Cond" in plan and "user_id = 7" in plan and "time" in plan.split("Index Cond", 1)[1]
+    assert guarded.as_role(query) == [(6, 42)]
+    with pytest.raises(ValueError):
+        dataclasses.replace(beats, lookups=True)
 
 
 def test_the_role_cannot_read_the_own_values(guarded):
