@@ -353,3 +353,36 @@ def test_full_reader_grant_failure_does_not_block_scoped_reconcile(monkeypatch):
     result = access_defs.warehouse_access_reconcile_job.execute_in_process(raise_on_error=False)
     assert result.success
     assert order == ["scoped_reconcile", "full_reader_reconcile", "rollback", "close"]
+
+
+def test_public_select_in_denied_schema_without_usage_is_not_drift(cluster):
+    """L1: PUBLIC SELECT on internal.pg_stat_statements* is unreachable without USAGE on internal."""
+    with cluster.connect("postgres") as conn, conn.cursor() as cur:
+        cur.execute("CREATE VIEW internal.public_stats_view AS SELECT 1 AS calls")
+        cur.execute("GRANT SELECT ON internal.public_stats_view TO PUBLIC")
+    try:
+        # Without USAGE on internal, readers cannot query it and drift check stays clean.
+        for role, pw in ((AGENT_ROLE, AGENT_PW), (MCP_ROLE, MCP_PW), (OPS_QUERY_ROLE, OPS_QUERY_PW)):
+            with (
+                cluster.connect(role, pw) as conn,
+                conn.cursor() as cur,
+                pytest.raises(errors.InsufficientPrivilege, match="permission denied for schema internal"),
+            ):
+                cur.execute("SELECT * FROM internal.public_stats_view")
+        with cluster.connect(DAGSTER_ROLE, DAGSTER_PW) as conn, conn.cursor() as cur:
+            assert check_full_reader_grants(cur) == []
+
+        # Granting USAGE on internal makes it reachable and is caught by drift check.
+        with cluster.connect("postgres") as conn, conn.cursor() as cur:
+            cur.execute(f"GRANT USAGE ON SCHEMA internal TO {MCP_ROLE}")
+        try:
+            with cluster.connect(DAGSTER_ROLE, DAGSTER_PW) as conn, conn.cursor() as cur:
+                findings = check_full_reader_grants(cur)
+            assert any(MCP_ROLE in f and "denied schema internal" in f for f in findings)
+            assert any(MCP_ROLE in f and "denied relation internal.public_stats_view" in f for f in findings)
+        finally:
+            with cluster.connect("postgres") as conn, conn.cursor() as cur:
+                cur.execute(f"REVOKE USAGE ON SCHEMA internal FROM {MCP_ROLE}")
+    finally:
+        with cluster.connect("postgres") as conn, conn.cursor() as cur:
+            cur.execute("DROP VIEW IF EXISTS internal.public_stats_view")

@@ -505,12 +505,17 @@ def check_full_reader_grants(
         for (schema_name,) in cur.fetchall():
             failures.append(f"{role}: has USAGE on denied schema {schema_name}")
 
+        # Only flag a relation in a denied schema when the role also has USAGE
+        # on that schema: extensions such as pg_stat_statements grant SELECT on
+        # internal.pg_stat_statements* to PUBLIC, which remains unreachable
+        # while USAGE on internal is restricted.
         cur.execute(
             """
             SELECT format('%%I.%%I', n.nspname, c.relname)
             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = ANY(%(denied)s)
               AND c.relkind = ANY(%(kinds)s)
+              AND has_schema_privilege(%(role)s, n.oid, 'USAGE')
               AND has_table_privilege(%(role)s, c.oid, 'SELECT')
             ORDER BY 1
             """,
