@@ -159,7 +159,7 @@ def apply_limited_scopes(context: dg.OpExecutionContext) -> None:
     )
     try:
         reports = limited_scopes.apply_scopes(
-            conn, owner=config_from_env().owner_role, log=context.log.info,
+            conn, login=config_from_env().login_role, log=context.log.info,
         )
     finally:
         conn.close()

@@ -67,7 +67,6 @@ from orpheus_engine.defs.warehouse_access import geo_allowlists as geo
 from orpheus_engine.defs.warehouse_access.reconcile import (
     ALLOWED_PUBLIC_FUNCTION_EXTENSIONS,
     LOGIN_ROLE,
-    OWNER_ROLE,
 )
 
 SCOPE_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,40}$")
@@ -804,7 +803,7 @@ def _view_sql(scope: LimitedScope, r: Relation) -> sql.Composable:
     return sql.SQL("CREATE VIEW {}.{} AS {}").format(_id(scope.schema), _id(r.name), body)
 
 
-def rebuild_statements(cur: Any, scope: LimitedScope, owner: str) -> list[sql.Composable]:
+def rebuild_statements(cur: Any, scope: LimitedScope) -> list[sql.Composable]:
     """Drop every object in the scope's schema and create the definition's, in one transaction."""
     out: list[sql.Composable] = []
     schema = _id(scope.schema)
@@ -1062,7 +1061,7 @@ def _record(cur: Any, scope: LimitedScope, status: str, error: str | None) -> No
     )
 
 
-def apply_scope(conn: Any, scope: LimitedScope, *, owner: str = OWNER_ROLE, login: str = LOGIN_ROLE) -> ScopeReport:
+def apply_scope(conn: Any, scope: LimitedScope, *, login: str = LOGIN_ROLE) -> ScopeReport:
     """Create or repair one scope in one transaction, check it, and record the result."""
     report = ScopeReport(scope.name, "failed")
     try:
@@ -1071,7 +1070,7 @@ def apply_scope(conn: Any, scope: LimitedScope, *, owner: str = OWNER_ROLE, logi
                 cur.execute(stmt)
             cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(_id(scope.schema)))
             if needs_rebuild(cur, scope):
-                for stmt in rebuild_statements(cur, scope, owner):
+                for stmt in rebuild_statements(cur, scope):
                     cur.execute(stmt)
                 report.rebuilt = True
             drift = drift_statements(cur, scope, login)
@@ -1099,7 +1098,6 @@ def apply_scopes(
     conn: Any,
     scopes: Iterable[LimitedScope] = SCOPES,
     *,
-    owner: str = OWNER_ROLE,
     login: str = LOGIN_ROLE,
     log: Callable[[str], None] | None = None,
 ) -> list[ScopeReport]:
@@ -1114,7 +1112,7 @@ def apply_scopes(
     try:
         for scope in scopes:
             started = time.monotonic()
-            report = apply_scope(conn, scope, owner=owner, login=login)
+            report = apply_scope(conn, scope, login=login)
             log(
                 f"Limited scope {scope.name}: {report.status}"
                 f" (rebuilt={report.rebuilt}, revoked={report.revoked},"
