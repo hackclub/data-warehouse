@@ -146,9 +146,9 @@ def test_raw_camel_case_options_are_read_too():
     assert sync.credential_field_ids({"fldTok": token, "fldLk": lookup}) == {"fldTok", "fldLk"}
 
 
-@pytest.mark.parametrize("name", ["OTP", "otp", "TOTP", "2FA", "MFA", "Passcode", "Login OTP"])
+@pytest.mark.parametrize("name", ["OTP", "otp", "TOTP", "2FA", "MFA", "Passcode", "Login OTP", "token", "Token"])
 def test_number_fields_named_for_a_one_time_code_are_credentials(name):
-    # One-time codes are often stored as numbers (a Milkyway "otp" field).
+    # One-time codes and singular numeric tokens (Milkyway "otp", Leaders Summit "token").
     assert sync.is_credential_field_name(name, "number")
 
 

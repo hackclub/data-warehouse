@@ -285,6 +285,9 @@ def test_worst_of_rollup_untracked_discovery_and_reader_access(server):
         all_specs = specs + extra_specs
         all_times = {**materializations, **extra_times}
         count = write_mirror_freshness(conn, all_specs, all_times, recorded_at=now)
+        from orpheus_engine.warehouse_reader_grants import reconcile_full_reader_grants
+
+        reconcile_full_reader_grants(conn)
     assert count >= 7
 
     for role_url in (server.agent_url(), server.mcp_url()):
@@ -365,6 +368,9 @@ def test_views_explain_themselves_to_sql_readers(server):
         with conn.cursor() as cur:
             cur.execute("DROP SCHEMA IF EXISTS marts_ops CASCADE")
         write_mirror_freshness(conn, [spec], {spec.asset_key: now}, recorded_at=now)
+        from orpheus_engine.warehouse_reader_grants import reconcile_full_reader_grants
+
+        reconcile_full_reader_grants(conn)
 
     for role_url in (server.agent_url(), server.mcp_url()):
         conn = psycopg2.connect(role_url)
@@ -896,6 +902,9 @@ def test_native_schemas_get_real_freshness_and_table_status(server):
             # Native schemas are never also reported as untracked schemas.
             assert not [s for s in extra_specs if s.asset_key.startswith("untracked/base_") and s.schema_name in live]
 
+            from orpheus_engine.warehouse_reader_grants import reconcile_full_reader_grants
+
+            reconcile_full_reader_grants(conn)
             for role_url in (server.agent_url(), server.mcp_url()):
                 reader = psycopg2.connect(role_url)
                 try:

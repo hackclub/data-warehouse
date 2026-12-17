@@ -140,6 +140,10 @@ def test_drops_refuse_when_something_outside_depends(warehouse):
 def test_check_deploy_reports_the_moves_and_each_dataset(warehouse, monkeypatch):
     monkeypatch.setattr(prep, "staging_schemas", lambda: {STAGING: DATASET})
     _exec(warehouse, prep.render_pre_deploy_sql())
+    from orpheus_engine.warehouse_reader_grants import reconcile_full_reader_grants
+
+    with warehouse.admin() as conn:
+        reconcile_full_reader_grants(conn)
     with warehouse.agent() as conn, conn.cursor() as cur:
         before = prep.check_deploy(cur, None)
     assert any("QuickBooks token is in private.quickbooks_oauth" in f for f in before.failed)
@@ -304,6 +308,10 @@ def test_check_catalog_before_and_after(full_warehouse):
         assert cutover.check_catalog(cur, "before") == []
         assert cutover.check_catalog(cur, "after") != []
     _exec(full_warehouse, cutover.render_cutover_sql(cutover.select_renames()))
+    from orpheus_engine.warehouse_reader_grants import reconcile_full_reader_grants
+
+    with full_warehouse.admin() as conn:
+        reconcile_full_reader_grants(conn)
     with full_warehouse.agent() as conn, conn.cursor() as cur:
         assert cutover.check_catalog(cur, "after") == []
         assert cutover.check_catalog(cur, "before") != []
@@ -334,6 +342,10 @@ def test_check_catalog_accepts_registered_native_sync_schemas(full_warehouse):
         CREATE SCHEMA base_orchard_example_db;
         CREATE SCHEMA base_orchard_example_new;
     """)
+    from orpheus_engine.warehouse_reader_grants import reconcile_full_reader_grants
+
+    with full_warehouse.admin() as conn:
+        reconcile_full_reader_grants(conn)
     with full_warehouse.agent() as conn, conn.cursor() as cur:
         assert cutover.dynamic_schema_names(cur) == {
             "base_airtable_": {"base_airtable_example_one", "base_airtable_example_two"},
@@ -403,7 +415,12 @@ def test_full_cutover_does_every_step_keeps_grants_and_rolls_back(full_warehouse
     assert set(before["_dropped_views"]) == {"public.fd_cases", "public.gdpr_requests", "public.infra_tickets"}
 
     _exec(full_warehouse, cutover.render_cutover_sql(renames))
-
+    # marts_ops is newly created by cutover; grant agent USAGE/SELECT to verify its views.
+    _exec(
+        full_warehouse,
+        f"GRANT USAGE ON SCHEMA marts_ops TO {AGENT.role}; "
+        f"GRANT SELECT ON ALL TABLES IN SCHEMA marts_ops TO {AGENT.role};",
+    )
     with full_warehouse.agent() as conn, conn.cursor() as cur:
         assert cutover.verify(cur, renames, before) == []
         assert cutover.verify_extras(cur) == []

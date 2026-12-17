@@ -120,6 +120,9 @@ def world(server):  # noqa: F811
             cur.execute(f"DROP SCHEMA IF EXISTS {NO_HISTORY} CASCADE")
             cur.execute(f"CREATE SCHEMA {NO_HISTORY}")
             cur.execute(f"CREATE TABLE {NO_HISTORY}.t (id int)")
+        from orpheus_engine.warehouse_reader_grants import reconcile_full_reader_grants
+
+        reconcile_full_reader_grants(conn)
     return server
 
 

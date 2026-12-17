@@ -265,7 +265,14 @@ def _schema_owner(cur, schema: str) -> str | None:
 
 
 def _table_exists(cur, schema: str, table: str) -> bool:
-    return _one(cur, "SELECT to_regclass(%s) IS NOT NULL", (f"{_ident(schema)}.{_ident(table)}",))[0]
+    return _one(
+        cur,
+        "SELECT EXISTS ("
+        "  SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "  WHERE n.nspname = %s AND c.relname = %s AND c.relkind IN ('r', 'p', 'v', 'm', 'f')"
+        ")",
+        (schema, table),
+    )[0]
 
 
 def _extension_schema(cur, name: str) -> str | None:
@@ -331,10 +338,21 @@ def check_deploy(cur, since: datetime | None) -> Report:
         report.ok(_table_exists(cur, schema, table), f"{what} is in {schema}.{table}")
         report.ok(not _table_exists(cur, old_schema, old_table), f"{what} left {old_schema}.{old_table}")
     if _table_exists(cur, *QBO_TOKEN):
-        rls = _one(cur, "SELECT relrowsecurity FROM pg_class WHERE oid = %s::regclass", (f"{QBO_TOKEN[0]}.{QBO_TOKEN[1]}",))[0]
+        rls = _one(
+            cur,
+            "SELECT c.relrowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = %s AND c.relname = %s",
+            QBO_TOKEN,
+        )[0]
         report.ok(rls, "private.quickbooks_oauth has row-level security")
-        rows = _one(cur, f"SELECT count(*) FROM {QBO_TOKEN[0]}.{QBO_TOKEN[1]}")[0]
-        report.ok(rows == 0, f"the checking login reads {rows} rows of private.quickbooks_oauth (expect 0)")
+        try:
+            rows = _one(cur, f"SELECT count(*) FROM {QBO_TOKEN[0]}.{QBO_TOKEN[1]}")[0]
+            report.ok(rows == 0, f"the checking login reads {rows} rows of private.quickbooks_oauth (expect 0)")
+        except Exception as exc:
+            if getattr(exc, "pgcode", None) != "42501":
+                raise
+            cur.connection.rollback()
+            report.ok(True, "the checking login is denied SELECT on private.quickbooks_oauth")
     unprotected = _rows(
         cur,
         "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "

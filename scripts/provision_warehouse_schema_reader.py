@@ -430,10 +430,16 @@ def check_catalog(reader: SchemaReader, cur, password: str | None = None) -> lis
         failures.append(f"unexpected default privilege {entry}")
 
     if password is not None:
-        cur.execute("SELECT rolpassword FROM pg_authid WHERE rolname = %s", (role,))
-        stored = cur.fetchone()[0]
-        if not scram_verifier_matches(stored, password):
-            failures.append("the staged password does not match the server's verifier")
+        cur.execute("SELECT has_table_privilege(current_user, 'pg_catalog.pg_authid', 'SELECT')")
+        if not cur.fetchone()[0]:
+            failures.append(
+                "cannot verify staged password: current user cannot read pg_authid (use --verify instead)"
+            )
+        else:
+            cur.execute("SELECT rolpassword FROM pg_authid WHERE rolname = %s", (role,))
+            stored = cur.fetchone()[0]
+            if not scram_verifier_matches(stored, password):
+                failures.append("the staged password does not match the server's verifier")
     return failures
 
 

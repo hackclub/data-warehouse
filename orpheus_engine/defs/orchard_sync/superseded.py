@@ -164,10 +164,12 @@ SELECT m.schema_name,
             SELECT e.grantee
             FROM pg_catalog.pg_namespace n, LATERAL aclexplode(n.nspacl) e
             WHERE n.oid = m.schema_oid AND e.grantee <> n.nspowner
+              AND pg_catalog.pg_get_userbyid(e.grantee) NOT IN ('hc_warehouse_mcp', 'hc_warehouse_agent')
             UNION ALL
             SELECT e.grantee
             FROM old_rel r, LATERAL aclexplode(r.relacl) e
             WHERE r.schema_name = m.schema_name AND e.grantee <> r.relowner
+              AND pg_catalog.pg_get_userbyid(e.grantee) NOT IN ('hc_warehouse_mcp', 'hc_warehouse_agent')
         ) g)::integer AS extra_grants
 FROM mapped m
 ORDER BY m.schema_name

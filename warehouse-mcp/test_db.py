@@ -62,8 +62,31 @@ def catalog_data(server):
         cur.execute("INSERT INTO synced.with_default (note) VALUES ('a')")
 
 
+def _reconcile_if_full_reader(url: str) -> None:
+    """Apply explicit full-reader grants on newly created test schemas (as the reconcile job does in prod)."""
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    if parsed.username not in ("hc_warehouse_mcp", "hc_warehouse_agent"):
+        return
+    import psycopg2
+    from orpheus_engine.warehouse_reader_grants import reconcile_full_reader_grants
+
+    conn = psycopg2.connect(
+        host=parsed.hostname,
+        port=parsed.port,
+        user="postgres",
+        dbname=parsed.path.lstrip("/") or "warehouse",
+    )
+    try:
+        reconcile_full_reader_grants(conn)
+    finally:
+        conn.close()
+
+
 def _on_database(url, monkeypatch, use):
     """Run use(db) on a real pool for this login."""
+    _reconcile_if_full_reader(url)
     monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", url)
 
     async def run():

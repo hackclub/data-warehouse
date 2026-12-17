@@ -123,6 +123,9 @@ def server(tmp_path_factory):
             cur.execute("CREATE SCHEMA synced_later")
             cur.execute("CREATE TABLE synced_later.after_role (id int)")
             cur.execute("INSERT INTO synced_later.after_role VALUES (7)")
+            from orpheus_engine.warehouse_reader_grants import reconcile_full_reader_grants
+
+            reconcile_full_reader_grants(conn)
         yield running
     finally:
         pg.stop()
@@ -139,7 +142,8 @@ def test_setup_sql_has_only_a_verifier_and_the_exact_role_design(login):
     assert "SCRAM-SHA-256$" in sql
     assert "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS" in sql
     assert f"CONNECTION LIMIT {login.connection_limit} " in sql
-    assert f'GRANT pg_read_all_data, pg_read_all_stats TO "{login.role}";' in sql
+    assert f'GRANT pg_read_all_stats TO "{login.role}";' in sql
+    assert f'REVOKE pg_read_all_data FROM "{login.role}";' in sql
     assert "pg_signal_backend" not in sql
     assert sql.startswith("BEGIN;") and sql.endswith("COMMIT;\n")
     with pytest.raises(ValueError):
@@ -356,15 +360,14 @@ def test_grant_with_the_read_only_default_off_changes_nothing(server):
         assert cur.fetchone() == (False,)
 
 
-def test_pg_read_all_data_can_read_password_verifiers_in_pg_authid(server):
-    """Pins a limit of the role: Postgres has no way to deny this to one login.
-
-    These are SCRAM verifiers, not passwords: they cannot log in, but they allow
-    offline guessing, so every login needs a long random password. See §10.
-    """
-    with server.agent(read_only_default=True) as conn, conn.cursor() as cur:
-        cur.execute("SELECT rolpassword FROM pg_authid WHERE rolname = %s", (provision.AGENT_ROLE,))
-        assert cur.fetchone()[0].startswith("SCRAM-SHA-256$")
+def test_cannot_read_password_verifiers_or_pg_statistic(server):
+    """Without pg_read_all_data, neither login can read pg_authid or pg_statistic."""
+    for connect in (lambda: server.agent(read_only_default=True), server.mcp):
+        with connect() as conn, conn.cursor() as cur:
+            with pytest.raises(errors.InsufficientPrivilege):
+                cur.execute("SELECT rolpassword FROM pg_authid WHERE rolname = %s", (provision.AGENT_ROLE,))
+            with pytest.raises(errors.InsufficientPrivilege):
+                cur.execute("SELECT count(*) FROM pg_catalog.pg_statistic")
 
 
 def test_the_writes_that_remain_are_exactly_temp_tables_and_large_objects(server):

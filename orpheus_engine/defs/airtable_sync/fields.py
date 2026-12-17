@@ -203,10 +203,14 @@ _NON_CREDENTIAL_FIELD_TYPES = frozenset({
     "count", "multipleRecordLinks", "email", "phoneNumber",
     "createdBy", "lastModifiedBy", "singleCollaborator", "multipleCollaborators",
 })
-# One-time codes are often stored as numbers, so these words make even a number
-# field a credential (a Milkyway "otp" number field, found 2026-12).
+# One-time codes and numeric tokens are sometimes stored as numbers, so these
+# words make even a number field a credential (Milkyway "otp", Leaders Summit
+# "token", found 2026-12). Singular whole-name "token" is matched without
+# pluralization so currency/LLM count fields ("Tokens", "Tokens Earned", etc.)
+# stay kept.
 _NUMERIC_CODE_FIELD_TYPES = frozenset({"number"})
 _NUMERIC_CODE_WORDS = frozenset({"otp", "totp", "2fa", "mfa", "passcode"})
+_NUMERIC_CODE_WHOLE_NAMES = frozenset({"token"})
 _PASSWORD_WORDS = frozenset({"password", "passwd", "passcode", "passphrase", "passkey"})
 _PASS_WORD = "pass"
 _NETWORK_WORDS = frozenset({"wifi", "wlan", "network"})
@@ -317,6 +321,9 @@ def _has_ordered_pair(words: list[str], first: str, second: str) -> bool:
 def is_credential_field_name(name: str, field_type: str | None = None) -> bool:
     """True when an Airtable field's name says it holds a credential and its type can hold one."""
     if field_type in _NUMERIC_CODE_FIELD_TYPES:
+        raw_norm = str(name).strip().lower()
+        if raw_norm in _NUMERIC_CODE_WHOLE_NAMES:
+            return True
         words = _field_name_words(name)
         return (
             (any(w in _NUMERIC_CODE_WORDS for w in words) or "".join(words) in _NUMERIC_CODE_WORDS)

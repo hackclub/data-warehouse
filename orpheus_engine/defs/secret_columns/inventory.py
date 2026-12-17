@@ -177,6 +177,7 @@ SECRET_COLUMNS: tuple[SecretColumn, ...] = (
     _airtable(_HIGH_SEAS, "shop_addresses", "person_shop_otp", "person:shop_otp", "multipleLookupValues", "one-time password"),
     _airtable(_JUICE, "signups", "token", "token", "singleLineText", "login token"),
     _airtable(_JUICE, "ysws_project_submission", "token", "token", "multipleLookupValues", "login token"),
+    _airtable("base_airtable_leaders_summit", "attendees", "token", "token", "number", "attendee numeric token"),
     _airtable("base_airtable_milkyway", "otp", "otp", "otp", "number", "one-time password"),
     _airtable("base_airtable_milkyway", "otp", "token", "token", "singleLineText", "login token"),
     _airtable("base_airtable_neighborhood", "invites", "token", "token", "singleLineText", "invite token"),

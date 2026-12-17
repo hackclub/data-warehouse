@@ -30,14 +30,20 @@ from .reader_grants import (
     _fetch_catalog_privileges,
     _replication_reader_grants,
 )
+from orpheus_engine.warehouse_reader_grants import (
+    FULL_READER_ROLES,
+    check_full_reader_grants,
+)
 
 CONNECT_TIMEOUT_SECONDS = 15
 STATEMENT_TIMEOUT = "30s"
+WAREHOUSE_URL_ENV = "WAREHOUSE_COOLIFY_URL"
 
 NOT_GRANTED = "kept column not granted, so it is missing from the warehouse"
 EXCLUDED_READABLE = "excluded column is readable by the reader"
 STALE_STREAM = "config no longer matches the source"
 NOT_CHECKED = "could not check"
+WAREHOUSE_GRANT_DRIFT = "warehouse reader grant drift"
 
 
 @dataclass(frozen=True)
@@ -62,6 +68,7 @@ class DriftReport:
     checked: list[str] = field(default_factory=list)
     skipped: dict[str, str] = field(default_factory=dict)
     findings: list[DriftFinding] = field(default_factory=list)
+    warehouse_roles_checked: list[str] = field(default_factory=list)
 
 
 def _source_env_var(connection: Any) -> str | None:
@@ -170,9 +177,25 @@ def _fetch_program_tables(url: str) -> dict[str, Any]:
         conn.close()
 
 
+def _check_warehouse_full_readers(warehouse_url: str) -> tuple[list[str], list[DriftFinding]]:
+    """Audit hc_warehouse_mcp and hc_warehouse_agent grants in the warehouse DB."""
+    conn = _connect_pg(warehouse_url, connect_timeout=CONNECT_TIMEOUT_SECONDS)
+    try:
+        conn.set_session(readonly=True, autocommit=True)
+        with conn.cursor() as cur:
+            cur.execute("SELECT set_config('statement_timeout', %s, false)", (STATEMENT_TIMEOUT,))
+            failures = check_full_reader_grants(cur, FULL_READER_ROLES)
+        return list(FULL_READER_ROLES), [
+            DriftFinding("warehouse", WAREHOUSE_GRANT_DRIFT, failure) for failure in failures
+        ]
+    finally:
+        conn.close()
+
+
 def check_reader_grant_drift(environ: Mapping[str, str] | None = None) -> DriftReport:
-    """Check every reader program; one program's failure does not stop the rest."""
-    programs, skipped = _discover_reader_programs(os.environ if environ is None else environ)
+    """Check warehouse full-reader logins and any active Sling reader programs."""
+    env = os.environ if environ is None else environ
+    programs, skipped = _discover_reader_programs(env)
     report = DriftReport(skipped=skipped)
     for program in programs:
         try:
@@ -188,6 +211,21 @@ def check_reader_grant_drift(environ: Mapping[str, str] | None = None) -> DriftR
             continue
         report.checked.append(program.name)
         report.findings.extend(_compare_program(program.name, program.replication_config, tables))
+
+    warehouse_url = env.get(WAREHOUSE_URL_ENV)
+    if warehouse_url:
+        try:
+            checked_roles, wh_findings = _check_warehouse_full_readers(warehouse_url)
+            report.warehouse_roles_checked.extend(checked_roles)
+            report.findings.extend(wh_findings)
+        except Exception as exc:  # noqa: BLE001 - reported without credentials
+            report.findings.append(
+                DriftFinding(
+                    "warehouse",
+                    NOT_CHECKED,
+                    f"warehouse reader grant audit ({type(exc).__name__})",
+                )
+            )
     return report
 
 
@@ -196,21 +234,25 @@ def check_warehouse_reader_grants(context: dg.OpExecutionContext) -> None:
     report = check_reader_grant_drift()
     for name, reason in sorted(report.skipped.items()):
         context.log.info(f"Skipped {name}: {reason}")
-    context.log.info(f"Checked {len(report.checked)} programs: {', '.join(report.checked)}")
+    context.log.info(
+        f"Checked {len(report.checked)} Sling program(s): {', '.join(report.checked) or 'none'}; "
+        f"checked {len(report.warehouse_roles_checked)} warehouse reader role(s): "
+        f"{', '.join(report.warehouse_roles_checked) or 'none'}"
+    )
 
     problems = [str(finding) for finding in report.findings]
-    if not report.checked:
+    if not report.checked and not report.warehouse_roles_checked:
         problems.insert(
             0,
-            f"No program was checked: {len(report.skipped)} skipped, so the {READER_ROLE} "
-            "URLs may not have loaded.",
+            f"Nothing was checked: {len(report.skipped)} Sling program(s) skipped and "
+            f"{WAREHOUSE_URL_ENV} was not checked.",
         )
     if problems:
         summary = "\n".join(problems)
         context.log.error(summary)
         raise dg.Failure(
             description=(
-                f"hc_warehouse_reader grant drift, {len(problems)} problem(s). "
+                f"Warehouse reader grant drift, {len(problems)} problem(s). "
                 f"See the private ops runbook.\n{summary}"
             )
         )

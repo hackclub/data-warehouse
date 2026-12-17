@@ -323,25 +323,25 @@ def synced(server):
 
         cur.execute(TOKEN_DDL)
         cur.execute("INSERT INTO private.quickbooks_oauth VALUES ('client', 'fake-refresh', now())")
+        from orpheus_engine.warehouse_reader_grants import reconcile_full_reader_grants
+
+        reconcile_full_reader_grants(conn)
     return server
 
 
 def test_query_tool_login_reads_tokens_before_the_purge(synced):
-    # The finding: pg_read_all_data reads every mirrored credential.
+    # Data schemas are readable by hc_warehouse_mcp; private is denied at schema level.
     with closing(synced.connect(provision.MCP_ROLE)) as conn, conn.cursor() as cur:
         cur.execute("SELECT count(token) FROM base_hackatime.api_keys")
         assert cur.fetchone()[0] == 1
-        cur.execute("SELECT count(refresh_token) FROM private.quickbooks_oauth")
-        assert cur.fetchone()[0] == 1
+        with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+            cur.execute("SELECT count(refresh_token) FROM private.quickbooks_oauth")
 
 
-def test_column_revoke_does_not_hide_from_pg_read_all_data(synced):
-    # Why the QuickBooks token uses row security: a column REVOKE is not enough.
-    with closing(synced.connect(SYNC_ROLE)) as conn, conn.cursor() as cur:
-        cur.execute(f"REVOKE SELECT (refresh_token) ON private.quickbooks_oauth FROM {provision.MCP_ROLE}")
+def test_private_table_stays_unreadable_without_pg_read_all_data(synced):
     with closing(synced.connect(provision.MCP_ROLE)) as conn, conn.cursor() as cur:
-        cur.execute("SELECT count(refresh_token) FROM private.quickbooks_oauth")
-        assert cur.fetchone()[0] == 1
+        with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+            cur.execute("SELECT count(refresh_token) FROM private.quickbooks_oauth")
 
 
 def test_purge_drops_copies_hides_quickbooks_and_spares_views(synced):
@@ -367,8 +367,8 @@ def test_purge_drops_copies_hides_quickbooks_and_spares_views(synced):
 
     for role in (provision.MCP_ROLE, provision.AGENT_ROLE):
         with closing(synced.connect(role)) as conn, conn.cursor() as cur:
-            cur.execute("SELECT count(*), count(refresh_token) FROM private.quickbooks_oauth")
-            assert cur.fetchone() == (0, 0)
+            with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+                cur.execute("SELECT count(*), count(refresh_token) FROM private.quickbooks_oauth")
             cur.execute("SELECT count(*) FROM base_hackatime.users")
             assert cur.fetchone()[0] == 1  # the rest of the data is still readable
 
@@ -398,8 +398,8 @@ def test_quickbooks_table_setup_turns_row_security_on(server):
     finally:
         conn.close()
     with closing(server.connect(provision.MCP_ROLE)) as conn, conn.cursor() as cur:
-        cur.execute("SELECT count(refresh_token) FROM private.quickbooks_oauth")
-        assert cur.fetchone()[0] == 0
+        with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+            cur.execute("SELECT count(refresh_token) FROM private.quickbooks_oauth")
 
 
 def test_purge_reports_a_policy_on_the_hidden_table(server):
@@ -458,7 +458,7 @@ def test_verify_script_reports_what_the_query_tool_login_can_read(server):
     assert login == provision.MCP_ROLE
     by_name = dict(results)
     assert by_name["base_hackatime.api_keys.token"] == "absent"
-    assert by_name["private.quickbooks_oauth.refresh_token"] == "0 non-null readable"
+    assert by_name["private.quickbooks_oauth.refresh_token"] == "permission denied"
     assert failures == [
         f"base_orchard_fabricate.users.session_token: 1 non-null values readable as {provision.MCP_ROLE}"
     ]

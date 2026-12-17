@@ -61,7 +61,9 @@ class Server:
         return closing(conn)
 
     def catalog_failures(self, password: str | None = None) -> list[str]:
-        with self.agent() as conn, conn.cursor() as cur:
+        # Password verifier checks read pg_authid, which hc_warehouse_agent cannot read.
+        connect = self.admin if password is not None else self.agent
+        with connect() as conn, conn.cursor() as cur:
             return provision.check_catalog(READER, cur, password)
 
     def apply(self, sql: str) -> None:
@@ -375,7 +377,7 @@ def test_grants_sql_brings_the_hcb_only_role_up_to_date_and_keeps_its_password(s
     server.apply(f"BEGIN;\n{revoke}\nALTER ROLE {ROLE} CONNECTION LIMIT 5;\nCOMMIT;")
     try:
         with server.agent() as conn, conn.cursor() as cur:
-            assert provision.check_catalog(old, cur, PASSWORD) == []
+            assert provision.check_catalog(old, cur) == []
         failures = server.catalog_failures(PASSWORD)
         assert f"connection limit is 5, not {READER.connection_limit}" in failures
         assert "no USAGE on schema marts_hcb" in failures
@@ -470,12 +472,16 @@ def test_main_renders_private_files_with_no_password_in_the_sql(server, tmp_path
 
     server.apply(sql_file.read_text())
     try:
+        # Without pg_read_all_data, hc_warehouse_agent checks catalog grants (no pg_authid)
+        # while --verify logs in as the reader with the staged password.
         assert provision.main([
-            "--reader", "hcb_growth", "--env-file", str(agent_env),
-            "--reader-env-file", str(staged), "--check-catalog", "--verify",
+            "--reader", "hcb_growth", "--env-file", str(agent_env), "--check-catalog",
+        ]) == 0
+        assert provision.main([
+            "--reader", "hcb_growth", "--reader-env-file", str(staged), "--verify",
         ]) == 0
         out = capsys.readouterr()
-        assert "catalog check passed" in out.out and "the staged password matches" in out.out
+        assert "catalog check passed" in out.out
         assert "every login check passed" in out.out
         assert password not in out.out + out.err
     finally:
@@ -483,12 +489,12 @@ def test_main_renders_private_files_with_no_password_in_the_sql(server, tmp_path
 
 
 def test_main_check_fails_with_exit_1_and_no_secret(server, tmp_path, capsys):
-    agent_env = tmp_path / "agent.env"
-    agent_env.write_text(f"WAREHOUSE_COOLIFY_URL={server.url(agent_login.AGENT_ROLE, AGENT_PASSWORD)}\n")
+    admin_env = tmp_path / "admin.env"
+    admin_env.write_text(f"WAREHOUSE_COOLIFY_URL={server.url('postgres', SUPERUSER_PASSWORD)}\n")
     staged = tmp_path / "staged.env"
     staged.write_text(f"HC_WAREHOUSE_URL={server.url(ROLE, 'stale-password')}\n")
     assert provision.main([
-        "--reader", "hcb_growth", "--env-file", str(agent_env),
+        "--reader", "hcb_growth", "--env-file", str(admin_env),
         "--reader-env-file", str(staged), "--check-catalog",
     ]) == 1
     out = capsys.readouterr()

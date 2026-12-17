@@ -28,6 +28,7 @@ from orpheus_engine.defs.warehouse_access.reconcile import (
     reconcile,
 )
 from orpheus_engine.schedules import IN_FLIGHT_STATUSES, NO_AUTO_RETRY_TAGS, _make_skip_if_running_schedule
+from orpheus_engine.warehouse_reader_grants import reconcile_full_reader_grants
 
 JOB_NAME = "warehouse_access_reconcile_job"
 OWNER_ROLE_ENV = "WAREHOUSE_ACCESS_OWNER_ROLE"
@@ -51,11 +52,15 @@ def reconcile_warehouse_access(context: dg.OpExecutionContext) -> None:
         url, connect_timeout=15, options=SESSION_OPTIONS, application_name=f"orpheus {JOB_NAME}"
     )
     try:
+        full_reader_stats = reconcile_full_reader_grants(conn, log=context.log.info)
         report = reconcile(conn, config_from_env(), run_id=context.run_id, log=context.log.info)
     finally:
         conn.close()
     stats = report.stats
-    context.log.info(f"Warehouse access reconcile {report.status}: {json.dumps(stats, sort_keys=True)}")
+    context.log.info(
+        f"Warehouse access reconcile {report.status}: {json.dumps(stats, sort_keys=True)} "
+        f"(full_reader_grants={json.dumps(full_reader_stats, sort_keys=True)})"
+    )
     context.add_output_metadata(
         {
             "status": report.status,

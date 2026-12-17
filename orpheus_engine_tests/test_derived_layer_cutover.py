@@ -70,6 +70,10 @@ def before_phase3(server):
         GRANT SELECT ON marts_hcb.ledger TO {DASHBOARD};
         RESET ROLE;
     """)
+    from orpheus_engine.warehouse_reader_grants import reconcile_full_reader_grants
+
+    with server.admin() as conn:
+        reconcile_full_reader_grants(conn)
     yield
     _exec(server, "DROP SCHEMA IF EXISTS marts_hcb, derived_hcb, marts_unified, derived_unified CASCADE")
 

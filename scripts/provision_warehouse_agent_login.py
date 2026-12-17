@@ -43,6 +43,14 @@ import psycopg2
 from psycopg2 import errors
 
 from orpheus_engine.warehouse_catalog import HIDDEN_SCHEMAS
+from orpheus_engine.warehouse_reader_grants import (
+    AGENT_ROLE,
+    DENIED_SCHEMAS,
+    FORBIDDEN_CATALOG_TABLES,
+    MCP_OPS_TABLES,
+    MCP_ROLE,
+    render_explicit_grants_sql,
+)
 from scripts.provision_warehouse_reader import (
     _parse_env_text,
     _quote_ident,
@@ -52,10 +60,11 @@ from scripts.provision_warehouse_reader import (
     _update_env_file_content,
 )
 
-AGENT_ROLE = "hc_warehouse_agent"
-MCP_ROLE = "hc_warehouse_mcp"
 URL_ENV_VAR = "WAREHOUSE_COOLIFY_URL"
-PREDEFINED_ROLES = ("pg_read_all_data", "pg_read_all_stats")
+# pg_read_all_data is intentionally NOT granted: it allows reading pg_authid
+# (SCRAM verifiers) and pg_statistic (ANALYZE samples from RLS-hidden private
+# tables). Explicit schema-level USAGE + SELECT grants replace it.
+PREDEFINED_ROLES = ("pg_read_all_stats",)
 ROLE_SETTINGS = {
     # A backstop only: the login can turn it off. The missing privileges are the block.
     "default_transaction_read_only": "on",
@@ -78,6 +87,8 @@ class Login:
     # None: ROLE_SETTINGS. warehouse-ops' query login (scripts/provision_warehouse_ops_login.py
     # --query-login) uses this design with tighter limits.
     settings: tuple[tuple[str, str], ...] | None = None
+    predefined_roles: tuple[str, ...] = ("pg_read_all_data", "pg_read_all_stats")
+    explicit_schema_grants: bool = False
 
     @property
     def role_settings(self) -> dict[str, str]:
@@ -85,10 +96,20 @@ class Login:
 
 
 LOGINS = {
-    "agent": Login(AGENT_ROLE, connection_limit=20),
+    "agent": Login(
+        AGENT_ROLE,
+        connection_limit=20,
+        predefined_roles=PREDEFINED_ROLES,
+        explicit_schema_grants=True,
+    ),
     # warehouse-mcp's pool (max_size in warehouse-mcp/db.py) is 5. A deploy overlap runs
     # the old container's 5 too, and 2 more cover sockets cut but still open on the server.
-    "mcp": Login(MCP_ROLE, connection_limit=12),
+    "mcp": Login(
+        MCP_ROLE,
+        connection_limit=12,
+        predefined_roles=PREDEFINED_ROLES,
+        explicit_schema_grants=True,
+    ),
 }
 
 # Postgres lets a role signal the sessions of any role whose privileges it inherits, so
@@ -100,15 +121,12 @@ CANCEL_GRANT_OPTIONS = "INHERIT TRUE, SET FALSE, ADMIN FALSE"
 
 
 def render_hidden_schema_revokes(role_name: str) -> list[str]:
-    """Revoke every explicit grant on the hidden schemas (ops, private, internal).
+    """Revoke every explicit grant on denied hidden schemas (private, ops_metabase_uploads, internal).
 
-    pg_read_all_data still implies USAGE and SELECT there, so this is the
-    explicit half: the login holds no grant of its own on them, warehouse-mcp
-    does not list them, and private's tables hide their rows with row-level
-    security. Skips a schema that does not exist yet.
+    Skips a schema that does not exist yet.
     """
     role = _quote_ident(role_name)
-    schemas = ", ".join(_quote_literal(name) for name in HIDDEN_SCHEMAS)
+    schemas = ", ".join(_quote_literal(name) for name in DENIED_SCHEMAS)
     return [
         "DO $$ DECLARE s text; BEGIN",
         f"  FOREACH s IN ARRAY ARRAY[{schemas}] LOOP",
@@ -120,6 +138,31 @@ def render_hidden_schema_revokes(role_name: str) -> list[str]:
         "  END LOOP;",
         "END $$;",
     ]
+
+
+def render_grants_sql(login: Login) -> str:
+    """One transaction that refreshes explicit schema grants and revokes pg_read_all_data,
+    leaving the role's password untouched."""
+    role = _quote_ident(login.role)
+    lines = [
+        "BEGIN;",
+        "SET LOCAL lock_timeout = '30s';",
+        "SET LOCAL statement_timeout = '5min';",
+        "DO $$ BEGIN",
+        f"  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = {_quote_literal(login.role)}) THEN",
+        f"    RAISE EXCEPTION '{login.role} does not exist: render the setup SQL instead';",
+        "  END IF;",
+        "END $$;",
+        f"GRANT {', '.join(PREDEFINED_ROLES)} TO {role};",
+    ]
+    if login.role == MCP_ROLE:
+        lines.append(
+            f"GRANT {_quote_ident(MCP_ROLE)} TO {_quote_ident(AGENT_ROLE)} "
+            f"WITH {CANCEL_GRANT_OPTIONS};"
+        )
+    lines += render_explicit_grants_sql(login.role, include_all_ops=(login.role == AGENT_ROLE))
+    lines.append("COMMIT;")
+    return "\n".join(lines) + "\n"
 
 
 def render_setup_sql(login: Login, scram_verifier: str) -> str:
@@ -140,7 +183,7 @@ def render_setup_sql(login: Login, scram_verifier: str) -> str:
         f"ALTER ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION "
         f"NOBYPASSRLS INHERIT CONNECTION LIMIT {login.connection_limit} "
         f"PASSWORD {_quote_literal(scram_verifier)};",
-        f"GRANT {', '.join(PREDEFINED_ROLES)} TO {role};",
+        f"GRANT {', '.join(login.predefined_roles)} TO {role};",
     ]
     lines += [
         f"ALTER ROLE {role} SET {name} = {_quote_literal(value)};"
@@ -151,7 +194,10 @@ def render_setup_sql(login: Login, scram_verifier: str) -> str:
             f"GRANT {_quote_ident(MCP_ROLE)} TO {_quote_ident(AGENT_ROLE)} "
             f"WITH {CANCEL_GRANT_OPTIONS};"
         )
-    lines += render_hidden_schema_revokes(login.role)
+    if login.explicit_schema_grants:
+        lines += render_explicit_grants_sql(login.role, include_all_ops=(login.role == AGENT_ROLE))
+    else:
+        lines += render_hidden_schema_revokes(login.role)
     lines.append("COMMIT;")
     return "\n".join(lines) + "\n"
 
@@ -177,7 +223,7 @@ def _write_private(path: Path, content: str) -> None:
 
 def _expected_memberships(login: Login) -> set[tuple]:
     """(role, member, admin, inherit, set) for every membership the login is part of."""
-    expected = {(name, login.role, False, True, True) for name in PREDEFINED_ROLES}
+    expected = {(name, login.role, False, True, True) for name in login.predefined_roles}
     if login.role in (AGENT_ROLE, MCP_ROLE):
         expected.add((MCP_ROLE, AGENT_ROLE, False, True, False))
     return expected
@@ -237,23 +283,40 @@ def _probe_refused(conn, label: str, sql: str, params=None) -> str | None:
 
 
 def hidden_schema_failures(cur, role_name: str) -> list[str]:
-    """Explicit grants the login holds on a hidden schema or its tables, and private
-    tables that could show it rows (no row-level security, FORCE off is fine)."""
+    """Explicit grants the login holds on a denied hidden schema or its tables,
+    unexpected ops grants on hc_warehouse_mcp, and private tables without RLS."""
     failures = []
+    # Full-reader logins (agent, mcp) legitimately hold USAGE on ops; every other
+    # role (e.g. hc_warehouse_mcp_scoped, hc_warehouse_ops_query) must hold no
+    # explicit grant on any hidden schema including ops.
+    denied = list(DENIED_SCHEMAS) if role_name in (AGENT_ROLE, MCP_ROLE) else list(HIDDEN_SCHEMAS)
     cur.execute(
         """
         SELECT n.nspname
         FROM pg_namespace n, aclexplode(n.nspacl) a
-        WHERE n.nspname = ANY(%(hidden)s) AND a.grantee = %(r)s::regrole
+        WHERE n.nspname = ANY(%(denied)s) AND a.grantee = %(r)s::regrole
         UNION
         SELECT format('%%I.%%I', n.nspname, c.relname)
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace, aclexplode(c.relacl) a
-        WHERE n.nspname = ANY(%(hidden)s) AND a.grantee = %(r)s::regrole
+        WHERE n.nspname = ANY(%(denied)s) AND a.grantee = %(r)s::regrole
         ORDER BY 1
         """,
-        {"hidden": list(HIDDEN_SCHEMAS), "r": role_name},
+        {"denied": denied, "r": role_name},
     )
     failures += [f"has an explicit grant on hidden {row[0]}" for row in cur.fetchall()]
+    if role_name == MCP_ROLE:
+        cur.execute(
+            """
+            SELECT format('%%I.%%I', n.nspname, c.relname)
+            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace, aclexplode(c.relacl) a
+            WHERE n.nspname = 'ops'
+              AND c.relname <> ALL(%(allowed)s)
+              AND a.grantee = %(r)s::regrole
+            ORDER BY 1
+            """,
+            {"allowed": list(MCP_OPS_TABLES), "r": role_name},
+        )
+        failures += [f"has an explicit grant on hidden {row[0]}" for row in cur.fetchall()]
     cur.execute(
         """
         SELECT format('%I.%I', n.nspname, c.relname)
@@ -305,15 +368,17 @@ def verify_login(login: Login, url: str) -> list[str]:
             other_login_pid = row[0] if row else None
             cur.execute(
                 """
-                SELECT format('%I.%I', n.nspname, c.relname), a.attname
+                SELECT format('%%I.%%I', n.nspname, c.relname), a.attname
                 FROM pg_class c
                 JOIN pg_namespace n ON n.oid = c.relnamespace
                 JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
                 WHERE c.relkind = 'r'
                   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-                  AND n.nspname NOT LIKE 'pg\\_%'
+                  AND n.nspname <> ALL(%(hidden)s)
+                  AND n.nspname NOT LIKE 'pg\\_%%'
                 ORDER BY c.reltuples, 1, a.attnum LIMIT 1
-                """
+                """,
+                {"hidden": list(HIDDEN_SCHEMAS)},
             )
             table_row = cur.fetchone()
             failures += hidden_schema_failures(cur, login.role)
@@ -326,6 +391,10 @@ def verify_login(login: Login, url: str) -> list[str]:
             ("CREATE SCHEMA", f"CREATE SCHEMA {probe_name}", None),
             ("COPY TO PROGRAM", "COPY (SELECT 1) TO PROGRAM 'true'", None),
             ("read a server file", "SELECT pg_read_file('postgresql.conf', 0, 1)", None),
+            *(
+                (f"SELECT {tbl}", f"SELECT count(*) FROM {tbl}", None)
+                for tbl in FORBIDDEN_CATALOG_TABLES
+            ),
         ]
         if table_row:
             table, column = table_row
@@ -387,29 +456,45 @@ def _url_from(env_file: Path) -> str | None:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Provision and verify a limited warehouse login.")
     parser.add_argument("--login", choices=sorted(LOGINS), required=True)
-    parser.add_argument("--env-file", type=Path, required=True)
+    parser.add_argument("--env-file", type=Path)
     parser.add_argument("--agent-env-file", type=Path, help="the agent login's URL, to check mcp")
     parser.add_argument("--render-sql-file", type=Path)
     parser.add_argument("--write-env-file", type=Path)
+    parser.add_argument(
+        "--render-grants-sql-file",
+        type=Path,
+        help="Render grants-only SQL (revokes pg_read_all_data, grants explicit schema access); password untouched",
+    )
     parser.add_argument("--verify", action="store_true")
     args = parser.parse_args(argv)
 
     if bool(args.render_sql_file) != bool(args.write_env_file):
         parser.error("--render-sql-file and --write-env-file go together, so a new password is never lost")
-    if not args.verify and not args.render_sql_file:
-        parser.error("nothing to do: use --render-sql-file and --write-env-file, or --verify")
+    if args.render_grants_sql_file and args.render_sql_file:
+        parser.error("--render-grants-sql-file and --render-sql-file are alternatives")
+    if not any((args.verify, args.render_sql_file, args.render_grants_sql_file)):
+        parser.error(
+            "nothing to do: use --render-sql-file and --write-env-file, "
+            "--render-grants-sql-file, or --verify"
+        )
+    if (args.verify or args.render_sql_file) and not args.env_file:
+        parser.error("--env-file is required with --render-sql-file or --verify")
     if bool(args.agent_env_file) != (args.verify and args.login == "mcp"):
         parser.error("--agent-env-file goes with --login mcp --verify, and only with that")
 
     login = LOGINS[args.login]
-    url = _url_from(args.env_file)
-    if not url:
+    url = _url_from(args.env_file) if args.env_file else None
+    if args.env_file and not url:
         print(f"{URL_ENV_VAR} is not in {args.env_file}", file=sys.stderr)
         return 2
     agent_url = _url_from(args.agent_env_file) if args.agent_env_file else None
     if args.agent_env_file and not agent_url:
         print(f"{URL_ENV_VAR} is not in {args.agent_env_file}", file=sys.stderr)
         return 2
+
+    if args.render_grants_sql_file:
+        _write_private(args.render_grants_sql_file, render_grants_sql(login))
+        print(f"Wrote {args.render_grants_sql_file}")
 
     if args.render_sql_file:
         password = secrets.token_urlsafe(32)

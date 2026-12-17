@@ -201,10 +201,19 @@ def test_job_fails_with_names_in_the_message_the_runbook_query_reads(monkeypatch
         drift.DriftReport(),
     ],
 )
-def test_job_fails_when_no_program_was_checked(monkeypatch, report):
+def test_job_fails_when_nothing_was_checked(monkeypatch, report):
     result, failures = _run_job(monkeypatch, report)
     assert not result.success
-    assert "No program was checked" in failures[0].step_failure_data.error.message
+    assert "Nothing was checked" in failures[0].step_failure_data.error.message
+
+
+def test_job_passes_when_only_warehouse_roles_were_checked(monkeypatch):
+    report = drift.DriftReport(
+        skipped={"stardance": "does not log in as hc_warehouse_reader"},
+        warehouse_roles_checked=["hc_warehouse_mcp", "hc_warehouse_agent"],
+    )
+    result, failures = _run_job(monkeypatch, report)
+    assert result.success and not failures
 
 
 def test_job_fails_on_real_discovery_with_no_urls(monkeypatch):
