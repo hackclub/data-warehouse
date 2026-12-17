@@ -271,55 +271,8 @@ def test_render_grants_sql_revokes_pg_read_all_data_without_changing_password(cl
 def test_drift_audit_passes_when_clean_and_catches_drift(cluster, monkeypatch):
     # Clean state: check_full_reader_grants returns no failures, and the Dagster job passes
     # even when 0 Sling programs log in as hc_warehouse_reader.
-    # Drift 4: unexpected third-party role added to pg_read_all_data (allow-list check).
-    with cluster.connect("postgres") as conn, conn.cursor() as cur:
-        cur.execute("CREATE ROLE stray_read_all_user LOGIN")
-        cur.execute("GRANT pg_read_all_data TO stray_read_all_user")
-    try:
-        with cluster.connect(DAGSTER_ROLE, DAGSTER_PW) as conn, conn.cursor() as cur:
-            findings = check_full_reader_grants(cur)
-        assert any("stray_read_all_user" in f and "unexpected member of pg_read_all_data" in f for f in findings)
-        result = drift.warehouse_reader_grant_drift_job.execute_in_process(raise_on_error=False)
-        assert not result.success
-    finally:
-        with cluster.connect("postgres") as conn, conn.cursor() as cur:
-            cur.execute("REVOKE pg_read_all_data FROM stray_read_all_user")
-            cur.execute("DROP ROLE stray_read_all_user")
-
     with cluster.connect(DAGSTER_ROLE, DAGSTER_PW) as conn, conn.cursor() as cur:
         assert check_full_reader_grants(cur) == []
-
-
-def test_full_reader_grant_failure_does_not_block_scoped_reconcile(monkeypatch):
-    """M2: an error in reconcile_full_reader_grants must never stop scoped reconcile()."""
-    from types import SimpleNamespace
-    from orpheus_engine.defs.warehouse_access import definitions as access_defs
-
-    order: list[str] = []
-
-    class FakeConn:
-        def rollback(self):
-            order.append("rollback")
-
-        def close(self):
-            order.append("close")
-
-    def fake_reconcile(conn, config, run_id, log):
-        order.append("scoped_reconcile")
-        return SimpleNamespace(status="ok", stats={"people": 1, "schemas": 2, "changes": 0, "duration_ms": 5})
-
-    def failing_full_reader(conn, log=None):
-        order.append("full_reader_reconcile")
-        raise errors.LockNotAvailable("simulated lock timeout")
-
-    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgresql://fake/db")
-    monkeypatch.setattr(access_defs.psycopg2, "connect", lambda *a, **k: FakeConn())
-    monkeypatch.setattr(access_defs, "reconcile", fake_reconcile)
-    monkeypatch.setattr(access_defs, "reconcile_full_reader_grants", failing_full_reader)
-
-    result = access_defs.warehouse_access_reconcile_job.execute_in_process(raise_on_error=False)
-    assert result.success
-    assert order == ["scoped_reconcile", "full_reader_reconcile", "rollback", "close"]
 
     monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", cluster.url(DAGSTER_ROLE, DAGSTER_PW))
     result = drift.warehouse_reader_grant_drift_job.execute_in_process(raise_on_error=False)

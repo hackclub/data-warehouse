@@ -431,11 +431,12 @@ The rules, the same as the warehouse-mcp query tool's:
 - It runs as its own read-only login (not the ops login), in a read-only
   transaction that is always rolled back. A query past `timeout_seconds` is
   cancelled (`400`). A few queries run at once per server (`429` beyond that).
-- It reads what the warehouse-mcp query tool reads. The hidden schemas
-  (`ops`, `private`, `internal`, `ops_metabase_uploads`) have no grant of
-  their own, but its read-everything role still reads `ops`, `internal` and
-  `ops_metabase_uploads` tables, including `ops.ops_api_audit`. `private`
-  tables show no rows (row-level security).
+- It holds explicit schema-level `USAGE` and `SELECT` grants on all non-hidden
+  data schemas (`base_*`, `derived_*`, `marts_*`, `finance_2026`) and `ops`
+  (including `ops.ops_api_audit`). It does not hold `pg_read_all_data`, so
+  queries against `private`, `internal`, `ops_metabase_uploads`,
+  `pg_catalog.pg_authid`, and `pg_catalog.pg_statistic` fail with permission
+  denied (`400`, SQLSTATE `42501`).
 - A query error is `400` with PostgreSQL's message and SQLSTATE.
 - The audit log keeps the SQL's SHA-256 and length, the row and column counts
   and whether it was truncated: never the SQL text, a column name or a value.

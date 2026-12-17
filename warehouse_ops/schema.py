@@ -19,10 +19,11 @@ from orpheus_engine.timeline.manage import MAPPINGS_TABLE as TIMELINE_MAPPINGS_T
 
 OPS_ROLE = "hc_warehouse_ops"
 # The second, read-only login that POST /api/ops/warehouse/query runs as
-# (WAREHOUSE_OPS_QUERY_DATABASE_URL). It reads like warehouse-mcp's login
-# (pg_read_all_data, no grant on the hidden schemas) and writes nothing; see
-# scripts/provision_warehouse_ops_login.py --query-login. OPS_ROLE never gets
-# its read access.
+# (WAREHOUSE_OPS_QUERY_DATABASE_URL). It holds explicit schema-level USAGE +
+# SELECT on data schemas and ops (no pg_read_all_data, no access to private,
+# internal, ops_metabase_uploads, pg_authid, or pg_statistic) and writes
+# nothing; see scripts/provision_warehouse_ops_login.py --query-login. OPS_ROLE
+# never gets its read access.
 QUERY_ROLE = "hc_warehouse_ops_query"
 
 KEYS_TABLE = "private.ops_api_keys"
