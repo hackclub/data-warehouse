@@ -529,3 +529,32 @@ def test_check_script_compiles_counts_and_checks_isolation(wh):
         assert [r["name"] for r in bad] == ["hack_clubbers"] and "gender_best_known" in bad[0]["error"]
     finally:
         conn.close()
+
+
+def test_the_apply_lets_the_full_read_logins_read_the_scope_and_its_status(wh):
+    """The full-read logins hold explicit grants, not pg_read_all_data
+    (orpheus_engine/warehouse_reader_grants.py). The apply itself lets them read
+    ops.warehouse_limited_scopes (warehouse-mcp checks it before serving a limited
+    caller) and the scope's views, functions included, before any reader reconcile."""
+    from orpheus_engine.warehouse_reader_grants import FULL_READER_ROLES, MCP_OPS_TABLES
+
+    assert "warehouse_limited_scopes" in MCP_OPS_TABLES
+    assert ls.SCOPES_TABLE == "ops.warehouse_limited_scopes"
+    for reader in FULL_READER_ROLES:
+        wh.run(f"CREATE ROLE {reader} LOGIN; GRANT USAGE ON SCHEMA ops TO {reader}")
+    s = Scoped(wh)
+    assert [r.status for r in s.apply()] == ["ready"]
+    assert s.check() == []
+    for reader in FULL_READER_ROLES:
+        assert wh.query("SELECT pg_has_role(%s, 'pg_read_all_data', 'MEMBER')", (reader,)) == [(False,)]
+        assert wh.query(f"SELECT status FROM {ls.SCOPES_TABLE}", user=reader) == [("ready",)]
+        for relation in SCOPE.relations:
+            assert wh.query(f"SELECT count(*) FROM {SCHEMA}.{relation.name}", user=reader)[0][0] > 0
+    # Still no privilege for PUBLIC or the scope's role beyond the definition.
+    assert wh.query(
+        "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+        "WHERE n.nspname = %s AND has_function_privilege('public', p.oid, 'EXECUTE')", (SCHEMA,)
+    ) == [(0,)]
+    # A second apply changes nothing.
+    [report] = s.apply()
+    assert report.status == "ready" and not report.rebuilt and report.revoked == 0

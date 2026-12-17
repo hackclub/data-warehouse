@@ -70,6 +70,8 @@ MCP_OPS_TABLES: tuple[str, ...] = (
     "timeline_mappings",
     "warehouse_access_person_schemas",
     "warehouse_access_reconcile_runs",
+    # warehouse-mcp serves a limited caller only while its scope's row is ready.
+    "warehouse_limited_scopes",
 )
 
 FORBIDDEN_CATALOG_TABLES: tuple[str, ...] = (

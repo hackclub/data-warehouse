@@ -4,7 +4,9 @@ Built like test_scoped_db.py (orpheus_engine_tests/test_warehouse_access.py's
 harness, the real reconcile), plus the production-shaped source tables
 (orpheus_engine_tests/limited_scope_sources.py) and the real
 ``warehouse_limited_scopes_job`` apply. warehouse-mcp's Database connects twice,
-like production: a full login with pg_read_all_data and hc_warehouse_mcp_scoped.
+like production: ``hc_warehouse_mcp`` with production's explicit reader grants
+(``orpheus_engine/warehouse_reader_grants.py``: the provisioning SQL, then the
+reconcile; never ``pg_read_all_data``), and hc_warehouse_mcp_scoped.
 
 It needs the repo-root environment, so run it from the repo root:
 
@@ -46,6 +48,12 @@ from orpheus_engine.defs.warehouse_access.reconcile import (  # noqa: E402
     SELECT_ROLE,
     role_name_for,
 )
+from orpheus_engine.warehouse_reader_grants import (  # noqa: E402
+    MCP_ROLE,
+    check_full_reader_grants,
+    reconcile_full_reader_grants,
+    render_explicit_grants_sql,
+)
 from orpheus_engine_tests import limited_scope_sources as sources  # noqa: E402
 from orpheus_engine_tests import local_postgres  # noqa: E402
 from orpheus_engine_tests.test_warehouse_access import ALPHA, ONE, SHARED, YSWS, _setup  # noqa: E402
@@ -86,7 +94,7 @@ def wh(tmp_path_factory):
         warehouse = _setup(pg)
         warehouse.run(sources.create_sources_sql(), user=OWNER_ROLE)
         warehouse.run(
-            f"CREATE ROLE {FULL_LOGIN} LOGIN; GRANT pg_read_all_data TO {FULL_LOGIN};"
+            f"CREATE ROLE {FULL_LOGIN} LOGIN;"
             "CREATE SCHEMA marts_ops;"
             "CREATE TABLE marts_ops.mirror_freshness (schema_name text, status text, last_synced_at timestamptz,"
             " stale_after_minutes int, untracked_reason text);"
@@ -99,6 +107,14 @@ def wh(tmp_path_factory):
         conn = warehouse.connect(OWNER_ROLE)
         try:
             assert [r.status for r in ls.apply_scopes(conn)] == ["ready"]
+        finally:
+            conn.close()
+        # The full login's production grants: provisioning (as a superuser), then the
+        # reconcile the access job runs (as the sync login).
+        warehouse.run("\n".join(render_explicit_grants_sql(FULL_LOGIN, include_all_ops=False)))
+        conn = warehouse.connect(OWNER_ROLE)
+        try:
+            reconcile_full_reader_grants(conn, roles=[FULL_LOGIN])
         finally:
             conn.close()
         warehouse.pg = pg
@@ -326,3 +342,30 @@ def test_server_replies_for_a_limited_caller_name_nothing_outside_the_scope(wh, 
         if key != "hidden_tables":
             assert not leaks(text), (key, leaks(text), text)
     assert "ai coding" in replies["query"] or "ai_model" in replies["query"]
+
+
+# --- The full login's production grants (no pg_read_all_data) ---------------------------
+
+
+def test_the_full_login_has_the_production_grants_and_no_drift(wh):
+    assert FULL_LOGIN == MCP_ROLE
+    assert wh.query("SELECT pg_has_role(%s, 'pg_read_all_data', 'MEMBER')", (FULL_LOGIN,)) == [(False,)]
+    conn = wh.connect("postgres")
+    try:
+        with conn.cursor() as cur:
+            assert check_full_reader_grants(cur, roles=[FULL_LOGIN]) == []
+    finally:
+        conn.close()
+    # warehouse-mcp reads the scope's status row and the scope's views as the full login.
+    rows = wh.query(f"SELECT scope_name, status FROM {ls.SCOPES_TABLE}", user=FULL_LOGIN)
+    assert rows == [(SCOPE, "ready")]
+    for relation in ls.SCOPES_BY_NAME[SCOPE].relations:
+        wh.query(f"SELECT count(*) FROM {SCHEMA}.{relation.name}", user=FULL_LOGIN)
+
+
+def test_a_limited_caller_resolves_with_the_full_login_on_production_grants(wh, monkeypatch):
+    async def work(db):
+        return await db.resolve_limited_scope(SCOPE)
+
+    access = run(wh, monkeypatch, work)
+    assert access.role_name == ROLE and set(access.schemas) == {SCHEMA}

@@ -64,6 +64,7 @@ from typing import Any, Callable, Iterable
 from psycopg2 import sql
 
 from orpheus_engine.defs.warehouse_access import geo_allowlists as geo
+from orpheus_engine.warehouse_reader_grants import FULL_READER_ROLES
 from orpheus_engine.defs.warehouse_access.reconcile import (
     ALLOWED_PUBLIC_FUNCTION_EXTENSIONS,
     LOGIN_ROLE,
@@ -74,9 +75,16 @@ ROLE_PREFIX = "wh_s_"
 SCOPE_NAMESPACE_STEM = "marts_scope_"  # + scope name (declared per scope in warehouse_catalog.json)
 ROLE_RE = re.compile(r"^wh_s_[a-z][a-z0-9_]{2,40}$")
 SCOPES_TABLE = "ops.warehouse_limited_scopes"
-# The predefined role every full reader holds; they may run the scope's functions,
-# which read nothing they cannot already read.
+# The predefined role the sync login holds; it may run the scope's functions, which
+# read nothing it cannot already read.
 FULL_READERS_ROLE = "pg_read_all_data"
+# The full-read logins (hc_warehouse_mcp, hc_warehouse_agent, hc_warehouse_ops_query)
+# hold explicit grants instead (orpheus_engine/warehouse_reader_grants.py): USAGE and
+# SELECT on every marts_* schema, so on a scope's schema and views too. A scope's
+# views read through its functions, so they also get EXECUTE on those, and SELECT on
+# ops.warehouse_limited_scopes (MCP_OPS_TABLES), which warehouse-mcp reads before
+# serving a limited caller. Granted here, on every apply, so the scope is readable
+# and the reader-grant check is clean without waiting for the access reconcile.
 # Schemas any role may use through PUBLIC; the role reads nothing in them (checked).
 PUBLIC_SCHEMAS = frozenset({"public", "pg_catalog", "information_schema"})
 SYSTEM_SCHEMAS = ("pg_catalog", "information_schema", "pg_toast")
@@ -723,30 +731,42 @@ def leak_scan_sql(relation: Relation, *, extra_where: str = "") -> tuple[str, li
 # --- Bookkeeping -----------------------------------------------------------------------
 
 def ensure_table(conn: Any) -> None:
+    """Create ``ops.warehouse_limited_scopes`` if needed, and let the full-read logins
+    read it (warehouse-mcp checks it before serving a limited caller)."""
     with conn.cursor() as cur:
         cur.execute("SELECT to_regclass(%s) IS NOT NULL", (SCOPES_TABLE,))
+        if not cur.fetchone()[0]:
+            _create_table(cur)
+        # Only the table's owner (the job's login) grants; the reconcile covers the rest.
+        cur.execute("SELECT pg_has_role(current_user, relowner, 'USAGE') FROM pg_class WHERE oid = %s::regclass",
+                    (SCOPES_TABLE,))
         if cur.fetchone()[0]:
-            conn.commit()
-            return
-        cur.execute("CREATE SCHEMA IF NOT EXISTS ops")
-        cur.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS {SCOPES_TABLE} (
-                scope_name TEXT PRIMARY KEY,
-                role_name TEXT NOT NULL UNIQUE,
-                schema_name TEXT NOT NULL UNIQUE,
-                description TEXT NOT NULL,
-                relations TEXT[] NOT NULL,
-                definition_sha256 TEXT NOT NULL,
-                status TEXT NOT NULL CHECK (status IN ('ready', 'failed')),
-                applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                error TEXT
-            );
-            COMMENT ON TABLE {SCOPES_TABLE} IS
-                'One row per limited permission scope: its wh_s_ role, its marts_scope_ schema and whether the last apply left it ready. Written by warehouse_limited_scopes_job; warehouse-mcp serves a limited caller only while status is ready.';
-            """
-        )
+            for reader in present_full_readers(cur):
+                cur.execute("SELECT has_table_privilege(%s, %s, 'SELECT')", (reader, SCOPES_TABLE))
+                if not cur.fetchone()[0]:
+                    cur.execute(sql.SQL("GRANT SELECT ON TABLE ops.warehouse_limited_scopes TO {}").format(_id(reader)))
     conn.commit()
+
+
+def _create_table(cur: Any) -> None:
+    cur.execute("CREATE SCHEMA IF NOT EXISTS ops")
+    cur.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {SCOPES_TABLE} (
+            scope_name TEXT PRIMARY KEY,
+            role_name TEXT NOT NULL UNIQUE,
+            schema_name TEXT NOT NULL UNIQUE,
+            description TEXT NOT NULL,
+            relations TEXT[] NOT NULL,
+            definition_sha256 TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('ready', 'failed')),
+            applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            error TEXT
+        );
+        COMMENT ON TABLE {SCOPES_TABLE} IS
+            'One row per limited permission scope: its wh_s_ role, its marts_scope_ schema and whether the last apply left it ready. Written by warehouse_limited_scopes_job; warehouse-mcp serves a limited caller only while status is ready.';
+        """
+    )
 
 
 # --- Live state ------------------------------------------------------------------------
@@ -857,15 +877,26 @@ def rebuild_statements(cur: Any, scope: LimitedScope) -> list[sql.Composable]:
     return out
 
 
-def grant_statements(scope: LimitedScope) -> list[sql.Composable]:
-    """Idempotent grants: USAGE, SELECT on the views, EXECUTE on the functions."""
+def present_full_readers(cur: Any) -> list[str]:
+    """The full-read logins (FULL_READER_ROLES) that exist on this server."""
+    return [r for (r,) in _q(
+        cur, "SELECT rolname FROM pg_roles WHERE rolname = ANY(%s) ORDER BY 1", (list(FULL_READER_ROLES),)
+    )]
+
+
+def grant_statements(scope: LimitedScope, readers: Iterable[str] = ()) -> list[sql.Composable]:
+    """Idempotent grants: USAGE, SELECT on the views, EXECUTE on the functions, to the
+    scope's role and to the full-read logins ``readers`` (which read everything anyway)."""
     role, schema = _id(scope.role), _id(scope.schema)
-    out = [sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(schema, role)]
+    readers = list(readers)
+    everyone = sql.SQL(", ").join(_id(r) for r in [scope.role, *readers])
+    out = [sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(schema, everyone)]
     for r in scope.relations:
-        out.append(sql.SQL("GRANT SELECT ON {}.{} TO {}").format(schema, _id(r.name), role))
+        out.append(sql.SQL("GRANT SELECT ON {}.{} TO {}").format(schema, _id(r.name), everyone))
         if r.kind == "function":
             fn = sql.SQL("{}.{}()").format(schema, _id(r.function_name))
-            out.append(sql.SQL("GRANT EXECUTE ON FUNCTION {} TO {}, {}").format(fn, role, _id(FULL_READERS_ROLE)))
+            out.append(sql.SQL("GRANT EXECUTE ON FUNCTION {} TO {}").format(
+                fn, sql.SQL(", ").join(_id(x) for x in [scope.role, FULL_READERS_ROLE, *readers])))
     return out
 
 
@@ -1108,7 +1139,7 @@ def apply_scope(conn: Any, scope: LimitedScope, *, login: str = LOGIN_ROLE) -> S
             for stmt in drift:
                 cur.execute(stmt)
             report.revoked = len(drift)
-            for stmt in grant_statements(scope):
+            for stmt in grant_statements(scope, present_full_readers(cur)):
                 cur.execute(stmt)
             report.problems = check_isolation(cur, scope, login)
             if report.problems:
