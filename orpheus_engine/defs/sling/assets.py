@@ -64,7 +64,6 @@ def _validate_sslmode_disable_is_tailscale(env_var_name: str) -> None:
 # (Program connection URLs are validated by auto-discovery below)
 _SLING_SPECIAL_ENV_VARS = [
     "HACKATIME_COOLIFY_URL",
-    "HCER_PUBLIC_GITHUB_DATA_COOLIFY_URL",
     "WAREHOUSE_COOLIFY_URL",
 ]
 

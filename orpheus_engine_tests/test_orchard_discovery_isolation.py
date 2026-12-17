@@ -23,7 +23,11 @@ import pytest
 from orpheus_engine.defs.orchard_sync import cli as orchard_cli
 from orpheus_engine.defs.orchard_sync.cli import discover_and_upsert_targets
 from orpheus_engine.defs.orchard_sync.config import OrchardSyncTarget, generate_encryption_key
-from orpheus_engine.defs.orchard_sync.state import ensure_orchard_sync_schema, upsert_sync_target
+from orpheus_engine.defs.orchard_sync.state import (
+    disable_removed_targets,
+    ensure_orchard_sync_schema,
+    upsert_sync_target,
+)
 from orpheus_engine_tests import local_postgres
 
 STALE_ID = "db-stale-holder"
@@ -285,3 +289,56 @@ def test_full_discovery_disables_removed_databases_and_clears_sync_state(warehou
         cur.execute("SELECT database_id FROM ops.orchard_sync_state ORDER BY database_id")
         assert [r[0] for r in cur.fetchall()] == [stopped_id]
     warehouse.commit()
+
+
+def _enabled(conn) -> dict[str, bool]:
+    with conn.cursor() as cur:
+        cur.execute("SELECT database_id, enabled FROM private.orchard_sync_targets")
+        rows = dict(cur.fetchall())
+    conn.commit()
+    return rows
+
+
+def test_disable_removed_targets_does_nothing_without_seen_ids(warehouse):
+    """An empty Orchard listing must never read as "every database was deleted"."""
+    upsert_sync_target(warehouse, _target("db-kept", "kept", "base_orchard_kept"), generate_encryption_key())
+
+    assert disable_removed_targets(warehouse, set()) == []
+    assert _enabled(warehouse) == {"db-kept": True}
+
+
+def test_empty_listing_disables_nothing(warehouse, tmp_path):
+    upsert_sync_target(warehouse, _target("db-kept", "kept", "base_orchard_kept"), generate_encryption_key())
+
+    summary = discover_and_upsert_targets(
+        _Client([]), warehouse, generate_encryption_key(), catalog_path=_empty_catalog(tmp_path)
+    )
+
+    assert summary["disabled_removed"] == []
+    assert _enabled(warehouse) == {"db-kept": True}
+
+
+def test_org_scoped_discovery_disables_nothing(warehouse, tmp_path):
+    """One organisation's listing omits every other organisation's databases."""
+    upsert_sync_target(warehouse, _target("db-other-org", "other", "base_orchard_other"), generate_encryption_key())
+
+    summary = discover_and_upsert_targets(
+        _Client(HEALTHY), warehouse, generate_encryption_key(),
+        org_id="org-demo", catalog_path=_empty_catalog(tmp_path),
+    )
+
+    assert summary["disabled_removed"] == []
+    assert _enabled(warehouse)["db-other-org"] is True
+
+
+def test_targeted_discovery_disables_nothing(warehouse, tmp_path):
+    """A run for named databases never lists Orchard, so it cannot tell what was removed."""
+    upsert_sync_target(warehouse, _target("db-untouched", "untouched", "base_orchard_untouched"), generate_encryption_key())
+
+    summary = discover_and_upsert_targets(
+        _Client(HEALTHY), warehouse, generate_encryption_key(),
+        database_ids=[HEALTHY[0][0]], catalog_path=_empty_catalog(tmp_path),
+    )
+
+    assert summary["disabled_removed"] == []
+    assert _enabled(warehouse)["db-untouched"] is True

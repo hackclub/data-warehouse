@@ -36,8 +36,10 @@ _IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 # Frozen Sling copy of a Coolify database -> the schema its Orchard database syncs into.
 COOLIFY_TO_ORCHARD = {
     "base_blueprint": "base_orchard_blueprint",
+    "base_fallout": "base_orchard_fallout",
     "base_forge": "base_orchard_forge",
     "base_fraud_joe": "base_orchard_telescreen_slackbot",
+    "base_stasis": "base_orchard_stasis",
     "base_summer_of_making_2025": "base_orchard_summer_of_making",
 }
 
@@ -337,7 +339,8 @@ def test_orchard_and_external_counts():
 
 def test_programs_moved_from_coolify_to_orchard():
     """Summer of Making, Forge, Joe and Blueprint moved from Coolify to Orchard on
-    2026-12-15. Their Sling copies stay, frozen, for history; the native Orchard
+    2026-12-15, Stasis on 2026-12-17, and Fallout's database syncs from Orchard
+    too. Their Sling copies stay, frozen, for history; the native Orchard
     sync writes the base_orchard_* schema its discovery names, and dbt reads that."""
     import yaml
 
@@ -360,7 +363,9 @@ def test_programs_moved_from_coolify_to_orchard():
             sources[source["name"]] = source
     assert sources["blueprint"]["schema"] == "base_orchard_blueprint"
     assert sources["summer_of_making_2025"]["schema"] == "base_orchard_summer_of_making"
-    for name in ("blueprint", "summer_of_making_2025"):
+    assert sources["stasis"]["schema"] == "base_orchard_stasis"
+    assert sources["fallout"]["schema"] == "base_orchard_fallout"
+    for name in ("blueprint", "summer_of_making_2025", "stasis", "fallout"):
         for table in sources[name]["tables"]:
             assert table["meta"]["dagster"]["deps"] == ["orchard_data_sync"], (name, table["name"])
     for path in DBT_MODELS.rglob("*"):
