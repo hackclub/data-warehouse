@@ -1,7 +1,7 @@
-"""Explicit schema-level read grants for hc_warehouse_mcp and hc_warehouse_agent.
+"""Explicit schema-level read grants for hc_warehouse_mcp, hc_warehouse_agent, and hc_warehouse_ops_query.
 
-Replaces ``pg_read_all_data`` on the warehouse's full-read logins so neither
-login can read ``pg_catalog.pg_authid`` (SCRAM verifiers),
+Replaces ``pg_read_all_data`` on the warehouse's full-read logins so none of
+them can read ``pg_catalog.pg_authid`` (SCRAM verifiers),
 ``pg_catalog.pg_statistic`` (ANALYZE samples from RLS-hidden ``private.*``
 tables), or ``private`` / ``ops_metabase_uploads`` / ``internal``.
 
@@ -10,17 +10,19 @@ Instead, each login holds:
   ``marts_*``, ``finance_2026``, etc.), ``SELECT`` on every table/view/matview
   in those schemas, ``EXECUTE`` on routines in ``marts_timeline``, and
   ``ALTER DEFAULT PRIVILEGES`` for the table creators (``hc_warehouse_dagster``,
-  ``postgres``) so newly created tables stay readable automatically;
+  ``postgres``, ``fivetran``) so newly created tables stay readable
+  automatically;
 - ``USAGE`` on ``ops`` plus ``SELECT`` on the exact allow-listed ``ops`` tables
   ``warehouse-mcp`` and ``marts_ops`` views read (for ``hc_warehouse_mcp``), or
-  all ``ops`` tables for operational triage (for ``hc_warehouse_agent``);
+  all ``ops`` tables for operational triage and ops queries (for
+  ``hc_warehouse_agent`` and ``hc_warehouse_ops_query``);
 - NO ``USAGE`` or ``SELECT`` on ``private``, ``ops_metabase_uploads``, or
   ``internal``, and NO ``pg_read_all_data`` membership.
 
 ``reconcile_full_reader_grants`` runs inside ``warehouse_access_reconcile_job``
-(every 15 minutes) and ``grant_schema_to_full_readers`` runs when native syncs
-create a new schema, keeping newly created ``base_*``, ``derived_*``, and
-``marts_*`` schemas readable without ``pg_read_all_data``.
+(every 15 minutes, isolated so its errors never block the per-person scoped
+reconcile), keeping newly created ``base_*``, ``derived_*``, and ``marts_*``
+schemas readable without ``pg_read_all_data``.
 """
 
 from __future__ import annotations
@@ -33,11 +35,15 @@ from orpheus_engine.warehouse_catalog import HIDDEN_SCHEMAS
 
 AGENT_ROLE = "hc_warehouse_agent"
 MCP_ROLE = "hc_warehouse_mcp"
-FULL_READER_ROLES: tuple[str, ...] = (MCP_ROLE, AGENT_ROLE)
+OPS_QUERY_ROLE = "hc_warehouse_ops_query"
+FULL_READER_ROLES: tuple[str, ...] = (MCP_ROLE, AGENT_ROLE, OPS_QUERY_ROLE)
+
+# Only the sync login may hold pg_read_all_data; every reader login uses explicit grants.
+PG_READ_ALL_DATA_ALLOWLIST: frozenset[str] = frozenset({"hc_warehouse_dagster"})
 
 # Logins that create tables in data schemas (syncs/dbt as hc_warehouse_dagster,
-# admin fixes as postgres).
-TABLE_CREATORS: tuple[str, ...] = ("hc_warehouse_dagster", "postgres")
+# admin fixes as postgres, legacy snapshots as fivetran).
+TABLE_CREATORS: tuple[str, ...] = ("hc_warehouse_dagster", "postgres", "fivetran")
 OPS_TABLE_CREATORS: tuple[str, ...] = ("hc_warehouse_dagster", "hc_warehouse_ops", "postgres")
 
 # Hidden schemas that neither full-reader login may use or read at all.
@@ -209,11 +215,12 @@ def grant_schema_to_full_readers(
     schema_name: str,
     roles: Sequence[str] = FULL_READER_ROLES,
 ) -> None:
-    """Grant USAGE, SELECT, and default table SELECT on a newly created data schema.
+    """Opt-in helper to grant USAGE, SELECT, and default table SELECT on a newly created data schema.
 
-    Safe to call from syncs running as ``hc_warehouse_dagster``: skips hidden or
-    system schemas, skips roles that do not exist (e.g., in throwaway test DBs),
-    and skips grants that are already present.
+    Skips hidden or system schemas, skips roles that do not exist (e.g., in
+    throwaway test DBs), and skips grants that are already present. Automated
+    coverage for newly created schemas is provided by
+    ``reconcile_full_reader_grants`` inside ``warehouse_access_reconcile_job``.
     """
     if not is_data_schema(schema_name):
         return
@@ -469,12 +476,32 @@ def check_full_reader_grants(
     roles: Sequence[str] = FULL_READER_ROLES,
     *,
     check_defaults_for: Sequence[str] = ("hc_warehouse_dagster",),
+    pg_read_all_data_allowlist: frozenset[str] = PG_READ_ALL_DATA_ALLOWLIST,
 ) -> list[str]:
-    """Read-only catalog audit of full-reader grants and catalog isolation.
+    """Read-only catalog audit of full-reader grants, pg_read_all_data membership,
+    and catalog isolation.
 
     Returns a list of human-readable failure strings (empty means clean).
     """
     failures: list[str] = []
+
+    # Strictly bound pg_read_all_data membership to the allow-list (only the sync login).
+    cur.execute(
+        """
+        SELECT u.rolname
+        FROM pg_auth_members m
+        JOIN pg_roles r ON r.oid = m.roleid
+        JOIN pg_roles u ON u.oid = m.member
+        WHERE r.rolname = 'pg_read_all_data'
+        ORDER BY 1
+        """
+    )
+    unexpected_read_all = [r[0] for r in cur.fetchall() if r[0] not in pg_read_all_data_allowlist]
+    for member in unexpected_read_all:
+        failures.append(
+            f"{member}: unexpected member of pg_read_all_data "
+            f"(allowed: {sorted(pg_read_all_data_allowlist)})"
+        )
 
     # Every private table must have row-level security enabled as defense-in-depth.
     cur.execute(

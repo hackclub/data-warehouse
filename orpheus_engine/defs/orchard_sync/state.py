@@ -191,9 +191,9 @@ def ensure_orchard_sync_schema(conn: Any) -> None:
             )
             """
         )
-        # Owner-only access (matching private.quickbooks_oauth): pg_read_all_data
-        # does not bypass row-level security, so hc_warehouse_agent / hc_warehouse_mcp
-        # see zero rows while the owning sync role reads and writes normally.
+        # Owner-only access (matching private.quickbooks_oauth): reader logins
+        # lack USAGE/SELECT on private, and row-level security with no policy
+        # provides defense-in-depth while the owning sync role reads/writes normally.
         ensure_row_security(cur, "private", "orchard_sync_targets")
 
         cur.execute(

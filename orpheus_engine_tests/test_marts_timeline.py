@@ -513,10 +513,10 @@ def test_other_programs_over_base_and_derived_tables(pg, applied):
         CREATE ROLE role_hack LOGIN; CREATE ROLE role_demo LOGIN;
         GRANT USAGE ON SCHEMA marts_timeline TO role_hack, role_demo;
         GRANT SELECT ON {EVENTS} TO role_hack, role_demo;
-        GRANT USAGE ON SCHEMA base_hackatime TO role_hack;
-        GRANT SELECT ON base_hackatime.heartbeats TO role_hack;
-        GRANT USAGE ON SCHEMA derived_demo TO role_demo;
-        GRANT SELECT ON derived_demo.signups TO role_demo;
+        GRANT USAGE ON SCHEMA base_hackatime TO role_hack, hc_warehouse_ops_query;
+        GRANT SELECT ON base_hackatime.heartbeats TO role_hack, hc_warehouse_ops_query;
+        GRANT USAGE ON SCHEMA derived_demo TO role_demo, hc_warehouse_ops_query;
+        GRANT SELECT ON derived_demo.signups TO role_demo, hc_warehouse_ops_query;
     """)
 
     dry = _apply(pg, _hackatime(), dry_run=True)

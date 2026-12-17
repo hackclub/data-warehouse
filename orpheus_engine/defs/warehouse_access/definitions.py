@@ -51,25 +51,39 @@ def reconcile_warehouse_access(context: dg.OpExecutionContext) -> None:
     conn = psycopg2.connect(
         url, connect_timeout=15, options=SESSION_OPTIONS, application_name=f"orpheus {JOB_NAME}"
     )
+    full_reader_stats: dict[str, int] | None = None
+    full_reader_error: str | None = None
     try:
-        full_reader_stats = reconcile_full_reader_grants(conn, log=context.log.info)
         report = reconcile(conn, config_from_env(), run_id=context.run_id, log=context.log.info)
+        # Run full-reader grant maintenance AFTER the per-person scoped reconcile
+        # and isolate failures so a lock timeout or concurrent DDL here can never
+        # block scoped access reconciliation or prevent its success row from being recorded.
+        try:
+            full_reader_stats = reconcile_full_reader_grants(conn, log=context.log.info)
+        except Exception as exc:  # noqa: BLE001 - best-effort; drift job catches lingering gaps
+            conn.rollback()
+            full_reader_error = f"{type(exc).__name__}: {exc}"
+            context.log.warning(
+                f"Full-reader grant reconcile failed after scoped reconcile succeeded "
+                f"(will retry next run): {full_reader_error}"
+            )
     finally:
         conn.close()
     stats = report.stats
     context.log.info(
         f"Warehouse access reconcile {report.status}: {json.dumps(stats, sort_keys=True)} "
-        f"(full_reader_grants={json.dumps(full_reader_stats, sort_keys=True)})"
+        f"(full_reader_grants={json.dumps(full_reader_stats, sort_keys=True) if full_reader_stats is not None else 'error'})"
     )
-    context.add_output_metadata(
-        {
-            "status": report.status,
-            "people": stats.get("people", 0),
-            "schemas": stats.get("schemas", 0),
-            "changes": stats.get("changes", 0),
-            "duration_ms": stats.get("duration_ms", 0),
-        }
-    )
+    metadata = {
+        "status": report.status,
+        "people": stats.get("people", 0),
+        "schemas": stats.get("schemas", 0),
+        "changes": stats.get("changes", 0),
+        "duration_ms": stats.get("duration_ms", 0),
+    }
+    if full_reader_error is not None:
+        metadata["full_reader_error"] = full_reader_error
+    context.add_output_metadata(metadata)
 
 
 @dg.job(

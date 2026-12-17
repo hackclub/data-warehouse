@@ -576,6 +576,8 @@ def applied_multi(pg, applied):
                   f"GRANT SELECT ON {EVENTS} TO {role}", f"GRANT USAGE ON SCHEMA base_airtable_multi TO {role}",
                   f"GRANT SELECT ON {', '.join('base_airtable_multi.' + t for t in tables)} TO {role}"]
     pg.q(";\n".join(lines))
+    pg.q("GRANT USAGE ON SCHEMA base_airtable_multi TO hc_warehouse_ops_query; "
+         "GRANT SELECT ON ALL TABLES IN SCHEMA base_airtable_multi TO hc_warehouse_ops_query;")
     result = _apply(pg, _multi())
     assert result["applied"]
     return result

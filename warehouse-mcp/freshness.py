@@ -22,9 +22,10 @@ flagging any that are stale, paused or of unknown freshness.
    - Anything else: its schema's row in marts_ops.mirror_freshness.
    - No row, or an untracked one: unknown.
 
-The views and status tables are readable by the tool's login
-(pg_read_all_data). Every lookup is read-only and best-effort: if one fails,
-the reply says freshness could not be checked rather than failing the query.
+The views and allow-listed status tables are readable by the tool's login
+(explicit grants on marts_ops and the allow-listed ops tables). Every lookup is
+read-only and best-effort: if one fails, the reply says freshness could not be
+checked rather than failing the query.
 
 For a scoped caller (scoped.py) the plan is made as their role, and only
 tables in their scope are reported: a view that reads another schema with its

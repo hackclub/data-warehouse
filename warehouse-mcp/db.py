@@ -151,9 +151,10 @@ class QueryRows(tuple):
 # copies and sync bookkeeping (ops), Metabase users' uploaded files
 # (ops_metabase_uploads), credentials (private) and Postgres extensions
 # (internal). They are not data to query, so the catalog tools neither list nor
-# describe them. The database is the real guard: the login's schema grants are
-# revoked and private's tables have row-level security with no policy
-# (pg_read_all_data still implies USAGE and SELECT).
+# describe them. The database is the real guard: hc_warehouse_mcp has no
+# pg_read_all_data, no USAGE/SELECT on private/ops_metabase_uploads/internal,
+# SELECT on only allow-listed ops tables, and private's tables keep row-level
+# security with no policy as defense-in-depth.
 HIDDEN_SCHEMAS = frozenset({"ops", "ops_metabase_uploads", "private", "internal"})
 
 

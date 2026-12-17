@@ -211,7 +211,9 @@ def test_pending_detects_orchard_airtable_and_derived_drift(client, keys, pg):
          " note text, score int);"
          "INSERT INTO derived_demo.milestones VALUES ('m1', 'ana', '2026-02-01 10:00', 'x', 1),"
          " ('m2', 'ben', '2026-02-02 11:00', NULL, 2);"
-         "CREATE TABLE derived_demo.events (id int, at timestamp);")
+         "CREATE TABLE derived_demo.events (id int, at timestamp);"
+         "GRANT USAGE ON SCHEMA derived_demo TO hc_warehouse_ops_query;"
+         "GRANT SELECT ON ALL TABLES IN SCHEMA derived_demo TO hc_warehouse_ops_query;")
     demo = {"spec_version": 2, "program": "demo", "sources": {"derived_demo.milestones": {
         "key": "milestone_key", "entities": {"user_ref": "person"},
         "events": {"milestone_reached": {"at": "reached_at"}}}}}

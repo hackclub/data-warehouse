@@ -7,9 +7,10 @@ Mirrors Orchard's access model (``ProjectAccessService.buildProjectAccessFilter`
 * org ``member``/``guest`` see only projects they are an explicit member of,
   and the databases inside those projects.
 
-Four ``ops`` tables hold the result. ``ops`` is readable by ``pg_read_all_data``,
-so these tables hold access facts only, never credentials. The tables are
-source-neutral and live in ``orpheus_engine.permission_grants`` (re-exported here):
+Four ``ops`` tables hold the result. ``ops`` is readable by operational reader
+logins (``hc_warehouse_agent`` / ``hc_warehouse_ops_query``), so these tables
+hold access facts only, never credentials. The tables are source-neutral and
+live in ``orpheus_engine.permission_grants`` (re-exported here):
 
 * ``ops.permission_grants`` — current effective grants (one row per principal and resource);
 * ``ops.permission_grant_events`` — append-only log of ``granted``/``revoked``/``role_changed``;

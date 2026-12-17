@@ -184,7 +184,8 @@ def test_query_login_setup_sql_is_a_limited_reader_with_only_a_verifier():
     assert password not in sql
     assert sql.startswith("BEGIN;\nSET LOCAL log_statement = 'none';")
     assert f'ALTER ROLE "{QUERY_ROLE}" LOGIN NOSUPERUSER' in sql and "NOBYPASSRLS" in sql
-    assert f'GRANT pg_read_all_data, pg_read_all_stats TO "{QUERY_ROLE}";' in sql
+    assert f'GRANT pg_read_all_stats TO "{QUERY_ROLE}";' in sql
+    assert f'REVOKE pg_read_all_data FROM "{QUERY_ROLE}";' in sql
     assert f"SET default_transaction_read_only = 'on'" in sql
     assert "REVOKE ALL ON SCHEMA %I" in sql
     # Never the ops login, and never a write role.
@@ -204,8 +205,9 @@ def test_provision_query_login_writes_its_own_url_var(tmp_path):
     assert url.startswith(f"postgresql://{QUERY_ROLE}:") and "sslmode=require" in url
     password = url.split(":", 2)[2].split("@", 1)[0]
     assert password not in sql_file.read_text()
-    with pytest.raises(SystemExit):
-        provision.main(["--query-login", "--render-grants-sql-file", str(tmp_path / "g.sql")])
+    grants_file = tmp_path / "g.sql"
+    assert provision.main(["--query-login", "--render-grants-sql-file", str(grants_file)]) == 0
+    assert f'REVOKE pg_read_all_data FROM "{QUERY_ROLE}";' in grants_file.read_text()
 
 
 # The client
@@ -455,13 +457,18 @@ def test_no_statement_runs_once_the_deadline_has_passed(pg):
 def test_missing_tables_and_hidden_rows(client, keys):
     resp = post(client, keys["query"], sql="SELECT * FROM base_loops.nope")
     assert resp.status_code == 400 and "42P01" in resp.json()["error"]
-    # private tables have row-level security: the query login sees no rows.
+    # private schema is denied at schema level (plus RLS as defense-in-depth).
     resp = post(client, keys["query"], sql="SELECT * FROM private.secret_targets")
-    assert resp.status_code == 200 and resp.json()["rows"] == []
+    assert resp.status_code == 400 and "42501" in resp.json()["error"]
     # The API keys table too.
     resp = post(client, keys["query"], sql="SELECT token_hash FROM private.ops_api_keys")
-    assert resp.status_code == 200 and resp.json()["rows"] == []
-    # ops has no row security: pg_read_all_data reads it, as docs.md says.
+    assert resp.status_code == 400 and "42501" in resp.json()["error"]
+    # pg_authid and pg_statistic are denied without pg_read_all_data.
+    resp = post(client, keys["query"], sql="SELECT count(*) FROM pg_catalog.pg_authid")
+    assert resp.status_code == 400 and "42501" in resp.json()["error"]
+    resp = post(client, keys["query"], sql="SELECT count(*) FROM pg_catalog.pg_statistic")
+    assert resp.status_code == 400 and "42501" in resp.json()["error"]
+    # ops is readable for operational queries, as docs.md says.
     resp = post(client, keys["query"], sql=f"SELECT count(*) > 0 FROM {AUDIT_TABLE}")
     assert resp.status_code == 200 and resp.json()["rows"] == [[True]]
 

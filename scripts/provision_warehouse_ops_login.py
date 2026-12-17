@@ -37,13 +37,14 @@ Log in as the login and probe it (from somewhere its pg_hba line admits):
 
 The read-only query login, hc_warehouse_ops_query, for POST
 /api/ops/warehouse/query. A second login, so hc_warehouse_ops itself never gets
-pg_read_all_data. It is built like warehouse-mcp's login
-(scripts/provision_warehouse_agent_login.py: pg_read_all_data and
-pg_read_all_stats, no grant on the hidden schemas, read-only by default) with
-tighter limits. Add --query-login to the create, disable and verify commands
-above; the URL goes to --write-env-file as WAREHOUSE_OPS_QUERY_DATABASE_URL.
-Its pg_hba line is the same as hc_warehouse_ops's. Leave the URL unset and the
-endpoint answers 503.
+read access to mirrored data. It is built like warehouse-mcp's and the agents'
+logins (scripts/provision_warehouse_agent_login.py: pg_read_all_stats only,
+no pg_read_all_data, explicit schema-level USAGE + SELECT grants across all
+non-hidden data schemas and ops, no grant on private/ops_metabase_uploads/internal,
+read-only by default) with tighter limits. Add --query-login to the create,
+grants-refresh, disable and verify commands above; the URL goes to
+--write-env-file as WAREHOUSE_OPS_QUERY_DATABASE_URL. Its pg_hba line is the
+same as hc_warehouse_ops's. Leave the URL unset and the endpoint answers 503.
 
 See the private ops runbook.
 """
@@ -60,6 +61,7 @@ from urllib.parse import quote, urlencode
 from scripts.provision_warehouse_agent_login import (
     Login,
     _write_private,
+    render_grants_sql as render_reader_grants_sql,
     render_setup_sql as render_reader_setup_sql,
     verify_login,
 )
@@ -168,6 +170,11 @@ def render_query_setup_sql(scram_verifier: str) -> str:
     return render_reader_setup_sql(QUERY_LOGIN, scram_verifier)
 
 
+def render_query_grants_sql() -> str:
+    """Grants-only refresh for hc_warehouse_ops_query (revokes pg_read_all_data; keeps password)."""
+    return render_reader_grants_sql(QUERY_LOGIN)
+
+
 def render_query_disable_sql() -> str:
     return "\n".join([
         "BEGIN;",
@@ -240,9 +247,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"wrote {args.render_sql_file} (verifier only) and {args.write_env_file} (0600)")
         return 0
     if args.render_grants_sql_file:
-        if args.query_login:
-            parser.error("the query login has no table grants; re-run its setup SQL instead")
-        _write_private(args.render_grants_sql_file, render_grants_sql())
+        sql = render_query_grants_sql() if args.query_login else render_grants_sql()
+        _write_private(args.render_grants_sql_file, sql)
         print(f"wrote {args.render_grants_sql_file}")
         return 0
     if args.render_timeline_sql_file:

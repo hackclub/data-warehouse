@@ -33,16 +33,19 @@ from orpheus_engine.warehouse_reader_grants import (
     AGENT_ROLE,
     MCP_OPS_TABLES,
     MCP_ROLE,
+    OPS_QUERY_ROLE,
     check_full_reader_grants,
     grant_schema_to_full_readers,
     reconcile_full_reader_grants,
 )
 from scripts import provision_warehouse_agent_login as provision
+from scripts import provision_warehouse_ops_login as ops_provision
 from scripts.provision_warehouse_reader import _scram_sha256_verifier
 
 DAGSTER_ROLE = "hc_warehouse_dagster"
 AGENT_PW = "agent-grants-test-pw"
 MCP_PW = "mcp-grants-test-pw"
+OPS_QUERY_PW = "ops-query-grants-test-pw"
 DAGSTER_PW = "dagster-grants-test-pw"
 
 
@@ -66,7 +69,7 @@ def cluster(tmp_path_factory):
         pytest.skip("local PostgreSQL binaries (initdb/pg_ctl) not installed")
     pg = local_postgres.start(
         tmp_path_factory.mktemp("pg_reader_grants"),
-        hba_prepend=[f"host all {AGENT_ROLE},{MCP_ROLE} 127.0.0.1/32 scram-sha-256"],
+        hba_prepend=[f"host all {AGENT_ROLE},{MCP_ROLE},{OPS_QUERY_ROLE} 127.0.0.1/32 scram-sha-256"],
         options="-c password_encryption=scram-sha-256",
     )
     try:
@@ -78,6 +81,7 @@ def cluster(tmp_path_factory):
                 f"CREATE ROLE {DAGSTER_ROLE} LOGIN NOSUPERUSER PASSWORD %s",
                 (DAGSTER_PW,),
             )
+            cur.execute(f"GRANT pg_read_all_data TO {DAGSTER_ROLE}")
             cur.execute(f"GRANT CREATE ON DATABASE warehouse TO {DAGSTER_ROLE}")
 
         # Create realistic warehouse schemas owned by hc_warehouse_dagster.
@@ -127,7 +131,7 @@ def cluster(tmp_path_factory):
             cur.execute("CREATE SCHEMA internal")
             cur.execute("CREATE TABLE internal.ext_meta (id int)")
 
-            # Provision agent and mcp logins with the new explicit-grants SQL.
+            # Provision agent, mcp, and ops_query logins with explicit-grants SQL.
             cur.execute(
                 provision.render_setup_sql(
                     provision.LOGINS["agent"], _scram_sha256_verifier(AGENT_PW)
@@ -138,12 +142,18 @@ def cluster(tmp_path_factory):
                     provision.LOGINS["mcp"], _scram_sha256_verifier(MCP_PW)
                 )
             )
+            cur.execute(
+                ops_provision.render_query_setup_sql(_scram_sha256_verifier(OPS_QUERY_PW))
+            )
         yield wh
     finally:
         pg.stop()
 
 
-@pytest.mark.parametrize("role, password", [(AGENT_ROLE, AGENT_PW), (MCP_ROLE, MCP_PW)])
+@pytest.mark.parametrize(
+    "role, password",
+    [(AGENT_ROLE, AGENT_PW), (MCP_ROLE, MCP_PW), (OPS_QUERY_ROLE, OPS_QUERY_PW)],
+)
 def test_cannot_read_pg_authid_pg_statistic_or_denied_schemas(cluster, role, password):
     with cluster.connect(role, password) as conn, conn.cursor() as cur:
         for query in (
@@ -157,7 +167,10 @@ def test_cannot_read_pg_authid_pg_statistic_or_denied_schemas(cluster, role, pas
                 cur.execute(query)
 
 
-@pytest.mark.parametrize("role, password", [(AGENT_ROLE, AGENT_PW), (MCP_ROLE, MCP_PW)])
+@pytest.mark.parametrize(
+    "role, password",
+    [(AGENT_ROLE, AGENT_PW), (MCP_ROLE, MCP_PW), (OPS_QUERY_ROLE, OPS_QUERY_PW)],
+)
 def test_can_read_base_derived_marts_and_marts_ops_views(cluster, role, password):
     with cluster.connect(role, password) as conn, conn.cursor() as cur:
         cur.execute("SELECT count(*) FROM base_loops.audience")
@@ -258,8 +271,55 @@ def test_render_grants_sql_revokes_pg_read_all_data_without_changing_password(cl
 def test_drift_audit_passes_when_clean_and_catches_drift(cluster, monkeypatch):
     # Clean state: check_full_reader_grants returns no failures, and the Dagster job passes
     # even when 0 Sling programs log in as hc_warehouse_reader.
+    # Drift 4: unexpected third-party role added to pg_read_all_data (allow-list check).
+    with cluster.connect("postgres") as conn, conn.cursor() as cur:
+        cur.execute("CREATE ROLE stray_read_all_user LOGIN")
+        cur.execute("GRANT pg_read_all_data TO stray_read_all_user")
+    try:
+        with cluster.connect(DAGSTER_ROLE, DAGSTER_PW) as conn, conn.cursor() as cur:
+            findings = check_full_reader_grants(cur)
+        assert any("stray_read_all_user" in f and "unexpected member of pg_read_all_data" in f for f in findings)
+        result = drift.warehouse_reader_grant_drift_job.execute_in_process(raise_on_error=False)
+        assert not result.success
+    finally:
+        with cluster.connect("postgres") as conn, conn.cursor() as cur:
+            cur.execute("REVOKE pg_read_all_data FROM stray_read_all_user")
+            cur.execute("DROP ROLE stray_read_all_user")
+
     with cluster.connect(DAGSTER_ROLE, DAGSTER_PW) as conn, conn.cursor() as cur:
         assert check_full_reader_grants(cur) == []
+
+
+def test_full_reader_grant_failure_does_not_block_scoped_reconcile(monkeypatch):
+    """M2: an error in reconcile_full_reader_grants must never stop scoped reconcile()."""
+    from types import SimpleNamespace
+    from orpheus_engine.defs.warehouse_access import definitions as access_defs
+
+    order: list[str] = []
+
+    class FakeConn:
+        def rollback(self):
+            order.append("rollback")
+
+        def close(self):
+            order.append("close")
+
+    def fake_reconcile(conn, config, run_id, log):
+        order.append("scoped_reconcile")
+        return SimpleNamespace(status="ok", stats={"people": 1, "schemas": 2, "changes": 0, "duration_ms": 5})
+
+    def failing_full_reader(conn, log=None):
+        order.append("full_reader_reconcile")
+        raise errors.LockNotAvailable("simulated lock timeout")
+
+    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgresql://fake/db")
+    monkeypatch.setattr(access_defs.psycopg2, "connect", lambda *a, **k: FakeConn())
+    monkeypatch.setattr(access_defs, "reconcile", fake_reconcile)
+    monkeypatch.setattr(access_defs, "reconcile_full_reader_grants", failing_full_reader)
+
+    result = access_defs.warehouse_access_reconcile_job.execute_in_process(raise_on_error=False)
+    assert result.success
+    assert order == ["scoped_reconcile", "full_reader_reconcile", "rollback", "close"]
 
     monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", cluster.url(DAGSTER_ROLE, DAGSTER_PW))
     result = drift.warehouse_reader_grant_drift_job.execute_in_process(raise_on_error=False)
@@ -302,5 +362,52 @@ def test_drift_audit_passes_when_clean_and_catches_drift(cluster, monkeypatch):
         with cluster.connect("postgres") as conn, conn.cursor() as cur:
             cur.execute(f"REVOKE USAGE ON SCHEMA private FROM {AGENT_ROLE}")
 
+    # Drift 4: unexpected third-party role added to pg_read_all_data (allow-list check).
+    with cluster.connect("postgres") as conn, conn.cursor() as cur:
+        cur.execute("CREATE ROLE stray_read_all_user LOGIN")
+        cur.execute("GRANT pg_read_all_data TO stray_read_all_user")
+    try:
+        with cluster.connect(DAGSTER_ROLE, DAGSTER_PW) as conn, conn.cursor() as cur:
+            findings = check_full_reader_grants(cur)
+        assert any("stray_read_all_user" in f and "unexpected member of pg_read_all_data" in f for f in findings)
+        result = drift.warehouse_reader_grant_drift_job.execute_in_process(raise_on_error=False)
+        assert not result.success
+    finally:
+        with cluster.connect("postgres") as conn, conn.cursor() as cur:
+            cur.execute("REVOKE pg_read_all_data FROM stray_read_all_user")
+            cur.execute("DROP ROLE stray_read_all_user")
+
     with cluster.connect(DAGSTER_ROLE, DAGSTER_PW) as conn, conn.cursor() as cur:
         assert check_full_reader_grants(cur) == []
+
+
+def test_full_reader_grant_failure_does_not_block_scoped_reconcile(monkeypatch):
+    """M2: an error in reconcile_full_reader_grants must never stop scoped reconcile()."""
+    from types import SimpleNamespace
+    from orpheus_engine.defs.warehouse_access import definitions as access_defs
+
+    order: list[str] = []
+
+    class FakeConn:
+        def rollback(self):
+            order.append("rollback")
+
+        def close(self):
+            order.append("close")
+
+    def fake_reconcile(conn, config, run_id, log):
+        order.append("scoped_reconcile")
+        return SimpleNamespace(status="ok", stats={"people": 1, "schemas": 2, "changes": 0, "duration_ms": 5})
+
+    def failing_full_reader(conn, log=None):
+        order.append("full_reader_reconcile")
+        raise errors.LockNotAvailable("simulated lock timeout")
+
+    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgresql://fake/db")
+    monkeypatch.setattr(access_defs.psycopg2, "connect", lambda *a, **k: FakeConn())
+    monkeypatch.setattr(access_defs, "reconcile", fake_reconcile)
+    monkeypatch.setattr(access_defs, "reconcile_full_reader_grants", failing_full_reader)
+
+    result = access_defs.warehouse_access_reconcile_job.execute_in_process(raise_on_error=False)
+    assert result.success
+    assert order == ["scoped_reconcile", "full_reader_reconcile", "rollback", "close"]

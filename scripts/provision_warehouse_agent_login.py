@@ -47,6 +47,7 @@ from orpheus_engine.warehouse_reader_grants import (
     AGENT_ROLE,
     DENIED_SCHEMAS,
     FORBIDDEN_CATALOG_TABLES,
+    FULL_READER_ROLES,
     MCP_OPS_TABLES,
     MCP_ROLE,
     render_explicit_grants_sql,
@@ -87,8 +88,8 @@ class Login:
     # None: ROLE_SETTINGS. warehouse-ops' query login (scripts/provision_warehouse_ops_login.py
     # --query-login) uses this design with tighter limits.
     settings: tuple[tuple[str, str], ...] | None = None
-    predefined_roles: tuple[str, ...] = ("pg_read_all_data", "pg_read_all_stats")
-    explicit_schema_grants: bool = False
+    predefined_roles: tuple[str, ...] = PREDEFINED_ROLES
+    explicit_schema_grants: bool = True
 
     @property
     def role_settings(self) -> dict[str, str]:
@@ -96,20 +97,10 @@ class Login:
 
 
 LOGINS = {
-    "agent": Login(
-        AGENT_ROLE,
-        connection_limit=20,
-        predefined_roles=PREDEFINED_ROLES,
-        explicit_schema_grants=True,
-    ),
+    "agent": Login(AGENT_ROLE, connection_limit=20),
     # warehouse-mcp's pool (max_size in warehouse-mcp/db.py) is 5. A deploy overlap runs
     # the old container's 5 too, and 2 more cover sockets cut but still open on the server.
-    "mcp": Login(
-        MCP_ROLE,
-        connection_limit=12,
-        predefined_roles=PREDEFINED_ROLES,
-        explicit_schema_grants=True,
-    ),
+    "mcp": Login(MCP_ROLE, connection_limit=12),
 }
 
 # Postgres lets a role signal the sessions of any role whose privileges it inherits, so
@@ -160,7 +151,7 @@ def render_grants_sql(login: Login) -> str:
             f"GRANT {_quote_ident(MCP_ROLE)} TO {_quote_ident(AGENT_ROLE)} "
             f"WITH {CANCEL_GRANT_OPTIONS};"
         )
-    lines += render_explicit_grants_sql(login.role, include_all_ops=(login.role == AGENT_ROLE))
+    lines += render_explicit_grants_sql(login.role, include_all_ops=(login.role != MCP_ROLE))
     lines.append("COMMIT;")
     return "\n".join(lines) + "\n"
 
@@ -195,7 +186,7 @@ def render_setup_sql(login: Login, scram_verifier: str) -> str:
             f"WITH {CANCEL_GRANT_OPTIONS};"
         )
     if login.explicit_schema_grants:
-        lines += render_explicit_grants_sql(login.role, include_all_ops=(login.role == AGENT_ROLE))
+        lines += render_explicit_grants_sql(login.role, include_all_ops=(login.role != MCP_ROLE))
     else:
         lines += render_hidden_schema_revokes(login.role)
     lines.append("COMMIT;")
@@ -286,10 +277,10 @@ def hidden_schema_failures(cur, role_name: str) -> list[str]:
     """Explicit grants the login holds on a denied hidden schema or its tables,
     unexpected ops grants on hc_warehouse_mcp, and private tables without RLS."""
     failures = []
-    # Full-reader logins (agent, mcp) legitimately hold USAGE on ops; every other
-    # role (e.g. hc_warehouse_mcp_scoped, hc_warehouse_ops_query) must hold no
-    # explicit grant on any hidden schema including ops.
-    denied = list(DENIED_SCHEMAS) if role_name in (AGENT_ROLE, MCP_ROLE) else list(HIDDEN_SCHEMAS)
+    # Full-reader logins (agent, mcp, ops_query) legitimately hold USAGE on ops;
+    # every other role (e.g. hc_warehouse_mcp_scoped) must hold no explicit grant
+    # on any hidden schema including ops.
+    denied = list(DENIED_SCHEMAS) if role_name in FULL_READER_ROLES else list(HIDDEN_SCHEMAS)
     cur.execute(
         """
         SELECT n.nspname

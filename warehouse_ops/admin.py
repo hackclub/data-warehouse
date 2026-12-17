@@ -137,7 +137,7 @@ def check_query_login(app: OpsApp) -> list[str]:
             except wq.QueryUnavailable as exc:
                 return [str(exc)]
             cur.execute(
-                "SELECT current_user, pg_has_role(current_user, 'pg_read_all_data', 'USAGE'), "
+                "SELECT current_user, pg_has_role(current_user, 'pg_read_all_data', 'MEMBER'), "
                 "current_setting('default_transaction_read_only')"
             )
             user, read_all, read_only = cur.fetchone()
@@ -145,8 +145,8 @@ def check_query_login(app: OpsApp) -> list[str]:
                 problems.append(f"the query login is {user}, not {QUERY_ROLE}")
             if user == OPS_ROLE:
                 return problems
-            if not read_all:
-                problems.append(f"{user} lacks pg_read_all_data, so queries cannot read the warehouse")
+            if read_all:
+                problems.append(f"{user} is a member of pg_read_all_data (must use explicit schema grants)")
             if read_only != "on":
                 problems.append(f"{user} sessions are not read-only by default")
             cur.execute(
@@ -154,8 +154,16 @@ def check_query_login(app: OpsApp) -> list[str]:
                 "WHERE schemaname LIKE 'base\\_%' ORDER BY 1 LIMIT 1"
             )
             mirrored = cur.fetchone()
+            if mirrored:
+                cur.execute("SELECT has_table_privilege(current_user, %s, 'SELECT')", (mirrored[0],))
+                if not cur.fetchone()[0]:
+                    problems.append(f"{user} cannot SELECT {mirrored[0]}")
         conn.rollback()
-        probes = [("create a schema", "CREATE SCHEMA warehouse_ops_query_probe")]
+        probes = [
+            ("create a schema", "CREATE SCHEMA warehouse_ops_query_probe"),
+            ("SELECT pg_catalog.pg_authid", "SELECT count(*) FROM pg_catalog.pg_authid"),
+            ("SELECT pg_catalog.pg_statistic", "SELECT count(*) FROM pg_catalog.pg_statistic"),
+        ]
         if mirrored:
             probes.append((f"delete from {mirrored[0]}", f"DELETE FROM {mirrored[0]} WHERE false"))
         for label, sql in probes:

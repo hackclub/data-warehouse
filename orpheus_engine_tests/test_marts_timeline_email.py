@@ -506,6 +506,9 @@ def test_macondo_ari_reviews_with_reviewer_resolves_reviewer_email(pg, applied):
             ('r2', 'sub1', NULL, 'changes', '2026-01-04'),
             ('r3', 'sub1', 'missing', 'rejected', '2026-01-05'),
             ('r4', 'sub1', 'dup', 'approved', '2026-01-06');
+        GRANT USAGE ON SCHEMA base_orchard_macondo, base_orchard_ari TO hc_warehouse_ops_query;
+        GRANT SELECT ON ALL TABLES IN SCHEMA base_orchard_macondo TO hc_warehouse_ops_query;
+        GRANT SELECT ON ALL TABLES IN SCHEMA base_orchard_ari TO hc_warehouse_ops_query;
     """)
     doc = {
         "spec_version": 2,
