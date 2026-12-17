@@ -2,23 +2,25 @@ version: 2
 
 sources:
   - name: fallout
-    schema: base_fallout
+    # Fallout's database syncs through the native Orchard sync into
+    # base_orchard_fallout. base_fallout is the frozen Sling copy.
+    schema: base_orchard_fallout
     tables:
       - name: users
         description: "Fallout users (hardware program, Shenzhen)."
-        meta: { dagster: { deps: ['fallout_warehouse_mirror'] } }
+        meta: { dagster: { deps: ['orchard_data_sync'] } }
       - name: projects
         description: "Fallout projects with repo_link and manual_seconds."
-        meta: { dagster: { deps: ['fallout_warehouse_mirror'] } }
+        meta: { dagster: { deps: ['orchard_data_sync'] } }
       - name: ships
-        description: "Fallout ship submissions with approved_seconds (user shipping events)."
-        meta: { dagster: { deps: ['fallout_warehouse_mirror'] } }
+        description: "Fallout ship submissions with approved_public_seconds (user shipping events)."
+        meta: { dagster: { deps: ['orchard_data_sync'] } }
       - name: lookout_timelapses
         description: "Fallout Lookout build-time timelapses (duration = tracked build seconds)."
-        meta: { dagster: { deps: ['fallout_warehouse_mirror'] } }
+        meta: { dagster: { deps: ['orchard_data_sync'] } }
       - name: lapse_timelapses
         description: "Fallout Lapse build-time timelapses (duration = tracked build seconds)."
-        meta: { dagster: { deps: ['fallout_warehouse_mirror'] } }
+        meta: { dagster: { deps: ['orchard_data_sync'] } }
       - name: journal_entries
         description: "Fallout devlog/journal entries (progress updates)."
-        meta: { dagster: { deps: ['fallout_warehouse_mirror'] } }
+        meta: { dagster: { deps: ['orchard_data_sync'] } }

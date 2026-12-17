@@ -44,7 +44,6 @@ from scripts.provision_warehouse_reader import _scram_sha256_verifier
 # Schemas whose Sling config lives in sling/assets.py rather than programs/<schema>.py.
 _CORE_CONFIGS = {
     "base_hackatime": "hackatime_replication_config",
-    "base_hcer_public_github_data": "hcer_public_github_data_replication_config",
     "base_hcb": "hcb_replication_config",
 }
 

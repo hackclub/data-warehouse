@@ -2,17 +2,19 @@ version: 2
 
 sources:
   - name: stasis
-    schema: base_stasis
+    # Stasis's database moved from Coolify to Orchard in 2026-12; the native
+    # Orchard sync copies it here. base_stasis is the frozen Sling copy.
+    schema: base_orchard_stasis
     tables:
       - name: user
         description: "Stasis users with hackatimeUserId linkage."
-        meta: { dagster: { deps: ['stasis_warehouse_mirror'] } }
+        meta: { dagster: { deps: ['orchard_data_sync'] } }
       - name: project
         description: "Stasis projects with githubRepo URLs."
-        meta: { dagster: { deps: ['stasis_warehouse_mirror'] } }
+        meta: { dagster: { deps: ['orchard_data_sync'] } }
       - name: hackatime_project
         description: "Stasis hackatime project name claims per project."
-        meta: { dagster: { deps: ['stasis_warehouse_mirror'] } }
+        meta: { dagster: { deps: ['orchard_data_sync'] } }
       - name: work_session
         description: "Stasis manual work sessions with hoursClaimed."
-        meta: { dagster: { deps: ['stasis_warehouse_mirror'] } }
+        meta: { dagster: { deps: ['orchard_data_sync'] } }

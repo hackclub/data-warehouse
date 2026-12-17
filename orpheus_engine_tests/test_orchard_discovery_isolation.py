@@ -238,3 +238,50 @@ def test_an_aborted_transaction_from_another_step_is_rolled_back(monkeypatch, tm
 
 def test_recover_aborted_transaction_ignores_fake_connections():
     orchard_cli._recover_aborted_transaction(object())
+
+
+def test_full_discovery_disables_removed_databases_and_clears_sync_state(warehouse, tmp_path):
+    """A database deleted from Orchard is disabled and its stale sync state is cleared."""
+    key = generate_encryption_key()
+    removed_id = "db-deleted-old"
+    stopped_id = "db-stopped-keep"
+    upsert_sync_target(warehouse, _target(removed_id, "deleted", "base_orchard_deleted"), key)
+    upsert_sync_target(warehouse, _target(stopped_id, "stopped", "base_orchard_stopped"), key)
+    with warehouse.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO ops.orchard_sync_state (database_id, target_schema, project_id, consecutive_errors)
+            VALUES (%s, 'base_orchard_deleted', 'proj-deleted', 117),
+                   (%s, 'base_orchard_stopped', 'proj-stopped', 0)
+            """,
+            (removed_id, stopped_id),
+        )
+    warehouse.commit()
+
+    class _ClientWithStopped(_Client):
+        def list_databases(self, *, org_id=None):
+            return super().list_databases(org_id=org_id) + [
+                {"id": stopped_id, "status": "stopped", "project": {"id": "proj-stopped", "slug": "stopped"}}
+            ]
+
+    summary = discover_and_upsert_targets(
+        _ClientWithStopped(HEALTHY), warehouse, key, catalog_path=_empty_catalog(tmp_path)
+    )
+
+    assert summary["errors"] == []
+    assert summary["disabled_removed"] == [
+        {"database_id": removed_id, "target_schema": "base_orchard_deleted"}
+    ]
+    with warehouse.cursor() as cur:
+        cur.execute(
+            "SELECT database_id, enabled, excluded_reason FROM private.orchard_sync_targets "
+            "WHERE database_id IN (%s, %s) ORDER BY database_id",
+            (removed_id, stopped_id),
+        )
+        assert cur.fetchall() == [
+            (removed_id, False, "removed_from_orchard"),
+            (stopped_id, True, None),
+        ]
+        cur.execute("SELECT database_id FROM ops.orchard_sync_state ORDER BY database_id")
+        assert [r[0] for r in cur.fetchall()] == [stopped_id]
+    warehouse.commit()

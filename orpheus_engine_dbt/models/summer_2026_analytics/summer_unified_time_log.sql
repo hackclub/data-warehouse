@@ -453,7 +453,7 @@ stasis_custom_hourly AS (
         NULLIF(BTRIM(proj."githubRepo"), '') AS code_url,
         SUM(ws."hoursClaimed")::numeric AS raw_hours_logged,
         'custom'::text AS logging_method,
-        ('base_stasis.work_session.hoursClaimed; sessions=' || COUNT(*)::text) AS source_detail
+        ('base_orchard_stasis.work_session.hoursClaimed; sessions=' || COUNT(*)::text) AS source_detail
     FROM {{ source('stasis', 'work_session') }} ws
     JOIN {{ source('stasis', 'project') }} proj ON proj.id = ws."projectId"
     JOIN {{ source('stasis', 'user') }} u ON u.id = proj."userId"
@@ -2464,7 +2464,7 @@ fallout_activity_log AS (
         'none'::text AS overlap_type,
         NULL::text[] AS overlapping_programs,
         NULL::text AS hackatime_alias,
-        'base_fallout.build_timelapses+journals'::text AS source_detail,
+        'base_orchard_fallout.build_timelapses+journals'::text AS source_detail,
         NULL::timestamptz AS claim_started_at
     FROM fallout_events
     WHERE (activity_hour AT TIME ZONE 'UTC')::date >= DATE '2026-03-01'

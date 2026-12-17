@@ -81,12 +81,6 @@ hackatime_db_connection = SlingConnectionResource(
     connection_string=EnvVar("HACKATIME_COOLIFY_URL"),
 )
 
-hcer_public_github_data_connection = SlingConnectionResource(
-    name="HCER_PUBLIC_GITHUB_DATA_DB",
-    type="postgres",
-    connection_string=EnvVar("HCER_PUBLIC_GITHUB_DATA_COOLIFY_URL"),
-)
-
 
 def _get_auth_ssh_private_key() -> str:
     """Decode base64-encoded SSH private key from env var."""
@@ -209,7 +203,6 @@ for _, _mod_name, _ in _pkgutil.iter_modules(_programs_pkg.__path__):
 sling_replication_resource = SlingResource(
     connections=[
         hackatime_db_connection,
-        hcer_public_github_data_connection,
         auth_db_connection,
         hcb_db_connection,
         *_program_connections,
@@ -654,25 +647,6 @@ def _reconcile_hackatime_missing_ids(context: dg.AssetExecutionContext, sling: S
     return metadata
 
 
-# --- Define Replication Configuration ---
-hcer_public_github_data_replication_config = {
-    "source": "HCER_PUBLIC_GITHUB_DATA_DB",
-    "target": "WAREHOUSE_DB",
-
-    "defaults": {
-        "mode": "full-refresh",
-        "object": "base_hcer_public_github_data.{stream_table}",
-    },
-
-    "streams": {
-        "public.*": None,
-        "public.schema_migrations": {"disabled": True},
-        "public.ar_internal_metadata": {"disabled": True},
-        # GitHub OAuth tokens (secret_columns/inventory.py); keep the rest
-        "public.access_tokens": {"select": ["-access_token"]},
-    }
-}
-
 # --- HCB admin-workflow history (PaperTrail) ---
 # HCB records who approved a transfer, closed a request or reviewed an invoice in
 # its PaperTrail `versions` table (whodunnit = the acting user's id), not in
@@ -1068,30 +1042,6 @@ def hackatime_warehouse_app_indexes(
     """
     _drop_invalid_indexes(context, "base_hackatime")
     _ensure_target_indexes(context, _hackatime_app_index_specs())
-
-
-
-@dg.asset(
-    name="hcer_public_github_data_warehouse_mirror",
-    group_name="sling",
-    compute_kind="sling",
-)
-def hcer_public_github_data_warehouse_mirror(
-    context: dg.AssetExecutionContext,
-    sling: SlingResource,
-) -> Nothing:
-    """Replicates the entire HCER Public GitHub Data DB → warehouse in a single shot."""
-    context.log.info("Starting HCER Public GitHub Data → warehouse Sling replication")
-
-    for _ in sling.replicate(
-        context=context,
-        replication_config=hcer_public_github_data_replication_config,
-    ):
-        pass
-
-    context.log.info("Replication finished")
-    context.add_output_metadata({"replicated": True})
-    return None
 
 
 # Name of the warehouse advisory lock held while hcb_warehouse_mirror runs.

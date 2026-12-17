@@ -644,7 +644,7 @@
       "status": "frozen",
       "discoverable": true,
       "access": "agents",
-      "comment": "Fallout (ended 2026-07-07): last mirror of its Postgres database; the mirror is disabled.",
+      "comment": "Fallout: last Sling mirror, frozen when the mirror was disabled; current data is in base_orchard_fallout (native Orchard sync).",
       "source_host": "external"
     },
     {
@@ -746,10 +746,10 @@
       "layer": "base",
       "domain": "hcer_public_github_data",
       "source": "sling",
-      "status": "live",
+      "status": "frozen",
       "discoverable": true,
       "access": "agents",
-      "comment": "Public GitHub data collected by the HCER project (Sling mirror).",
+      "comment": "Public GitHub data collected by the HCER project: last Sling mirror, frozen 2026-12-17 after the source database was decommissioned (last synced 2026-12-13).",
       "source_host": "external"
     },
     {
@@ -1447,10 +1447,10 @@
       "layer": "base",
       "domain": "stasis",
       "source": "sling",
-      "status": "live",
+      "status": "frozen",
       "discoverable": true,
       "access": "agents",
-      "comment": "Stasis: faithful mirror of the program's Postgres database (Sling).",
+      "comment": "Stasis: last Sling mirror of its Coolify database, frozen 2026-12-17 when the app moved to Orchard. Current data is in base_orchard_stasis (native Orchard sync).",
       "source_host": "external"
     },
     {

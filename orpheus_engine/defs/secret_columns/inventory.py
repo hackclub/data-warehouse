@@ -105,8 +105,6 @@ SECRET_COLUMNS: tuple[SecretColumn, ...] = (
     _sling("base_hackatime", "users", "github_access_token", "GitHub OAuth token"),
     _sling("base_hackatime", "users", "hca_access_token", "Hack Club Auth token"),
     _sling("base_hackatime", "users", "slack_access_token", "Slack OAuth token"),
-    # --- HCER public GitHub data ---
-    _sling("base_hcer_public_github_data", "access_tokens", "access_token", "GitHub OAuth token"),
     # --- HCB ---
     _sling("base_hcb", "donations", "stripe_client_secret", "Stripe payment client secret"),
     # --- Program mirrors ---
@@ -123,8 +121,6 @@ SECRET_COLUMNS: tuple[SecretColumn, ...] = (
     _sling("base_shipwrecked_the_bay", "User", "identityToken", "identity vault token"),
     _sling("base_shipwrecked_the_bay", "VerificationToken", "token", "sign-in link token"),
     _sling("base_stardance", "lookout_sessions", "token", "Lookout session token"),
-    _sling("base_stasis", "session", "token", "login session token"),
-    _sling("base_stasis", "verification", "value", "verification code"),
     # --- Orchard program databases (native Orchard sync; Sling mirrors, of Orchard or Coolify, until 2026-12) ---
     _orchard("base_orchard_blueprint", "one_time_passwords", "secret", "one-time password"),
     _orchard("base_orchard_blueprint", "users", "hcb_access_token", "HCB OAuth token"),
@@ -143,6 +139,12 @@ SECRET_COLUMNS: tuple[SecretColumn, ...] = (
     _orchard("base_orchard_phantom", "oauth_states", "state", "OAuth state"),
     _orchard("base_orchard_save_point", "users", "hca_access_token", "Hack Club Auth token"),
     _orchard("base_orchard_save_point", "users", "hca_refresh_token", "Hack Club Auth token"),
+    _orchard("base_orchard_stasis", "account", "accessToken", "OAuth access token"),
+    _orchard("base_orchard_stasis", "account", "refreshToken", "OAuth refresh token"),
+    _orchard("base_orchard_stasis", "account", "idToken", "OIDC ID token"),
+    _orchard("base_orchard_stasis", "account", "password", "password hash"),
+    _orchard("base_orchard_stasis", "session", "token", "login session token"),
+    _orchard("base_orchard_stasis", "verification", "value", "verification code"),
     _orchard("base_orchard_summer_of_making", "magic_links", "token", "sign-in link token"),
     _orchard("base_orchard_summer_of_making", "users", "identity_vault_access_token", "identity vault token"),
     _orchard("base_orchard_summer_of_making", "users", "wrapped_share_token", "share link token"),
@@ -187,6 +189,10 @@ SECRET_COLUMNS: tuple[SecretColumn, ...] = (
     _frozen("base_summer_of_making_2025", "magic_links", "token", "sign-in link token"),
     _frozen("base_summer_of_making_2025", "users", "identity_vault_access_token", "identity vault token"),
     _frozen("base_summer_of_making_2025", "users", "wrapped_share_token", "share link token"),
+    # --- Moved to Orchard / decommissioned 2026-12-17; Coolify Sling copies are frozen ---
+    _frozen("base_hcer_public_github_data", "access_tokens", "access_token", "GitHub OAuth token"),
+    _frozen("base_stasis", "session", "token", "login session token"),
+    _frozen("base_stasis", "verification", "value", "verification code"),
     # --- Ended program, mirror disabled ---
     _frozen("base_fallout", "collapse_timelapses", "session_token", "timelapse session token"),
     _frozen("base_fallout", "hcb_connections", "access_token", "HCB OAuth token"),

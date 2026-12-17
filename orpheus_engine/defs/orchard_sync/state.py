@@ -384,6 +384,62 @@ def load_enabled_targets(
     return targets
 
 
+def disable_removed_targets(
+    conn: Any,
+    seen_database_ids: set[str],
+) -> list[dict[str, str]]:
+    """Disable enabled targets whose database no longer exists in Orchard.
+
+    Leaves the row in ``private.orchard_sync_targets`` with ``enabled = FALSE``
+    (preserving its ``target_schema`` reservation) and clears its stale rows
+    from ``ops.orchard_sync_state``, ``ops.orchard_table_sync_state``, and
+    ``ops.orchard_sync_table_status`` so freshness views stop reporting deleted
+    Orchard databases as stale.
+    """
+    if not seen_database_ids or not hasattr(conn, "cursor"):
+        return []
+    seen_list = sorted(seen_database_ids)
+    disabled: list[dict[str, str]] = []
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT database_id, target_schema
+            FROM {TARGETS_TABLE}
+            WHERE enabled = TRUE
+              AND NOT (database_id = ANY(%s))
+            ORDER BY target_schema
+            """,
+            (seen_list,),
+        )
+        removed = cur.fetchall()
+        if not removed:
+            conn.commit()
+            return []
+        cur.execute("SELECT to_regclass('ops.orchard_sync_table_status') IS NOT NULL")
+        has_table_status = bool(cur.fetchone()[0])
+        for db_id, target_schema in removed:
+            cur.execute(
+                f"""
+                UPDATE {TARGETS_TABLE}
+                SET enabled = FALSE,
+                    excluded_reason = 'removed_from_orchard',
+                    updated_at = NOW()
+                WHERE database_id = %s
+                """,
+                (db_id,),
+            )
+            cur.execute(f"DELETE FROM {DB_STATE_TABLE} WHERE database_id = %s", (db_id,))
+            cur.execute(f"DELETE FROM {TABLE_STATE_TABLE} WHERE database_id = %s", (db_id,))
+            if has_table_status:
+                cur.execute(
+                    "DELETE FROM ops.orchard_sync_table_status WHERE database_id = %s",
+                    (db_id,),
+                )
+            disabled.append({"database_id": str(db_id), "target_schema": str(target_schema)})
+    conn.commit()
+    return disabled
+
+
 # Name of the warehouse advisory lock held for a whole orchard_data_sync cycle
 # (orpheus_engine/defs/orchard_sync/definitions.py) and by sling-cutover.
 DATA_SYNC_LOCK_NAME = "orchard_data_sync"

@@ -57,6 +57,7 @@ from .state import (
     DISCOVERY_STATE_TABLE,
     TARGETS_TABLE,
     DiscoveryState,
+    disable_removed_targets,
     ensure_orchard_sync_schema,
     load_all_db_states,
     load_discovery_state,
@@ -263,6 +264,8 @@ def discover_and_upsert_targets(
     skipped: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     enrolled: list[dict[str, Any]] = []
+    disabled_removed: list[dict[str, str]] = []
+    all_orchard_database_ids: set[str] = set()
 
     try:
         sling_managed = (
@@ -281,6 +284,8 @@ def discover_and_upsert_targets(
             summary_slug_counts = {}
             target_ids = []
             for row in summaries:
+                if row.get("id"):
+                    all_orchard_database_ids.add(str(row["id"]))
                 status = str(row.get("status") or "").lower()
                 if status and status not in _READY_DB_STATUSES:
                     skipped.append({"database_id": row.get("id"), "status": status})
@@ -379,6 +384,14 @@ def discover_and_upsert_targets(
                     "error_type": type(exc).__name__,
                     "error": err_msg,
                 })
+        if should_record and not org_id and all_orchard_database_ids:
+            disabled_removed = disable_removed_targets(conn, all_orchard_database_ids)
+            for item in disabled_removed:
+                logger.info(
+                    "Disabled removed Orchard sync target %s (%s)",
+                    item["database_id"],
+                    item["target_schema"],
+                )
     except Exception as exc:
         if should_record:
             _recover_aborted_transaction(conn)
@@ -406,6 +419,7 @@ def discover_and_upsert_targets(
     return {
         "discovered": len(target_ids),
         "enrolled": enrolled,
+        "disabled_removed": disabled_removed,
         "skipped": skipped,
         "skipped_sling_managed": skipped_sling_managed,
         "held_back": held_back,

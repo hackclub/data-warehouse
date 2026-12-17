@@ -86,7 +86,6 @@ _DAILY_TOLERANCE_PREFIXES: tuple[str, ...] = ("quickbooks_",)
 
 _CORE_SLING_MIRRORS: tuple[tuple[str, str], ...] = (
     ("base_hackatime", "hackatime_warehouse_mirror"),
-    ("base_hcer_public_github_data", "hcer_public_github_data_warehouse_mirror"),
     ("base_hcb", "hcb_warehouse_mirror"),
     ("base_auth", "auth_warehouse_mirror"),
 )
@@ -121,7 +120,9 @@ _EXPLICIT_ASSET_TO_SCHEMA: dict[str, tuple[str, str]] = {
 # Explicit reasons for warehouse schemas not managed by a scheduled Dagster sync.
 _KNOWN_UNTRACKED_REASONS: dict[str, str] = {
     "base_orchard_canvas": "Ended program (2026-10-22; mirror disabled in Dagster)",
-    "base_fallout": "Ended program (2026-07-07; mirror disabled in Dagster)",
+    "base_fallout": "Frozen Sling copy (current data in base_orchard_fallout)",
+    "base_hcer_public_github_data": "Decommissioned source (last synced 2026-12-13; mirror retired in Dagster)",
+    "base_stasis": "Moved to Orchard (2026-12-17; frozen Sling copy; current data in base_orchard_stasis)",
     "base_highway_github": "Manual-only one-time backfill (Highway ended Oct 2025; excluded from scheduled jobs)",
     "ops_metabase_uploads": "Hidden schema: Metabase user-uploaded tables (not synced by Dagster)",
     "base_moonshot": "Historical/legacy schema (not synced by Dagster)",
