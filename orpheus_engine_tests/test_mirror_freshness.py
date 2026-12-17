@@ -321,9 +321,9 @@ def test_scheduled_cadences_match_cron():
 
     for sched_attr, cadence_minutes, stale_after_minutes in _SCHEDULED_JOB_CADENCES:
         schedule_def = getattr(schedules, sched_attr)
-        interval = get_smallest_cron_interval(
-            schedule_def.cron_schedule, schedule_def.execution_timezone
-        )
+        # Evaluate in UTC so DST spring-forward shifts (e.g. 02:10 -> 03:00 EDT)
+        # do not shrink a nominal 2-hour cron cadence to 70 or 110 minutes.
+        interval = get_smallest_cron_interval(schedule_def.cron_schedule, "UTC")
         assert interval == timedelta(minutes=cadence_minutes), sched_attr
         assert stale_after_minutes > cadence_minutes, sched_attr
 

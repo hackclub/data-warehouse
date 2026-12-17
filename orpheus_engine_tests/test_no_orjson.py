@@ -46,7 +46,10 @@ def test_dlt_and_dagster_dbt_use_meteorjson():
 
     meteorjson = importlib.import_module("meteorjson")
     assert _orjson.orjson is meteorjson
-    assert dbt_cli_invocation.orjson is meteorjson
+    # dagster-dbt 0.29.34 dropped its orjson dependency; if a future release
+    # re-introduces it, it must still resolve to meteorjson.
+    if hasattr(dbt_cli_invocation, "orjson"):
+        assert dbt_cli_invocation.orjson is meteorjson
     assert _orjson.dumps({"a": 1, "b": [True, None]}) == '{"a":1,"b":[true,null]}'
     assert _orjson.loads('{"admin": false, "group:x": true}') == {
         "admin": False,
