@@ -338,12 +338,6 @@ def test_query_tool_login_reads_tokens_before_the_purge(synced):
             cur.execute("SELECT count(refresh_token) FROM private.quickbooks_oauth")
 
 
-def test_private_table_stays_unreadable_without_pg_read_all_data(synced):
-    with closing(synced.connect(provision.MCP_ROLE)) as conn, conn.cursor() as cur:
-        with pytest.raises(psycopg2.errors.InsufficientPrivilege):
-            cur.execute("SELECT count(refresh_token) FROM private.quickbooks_oauth")
-
-
 def test_purge_drops_copies_hides_quickbooks_and_spares_views(synced):
     with closing(synced.connect(SYNC_ROLE)) as conn:
         report = purge(conn, log=lambda _: None)

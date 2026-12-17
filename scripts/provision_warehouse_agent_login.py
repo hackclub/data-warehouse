@@ -34,9 +34,9 @@ import argparse
 import os
 import secrets
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
 from urllib.parse import quote, urlparse, urlunparse
 
 import psycopg2
@@ -53,10 +53,10 @@ from orpheus_engine.warehouse_reader_grants import (
     render_explicit_grants_sql,
 )
 from scripts.provision_warehouse_reader import (
+    _SCRAM_RE,
     _parse_env_text,
     _quote_ident,
     _quote_literal,
-    _SCRAM_RE,
     _scram_sha256_verifier,
     _update_env_file_content,
 )
@@ -88,8 +88,6 @@ class Login:
     # None: ROLE_SETTINGS. warehouse-ops' query login (scripts/provision_warehouse_ops_login.py
     # --query-login) uses this design with tighter limits.
     settings: tuple[tuple[str, str], ...] | None = None
-    predefined_roles: tuple[str, ...] = PREDEFINED_ROLES
-    explicit_schema_grants: bool = True
 
     @property
     def role_settings(self) -> dict[str, str]:
@@ -174,7 +172,7 @@ def render_setup_sql(login: Login, scram_verifier: str) -> str:
         f"ALTER ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION "
         f"NOBYPASSRLS INHERIT CONNECTION LIMIT {login.connection_limit} "
         f"PASSWORD {_quote_literal(scram_verifier)};",
-        f"GRANT {', '.join(login.predefined_roles)} TO {role};",
+        f"GRANT {', '.join(PREDEFINED_ROLES)} TO {role};",
     ]
     lines += [
         f"ALTER ROLE {role} SET {name} = {_quote_literal(value)};"
@@ -185,10 +183,7 @@ def render_setup_sql(login: Login, scram_verifier: str) -> str:
             f"GRANT {_quote_ident(MCP_ROLE)} TO {_quote_ident(AGENT_ROLE)} "
             f"WITH {CANCEL_GRANT_OPTIONS};"
         )
-    if login.explicit_schema_grants:
-        lines += render_explicit_grants_sql(login.role, include_all_ops=(login.role != MCP_ROLE))
-    else:
-        lines += render_hidden_schema_revokes(login.role)
+    lines += render_explicit_grants_sql(login.role, include_all_ops=(login.role != MCP_ROLE))
     lines.append("COMMIT;")
     return "\n".join(lines) + "\n"
 
@@ -214,7 +209,7 @@ def _write_private(path: Path, content: str) -> None:
 
 def _expected_memberships(login: Login) -> set[tuple]:
     """(role, member, admin, inherit, set) for every membership the login is part of."""
-    expected = {(name, login.role, False, True, True) for name in login.predefined_roles}
+    expected = {(name, login.role, False, True, True) for name in PREDEFINED_ROLES}
     if login.role in (AGENT_ROLE, MCP_ROLE):
         expected.add((MCP_ROLE, AGENT_ROLE, False, True, False))
     return expected

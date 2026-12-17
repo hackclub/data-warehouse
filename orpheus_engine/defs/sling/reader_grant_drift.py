@@ -16,11 +16,17 @@ column cannot change what it copies. Whole-table and sql: streams are out of sco
 import importlib
 import os
 import pkgutil
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any
 from urllib.parse import urlparse
 
 import dagster as dg
+
+from orpheus_engine.warehouse_reader_grants import (
+    FULL_READER_ROLES,
+    check_full_reader_grants,
+)
 
 from . import programs as programs_pkg
 from .reader_grants import (
@@ -29,10 +35,6 @@ from .reader_grants import (
     _connect_pg,
     _fetch_catalog_privileges,
     _replication_reader_grants,
-)
-from orpheus_engine.warehouse_reader_grants import (
-    FULL_READER_ROLES,
-    check_full_reader_grants,
 )
 
 CONNECT_TIMEOUT_SECONDS = 15
@@ -178,7 +180,7 @@ def _fetch_program_tables(url: str) -> dict[str, Any]:
 
 
 def _check_warehouse_full_readers(warehouse_url: str) -> tuple[list[str], list[DriftFinding]]:
-    """Audit hc_warehouse_mcp and hc_warehouse_agent grants in the warehouse DB."""
+    """Audit the full-reader logins' grants (FULL_READER_ROLES) in the warehouse DB."""
     conn = _connect_pg(warehouse_url, connect_timeout=CONNECT_TIMEOUT_SECONDS)
     try:
         conn.set_session(readonly=True, autocommit=True)

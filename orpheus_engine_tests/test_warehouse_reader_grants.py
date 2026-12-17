@@ -10,7 +10,7 @@ Verifies that:
   hc_warehouse_agent can read ops tables for triage.
 - Newly created tables in existing data schemas are immediately readable via
   ALTER DEFAULT PRIVILEGES, and newly created schemas become readable via
-  grant_schema_to_full_readers / reconcile_full_reader_grants.
+  reconcile_full_reader_grants (run by warehouse_access_reconcile_job).
 - render_grants_sql strips pg_read_all_data and installs explicit grants without
   rotating the role's password.
 - warehouse_reader_grant_drift_job passes when grants are clean (even with 0
@@ -27,7 +27,6 @@ import psycopg2
 import pytest
 from psycopg2 import errors
 
-from orpheus_engine_tests import local_postgres
 from orpheus_engine.defs.sling import reader_grant_drift as drift
 from orpheus_engine.warehouse_reader_grants import (
     AGENT_ROLE,
@@ -35,9 +34,9 @@ from orpheus_engine.warehouse_reader_grants import (
     MCP_ROLE,
     OPS_QUERY_ROLE,
     check_full_reader_grants,
-    grant_schema_to_full_readers,
     reconcile_full_reader_grants,
 )
+from orpheus_engine_tests import local_postgres
 from scripts import provision_warehouse_agent_login as provision
 from scripts import provision_warehouse_ops_login as ops_provision
 from scripts.provision_warehouse_reader import _scram_sha256_verifier
@@ -204,7 +203,7 @@ def test_mcp_ops_allowlist_and_agent_ops_read(cluster):
         assert cur.fetchone() == (1,)
 
 
-def test_new_tables_via_default_privileges_and_new_schemas_via_hooks_and_reconciler(cluster):
+def test_new_tables_via_default_privileges_and_new_schemas_via_reconciler(cluster):
     # 1. A new table in an existing schema is immediately readable via ALTER DEFAULT PRIVILEGES.
     with cluster.connect(DAGSTER_ROLE, DAGSTER_PW) as conn, conn.cursor() as cur:
         cur.execute("CREATE TABLE base_loops.new_campaigns (id int)")
@@ -214,18 +213,7 @@ def test_new_tables_via_default_privileges_and_new_schemas_via_hooks_and_reconci
             cur.execute("SELECT id FROM base_loops.new_campaigns")
             assert cur.fetchone() == (42,)
 
-    # 2. A new schema created with grant_schema_to_full_readers is immediately readable.
-    with cluster.connect(DAGSTER_ROLE, DAGSTER_PW) as conn, conn.cursor() as cur:
-        cur.execute("CREATE SCHEMA base_airtable_new_demo")
-        grant_schema_to_full_readers(cur, "base_airtable_new_demo")
-        cur.execute("CREATE TABLE base_airtable_new_demo.items (id int)")
-        cur.execute("INSERT INTO base_airtable_new_demo.items VALUES (99)")
-    for role, pw in ((AGENT_ROLE, AGENT_PW), (MCP_ROLE, MCP_PW)):
-        with cluster.connect(role, pw) as conn, conn.cursor() as cur:
-            cur.execute("SELECT id FROM base_airtable_new_demo.items")
-            assert cur.fetchone() == (99,)
-
-    # 3. A new schema created without the hook is caught by reconcile_full_reader_grants.
+    # 2. A new schema is caught by reconcile_full_reader_grants.
     with cluster.connect(DAGSTER_ROLE, DAGSTER_PW) as conn:
         with conn.cursor() as cur:
             cur.execute("CREATE SCHEMA derived_new_demo")
@@ -337,6 +325,7 @@ def test_drift_audit_passes_when_clean_and_catches_drift(cluster, monkeypatch):
 def test_full_reader_grant_failure_does_not_block_scoped_reconcile(monkeypatch):
     """M2: an error in reconcile_full_reader_grants must never stop scoped reconcile()."""
     from types import SimpleNamespace
+
     from orpheus_engine.defs.warehouse_access import definitions as access_defs
 
     order: list[str] = []

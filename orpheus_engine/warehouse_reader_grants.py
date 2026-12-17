@@ -27,7 +27,8 @@ schemas readable without ``pg_read_all_data``.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
 
 from psycopg2 import sql
 
@@ -101,15 +102,6 @@ def _quote_literal(value: str) -> str:
     if "\\" in escaped:
         return "E'" + escaped.replace("\\", "\\\\") + "'"
     return "'" + escaped + "'"
-
-
-def is_data_schema(schema_name: str) -> bool:
-    """True for a warehouse data schema readable by full-reader logins."""
-    if not schema_name:
-        return False
-    if schema_name.startswith("pg_") or schema_name in NON_DATA_SCHEMAS:
-        return False
-    return True
 
 
 def render_explicit_grants_sql(role_name: str, *, include_all_ops: bool) -> list[str]:
@@ -208,51 +200,6 @@ def render_explicit_grants_sql(role_name: str, *, include_all_ops: bool) -> list
             "END $$;",
         ]
     return lines
-
-
-def grant_schema_to_full_readers(
-    cur: Any,
-    schema_name: str,
-    roles: Sequence[str] = FULL_READER_ROLES,
-) -> None:
-    """Opt-in helper to grant USAGE, SELECT, and default table SELECT on a newly created data schema.
-
-    Skips hidden or system schemas, skips roles that do not exist (e.g., in
-    throwaway test DBs), and skips grants that are already present. Automated
-    coverage for newly created schemas is provided by
-    ``reconcile_full_reader_grants`` inside ``warehouse_access_reconcile_job``.
-    """
-    if not is_data_schema(schema_name):
-        return
-    cur.execute(
-        "SELECT rolname FROM pg_roles WHERE rolname = ANY(%s) ORDER BY rolname",
-        (list(roles),),
-    )
-    present_roles = [r[0] for r in cur.fetchall()]
-    if not present_roles:
-        return
-    schema_id = sql.Identifier(schema_name)
-    for role in present_roles:
-        role_id = sql.Identifier(role)
-        cur.execute(
-            """
-            SELECT EXISTS (
-                SELECT 1 FROM pg_namespace n, aclexplode(n.nspacl) a
-                WHERE n.nspname = %s AND a.grantee = %s::regrole AND a.privilege_type = 'USAGE'
-            )
-            """,
-            (schema_name, role),
-        )
-        if not cur.fetchone()[0]:
-            cur.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(schema_id, role_id))
-        cur.execute(
-            sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA {} TO {}").format(schema_id, role_id)
-        )
-        cur.execute(
-            sql.SQL(
-                "ALTER DEFAULT PRIVILEGES IN SCHEMA {} GRANT SELECT ON TABLES TO {}"
-            ).format(schema_id, role_id)
-        )
 
 
 def reconcile_full_reader_grants(
