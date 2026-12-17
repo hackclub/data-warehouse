@@ -1,12 +1,14 @@
 """Create a read-only login for a warehouse program mirror through Orchard.
 
 For each VAR=<databaseId> it creates the login, waits until it can connect,
-checks that it cannot write, and writes VAR=<public URL> into the staged env
-file (mode 600). It prints no secrets. Afterwards run
+sets default_transaction_read_only on it, checks that it cannot write, and
+writes VAR=<public URL> into the staged env file (mode 600). A database
+without a public endpoint is refused unless --enable-public is given, which
+turns the endpoint on first. It prints no secrets. Afterwards run
 scripts/provision_warehouse_reader.py --check against the staged file.
 
     PYTHONPATH=. .venv/bin/python scripts/provision_orchard_reader.py \\
-        --env-file <staged.env> <NAME>_K8S_URL=<databaseId> ...
+        --env-file <staged.env> [--enable-public] <NAME>_K8S_URL=<databaseId> ...
 """
 
 from __future__ import annotations
