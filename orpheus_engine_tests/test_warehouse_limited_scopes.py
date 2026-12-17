@@ -73,6 +73,26 @@ def test_no_forbidden_column_is_exposed_or_read_except_through_a_reviewed_transf
             for name in forbidden:
                 if re.search(rf"\bsrc\.{name}\b", column.expression):
                     assert transforms.get((source, name)) == column.name, (source, name, column.name)
+    # The row's own address, city and postal code are read only to withhold values
+    # that contain them (Relation.own), never projected.
+    own_reads = {
+        (r.source, name)
+        for r in SCOPE.relations if r.own
+        for expression in (*r.own.addresses, r.own.postal_code, r.own.city)
+        for name in sources.FORBIDDEN_COLUMNS.get(r.source, ())
+        if re.search(rf"\bsrc\.{name}\b", expression)
+    }
+    assert own_reads == {
+        ("base_airtable_unified_ysws_projects_db.approved_projects", name)
+        for name in ("address_line_1", "address_line_2", "city", "zip_postal_code")
+    }
+    # Feedback free text is not part of the scope.
+    projects = by_source["base_airtable_unified_ysws_projects_db.approved_projects"]
+    for name in ("how_did_you_hear_about_this", "what_are_we_doing_well", "how_can_we_improve",
+                 "referral_reason", "state_province", "geocoded_country"):
+        assert name not in _exposed_names(projects)
+        assert not any(re.search(rf"\bsrc\.{name}\b", c.expression) for c in projects.columns
+                       if c.name not in ("state", "country", "country_code")), name
     # Nothing finer than state or country.
     every = set().union(*(_exposed_names(r) for r in SCOPE.relations))
     for word in ("city", "zip", "postal", "address", "latitude", "longitude", "county", "email", "ip_"):
@@ -204,8 +224,8 @@ def test_the_role_reads_its_views_with_only_the_allowed_columns(scoped):
         f"SELECT entity_extension, ai_model FROM {SCHEMA}.hackatime_heartbeats ORDER BY id"
     ) == [("py", "model-x"), ("py", None)]
     assert scoped.as_role(
-        f"SELECT birth_year, state_province, state, country FROM {SCHEMA}.ysws_approved_projects"
-    ) == [(2010, "Vermont", "VT", "United States")]
+        f"SELECT birth_year, state, country, country_code FROM {SCHEMA}.ysws_approved_projects"
+    ) == [(2010, "Vermont", "United States", "US")]
     # A join across the views works.
     joined = scoped.as_role(f"""
         SELECT hc.gender_best_known, count(*)
@@ -387,7 +407,7 @@ def test_airtable_type_changes_and_column_drops_are_never_blocked(scoped):
     # The Airtable sync widens a changed field to text and drops excluded fields.
     scoped.wh.run(
         "ALTER TABLE base_airtable_unified_ysws_projects_db.approved_projects ALTER COLUMN hours_spent TYPE TEXT USING hours_spent::text;"
-        "ALTER TABLE base_airtable_unified_ysws_projects_db.approved_projects DROP COLUMN city;",
+        "ALTER TABLE base_airtable_unified_ysws_projects_db.approved_projects DROP COLUMN referral_reason;",
         user=OWNER_ROLE,
     )
     assert scoped.as_role(f"SELECT hours_spent FROM {SCHEMA}.ysws_approved_projects") == [(12.5,)]
@@ -494,6 +514,13 @@ def test_check_script_compiles_counts_and_checks_isolation(wh):
         assert ls.apply_scopes(conn)[0].status == "ready"
         after = check_script.check(conn)
         assert after["ok"] and after["scopes"][0]["isolation_problems"] == []
+        assert after["scopes"][0]["recorded"]["definition_matches"] is True
+        # Applied from other code (an older deploy): not ok until the job runs again.
+        wh.run(f"UPDATE {ls.SCOPES_TABLE} SET definition_sha256 = 'older'", user=OWNER_ROLE)
+        stale = check_script.check(conn)
+        assert not stale["ok"] and stale["scopes"][0]["recorded"]["definition_matches"] is False
+        wh.run(f"UPDATE {ls.SCOPES_TABLE} SET definition_sha256 = %s" % ("'" + SCOPE.definition_sha256() + "'"),
+               user=OWNER_ROLE)
         # A source column the scope needs goes away: the check says so and fails.
         wh.run("ALTER TABLE derived_unified.hack_clubbers DROP COLUMN gender_best_known", user=OWNER_ROLE)
         broken = check_script.check(conn)

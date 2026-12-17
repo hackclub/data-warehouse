@@ -53,6 +53,7 @@ Standard library plus psycopg2 only.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import re
@@ -62,6 +63,7 @@ from typing import Any, Callable, Iterable
 
 from psycopg2 import sql
 
+from orpheus_engine.defs.warehouse_access import geo_allowlists as geo
 from orpheus_engine.defs.warehouse_access.reconcile import (
     ALLOWED_PUBLIC_FUNCTION_EXTENSIONS,
     LOGIN_ROLE,
@@ -96,17 +98,208 @@ def lock_key() -> int:
     return int.from_bytes(digest, byteorder="big", signed=True)
 
 
+# --- Value guards ----------------------------------------------------------------------
+#
+# Columns people type into (names, descriptions, links) can hold contact details
+# that belong to no column we expose: an email in a project description, a street
+# address in a link. A guarded column is NULL when its value matches one of these
+# (Postgres advanced regular expressions; no "%", so the SQL is safe to run
+# with or without psycopg2 parameters).
+
+# An email-shaped string anywhere in the value.
+EMAIL_PATTERN = r"[[:alnum:]._+-]+@[[:alnum:]-]+(\.[[:alnum:]-]+)*\.[[:alpha:]]{2,}"
+# A street address: a house number, up to three words, a street type; a PO box; or a
+# German-style "<street>straße 12". Matched case-insensitively (~*).
+STREET_PATTERN = (
+    r"\m[0-9]{1,6}[a-z]?\s+([[:alpha:]][[:alnum:].-]*\s+){0,3}"
+    r"(street|st|avenue|ave|road|rd|boulevard|blvd|lane|ln|drive|dr|highway|hwy|parkway|pkwy"
+    r"|terrace|crescent|cres|apt|apartment|suite)\M"
+    r"|\mp\.?\s*o\.?\s*box\s*[0-9]"
+    r"|(straße|strasse|str\.)\s*[0-9]"
+)
+# A link: http(s), no spaces, no "@" (no user info, no email).
+URL_PATTERN = r"^https?://[^[:space:]@]+$"
+# A GitHub username: letters, digits and hyphens, at most 39 characters.
+HANDLE_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$"
+# City values that name no place, so the city check would only redact noise.
+TRIVIAL_CITY_KEYS = ("city", "home", "n a", "na", "none", "null", "test", "unknown")
+
+# Column.guard: what a value must not look like.
+#   "text"     no email, no street address
+#   "name"     no digit, no "@" (no email, no house number, no postal code)
+#   "handle"   a GitHub username (HANDLE_PATTERN)
+#   "url"      a link (URL_PATTERN): no spaces, no "@"
+#   "location" no digit and no "@": allowlisted names (geo_allowlists) only
+GUARDS = ("", "text", "name", "handle", "url", "location")
+OWN_PREFIX = "_own_"
+
+
+def _sql_str(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def location_key_sql(expression: str) -> str:
+    """Lower case, every run of non-alphanumerics one space, trimmed (geo_allowlists keys)."""
+    return f"btrim(regexp_replace(lower({expression}), '[^[:alnum:]]+', ' ', 'g'))"
+
+
+def tokens_sql(expression: str) -> str:
+    """The value as space-separated words with a space at each end, for whole-word containment."""
+    return f"(' ' || {location_key_sql(expression)} || ' ')"
+
+
+def _jsonb(mapping: dict[str, str]) -> str:
+    return _sql_str(json.dumps(mapping, sort_keys=True, ensure_ascii=False)) + "::jsonb"
+
+
+GEO_LOOKUP_SQL = (
+    f"(SELECT {_jsonb(geo.COUNTRIES)} AS countries, {_jsonb(geo.COUNTRY_NAMES)} AS country_names, "
+    f"{_jsonb(geo.SUBDIVISIONS)} AS subdivisions)"
+)
+
+
+def country_code_sql(codes: Iterable[str] = (), names: Iterable[str] = ()) -> str:
+    """The first of ``codes`` that is an ISO 3166-1 alpha-2 code, else the first of
+    ``names`` found in the allowlist; NULL otherwise. Needs ``Relation.lookups``."""
+    parts = [
+        f"CASE WHEN geo.countries ->> upper(btrim({c})) IS NOT NULL THEN upper(btrim({c})) END"
+        for c in codes
+    ]
+    parts += [f"(geo.country_names ->> {location_key_sql(n)})" for n in names]
+    return "coalesce(" + ", ".join(parts) + ")"
+
+
+def country_name_sql(code_sql: str) -> str:
+    return f"(geo.countries ->> ({code_sql}))"
+
+
+def subdivision_sql(code_sql: str, values: Iterable[str]) -> str:
+    """The allowlisted state or province name for the first of ``values`` that is one."""
+    parts = [
+        f"(geo.subdivisions ->> (({code_sql}) || ':' || {location_key_sql(v)}))" for v in values
+    ]
+    return "coalesce(" + ", ".join(parts) + ")"
+
+
+@dataclass(frozen=True)
+class OwnValues:
+    """The source row's own private location, which no guarded column may contain.
+
+    ``addresses``, ``postal_code`` and ``city`` are source expressions. A value
+    counts when it holds one of them as whole words (case and punctuation aside):
+    an address of five or more characters, a postal code of four or more with a
+    digit, a city of four or more that is not a placeholder and not the same as
+    one of ``not_city`` (the state or country the person entered, which the scope
+    may show anyway).
+    """
+
+    addresses: tuple[str, ...]
+    postal_code: str
+    city: str
+    not_city: tuple[str, ...]
+
+    def inner_columns(self) -> list[tuple[str, str]]:
+        """(name, expression): ``*_raw`` values are matched as lower-case substrings,
+        the others as whole words (``tokens_sql``)."""
+        out = []
+        for i, expression in enumerate(self.addresses, start=1):
+            key = location_key_sql(expression)
+            out.append((f"address_{i}", f"CASE WHEN length({key}) >= 5 THEN {tokens_sql(expression)} END"))
+            # A long address with a house number, as typed: caught even when glued to other text.
+            out.append((
+                f"address_{i}_raw",
+                f"CASE WHEN length(btrim({expression})) > 8 AND {expression} ~ '[0-9]' "
+                f"THEN lower(btrim({expression})) END",
+            ))
+        zkey = location_key_sql(self.postal_code)
+        out.append((
+            "postal_code",
+            f"CASE WHEN length({zkey}) >= 4 AND {zkey} ~ '[0-9]' THEN {tokens_sql(self.postal_code)} END",
+        ))
+        ckey = location_key_sql(self.city)
+        others = ", ".join(f"coalesce({location_key_sql(e)}, '')" for e in self.not_city)
+        trivial = ", ".join(_sql_str(k) for k in TRIVIAL_CITY_KEYS)
+        out.append((
+            "city",
+            f"CASE WHEN length({ckey}) >= 4 AND {ckey} NOT IN ({trivial}) "
+            f"AND NOT ({ckey} = ANY (ARRAY[{others}])) THEN {tokens_sql(self.city)} END",
+        ))
+        return [(OWN_PREFIX + name, expression) for name, expression in out]
+
+
 @dataclass(frozen=True)
 class Column:
     name: str
     type: str
     expression: str
     comment: str
+    guard: str = ""
+    # Also withhold the value when it holds the row's own address, postal code or city
+    # (Relation.own). Off only for values the person never typed (a program name
+    # looked up from another table, an ISO code); leak_scan_sql still checks them.
+    own_check: bool = True
+
+    def __post_init__(self) -> None:
+        if self.guard not in GUARDS:
+            raise ValueError(f"unknown guard {self.guard!r}")
+        if self.guard and self.type != "text":
+            raise ValueError(f"guarded column {self.name} must be text")
+
+
+def email_sql(value: str) -> str:
+    """``value`` holds an email. The ``strpos`` test first skips the regular expression
+    for the many values without an "@" (AND stops at the first false)."""
+    return f"(strpos({value}, '@') > 0 AND {value} ~ {_sql_str(EMAIL_PATTERN)})"
+
+
+def street_sql(value: str) -> str:
+    """``value`` holds a street address. Every STREET_PATTERN branch needs a digit,
+    so the cheap digit test first skips the costly expression for most values."""
+    return f"({value} ~ '[0-9]' AND {value} ~* {_sql_str(STREET_PATTERN)})"
+
+
+def guard_conditions(value: str, guard: str) -> list[str]:
+    """SQL conditions under which a guarded value is withheld (each NULL for a NULL value)."""
+    if guard == "text":
+        return [email_sql(value), street_sql(value)]
+    if guard in ("name", "location"):
+        return [f"{value} ~ '[0-9@]'"]
+    if guard == "handle":
+        return [f"{value} !~ {_sql_str(HANDLE_PATTERN)}"]
+    if guard == "url":
+        # A link has no spaces, so STREET_PATTERN can never match one; the row's own
+        # address in a link ("1-fake-street") is caught as words (own_conditions).
+        return [f"{value} !~* {_sql_str(URL_PATTERN)}"]
+    return []
+
+
+def own_conditions(own: OwnValues | None, value: str, alias: str, words: str | None = None) -> list[str]:
+    """Conditions that ``value`` contains one of the row's own values (``<alias>._own_*``).
+
+    ``words`` is ``tokens_sql(value)`` when the caller has computed it already.
+    """
+    if own is None:
+        return []
+    out = []
+    for name, _ in own.inner_columns():
+        haystack = f"lower({value})" if name.endswith("_raw") else (words or tokens_sql(value))
+        out.append(f"strpos({haystack}, {alias}.{name}) > 0")
+    return out
 
 
 @dataclass(frozen=True)
 class Relation:
-    """One view in a scope's schema: ``SELECT <expressions> FROM <source>``."""
+    """One view in a scope's schema: ``SELECT <expressions> FROM <source>``.
+
+    ``lookups`` cross-joins the location allowlists as ``geo``. A relation with a
+    guarded column or ``own`` values is a two-level select: the inner one computes
+    each column (and the row's own values), the outer one withholds (NULL) every
+    guarded value that fails its guard or contains the row's own values. Each
+    guarded value's words are computed once, in a LATERAL subquery. Both
+    subqueries end in ``OFFSET 0``, which keeps the planner from copying their
+    expressions into every condition that uses them (each would then run once
+    per use instead of once per row).
+    """
 
     name: str
     kind: str  # "function" or "view"
@@ -114,6 +307,8 @@ class Relation:
     columns: tuple[Column, ...]
     comment: str
     where: str = ""
+    lookups: bool = False
+    own: OwnValues | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in ("function", "view"):
@@ -123,17 +318,56 @@ class Relation:
         names = [c.name for c in self.columns]
         if len(set(names)) != len(names):
             raise ValueError(f"duplicate column in {self.name}")
+        if any(n.startswith(OWN_PREFIX) for n in names):
+            raise ValueError(f"column names may not start with {OWN_PREFIX}")
 
     @property
     def function_name(self) -> str:
         return FUNCTION_PREFIX + self.name
 
-    def select_sql(self) -> str:
-        cols = ",\n    ".join(
-            f"({c.expression})::{c.type} AS {c.name}" for c in self.columns
-        )
+    @property
+    def guarded(self) -> bool:
+        return self.own is not None or any(c.guard for c in self.columns)
+
+    def _from_sql(self) -> str:
+        lookups = f"\nCROSS JOIN {GEO_LOOKUP_SQL} AS geo" if self.lookups else ""
         where = f"\nWHERE {self.where}" if self.where else ""
-        return f"SELECT\n    {cols}\nFROM {self.source} AS src{where}"
+        return f"FROM {self.source} AS src{lookups}{where}"
+
+    def select_sql(self, *, with_own: bool = False) -> str:
+        """The relation's query. ``with_own`` also returns the row's own values
+        (for ``leak_scan_sql`` only; never in a view)."""
+        inner = [f"({c.expression})::{c.type} AS {c.name}" for c in self.columns]
+        if not self.guarded:
+            return "SELECT\n    " + ",\n    ".join(inner) + "\n" + self._from_sql()
+        own = self.own.inner_columns() if self.own else []
+        inner += [f"{expression} AS {name}" for name, expression in own]
+        worded = [c for c in self.columns if c.guard and c.own_check] if self.own else []
+        outer = []
+        for c in self.columns:
+            value = f"p.{c.name}"
+            conditions = guard_conditions(value, c.guard)
+            if c.guard and c.own_check:
+                conditions += own_conditions(self.own, value, "p", f"w.{c.name}")
+            if conditions:
+                outer.append(f"CASE WHEN {' OR '.join(conditions)} THEN NULL ELSE {value} END AS {c.name}")
+            else:
+                outer.append(f"{value} AS {c.name}")
+        if with_own:
+            outer += [f"p.{name} AS {name}" for name, _ in own]
+        words = ""
+        if worded:
+            words = (
+                "\nCROSS JOIN LATERAL (SELECT "
+                + ", ".join(f"{tokens_sql('p.' + c.name)} AS {c.name}" for c in worded)
+                + " OFFSET 0) AS w"
+            )
+        return (
+            "SELECT\n    " + ",\n    ".join(outer) + "\nFROM (\n  SELECT\n      "
+            + ",\n      ".join(inner) + "\n  " + self._from_sql().replace("\n", "\n  ")
+            + "\n  OFFSET 0\n) AS p"
+            + words
+        )
 
 
 @dataclass(frozen=True)
@@ -190,8 +424,25 @@ def person_key_sql(scope: str, email_expression: str) -> str:
 
 # --- The scopes ----------------------------------------------------------------------
 
-def _c(name: str, type_: str, comment: str, expression: str | None = None) -> Column:
-    return Column(name, type_, expression or f"src.{name}", comment)
+def _c(name: str, type_: str, comment: str, expression: str | None = None, guard: str = "") -> Column:
+    return Column(name, type_, expression or f"src.{name}", comment, guard)
+
+
+def _t(name: str, comment: str, guard: str = "text", expression: str | None = None,
+       own_check: bool = True) -> Column:
+    """A guarded text column."""
+    return Column(name, "text", expression or f"src.{name}", comment, guard, own_check)
+
+
+# A GitHub username as people enter it ("name", "@name", "github.com/name/"), reduced to the name.
+GITHUB_HANDLE_SQL = (
+    r"regexp_replace(regexp_replace(btrim(src.github_username), "
+    r"'^(https?://)?(www\.)?github\.com/|^@', '', 'i'), '/+$', '')"
+)
+WITHHELD_NOTE = " NULL when it looked like contact details (an email, a street address) or the person's own address."
+NAME_COMMENT = "{}; NULL when it holds a digit or an \"@\" (not a name)."
+COUNTRY_CODE_COMMENT = "ISO 3166-1 alpha-2 country code; NULL when the entry is not a known country."
+COUNTRY_COMMENT = "Country (ISO 3166-1 English short name); NULL when the entry is not a known country."
 
 
 def _ai_education_research() -> LimitedScope:
@@ -200,6 +451,10 @@ def _ai_education_research() -> LimitedScope:
     person_key_comment = (
         "Pseudonymous person key: a hash of the person's normalized email, the same in every "
         "view of this scope (join on it). Emails are not exposed."
+    )
+    hc_country = country_code_sql(["src.country_code"], ["src.country"])
+    project_country = country_code_sql(
+        ["src.geocoded_country_code"], ["src.country", "src.geocoded_country"]
     )
     heartbeats = Relation(
         name="hackatime_heartbeats",
@@ -249,6 +504,7 @@ def _ai_education_research() -> LimitedScope:
         name="hackatime_users",
         kind="function",
         source="base_hackatime.users",
+        lookups=True,
         comment=(
             "Hackatime accounts: one row per user. Names, handles, avatars, profile links and "
             "tokens are not exposed; join to people with hackatime_user_person_keys."
@@ -256,8 +512,9 @@ def _ai_education_research() -> LimitedScope:
         columns=(
             _c("user_id", "bigint", "Hackatime user ID.", "src.id"),
             _c("created_at", "timestamp without time zone", "When the account was created (UTC)."),
-            _c("timezone", "text", "Time zone the person set."),
-            _c("country_code", "text", "Country code on the account."),
+            _t("timezone", "Time zone the person set." + WITHHELD_NOTE),
+            _t("country_code", "ISO 3166-1 alpha-2 country code on the account; NULL when it is not one.",
+               "location", country_code_sql(["src.country_code"])),
             _c("trust_level", "integer", "Hackatime trust level (filters suspected cheating)."),
         ),
     )
@@ -277,19 +534,20 @@ def _ai_education_research() -> LimitedScope:
         kind="function",
         source="derived_unified.hack_clubbers",
         where="src.email IS NOT NULL AND btrim(src.email) <> ''",
+        lookups=True,
         comment=(
             "Basic information on every known Hack Clubber, one row per person. Location is "
-            "country only; emails, coordinates and street addresses are not exposed."
+            "country only (ISO names); emails, coordinates and street addresses are not exposed."
         ),
         columns=(
             _c("person_key", "text", person_key_comment, key("src.email")),
-            _c("first_name", "text", "First name."),
-            _c("last_name", "text", "Last name."),
-            _c("gender_best_known", "text", "Best-known gender (male, female, nonbinary or NULL)."),
-            _c("first_meaningful_event", "text", "The person's first meaningful Hack Club event."),
+            _t("first_name", NAME_COMMENT.format("First name"), "name"),
+            _t("last_name", NAME_COMMENT.format("Last name"), "name"),
+            _t("gender_best_known", "Best-known gender (male, female, nonbinary or NULL)."),
+            _t("first_meaningful_event", "The person's first meaningful Hack Club event."),
             _c("first_meaningful_event_at", "timestamp with time zone", "When that event happened."),
-            _c("country", "text", "Country."),
-            _c("country_code", "text", "Country code."),
+            _t("country", COUNTRY_COMMENT, "location", country_name_sql(hc_country)),
+            _t("country_code", COUNTRY_CODE_COMMENT, "location", hc_country),
             _c("weighted_projects_count", "double precision", "Weighted approved YSWS projects."),
         ),
     )
@@ -297,19 +555,34 @@ def _ai_education_research() -> LimitedScope:
         name="ysws_approved_projects",
         kind="function",
         source="base_airtable_unified_ysws_projects_db.approved_projects",
+        lookups=True,
+        own=OwnValues(
+            addresses=("src.address_line_1", "src.address_line_2"),
+            postal_code="src.zip_postal_code",
+            city="src.city",
+            # A city named like the state or country the row shows (New York, NY;
+            # Singapore) reveals nothing the scope does not show anyway.
+            not_city=(
+                "src.state_province", "src.state", "src.country",
+                subdivision_sql(project_country, ["src.state_province", "src.state"]),
+                country_name_sql(project_country),
+            ),
+        ),
         comment=(
             "Approved You Ship We Ship projects from the Unified YSWS Projects DB, one row per "
-            "project. Location is state/province and country only: street address, city, "
-            "postal code, county, coordinates, email and birthday are not exposed "
-            "(birth_year instead)."
+            "project. Location is state/province and country only, from ISO lists: street "
+            "address, city, postal code, county, coordinates, email and birthday are not "
+            "exposed (birth_year instead), and a text value holding an email, a street address "
+            "or the submitter's own address, city or postal code is NULL. Submitter feedback "
+            "is not exposed."
         ),
         columns=(
             _c("record_id", "text", "Airtable record ID of the project."),
             _c("person_key", "text", person_key_comment,
                key("coalesce(src.email_trimmed_lowercased, src.email)")),
-            _c("first_name", "text", "Submitter's first name."),
-            _c("last_name", "text", "Submitter's last name."),
-            _c("ysws_name", "text", "YSWS program name."),
+            _t("first_name", NAME_COMMENT.format("Submitter's first name"), "name"),
+            _t("last_name", NAME_COMMENT.format("Submitter's last name"), "name"),
+            _t("ysws_name", "YSWS program name.", own_check=False),
             _c("ysws_program_record_ids", "jsonb",
                "Airtable record IDs of the program (ysws_programs.record_id).", "src.ysws"),
             _c("approved_at", "date", "When the project was approved."),
@@ -320,23 +593,25 @@ def _ai_education_research() -> LimitedScope:
             _c("ysws_weighted_project_contribution_per_author", "double precision",
                "Weighted project count per author."),
             _c("ysws_weighted_project_author_attribution_count", "bigint", "Number of authors."),
-            _c("age_when_approved", "text", "Age when the project was approved."),
+            _t("age_when_approved", "Age when the project was approved.", own_check=False),
             _c("birth_year", "integer", "Year of birth (the full birthday is not exposed).",
                "extract(year from src.birthday)"),
-            _c("state_province", "text", "State or province the submitter entered."),
-            _c("state", "text", "State, as normalized in the base."),
-            _c("country", "text", "Country the submitter entered."),
-            _c("geocoded_country", "text", "Country from geocoding."),
-            _c("geocoded_country_code", "text", "Country code from geocoding."),
-            _c("description", "text", "Project description."),
-            _c("playable_url", "text", "Demo URL."),
-            _c("code_url", "text", "Code repository URL."),
-            _c("github_username", "text", "Submitter's GitHub username."),
-            _c("repo_language", "text", "Main repository language."),
+            _t("state", (
+                "State or province (ISO 3166-2 English name), for the United States, Canada, "
+                "Australia and India, or the nation for the United Kingdom; NULL elsewhere and "
+                "whenever the submitter's entry is not a known state."
+            ), "location", subdivision_sql(project_country, ["src.state_province", "src.state"])),
+            _t("country", COUNTRY_COMMENT, "location", country_name_sql(project_country)),
+            _t("country_code", COUNTRY_CODE_COMMENT, "location", project_country, own_check=False),
+            _t("description", "Project description." + WITHHELD_NOTE),
+            _t("playable_url", "Demo URL." + WITHHELD_NOTE, "url"),
+            _t("code_url", "Code repository URL." + WITHHELD_NOTE, "url"),
+            _t("github_username", (
+                "Submitter's GitHub username; NULL when the entry is not a valid username or "
+                "contains the person's own address."
+            ), "handle", GITHUB_HANDLE_SQL),
+            _t("repo_language", "Main repository language.", own_check=False),
             _c("repo_star_count", "double precision", "Repository stars."),
-            _c("how_did_you_hear_about_this", "text", "How the submitter heard about the program."),
-            _c("what_are_we_doing_well", "text", "Submitter feedback: what we do well."),
-            _c("how_can_we_improve", "text", "Submitter feedback: how to improve."),
         ),
     )
     programs = Relation(
@@ -346,11 +621,11 @@ def _ai_education_research() -> LimitedScope:
         comment="YSWS programs from the Unified YSWS Projects DB: names, dates and project counts (no finances).",
         columns=(
             _c("record_id", "text", "Airtable record ID (ysws_approved_projects.ysws_program_record_ids)."),
-            _c("name", "text", "Program name."),
+            _t("name", "Program name."),
             _c("start_date", "date", "Start date."),
             _c("end_date", "date", "End date."),
             _c("unlisted", "boolean", "True for unlisted programs."),
-            _c("website_url", "text", "Program website."),
+            _t("website_url", "Program website.", "url"),
             _c("average_hours_per_grant", "double precision", "Average hours per grant."),
             _c("weighted_total", "double precision", "Weighted approved projects, all time."),
             _c("unweighted_total", "double precision", "Approved projects, all time."),
@@ -375,6 +650,44 @@ def _ai_education_research() -> LimitedScope:
 
 SCOPES: tuple[LimitedScope, ...] = (_ai_education_research(),)
 SCOPES_BY_NAME = {s.name: s for s in SCOPES}
+
+
+# --- Leak scan -------------------------------------------------------------------------
+
+# Location columns by name, scanned for digits even when unguarded (a postal code or a
+# house number in a state or country field).
+LOCATION_NAME_RE = re.compile(r"state|province|country")
+
+
+def leak_scan_sql(relation: Relation, *, extra_where: str = "") -> tuple[str, list[str]]:
+    """One query counting, over the relation's *projected* values, rows that show
+    what a scope must not: per text column, email-shaped values, street addresses,
+    digits in a location column, and the row's own address, postal code or city.
+
+    Returns the SQL (``SELECT count(*) AS rows, count(*) FILTER (...) ...``) and the
+    labels of its columns after ``rows``, ``<column>:<check>``. Counts only: no value
+    leaves the database. For every ``function`` relation each count must be 0
+    (``scripts/warehouse_limited_scopes_check.py --leaks``).
+    """
+    if extra_where:
+        relation = dataclasses.replace(
+            relation, where=" AND ".join(w for w in (relation.where, extra_where) if w)
+        )
+    checks: list[tuple[str, str]] = []
+    for c in relation.columns:
+        if c.type != "text":
+            continue
+        value = f"v.{c.name}"
+        checks.append((f"{c.name}:email", email_sql(value)))
+        checks.append((f"{c.name}:street", street_sql(value)))
+        if c.guard == "location" or LOCATION_NAME_RE.search(c.name):
+            checks.append((f"{c.name}:digit", f"{value} ~ '[0-9@]'"))
+        if relation.own is not None:
+            for (name, _), condition in zip(relation.own.inner_columns(), own_conditions(relation.own, value, "v")):
+                checks.append((f"{c.name}:{name[len(OWN_PREFIX):]}", condition))
+    filters = "".join(f",\n    count(*) FILTER (WHERE {cond}) AS c{i}" for i, (_, cond) in enumerate(checks))
+    query = f"SELECT count(*) AS rows{filters}\nFROM ({relation.select_sql(with_own=True)}) AS v"
+    return query, [label for label, _ in checks]
 
 
 # --- Bookkeeping -----------------------------------------------------------------------
