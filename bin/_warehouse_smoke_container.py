@@ -47,7 +47,9 @@ SMOKE_ENGINES = {
 # warehouse_access_reconcile_job: per-person Postgres roles and grants
 # (orpheus_engine/defs/warehouse_access/). It is idempotent and advisory-locked,
 # so an extra run beside a scheduled one is skipped or a no-op.
-OP_JOBS = ("warehouse_access_reconcile_job",)
+# warehouse_limited_scopes_job: the limited permission scopes' wh_s_ roles and
+# marts_scope_* views (limited_scopes.py); idempotent and advisory-locked too.
+OP_JOBS = ("warehouse_access_reconcile_job", "warehouse_limited_scopes_job")
 
 TERMINAL = {"SUCCESS", "FAILURE", "CANCELED"}
 

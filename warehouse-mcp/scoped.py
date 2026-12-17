@@ -14,6 +14,14 @@ On top of that, every catalog tool, warning and hint filters its output to the
 caller's schemas, and errors that would tell a missing schema from a forbidden
 one read the same (``SCOPED_NOT_FOUND``).
 
+A ``limited`` caller reads one named limited permission scope
+(``mcp_auth.users.access_scope``): the views in ``marts_scope_<scope>``, as the
+``wh_s_<scope>`` role, which ``warehouse_limited_scopes_job``
+(``orpheus_engine/defs/warehouse_access/limited_scopes.py``) keeps a member of no
+role, with no ``USAGE`` anywhere else. It runs on the same scoped pool and the same
+guard as a scoped caller, never on the full login's pool, and never through a
+``wh_u_`` role, the select role or ``marts_timeline``.
+
 This module holds the pieces with no database code: the scope a call runs
 under (a context variable), the errors, and the naming rules. db.py runs the SQL.
 """
@@ -29,7 +37,23 @@ from typing import Callable, Iterator, Optional
 
 ACCESS_FULL = "full"
 ACCESS_SCOPED = "scoped"
-ACCESS_LEVELS = (ACCESS_SCOPED, ACCESS_FULL)
+ACCESS_LIMITED = "limited"
+ACCESS_LEVELS = (ACCESS_SCOPED, ACCESS_LIMITED, ACCESS_FULL)
+
+# Must match orpheus_engine/defs/warehouse_access/limited_scopes.py.
+LIMITED_SCOPE_RE = re.compile(r"^[a-z][a-z0-9_]{2,40}$")
+LIMITED_ROLE_PREFIX = "wh_s_"
+LIMITED_ROLE_RE = re.compile(r"^wh_s_[a-z][a-z0-9_]{2,40}$")
+LIMITED_SCHEMA_STEM = "marts_scope_"
+LIMITED_SCOPES_TABLE = "ops.warehouse_limited_scopes"
+
+
+def limited_role_name(scope: str) -> str:
+    return LIMITED_ROLE_PREFIX + scope
+
+
+def limited_schema_name(scope: str) -> str:
+    return LIMITED_SCHEMA_STEM + scope
 
 # Must match orpheus_engine/defs/warehouse_access/reconcile.py.
 ROLE_PREFIX = "wh_u_"
@@ -68,10 +92,19 @@ class ScopedAccess:
 
     role_name: str
     schemas: frozenset[str]
+    # The limited permission scope's name for a limited caller; None for a scoped one.
+    limited_scope: Optional[str] = None
 
     def __post_init__(self) -> None:
-        if not ROLE_RE.match(self.role_name):
-            raise ValueError("scoped role name must be wh_u_ and 16 hex digits")
+        if self.limited_scope is None:
+            if not ROLE_RE.match(self.role_name):
+                raise ValueError("scoped role name must be wh_u_ and 16 hex digits")
+        elif (
+            not LIMITED_SCOPE_RE.match(self.limited_scope)
+            or self.role_name != limited_role_name(self.limited_scope)
+            or self.schemas != frozenset({limited_schema_name(self.limited_scope)})
+        ):
+            raise ValueError("a limited scope reads only its own wh_s_ role and marts_scope_ schema")
 
     @property
     def fingerprint(self) -> str:
@@ -107,6 +140,10 @@ DENIED_STALE = (
     f"in the last {RECONCILE_MAX_AGE_SECONDS // 60} minutes (it waits for current Orchard "
     "and Airtable permissions), so your access could be out of date. Try again later, or "
     "ask a warehouse admin."
+)
+DENIED_LIMITED_UNAVAILABLE = (
+    "Your warehouse access is limited to a research scope that is not available on this "
+    "server right now. Ask a warehouse admin."
 )
 DENIED_NO_ROLE = (
     "No warehouse data is shared with your account yet: the warehouse found no Orchard "

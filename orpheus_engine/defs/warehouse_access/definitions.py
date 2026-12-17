@@ -22,6 +22,7 @@ import os
 import dagster as dg
 import psycopg2
 
+from orpheus_engine.defs.warehouse_access import limited_scopes
 from orpheus_engine.defs.warehouse_access.reconcile import (
     SESSION_OPTIONS,
     AccessConfig,
@@ -143,8 +144,56 @@ def warehouse_access_after_permission_sync_sensor(context: dg.SensorEvaluationCo
     return dg.RunRequest(run_key=run_key, tags={"orpheus/trigger": ",".join(new)})
 
 
+LIMITED_SCOPES_JOB_NAME = "warehouse_limited_scopes_job"
+
+
+@dg.op
+def apply_limited_scopes(context: dg.OpExecutionContext) -> None:
+    """Create or repair every limited permission scope (limited_scopes.py) and check its isolation."""
+    url = os.getenv("WAREHOUSE_COOLIFY_URL")
+    if not url:
+        raise dg.Failure(description="WAREHOUSE_COOLIFY_URL is required for the limited scopes.")
+    conn = psycopg2.connect(
+        url, connect_timeout=15, options=limited_scopes.SESSION_OPTIONS,
+        application_name=f"orpheus {LIMITED_SCOPES_JOB_NAME}",
+    )
+    try:
+        reports = limited_scopes.apply_scopes(
+            conn, owner=config_from_env().owner_role, log=context.log.info,
+        )
+    finally:
+        conn.close()
+    context.add_output_metadata({
+        "scopes": len(reports),
+        "rebuilt": sum(1 for r in reports if r.rebuilt),
+        "revoked": sum(r.revoked for r in reports),
+    })
+
+
+@dg.job(
+    name=LIMITED_SCOPES_JOB_NAME,
+    tags={
+        "dagster/max_runtime": "900",
+        "orpheus/serial-job": LIMITED_SCOPES_JOB_NAME,
+        **NO_AUTO_RETRY_TAGS,
+    },
+)
+def warehouse_limited_scopes_job():
+    apply_limited_scopes()
+
+
+# Hourly: repairs a scope someone changed by hand and revokes drift. The scopes
+# never depend on a sync, so nothing else needs to trigger it.
+warehouse_limited_scopes_schedule = _make_skip_if_running_schedule(
+    name="warehouse_limited_scopes_schedule",
+    job=warehouse_limited_scopes_job,
+    cron_schedule="41 * * * *",
+    default_status=dg.DefaultScheduleStatus.RUNNING,
+)
+
+
 defs = dg.Definitions(
-    jobs=[warehouse_access_reconcile_job],
-    schedules=[warehouse_access_reconcile_schedule],
+    jobs=[warehouse_access_reconcile_job, warehouse_limited_scopes_job],
+    schedules=[warehouse_access_reconcile_schedule, warehouse_limited_scopes_schedule],
     sensors=[warehouse_access_after_permission_sync_sensor],
 )

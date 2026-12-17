@@ -15,7 +15,8 @@ import jwt
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from auth_store import ACCESS_LEVELS, DEFAULT_ACCESS_LEVEL, AuthStore, digest, normalize_superadmin_emails
+from auth_store import DEFAULT_ACCESS_LEVEL, AuthStore, digest, normalize_superadmin_emails
+from scoped import ACCESS_FULL, ACCESS_LIMITED, ACCESS_SCOPED, LIMITED_SCOPE_RE
 
 logger = logging.getLogger(__name__)
 ISSUER = "https://auth.hackclub.com"
@@ -29,6 +30,21 @@ ACCESS_LEVEL_LABELS = {
     "scoped": "Scoped (only the Orchard databases and Airtable bases they can open)",
     "full": "Full access",
 }
+# The form value of a limited permission scope: "limited:<scope name>".
+LIMITED_PREFIX = ACCESS_LIMITED + ":"
+
+
+def access_value(level, scope=None):
+    """The select's value for an access level (and a limited level's scope)."""
+    return LIMITED_PREFIX + scope if level == ACCESS_LIMITED else level
+
+
+def access_label(level, scope=None, scopes=None):
+    if level == ACCESS_LIMITED:
+        description = (scopes or {}).get(scope)
+        suffix = f": {description}" if description else " (not available on the warehouse now)"
+        return f"Limited to the {scope} scope{suffix}"
+    return ACCESS_LEVEL_LABELS.get(level, level)
 
 
 def pkce(verifier: str) -> str:
@@ -76,21 +92,37 @@ def page(title, content, status=200):
     )
 
 
-def access_level_select(selected=DEFAULT_ACCESS_LEVEL):
+def access_level_select(selected=DEFAULT_ACCESS_LEVEL, scopes=None):
+    """``scopes``: the ready limited scopes, name -> description. ``selected`` is a select value."""
+    choices = [(ACCESS_SCOPED, None), (ACCESS_FULL, None)]
+    choices += [(ACCESS_LIMITED, name) for name in sorted(scopes or {})]
+    values = [access_value(level, scope) for level, scope in choices]
+    if selected.startswith(LIMITED_PREFIX) and selected not in values:
+        # The account's own scope, even when the warehouse no longer offers it.
+        choices.append((ACCESS_LIMITED, selected[len(LIMITED_PREFIX):]))
     options = "".join(
-        f'<option value="{level}"{" selected" if level == selected else ""}>'
-        f"{escape(ACCESS_LEVEL_LABELS[level])}</option>"
-        for level in ACCESS_LEVELS
+        f'<option value="{escape(access_value(level, scope))}"'
+        f'{" selected" if access_value(level, scope) == selected else ""}>'
+        f"{escape(access_label(level, scope, scopes))}</option>"
+        for level, scope in choices
     )
     return f'<select name="access_level" aria-label="Access level">{options}</select>'
 
 
-def access_level_param(params, default=None):
-    """The access_level form field: scoped or full, ``default`` when absent."""
-    level = params.get("access_level", default)
-    if level is not None and level not in ACCESS_LEVELS:
-        raise InvalidRequest
-    return level
+def access_level_param(params, default=None, scopes=None):
+    """The access_level form field as ``(level, scope)``; ``(default, None)`` when absent.
+
+    A limited scope must be one the warehouse has ready (``scopes``)."""
+    value = params.get("access_level", default)
+    if value is None:
+        return None, None
+    if value in (ACCESS_SCOPED, ACCESS_FULL):
+        return value, None
+    if value.startswith(LIMITED_PREFIX):
+        scope = value[len(LIMITED_PREFIX):]
+        if LIMITED_SCOPE_RE.match(scope) and scope in (scopes or {}):
+            return ACCESS_LIMITED, scope
+    raise InvalidRequest
 
 
 def error(code, status=400):
@@ -142,6 +174,9 @@ class OAuth:
         if not all((self.client_id, self.client_secret, self.superadmin_emails, dsn)):
             raise RuntimeError("Warehouse MCP auth configuration cannot be empty")
         self.store = AuthStore(dsn, self.superadmin_emails)
+        # Async callable returning the warehouse's limited scopes (db.list_limited_scopes);
+        # set by the app once the warehouse pool is open.
+        self.limited_scopes_source = None
         self.http = httpx.AsyncClient(timeout=10, follow_redirects=False)
 
     @property
@@ -397,6 +432,24 @@ class OAuth:
             "refresh_token": refresh_token,
         }, headers={**NO_STORE, "Pragma": "no-cache"})
 
+    async def ready_limited_scopes(self):
+        """Limited scopes an admin may assign now: name -> description (ready ones only)."""
+        if self.limited_scopes_source is None:
+            return {}
+        try:
+            rows = await self.limited_scopes_source()
+        except Exception:  # noqa: BLE001 - the page still works; no scope can be assigned
+            logger.warning("Could not read the warehouse's limited scopes", exc_info=True)
+            return {}
+        if not isinstance(rows, list):
+            return {}
+        return {
+            r["scope_name"]: r.get("description") or ""
+            for r in rows
+            if isinstance(r, dict) and r.get("status") == "ready"
+            and LIMITED_SCOPE_RE.match(r.get("scope_name") or "")
+        }
+
     async def admin(self, request):
         token = request.cookies.get(ADMIN_COOKIE)
         admin = await self.store.session_user(token, "admin", self.origin) if token else None
@@ -417,24 +470,28 @@ class OAuth:
                 response = RedirectResponse("/admin", 303, headers=NO_STORE)
                 response.delete_cookie(ADMIN_COOKIE, path="/admin")
                 return response
+            scopes = await self.ready_limited_scopes() if "access_level" in params else {}
             if action in {"invite_email", "remove_invite"}:
                 email = params.get("email", "").strip().lower()
                 if len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+", email):
                     return page("Invalid email", '<p>Enter an email address. <a href="/admin">Back to access</a>.</p>', 400)
+                level, scope = (
+                    access_level_param(params, DEFAULT_ACCESS_LEVEL, scopes)
+                    if action == "invite_email" else (DEFAULT_ACCESS_LEVEL, None)
+                )
                 allowed = await self.store.set_email_invite(
-                    token, self.origin, email, action == "invite_email",
-                    access_level_param(params, DEFAULT_ACCESS_LEVEL),
+                    token, self.origin, email, action == "invite_email", level, scope,
                 )
             elif action in {"approve", "revoke"} and params.get("subject"):
+                level, scope = access_level_param(params, None, scopes) if action == "approve" else (None, None)
                 allowed = await self.store.set_access(
-                    token, self.origin, params["subject"], action == "approve",
-                    access_level_param(params) if action == "approve" else None,
+                    token, self.origin, params["subject"], action == "approve", level, scope,
                 )
             elif action == "set_access_level" and params.get("subject"):
-                level = access_level_param(params)
+                level, scope = access_level_param(params, None, scopes)
                 if level is None:
                     raise InvalidRequest
-                allowed = await self.store.set_access_level(token, self.origin, params["subject"], level)
+                allowed = await self.store.set_access_level(token, self.origin, params["subject"], level, scope)
             else:
                 raise InvalidRequest
             if not allowed:
@@ -443,26 +500,28 @@ class OAuth:
         if not admin:
             return page("Warehouse administration", '<form method="post"><button name="action" '
                         'value="login">Sign in with Hack Club</button></form>')
+        scopes = await self.ready_limited_scopes()
         rows = []
         for user in await self.store.users():
             subject = escape(user["subject"])
-            level = user["access_level"]
+            level, scope = user["access_level"], user.get("access_scope")
+            selected = access_value(level, scope)
             hidden = f'<input type="hidden" name="subject" value="{subject}">'
             if user["approved"]:
-                status = f"Approved · {escape(ACCESS_LEVEL_LABELS[level])}"
+                status = f"Approved · {escape(access_label(level, scope, scopes))}"
                 access = (f'<form method="post">{hidden}'
                           '<button name="action" value="revoke">Revoke</button></form>'
-                          f'<form method="post">{hidden}{access_level_select(level)}'
+                          f'<form method="post">{hidden}{access_level_select(selected, scopes)}'
                           '<button name="action" value="set_access_level">Change access</button></form>')
             else:
-                status = "No access"
-                access = (f'<form method="post">{hidden}{access_level_select(level)}'
+                status = f"No access (paused; was {escape(access_label(level, scope, scopes))})"
+                access = (f'<form method="post">{hidden}{access_level_select(selected, scopes)}'
                           '<button name="action" value="approve">Approve</button></form>')
             rows.append(f'<li>{escape(user["email"])} · {subject} · {status}{access}</li>')
         invitations = []
         for invite in await self.store.email_invites():
             email = escape(invite["email"])
-            label = escape(ACCESS_LEVEL_LABELS[invite["access_level"]])
+            label = escape(access_label(invite["access_level"], invite.get("access_scope"), scopes))
             invitations.append(
                 f'<li><form method="post">{email} · {label}'
                 f'<input type="hidden" name="email" value="{email}">'
@@ -474,9 +533,11 @@ class OAuth:
             '<h2>Invite by email</h2><p>Access is granted when the person signs in through their MCP '
             'client with this verified Hack Club Auth email.</p>'
             '<p>Scoped access reads only the Orchard databases and Airtable bases the person '
-            'can open there, plus the program timeline. Full access reads the whole warehouse.</p>'
+            'can open there, plus the program timeline. Limited access reads only one limited '
+            'permission scope: a fixed set of reviewed views, and nothing else. Full access reads '
+            'the whole warehouse. Changing an account\'s access signs it out of every MCP client.</p>'
             '<form method="post"><label>Email <input type="email" name="email" required maxlength="254"></label>'
-            f'{access_level_select()}'
+            f'{access_level_select(DEFAULT_ACCESS_LEVEL, scopes)}'
             '<button name="action" value="invite_email">Invite</button></form>'
             '<h2>Pending invitations</h2>'
             + ("<ul>" + "".join(invitations) + "</ul>" if invitations else "<p>No pending invitations.</p>")

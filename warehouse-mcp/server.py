@@ -58,6 +58,7 @@ from db import (
 )
 from scoped import (
     ACCESS_FULL,
+    ACCESS_LIMITED,
     ACCESS_SCOPED,
     NOT_PERMITTED_SQLSTATES,
     SCOPED_NOT_FOUND,
@@ -124,14 +125,22 @@ def _token_fingerprint(token: str) -> str:
 
 
 def _access_level(identity: dict[str, Any] | None) -> str:
-    """The caller's effective access level: full or scoped.
+    """The caller's effective access level: full, limited or scoped.
 
     No identity means no authentication at all (local runs and tests), which has
     always been full access. An identity without a recognised level is scoped.
     """
     if identity is None:
         return ACCESS_FULL
-    return ACCESS_FULL if identity.get("effective_access_level") == ACCESS_FULL else ACCESS_SCOPED
+    level = identity.get("effective_access_level")
+    return level if level in (ACCESS_FULL, ACCESS_LIMITED) else ACCESS_SCOPED
+
+
+def _access_scope(identity: dict[str, Any] | None) -> str | None:
+    """A limited caller's scope name; None for every other caller."""
+    if _access_level(identity) != ACCESS_LIMITED:
+        return None
+    return identity.get("effective_access_scope")
 
 
 def _cache_access_key(identity: dict[str, Any] | None) -> tuple | None:
@@ -141,6 +150,7 @@ def _cache_access_key(identity: dict[str, Any] | None) -> tuple | None:
     scope = current_scope()
     return (
         _access_level(identity),
+        _access_scope(identity),
         identity.get("access_epoch"),
         scope.fingerprint if scope is not None else None,
     )
@@ -256,6 +266,11 @@ SCOPED_FRESHNESS_HINT = (
 SCOPED_ACCESS_NOTE = (
     "Your access is scoped: you see only the Orchard databases and Airtable bases you "
     "can open there, plus marts_timeline. Ask a warehouse admin if something is missing."
+)
+LIMITED_ACCESS_NOTE = (
+    "Your access is limited to one research scope: the views listed below, with only "
+    "their columns. No other schema, table or column is readable. Ask a warehouse admin "
+    "if something is missing."
 )
 
 # Agents used to read information_schema with the query tool to find tables and
@@ -445,7 +460,9 @@ def format_schema_overview(
     orchard = groups["base_orchard_"]
     airtable = groups["base_airtable_"]
     if scoped:
-        lines = [SCOPED_ACCESS_NOTE, "", f"Available schemas: {len(schemas)}."]
+        scope = current_scope()
+        note = LIMITED_ACCESS_NOTE if scope is not None and scope.limited_scope else SCOPED_ACCESS_NOTE
+        lines = [note, "", f"Available schemas: {len(schemas)}."]
         lines.extend(f"  - {name}" for name in schemas)
         lines.append("")
         lines.append(
@@ -1165,7 +1182,12 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
         async with asyncio.timeout(budget):
             with query_deadline(budget - QUERY_DEADLINE_MARGIN_SECONDS):
                 scope = None
-                if state.access_level != ACCESS_FULL:
+                if state.access_level == ACCESS_LIMITED:
+                    # Fails closed: only the named scope's role, never a wh_u_ role or the full pool.
+                    scope = await get_database().resolve_limited_scope(_access_scope(identity))
+                    state.scoped_role = scope.role_name
+                    state.scoped_schemas = scope.schemas
+                elif state.access_level != ACCESS_FULL:
                     # Fails closed: no scope, no tool.
                     scope = await get_database().resolve_scope(identity["email"])
                     state.scoped_role = scope.role_name
@@ -1261,6 +1283,7 @@ async def _finish_call(
                 elif identity is not None and (
                     current.get("access_epoch") != identity.get("access_epoch")
                     or _access_level(current) != _access_level(identity)
+                    or _access_scope(current) != _access_scope(identity)
                 ):
                     # Results read under the old level are not returned.
                     state.outcome = "access_changed"
@@ -1788,6 +1811,7 @@ async def lifespan(app):
         stack.push_async_callback(close_database)
         warehouse = await init_database()
         await warehouse.check_auth_database_isolation()
+        auth.limited_scopes_source = getattr(warehouse, "list_limited_scopes", None)
         await stack.enter_async_context(session_manager.run())
         yield {"auth": auth}
 

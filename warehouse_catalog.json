@@ -1779,6 +1779,16 @@
       "phase2_note": "Created by the Phase 2 cutover from warehouse_metadata's two views (security_invoker); their table is ops.asset_sync_status."
     },
     {
+      "name": "marts_scope_ai_education_research",
+      "layer": "marts",
+      "domain": "scope_ai_education_research",
+      "source": "postgres",
+      "status": "live",
+      "discoverable": true,
+      "access": "agents",
+      "comment": "Limited permission scope ai_education_research: reviewed views over Hackatime heartbeats, Hackatime users, approved YSWS projects and programs, and Hack Clubbers, with location only to state and country and a pseudonymous person_key instead of emails. The only schema the wh_s_ai_education_research role (warehouse-mcp's limited access level) can read. Built by warehouse_limited_scopes_job (orpheus_engine/defs/warehouse_access/limited_scopes.py), outside dbt."
+    },
+    {
       "name": "marts_spring_2026",
       "previous_name": "public_spring_2026_analytics",
       "layer": "marts",

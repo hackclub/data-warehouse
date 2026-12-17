@@ -60,7 +60,7 @@ def test_migration_keeps_approved_users_full_and_defaults_everyone_else_to_scope
             INSERT INTO mcp_auth.email_invites (email) VALUES ('invited@example.test');
         """)
     # warehouse-mcp starting with this change applies only the new migration.
-    assert run(migrate_to(MIGRATIONS)) == ["0005_access_levels.sql"]
+    assert run(migrate_to(MIGRATIONS)) == ["0005_access_levels.sql", "0006_limited_access.sql"]
     assert run(migrate_to(MIGRATIONS)) == []
     assert rows(auth_database, "SELECT subject, access_level, access_epoch FROM mcp_auth.users ORDER BY subject") == [
         ("old-member", "full", 1), ("pending", "scoped", 1),

@@ -97,6 +97,9 @@ REVIEWED_OP_JOBS = {
     # Changes only roles and grants on base_orchard_*, base_airtable_* and
     # marts_timeline, and writes only ops.warehouse_access_*.
     "warehouse_access_reconcile_job",
+    # Changes only the wh_s_ roles, their grants and the marts_scope_* schemas,
+    # and writes only ops.warehouse_limited_scopes.
+    "warehouse_limited_scopes_job",
 }
 # Sensors reviewed for which jobs they launch:
 # - orchard_data_sync_sensor -> orchard_data_sync_job (writes only base_orchard_* and ops.orchard_*)

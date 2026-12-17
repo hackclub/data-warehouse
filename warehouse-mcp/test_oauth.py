@@ -391,6 +391,7 @@ def test_auth_migrations_adopt_existing_schema_and_are_idempotent(auth_database)
                 "0003_refresh_tokens.sql",
                 "0004_refresh_token_ttl_90d.sql",
                 "0005_access_levels.sql",
+                "0006_limited_access.sql",
             ]
             assert await apply_auth_migrations(conn) == expected
             assert await apply_auth_migrations(conn) == []

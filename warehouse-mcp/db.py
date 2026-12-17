@@ -32,6 +32,7 @@ from superseded import (
 )
 from pg_builtins import SCOPED_BUILTIN_FUNCTIONS
 from scoped import (
+    DENIED_LIMITED_UNAVAILABLE,
     DENIED_NO_ROLE,
     DENIED_NOT_CONFIGURED,
     DENIED_NOT_SET_UP,
@@ -42,11 +43,15 @@ from scoped import (
     ROLE_RE,
     RUNS_TABLE,
     SCOPE_CACHE_SECONDS,
+    LIMITED_SCOPE_RE,
+    LIMITED_SCOPES_TABLE,
     SHARED_SCHEMAS,
     ScopedAccess,
     ScopedAccessDenied,
     ScopedNotPermitted,
     current_scope,
+    limited_role_name,
+    limited_schema_name,
     normalize_email,
     redact_schema_names,
     role_name_for,
@@ -1750,6 +1755,87 @@ class Database:
         ))
         self._scopes[key] = (now, scope)
         return scope
+
+    async def resolve_limited_scope(self, scope_name: Optional[str]) -> ScopedAccess:
+        """The role and schema a limited caller reads, or ScopedAccessDenied.
+
+        Served only while ``ops.warehouse_limited_scopes`` says the scope is ready
+        and the live catalog agrees: the wh_s_ role exists, is a member of no role
+        (so never of hc_warehouse_scoped_select or a wh_u_ role), has no power
+        attribute, and can use no schema but its own (besides the system ones every
+        role uses). Independent of the Orchard and Airtable reconcile. Read with the
+        full login; reused for SCOPE_CACHE_SECONDS.
+        """
+        await self._require_scoped_pool()
+        if not scope_name or not LIMITED_SCOPE_RE.match(scope_name):
+            raise ScopedAccessDenied(DENIED_LIMITED_UNAVAILABLE)
+        key = "limited:" + scope_name
+        now = time.monotonic()
+        cached = self._scopes.get(key)
+        if cached is not None and now - cached[0] < SCOPE_CACHE_SECONDS:
+            return cached[1]
+        role, schema = limited_role_name(scope_name), limited_schema_name(scope_name)
+        try:
+            rows, _ = await self._run(
+                f"""
+                SELECT s.role_name, s.schema_name, s.status,
+                       r.oid IS NOT NULL AS role_exists,
+                       coalesce(r.rolinherit OR r.rolcanlogin OR r.rolsuper OR r.rolcreaterole
+                                OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls, true) AS bad_attrs,
+                       EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid)
+                           AS member_of_a_role
+                FROM {LIMITED_SCOPES_TABLE} s
+                LEFT JOIN pg_catalog.pg_roles r ON r.rolname = s.role_name
+                WHERE s.scope_name = %s
+                """,
+                (scope_name,), 2,
+            )
+        except (
+            psycopg.errors.UndefinedTable,
+            psycopg.errors.InvalidSchemaName,
+            psycopg.errors.InsufficientPrivilege,
+        ):
+            raise ScopedAccessDenied(DENIED_LIMITED_UNAVAILABLE) from None
+        if len(rows) != 1 or rows[0]["status"] != "ready" or not rows[0]["role_exists"]:
+            raise ScopedAccessDenied(DENIED_LIMITED_UNAVAILABLE)
+        row = rows[0]
+        if row["role_name"] != role or row["schema_name"] != schema:
+            logger.error("ops.warehouse_limited_scopes names an unexpected role or schema for a scope")
+            raise ScopedAccessDenied(DENIED_LIMITED_UNAVAILABLE)
+        if row["bad_attrs"] or row["member_of_a_role"]:
+            logger.error("A limited scope's role is not isolated (attributes or memberships); refused")
+            raise ScopedAccessDenied(DENIED_LIMITED_UNAVAILABLE)
+        usable, _ = await self._run(
+            """
+            SELECT n.nspname FROM pg_catalog.pg_namespace n
+            WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'public')
+              AND n.nspname NOT LIKE 'pg\\_%%'
+              AND pg_catalog.has_schema_privilege(%s::name, n.oid, 'USAGE')
+            ORDER BY n.nspname
+            """,
+            (role,), 50,
+        )
+        if [r["nspname"] for r in usable] != [schema]:
+            logger.error("A limited scope's role can use schemas outside its scope; refused")
+            raise ScopedAccessDenied(DENIED_LIMITED_UNAVAILABLE)
+        scope = ScopedAccess(role, frozenset({schema}), limited_scope=scope_name)
+        self._scopes[key] = (now, scope)
+        return scope
+
+    async def list_limited_scopes(self) -> list[dict[str, Any]]:
+        """Every limited permission scope the warehouse has applied: name, description, status."""
+        try:
+            rows, _ = await self._run(
+                f"SELECT scope_name, description, status FROM {LIMITED_SCOPES_TABLE} ORDER BY scope_name",
+                None, 200,
+            )
+        except (
+            psycopg.errors.UndefinedTable,
+            psycopg.errors.InvalidSchemaName,
+            psycopg.errors.InsufficientPrivilege,
+        ):
+            return []
+        return [dict(r) for r in rows if LIMITED_SCOPE_RE.match(r["scope_name"] or "")]
 
     async def _require_fresh_reconcile(self) -> None:
         """ScopedAccessDenied unless a reconcile succeeded in the last RECONCILE_MAX_AGE_SECONDS."""

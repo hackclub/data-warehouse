@@ -205,7 +205,25 @@ def test_named_phase2_targets():
     marts = sorted(s.name for s in SCHEMAS if s.layer == "marts" and s.exists_after_phase2)
     assert set(marts) == {m for _, _, m in wc.derived_marts_pairs()} | {
         "marts_ops", "marts_one_off_timeline_experiment", "marts_timeline", "finance_2026",
+        # Limited permission scopes (orpheus_engine/defs/warehouse_access/limited_scopes.py).
+        *(f"marts_scope_{name}" for name in _limited_scope_names()),
     }
+
+
+def _limited_scope_names() -> list[str]:
+    from orpheus_engine.defs.warehouse_access.limited_scopes import SCOPES
+
+    return [s.name for s in SCOPES]
+
+
+def test_every_limited_scope_schema_is_declared():
+    from orpheus_engine.defs.warehouse_access.limited_scopes import SCOPES
+
+    for scope in SCOPES:
+        entry = BY_NAME.get(scope.schema)
+        assert entry is not None, f"declare {scope.schema} in warehouse_catalog.json"
+        assert entry.layer == "marts" and entry.source == "postgres" and entry.access == "agents"
+        assert scope.role in entry.comment
 
 
 def test_phase2_steps_split_warehouse_metadata_and_empty_public():
