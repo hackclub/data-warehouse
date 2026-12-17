@@ -407,7 +407,10 @@ class CompiledSource:
     email, ``query`` joins those tables and runs only when ``email_gates``
     pass; otherwise the first of ``partial`` (gates, query) whose gates pass
     runs (fewer indirect links), else ``plain`` (the same rows, email NULL).
-    Without one, ``email_gates`` is empty and ``plain`` is None.
+    An adapter with a plain variant works the same way: ``gates`` are its
+    plain tables, ``email_gates`` add the tables only its actor lookup reads,
+    and a reader who may not read those gets the rows with actor and email
+    NULL. Without either, ``email_gates`` is empty and ``plain`` is None.
     """
 
     gates: tuple[str, ...]
@@ -421,6 +424,9 @@ def compile_plan(plan: Plan, fingerprints: dict[str, dict[str, Any]]) -> list[Co
     """The SQL and gates for each source (split by indirect link group when a source mixes them)."""
     out = []
     for source in plan.sources:
+        # actor_gates: what the adapter's actor lookup reads beyond plain_prefix's tables.
+        actor_gates: tuple[str, ...] = ()
+        plain_prefix = ""
         if source.adapter is None:
             gates = (_gate(source.name, source.columns(), fingerprints),)
             prefix = ""
@@ -428,6 +434,12 @@ def compile_plan(plan: Plan, fingerprints: dict[str, dict[str, Any]]) -> list[Co
             gates = tuple(_gate(rel, cols, fingerprints)
                           for rel, cols in sorted(source.adapter.requires.items()))
             prefix = source.adapter.sql + "\n"
+            if source.adapter.plain_sql is not None:
+                plain_gates = tuple(_gate(rel, cols, fingerprints)
+                                    for rel, cols in sorted(source.adapter.plain_requires.items()))
+                actor_gates = tuple(g for g in gates if g not in plain_gates)
+                if actor_gates:
+                    gates, plain_prefix = plain_gates, source.adapter.plain_sql + "\n"
 
         direct_events: list[Event] = []
         via_groups: dict[tuple[Via, ...], list[Event]] = {}
@@ -444,7 +456,7 @@ def compile_plan(plan: Plan, fingerprints: dict[str, dict[str, Any]]) -> list[Co
                 for e in direct_events
             )
 
-            def direct_query(allow_part: bool) -> str:
+            def direct_query(allow_part: bool, head: str = prefix) -> str:
                 events = "\nUNION ALL\n".join(
                     _event_sql(
                         plan.program, source, e, fingerprints,
@@ -452,9 +464,22 @@ def compile_plan(plan: Plan, fingerprints: dict[str, dict[str, Any]]) -> list[Co
                     )
                     for e in direct_events
                 )
-                return f"{prefix}SELECT e.* FROM (\n{events}\n) e"
+                return f"{head}SELECT e.* FROM (\n{events}\n) e"
 
-            if needs_part:
+            if actor_gates:
+                if needs_part:
+                    part = plan.participants
+                    part_gate = _gate(part.relation, (part.key, part.email), fingerprints)
+                    out.append(CompiledSource(
+                        gates, direct_query(True), (*actor_gates, part_gate),
+                        direct_query(False, plain_prefix),
+                        (((part_gate,), direct_query(True, plain_prefix)),  # direct actors only
+                         (actor_gates, direct_query(False))),  # actors, no participant emails
+                    ))
+                else:
+                    out.append(CompiledSource(gates, direct_query(False), actor_gates,
+                                              direct_query(False, plain_prefix)))
+            elif needs_part:
                 part = plan.participants
                 email_gates = (_gate(part.relation, (part.key, part.email), fingerprints),)
                 out.append(CompiledSource(gates, direct_query(True), email_gates, direct_query(False)))

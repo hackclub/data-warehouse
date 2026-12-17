@@ -294,7 +294,16 @@ Each program has one mapping in `ops.timeline_mappings` (history in
 columns and event kinds, and never SQL. Cross-source joins are reviewed
 adapters chosen by name (`macondo_ari_submissions`, `macondo_ari_reviews`,
 `macondo_ari_reviews_with_reviewer`, `macondo_ysws_approvals`,
-`macondo_order_letters`). The document format is in
+`macondo_order_letters`, `macondo_project_grants`, `terra_review_decisions`).
+`macondo_project_grants` adds `created_by_user_id`: the actor of the grant's one
+`enqueue_project_grant` or `reissue_project_grant` audit row, NULL when it is
+the grant's recipient or the ship's owner (Macondo's fallback when it cannot map
+the reviewer). `terra_review_decisions` adds `actor_id`: the reviewer, or for a
+reviewer-less `system` `resubmit` (written only when the shipment's own maker
+reships it) the shipment's maker; other reviewer-less decisions stay NULL. A
+reader who may read the source but not the extra table (`audit_logs`,
+`ysws_shipments`) gets the same events with that actor and its email NULL.
+The document format is in
 `orpheus_engine/timeline/spec.py`; validate one offline with
 `python -m orpheus_engine.timeline validate mapping.json`.
 

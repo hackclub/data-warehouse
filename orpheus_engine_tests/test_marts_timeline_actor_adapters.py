@@ -1,0 +1,331 @@
+"""Actor adapters on a throwaway Postgres: Macondo grant creators and Terra resubmitters.
+
+``macondo_project_grants`` gives grant_created the actor of the grant's one
+enqueue or reissue audit row, never the ship owner Macondo records when it
+cannot map Ari's reviewer. ``terra_review_decisions`` gives a reviewer-less
+``system`` ``resubmit`` decision the shipment's maker, and leaves every other
+reviewer-less decision NULL. A reader who may read the source but not the
+audit log or the shipments still gets every event, with that actor NULL.
+Every reader connects as its own login. Only synthetic rows and example.com
+addresses.
+"""
+
+from __future__ import annotations
+
+from contextlib import closing
+
+import psycopg2
+import pytest
+
+from orpheus_engine.timeline import adapters, compiler, manage, spec
+from orpheus_engine_tests import local_postgres
+from scripts import provision_warehouse_ops_login as provision
+from scripts.provision_warehouse_reader import _scram_sha256_verifier
+from warehouse_ops.schema import OPS_ROLE, QUERY_ROLE
+
+RUN_REF = "runs/2026-12-17-timeline-actor-adapters-test.md@abc1234"
+EVENTS = compiler.VIEW
+
+M1 = "11111111-1111-4111-8111-111111111111"  # Terra maker
+M2 = "22222222-2222-4222-8222-222222222222"  # Terra maker without an address
+RV = "44444444-4444-4444-8444-444444444444"  # Terra reviewer
+S1 = "aaaaaaaa-0000-4000-8000-000000000001"
+S2 = "aaaaaaaa-0000-4000-8000-000000000002"
+S9 = "aaaaaaaa-0000-4000-8000-000000000009"  # no shipment row
+D = {n: f"dddddddd-0000-4000-8000-00000000000{n}" for n in range(1, 8)}
+
+MIRRORS_SQL = f"""
+CREATE SCHEMA base_orchard_macondo;
+CREATE TABLE base_orchard_macondo.users(id text, email text, created_at timestamp);
+CREATE TABLE base_orchard_macondo.ships(id int, user_id text, created_at timestamp);
+CREATE TABLE base_orchard_macondo.project_grants(
+    id int, project_id int, ship_id int, user_id text, sent_by_user_id text, sent_at timestamp,
+    cancelled_by_user_id text, cancelled_at timestamp, created_at timestamp
+);
+CREATE TABLE base_orchard_macondo.audit_logs(
+    id int, actor_id text, action text, entity_type text, entity_id text, created_at timestamp
+);
+INSERT INTO base_orchard_macondo.users VALUES
+    ('maker', 'maker@example.com', '2026-01-01'), ('rev', ' Rev@Example.com ', '2026-01-01'),
+    ('admin', 'admin@example.com', '2026-01-01'), ('other', 'other@example.com', '2026-01-01');
+INSERT INTO base_orchard_macondo.ships VALUES
+    (10, 'maker', '2026-01-02'), (11, 'maker', '2026-01-02');
+INSERT INTO base_orchard_macondo.project_grants VALUES
+    (1, 100, 10, 'maker', 'admin', '2026-01-05', NULL, NULL, '2026-01-03'),
+    (2, 100, 10, 'maker', NULL, NULL, NULL, NULL, '2026-01-03'),
+    (3, 100, 10, 'maker', NULL, NULL, NULL, NULL, '2026-01-04'),
+    (4, 100, 10, 'maker', NULL, NULL, NULL, NULL, '2026-01-04'),
+    (5, 100, 10, 'maker', NULL, NULL, 'admin', '2026-01-06', '2026-01-04'),
+    (6, 100, 11, 'other', NULL, NULL, NULL, NULL, '2026-01-04'),
+    (7, 100, NULL, 'maker', NULL, NULL, NULL, NULL, '2026-01-04');
+INSERT INTO base_orchard_macondo.audit_logs VALUES
+    (1, 'rev', 'enqueue_project_grant', 'project_grant', '1', '2026-01-03'),
+    (2, 'admin', 'send_project_grant', 'project_grant', '1', '2026-01-05'),
+    -- Ari's reviewer mapped to no Macondo user: the audit row names the ship's owner.
+    (3, 'maker', 'enqueue_project_grant', 'project_grant', '2', '2026-01-03'),
+    (4, 'admin', 'reissue_project_grant', 'project_grant', '3', '2026-01-04'),
+    (5, 'rev', 'enqueue_project_grant', 'project_grant', '4', '2026-01-04'),
+    (6, 'admin', 'enqueue_project_grant', 'project_grant', '4', '2026-01-04'),
+    (7, 'admin', 'cancel_project_grant', 'project_grant', '5', '2026-01-06'),
+    (8, 'rev', 'enqueue_project_grant', 'ship', '5', '2026-01-04'),
+    -- The recipient differs from the ship's owner, who is still the fallback.
+    (9, 'maker', 'enqueue_project_grant', 'project_grant', '6', '2026-01-04'),
+    (10, 'rev', 'enqueue_project_grant', 'project_grant', '7', '2026-01-04');
+
+CREATE SCHEMA base_orchard_terra;
+CREATE TABLE base_orchard_terra.users(id uuid, email varchar(200), created_at timestamp);
+CREATE TABLE base_orchard_terra.ysws_shipments(id uuid, user_id uuid, submitted_at timestamp);
+CREATE TABLE base_orchard_terra.review_decisions(
+    id uuid, shipment_id uuid, reviewer_id uuid, queue varchar(40), decision varchar(40),
+    source varchar(40), created_at timestamp
+);
+INSERT INTO base_orchard_terra.users VALUES
+    ('{M1}', 'Maker@Example.com', '2026-01-01'), ('{M2}', NULL, '2026-01-01'),
+    ('{RV}', 'reviewer@example.com', '2026-01-01');
+INSERT INTO base_orchard_terra.ysws_shipments VALUES ('{S1}', '{M1}', '2026-01-02'), ('{S2}', '{M2}', '2026-01-02');
+INSERT INTO base_orchard_terra.review_decisions VALUES
+    ('{D[1]}', '{S1}', '{RV}', 'review', 'changes', 'terra', '2026-01-03'),
+    ('{D[2]}', '{S1}', NULL, 'system', 'resubmit', 'terra', '2026-01-04'),
+    ('{D[3]}', '{S1}', NULL, 'system', 'changes_expired', 'terra', '2026-01-05'),
+    ('{D[4]}', '{S1}', NULL, 'system', 'resubmit', 'telescreen', '2026-01-06'),
+    ('{D[5]}', '{S1}', NULL, 'review', 'resubmit', 'terra', '2026-01-07'),
+    ('{D[6]}', '{S2}', NULL, 'system', 'resubmit', NULL, '2026-01-08'),
+    ('{D[7]}', '{S9}', NULL, 'system', 'resubmit', 'terra', '2026-01-09');
+"""
+
+READERS = ("role_all", "role_no_lookup", "role_no_users", "role_none")
+
+
+def _readers_sql() -> str:
+    lines = []
+    for role in READERS:
+        lines += [f"CREATE ROLE {role} LOGIN",
+                  f"GRANT USAGE ON SCHEMA marts_timeline TO {role}",
+                  f"GRANT SELECT ON {EVENTS} TO {role}"]
+    lines += [
+        "GRANT pg_read_all_data TO role_all",
+        # The source and the participant table, but not the actor lookup tables.
+        "GRANT USAGE ON SCHEMA base_orchard_macondo, base_orchard_terra TO role_no_lookup, role_no_users",
+        "GRANT SELECT ON base_orchard_macondo.project_grants, base_orchard_macondo.users, "
+        "base_orchard_macondo.ships, base_orchard_terra.review_decisions, base_orchard_terra.users "
+        "TO role_no_lookup",
+        # The source and the actor lookup tables, but not the participant table.
+        "GRANT SELECT ON base_orchard_macondo.project_grants, base_orchard_macondo.audit_logs, "
+        "base_orchard_macondo.ships, base_orchard_terra.review_decisions, "
+        "base_orchard_terra.ysws_shipments TO role_no_users",
+    ]
+    return ";\n".join(lines) + ";"
+
+
+class Pg:
+    def __init__(self, server):
+        self.server = server
+
+    def connect(self, user: str = "postgres"):
+        conn = psycopg2.connect(self.server.dsn(user=user))
+        conn.autocommit = True
+        return conn
+
+    def q(self, sql: str, params=None, user: str = "postgres"):
+        with closing(self.connect(user)) as conn, conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall() if cur.description else None
+            if user != "postgres":  # readers: a skipped source raises no error and no notice
+                assert conn.notices == []
+            return rows
+
+    def query_connect(self):
+        return self.connect(QUERY_ROLE)
+
+
+@pytest.fixture(scope="module")
+def pg(tmp_path_factory):
+    if not local_postgres.available():
+        pytest.skip("local PostgreSQL binaries (initdb/pg_ctl) not installed")
+    server = local_postgres.start(tmp_path_factory.mktemp("timelineactorpg"))
+    try:
+        running = Pg(server)
+        running.q(MIRRORS_SQL)
+        running.q(provision.render_setup_sql(_scram_sha256_verifier("unused-trust-auth")))
+        running.q(provision.render_query_setup_sql(_scram_sha256_verifier("unused-trust-auth")))
+        running.q(_readers_sql())
+        yield running
+    finally:
+        server.stop()
+
+
+def _macondo() -> dict:
+    return {
+        "spec_version": 2,
+        "program": "macondo",
+        "participants": {"relation": "base_orchard_macondo.users", "key": "id", "email": "email"},
+        "sources": {
+            "base_orchard_macondo.project_grants": {
+                "adapter": "macondo_project_grants",
+                "entities": {"user_ref": "user_id", "project_ref": "project_id", "refs": {"ship_id": "ship_id"}},
+                "events": {
+                    "grant_created": {"at": "created_at", "actor_ref": "created_by_user_id"},
+                    "grant_sent": {"at": "sent_at", "actor_ref": "sent_by_user_id"},
+                    "grant_cancelled": {"at": "cancelled_at", "actor_ref": "cancelled_by_user_id"},
+                },
+            },
+        },
+    }
+
+
+def _terra() -> dict:
+    return {
+        "spec_version": 2,
+        "program": "terra",
+        "participants": {"relation": "base_orchard_terra.users", "key": "id", "email": "email"},
+        "sources": {
+            "base_orchard_terra.review_decisions": {
+                "adapter": "terra_review_decisions",
+                "entities": {"actor_ref": "actor_id", "refs": {"ship_id": "shipment_id"}},
+                "events": {"review_decided": {
+                    "at": "created_at",
+                    "summary": {"outcome": {"column": "decision",
+                                            "values": ["changes", "resubmit", "changes_expired"]}},
+                }},
+            },
+        },
+    }
+
+
+def _apply(pg: Pg, doc: dict, **kwargs):
+    with closing(pg.connect(OPS_ROLE)) as conn:
+        return manage.apply(conn, doc, ops_run_ref=RUN_REF, applied_by="test", reason="test",
+                            connect_query=pg.query_connect, **kwargs)
+
+
+@pytest.fixture(scope="module")
+def applied(pg):
+    results = {"macondo": _apply(pg, _macondo()), "terra": _apply(pg, _terra())}
+    assert all(r["applied"] for r in results.values())
+    return results
+
+
+def _rows(pg: Pg, user: str, program: str, kind: str | None = None) -> dict[str, tuple]:
+    sql = f"SELECT event_id, actor_ref, email FROM {EVENTS} WHERE program = %s"
+    params: list = [program]
+    if kind:
+        sql += " AND kind = %s"
+        params.append(kind)
+    return {r[0]: (r[1], r[2]) for r in pg.q(sql, params, user=user)}
+
+
+def _events_for(pg: Pg, user: str, program: str) -> dict[str, tuple]:
+    rows = pg.q("SELECT event_id, actor_ref, email FROM marts_timeline.events_for(%s)", [program], user=user)
+    return {r[0]: (r[1], r[2]) for r in rows}
+
+
+# No database
+
+
+def test_mappings_plan_and_keep_their_source_tables():
+    grants = spec.plan(_macondo()).sources[0]
+    decisions = spec.plan(_terra()).sources[0]
+    assert (grants.schema, grants.table, grants.key) == ("base_orchard_macondo", "project_grants", "id")
+    assert (decisions.schema, decisions.table, decisions.key) == ("base_orchard_terra", "review_decisions", "id")
+
+
+def test_adapters_with_a_plain_variant_read_a_subset():
+    for name in ("macondo_project_grants", "terra_review_decisions"):
+        adapter = adapters.ADAPTERS[name]
+        assert adapter.plain_sql and f"{name} AS (" in adapter.plain_sql
+        assert set(adapter.plain_requires) < set(adapter.requires)
+    with pytest.raises(ValueError, match="beyond requires"):
+        adapters._register(adapters.Adapter(
+            name="bad", program="demo", source="base_x.t", sql="", requires={"base_x.t": {"id": ("text",)}},
+            plain_sql="", plain_requires={"base_x.u": {"id": ("text",)}}))
+    with pytest.raises(ValueError, match="go together"):
+        adapters._register(adapters.Adapter(
+            name="bad", program="demo", source="base_x.t", sql="", requires={}, plain_sql=""))
+    assert "bad" not in adapters.ADAPTERS
+
+
+def test_actor_lookup_tables_gate_only_the_actor(pg, applied):
+    (fps,) = pg.q("SELECT schema_fingerprints FROM ops.timeline_mappings WHERE program = 'macondo'")[0]
+    (grants,) = compiler.compile_plan(spec.plan(_macondo()), fps)
+    assert all("audit_logs" not in g for g in grants.gates)
+    assert any("audit_logs" in g for g in grants.email_gates)
+    assert "audit_logs" not in grants.plain and "LATERAL" not in grants.plain
+    assert "audit_logs" in grants.query
+
+
+# Reading the timeline
+
+
+def test_grant_created_names_the_enqueue_or_reissue_actor(pg, applied):
+    assert applied["macondo"]["counts"]["grant_created"]["after_with_email"] == 3
+    view = _rows(pg, "role_all", "macondo", "grant_created")
+    assert view == {
+        "macondo:grant_created:1": ("rev", "rev@example.com"),
+        "macondo:grant_created:2": (None, None),  # the ship-owner fallback
+        "macondo:grant_created:3": ("admin", "admin@example.com"),  # reissue
+        "macondo:grant_created:4": (None, None),  # two candidate rows
+        "macondo:grant_created:5": (None, None),  # only a ship-level row
+        "macondo:grant_created:6": (None, None),  # the ship's owner, not the recipient
+        "macondo:grant_created:7": ("rev", "rev@example.com"),  # no ship to check against
+    }
+    assert {k: v for k, v in _events_for(pg, "role_all", "macondo").items() if ":grant_created:" in k} == view
+
+
+def test_other_grant_events_keep_their_own_actor(pg, applied):
+    assert _rows(pg, "role_all", "macondo", "grant_sent") == {"macondo:grant_sent:1": ("admin", "admin@example.com")}
+    assert _rows(pg, "role_all", "macondo", "grant_cancelled") == {
+        "macondo:grant_cancelled:5": ("admin", "admin@example.com")}
+
+
+def test_only_a_system_resubmit_names_the_maker(pg, applied):
+    view = _rows(pg, "role_all", "terra")
+    assert view == {
+        f"terra:review_decided:{D[1]}": (RV, "reviewer@example.com"),
+        f"terra:review_decided:{D[2]}": (M1, "maker@example.com"),
+        f"terra:review_decided:{D[3]}": (None, None),  # automated expiry
+        f"terra:review_decided:{D[4]}": (None, None),  # not written by Terra itself
+        f"terra:review_decided:{D[5]}": (None, None),  # not the system queue
+        f"terra:review_decided:{D[6]}": (M2, None),  # the maker has no address
+        f"terra:review_decided:{D[7]}": (None, None),  # no shipment row
+    }
+    assert _events_for(pg, "role_all", "terra") == view
+
+
+@pytest.mark.parametrize("read", [_rows, _events_for])
+def test_reader_without_the_lookup_tables_keeps_every_event(pg, applied, read):
+    grants = {k: v for k, v in read(pg, "role_no_lookup", "macondo").items()}
+    assert grants["macondo:grant_created:1"] == (None, None)
+    assert grants["macondo:grant_sent:1"] == ("admin", "admin@example.com")
+    assert len(grants) == 9
+    decisions = read(pg, "role_no_lookup", "terra")
+    assert decisions[f"terra:review_decided:{D[1]}"] == (RV, "reviewer@example.com")
+    assert decisions[f"terra:review_decided:{D[2]}"] == (None, None)
+    assert len(decisions) == 7
+
+
+@pytest.mark.parametrize("read", [_rows, _events_for])
+def test_reader_without_the_participant_table_gets_actors_without_emails(pg, applied, read):
+    grants = read(pg, "role_no_users", "macondo")
+    assert grants["macondo:grant_created:1"] == ("rev", None)
+    assert grants["macondo:grant_created:2"] == (None, None)
+    assert len(grants) == 9
+    decisions = read(pg, "role_no_users", "terra")
+    assert decisions[f"terra:review_decided:{D[2]}"] == (M1, None)
+    assert len(decisions) == 7
+
+
+@pytest.mark.parametrize("read", [_rows, _events_for])
+def test_reader_without_the_source_sees_nothing(pg, applied, read):
+    assert read(pg, "role_none", "macondo") == {}
+    assert read(pg, "role_none", "terra") == {}
+
+
+def test_a_changed_audit_log_drops_actors_not_events(pg, applied):
+    pg.q("ALTER TABLE base_orchard_macondo.audit_logs RENAME COLUMN actor_id TO actor")
+    try:
+        grants = _rows(pg, "role_all", "macondo")
+        assert len(grants) == 9
+        assert grants["macondo:grant_created:1"] == (None, None)
+        assert grants["macondo:grant_sent:1"] == ("admin", "admin@example.com")
+    finally:
+        pg.q("ALTER TABLE base_orchard_macondo.audit_logs RENAME COLUMN actor TO actor_id")

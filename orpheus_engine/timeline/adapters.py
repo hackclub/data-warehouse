@@ -16,7 +16,12 @@ Each adapter declares
   skips the adapter's events unless the caller can read all of them and each
   column still has the type recorded when the mapping was applied;
 * ``outputs``: each output column and the ``schema.table.column`` it passes
-  through, so its type is the source column's.
+  through, so its type is the source column's;
+* optionally ``plain_sql`` and ``plain_requires``: the same rows and columns
+  from fewer tables, with the actor columns that need the other tables NULL.
+  A reader who may read ``plain_requires`` but not every table in
+  ``requires`` gets these rows (actor and email NULL) instead of none, so an
+  actor lookup never hides an event.
 
 The SQL is the Macondo experiment's ``adapters.sql``, split so each adapter
 stands alone (``experiments/one_off_timeline/adapters.sql``).
@@ -59,9 +64,11 @@ class Adapter:
     sql: str
     requires: dict[str, dict[str, tuple[str, ...]]]
     outputs: dict[str, str] = field(default_factory=dict)
+    plain_sql: str | None = None
+    plain_requires: dict[str, dict[str, tuple[str, ...]]] | None = None
 
 
-_SHIPS = """ships AS (
+_SHIPS ="""ships AS (
     SELECT id, created_at, user_id, project_id, ari_submission_id, airtable_record_id
     FROM base_orchard_macondo.ships
 ), unique_ari_links AS (
@@ -87,6 +94,13 @@ ADAPTERS: dict[str, Adapter] = {}
 
 
 def _register(adapter: Adapter) -> None:
+    if (adapter.plain_sql is None) != (adapter.plain_requires is None):
+        raise ValueError(f"{adapter.name}: plain_sql and plain_requires go together")
+    for relation, cols in (adapter.plain_requires or {}).items():
+        # The plain query reads a subset of what the full one reads, so the
+        # fingerprints recorded for the full one type its columns.
+        if not set(cols) <= set(adapter.requires.get(relation, {})):
+            raise ValueError(f"{adapter.name}: plain_requires reads {relation} beyond requires")
     ADAPTERS[adapter.name] = adapter
 
 
@@ -241,6 +255,117 @@ _register(Adapter(
         "user_id": "base_orchard_macondo.shop_orders.user_id",
         "order_id": "base_orchard_macondo.shop_orders.id",
     },
+))
+
+_GRANT_COLUMNS = ("id", "created_at", "sent_at", "sent_by_user_id", "cancelled_at",
+                  "cancelled_by_user_id", "user_id", "project_id", "ship_id")
+_GRANTS_REQUIRES = {
+    "base_orchard_macondo.project_grants": {
+        "id": KEYLIKE, "created_at": (TIMESTAMP, TIMESTAMPTZ), "sent_at": (TIMESTAMP, TIMESTAMPTZ),
+        "sent_by_user_id": KEYLIKE, "cancelled_at": (TIMESTAMP, TIMESTAMPTZ),
+        "cancelled_by_user_id": KEYLIKE, "user_id": KEYLIKE, "project_id": KEYLIKE, "ship_id": KEYLIKE,
+    },
+}
+
+# grant_created's actor is the actor Macondo's audit log records for the action
+# that created the grant: enqueue_project_grant (written when a ship approval
+# queues it; server/lib/finalize-ship-approval.ts) or reissue_project_grant (an
+# admin's reissue; server/api/internal/grants/[id]/reissue.post.ts). Only a
+# grant with exactly one such row gets an actor. audit_logs.actor_id is NOT
+# NULL, so when Ari's reviewer maps to no Macondo user, ari-inbound.ts records
+# the ship's owner instead: an actor equal to the grant's recipient or the
+# ship's owner is that fallback, not who acted, and stays NULL.
+_register(Adapter(
+    name="macondo_project_grants",
+    program="macondo",
+    source="base_orchard_macondo.project_grants",
+    sql=f"""WITH grant_creators AS (
+    SELECT l.entity_id, (array_agg(l.actor_id))[1] AS actor_id
+    FROM base_orchard_macondo.audit_logs l
+    WHERE l.entity_type = 'project_grant'
+      AND l.action IN ('enqueue_project_grant', 'reissue_project_grant')
+    GROUP BY l.entity_id HAVING count(*) = 1
+), macondo_project_grants AS (
+    SELECT {", ".join("g." + c for c in _GRANT_COLUMNS)},
+           CASE WHEN c.actor_id IS NOT NULL
+                 AND c.actor_id::text IS DISTINCT FROM g.user_id::text
+                 AND c.actor_id::text IS DISTINCT FROM s.user_id::text
+                THEN c.actor_id END AS created_by_user_id
+    FROM base_orchard_macondo.project_grants g
+    LEFT JOIN grant_creators c ON c.entity_id::text = g.id::text
+    LEFT JOIN (
+        SELECT id, (array_agg(user_id))[1] AS user_id
+        FROM base_orchard_macondo.ships GROUP BY id HAVING count(*) = 1
+    ) s ON s.id = g.ship_id
+)""",
+    requires={
+        **_GRANTS_REQUIRES,
+        "base_orchard_macondo.audit_logs": {
+            # text, as the plain query's NULL::text stands in for it
+            "entity_type": (TEXT,), "entity_id": KEYLIKE, "action": (TEXT,), "actor_id": (TEXT,),
+        },
+        "base_orchard_macondo.ships": {"id": KEYLIKE, "user_id": KEYLIKE},
+    },
+    outputs={
+        **{c: f"base_orchard_macondo.project_grants.{c}" for c in _GRANT_COLUMNS},
+        "created_by_user_id": "base_orchard_macondo.audit_logs.actor_id",
+    },
+    plain_sql=f"""WITH macondo_project_grants AS (
+    SELECT {", ".join("g." + c for c in _GRANT_COLUMNS)}, NULL::text AS created_by_user_id
+    FROM base_orchard_macondo.project_grants g
+)""",
+    plain_requires=_GRANTS_REQUIRES,
+))
+
+_DECISIONS_REQUIRES = {
+    "base_orchard_terra.review_decisions": {
+        "id": KEYLIKE, "shipment_id": KEYLIKE, "reviewer_id": KEYLIKE, "decision": (TEXT,),
+        "created_at": (TIMESTAMP, TIMESTAMPTZ),
+    },
+}
+
+# A review decision's actor is its reviewer. Terra writes a reviewer-less
+# 'system' 'resubmit' decision only in reshipShipment
+# (packages/api/src/routes/ysws-projects.ts), which first checks that the
+# shipment belongs to the signed-in caller: that row's actor is the shipment's
+# maker. Every other reviewer-less decision (changes_expired, send_admin,
+# hackatime_ban, ...) is automated or unlogged and keeps a NULL actor.
+_register(Adapter(
+    name="terra_review_decisions",
+    program="terra",
+    source="base_orchard_terra.review_decisions",
+    sql="""WITH terra_review_decisions AS (
+    SELECT d.id, d.created_at, d.decision, d.shipment_id, d.reviewer_id,
+           coalesce(d.reviewer_id,
+                    CASE WHEN d.queue = 'system' AND d.decision = 'resubmit'
+                              AND coalesce(d.source, 'terra') = 'terra'
+                         THEN s.user_id END) AS actor_id
+    FROM base_orchard_terra.review_decisions d
+    LEFT JOIN (
+        SELECT id, (array_agg(user_id))[1] AS user_id
+        FROM base_orchard_terra.ysws_shipments GROUP BY id HAVING count(*) = 1
+    ) s ON s.id = d.shipment_id
+)""",
+    requires={
+        "base_orchard_terra.review_decisions": {
+            **_DECISIONS_REQUIRES["base_orchard_terra.review_decisions"],
+            "queue": (TEXT,), "source": (TEXT,),
+        },
+        "base_orchard_terra.ysws_shipments": {"id": KEYLIKE, "user_id": KEYLIKE},
+    },
+    outputs={
+        "id": "base_orchard_terra.review_decisions.id",
+        "created_at": "base_orchard_terra.review_decisions.created_at",
+        "decision": "base_orchard_terra.review_decisions.decision",
+        "shipment_id": "base_orchard_terra.review_decisions.shipment_id",
+        "reviewer_id": "base_orchard_terra.review_decisions.reviewer_id",
+        "actor_id": "base_orchard_terra.review_decisions.reviewer_id",
+    },
+    plain_sql="""WITH terra_review_decisions AS (
+    SELECT d.id, d.created_at, d.decision, d.shipment_id, d.reviewer_id, d.reviewer_id AS actor_id
+    FROM base_orchard_terra.review_decisions d
+)""",
+    plain_requires=_DECISIONS_REQUIRES,
 ))
 
 # The experiment's adapter names (compile.py ADAPTERS) and the names here.
