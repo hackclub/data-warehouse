@@ -23,8 +23,10 @@ Each adapter declares
   ``requires`` gets these rows (actor and email NULL) instead of none, so an
   actor lookup never hides an event.
 
-The SQL is the Macondo experiment's ``adapters.sql``, split so each adapter
-stands alone (``experiments/one_off_timeline/adapters.sql``).
+The Ari, YSWS and letter adapters' SQL is the Macondo experiment's
+``adapters.sql``, split so each adapter stands alone
+(``experiments/one_off_timeline/adapters.sql``); the actor adapters after them
+(``macondo_project_grants``, ``terra_review_decisions``) are new here.
 """
 
 from __future__ import annotations
@@ -68,7 +70,7 @@ class Adapter:
     plain_requires: dict[str, dict[str, tuple[str, ...]]] | None = None
 
 
-_SHIPS ="""ships AS (
+_SHIPS = """ships AS (
     SELECT id, created_at, user_id, project_id, ari_submission_id, airtable_record_id
     FROM base_orchard_macondo.ships
 ), unique_ari_links AS (
