@@ -61,6 +61,11 @@ PROJECT_CASES: dict[str, dict] = {
     "recCityIsTheState": {"city": "New York", "state_province": "NY", "state": "ny"},
     # M2: emails.
     "recEmailInDescription": {"description": "Contact me: sam.sample@mail.example for the demo"},
+    # L1: a contact handle with no local part (Bluesky, Mastodon), after a space or a quote.
+    "recHandleInDescription": {"description": "Follow me @samsample.social for updates"},
+    "recBskyHandleInDescription": {"description": 'A robot game (DMs: "@samsample.bsky.social")'},
+    # Not withheld: an "@" with no dotted name after it.
+    "recAtWithoutDomainInDescription": {"description": "Ping @sam on Slack, built with @types/node"},
     "recEmailInGithub": {"github_username": "sam@mail.example"},
     "recEmailInFirstName": {"first_name": "sam@mail.example"},
     "recEmailInLastName": {"last_name": "Sample sam@mail.example"},
@@ -84,7 +89,7 @@ PROJECT_CASES: dict[str, dict] = {
     "recNotALink": {"playable_url": "see readme"},
 }
 
-LEAK_STRINGS = ("mail.example", "sample avenue", "sample-avenue", "05401", "builtville", "example lane",
+LEAK_STRINGS = ("mail.example", "samsample.", "sample avenue", "sample-avenue", "05401", "builtville", "example lane",
                 "box 12", "atlantis", "kanata", "bengaluru", "musterstadt", "k1a", "560001")
 
 
@@ -168,7 +173,7 @@ def test_every_text_column_people_type_is_guarded():
     assert guards["state"] == guards["country"] == guards["country_code"] == "location"
     assert guards["first_name"] == guards["last_name"] == "name"
     assert guards["playable_url"] == guards["code_url"] == "url"
-    assert guards["github_username"] == "handle" and guards["description"] == "text"
+    assert guards["github_username"] == "handle" and guards["description"] == "prose"
     assert projects.own is not None and projects.lookups
     beats = RELATIONS["hackatime_heartbeats"]
     assert {c.name for c in beats.columns if c.guard} == {"project", "dependencies", "ai_session"}
@@ -189,6 +194,14 @@ def test_guard_sql_has_no_placeholder_characters():
     for relation in SCOPE.relations:
         assert "%" not in relation.select_sql()
         assert "%" not in ls.leak_scan_sql(relation)[0]
+
+
+def test_the_leak_scan_checks_contact_handles_where_the_guard_withholds_them():
+    def handle_labels(name):
+        return {label for label in ls.leak_scan_sql(RELATIONS[name])[1] if label.endswith(":contact_handle")}
+    assert handle_labels("ysws_approved_projects") == {"description:contact_handle"}
+    # Package names in heartbeats ("@scope.name/pkg") are not contact handles.
+    assert handle_labels("hackatime_heartbeats") == set()
 
 
 # --- Real Postgres: M1, location -------------------------------------------------------------
@@ -244,6 +257,8 @@ def test_feedback_is_not_in_the_scope(guarded):
 
 @pytest.mark.parametrize("record_id, column", [
     ("recEmailInDescription", "description"),
+    ("recHandleInDescription", "description"),
+    ("recBskyHandleInDescription", "description"),
     ("recEmailInGithub", "github_username"),
     ("recEmailInFirstName", "first_name"),
     ("recEmailInLastName", "last_name"),
@@ -282,6 +297,19 @@ def test_clean_values_and_github_links_are_kept(guarded):
                                "https://code.example/sam/robots", "sam-sample")
     assert got["recGithubUrl"][-1] == "sam-sample"
     assert got["recGithubAt"][-1] == "sam-sample"
+    assert got["recAtWithoutDomainInDescription"][2] == "Ping @sam on Slack, built with @types/node"
+
+
+def test_no_contact_handle_in_a_description(guarded):
+    # Post-activation check L1: the exact query, over the view, finds nothing, while the
+    # source holds three handles (one inside an email).
+    pattern = "'@[[:alnum:]-]+[.][[:alpha:]]{2,}'"
+    [(shown,)] = guarded.as_role(
+        f"SELECT count(*) FROM {SCHEMA}.ysws_approved_projects WHERE description ~ {pattern}"
+    )
+    [(source,)] = guarded.wh.query(f"SELECT count(*) FROM {PROJECTS} WHERE description ~ {pattern}",
+                                   user=OWNER_ROLE)
+    assert (shown, source) == (0, 3)
 
 
 def test_nothing_private_comes_back_from_any_view(guarded):

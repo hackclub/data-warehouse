@@ -115,6 +115,11 @@ def lock_key() -> int:
 
 # An email-shaped string anywhere in the value.
 EMAIL_PATTERN = r"[[:alnum:]._+-]+@[[:alnum:]-]+(\.[[:alnum:]-]+)*\.[[:alpha:]]{2,}"
+# A contact handle: "@" and a dotted name with no local part before it, as people
+# write a Bluesky or Mastodon account ("@name.bsky.social", "reach me @sam.dev").
+# Every email holds one too. Only "prose" columns are checked: a package name in a
+# heartbeat ("@types/node") has a slash, but "@scope.name/pkg" is a real package.
+CONTACT_HANDLE_PATTERN = r"@[[:alnum:]-]+[.][[:alpha:]]{2,}"
 # A street address: a house number, up to three words, a street type; a PO box; or a
 # German-style "<street>straße 12". Matched case-insensitively (~*).
 STREET_PATTERN = (
@@ -133,11 +138,12 @@ TRIVIAL_CITY_KEYS = ("city", "home", "n a", "na", "none", "null", "test", "unkno
 
 # Column.guard: what a value must not look like.
 #   "text"     no email, no street address
+#   "prose"    "text", and no contact handle (CONTACT_HANDLE_PATTERN): free-form descriptions
 #   "name"     no digit, no "@" (no email, no house number, no postal code)
 #   "handle"   a GitHub username (HANDLE_PATTERN)
 #   "url"      a link (URL_PATTERN): no spaces, no "@"
 #   "location" no digit and no "@": allowlisted names (geo_allowlists) only
-GUARDS = ("", "text", "name", "handle", "url", "location")
+GUARDS = ("", "text", "prose", "name", "handle", "url", "location")
 OWN_PREFIX = "_own_"
 
 
@@ -259,6 +265,11 @@ def email_sql(value: str) -> str:
     return f"(strpos({value}, '@') > 0 AND {value} ~ {_sql_str(EMAIL_PATTERN)})"
 
 
+def contact_handle_sql(value: str) -> str:
+    """``value`` holds a contact handle (CONTACT_HANDLE_PATTERN); ``strpos`` first, as in ``email_sql``."""
+    return f"(strpos({value}, '@') > 0 AND {value} ~ {_sql_str(CONTACT_HANDLE_PATTERN)})"
+
+
 def street_sql(value: str) -> str:
     """``value`` holds a street address. Every STREET_PATTERN branch needs a digit,
     so the cheap digit test first skips the costly expression for most values."""
@@ -269,6 +280,8 @@ def guard_conditions(value: str, guard: str) -> list[str]:
     """SQL conditions under which a guarded value is withheld (each NULL for a NULL value)."""
     if guard == "text":
         return [email_sql(value), street_sql(value)]
+    if guard == "prose":
+        return [email_sql(value), contact_handle_sql(value), street_sql(value)]
     if guard in ("name", "location"):
         return [f"{value} ~ '[0-9@]'"]
     if guard == "handle":
@@ -464,6 +477,10 @@ GITHUB_HANDLE_SQL = (
     r"'^(https?://)?(www\.)?github\.com/|^@', '', 'i'), '/+$', '')"
 )
 WITHHELD_NOTE = " NULL when it looked like contact details (an email, a street address) or the person's own address."
+PROSE_WITHHELD_NOTE = (
+    " NULL when it looked like contact details (an email, an \"@name.domain\" handle, a street "
+    "address) or the person's own address."
+)
 HEARTBEAT_WITHHELD_NOTE = (
     " NULL when it held an email or a street address (the rest of the heartbeat is kept)."
 )
@@ -631,7 +648,7 @@ def _ai_education_research() -> LimitedScope:
             ), "location", subdivision_sql(project_country, ["src.state_province", "src.state"])),
             _t("country", COUNTRY_COMMENT, "location", country_name_sql(project_country)),
             _t("country_code", COUNTRY_CODE_COMMENT, "location", project_country, own_check=False),
-            _t("description", "Project description." + WITHHELD_NOTE),
+            _t("description", "Project description." + PROSE_WITHHELD_NOTE, "prose"),
             _t("playable_url", "Demo URL." + WITHHELD_NOTE, "url"),
             _t("code_url", "Code repository URL." + WITHHELD_NOTE, "url"),
             _t("github_username", (
@@ -700,6 +717,7 @@ def must_be_clean(relation: Relation, label: str) -> bool:
 def leak_scan_sql(relation: Relation, *, extra_where: str = "") -> tuple[str, list[str]]:
     """One query counting, over the relation's *projected* values, rows that show
     what a scope must not: per text column, email-shaped values, street addresses,
+    contact handles in a "prose" column,
     digits in a location column, and the row's own address, postal code or city.
 
     Returns the SQL (``SELECT count(*) AS rows, count(*) FILTER (...) ...``) and the
@@ -718,6 +736,8 @@ def leak_scan_sql(relation: Relation, *, extra_where: str = "") -> tuple[str, li
         value = f"v.{c.name}"
         checks.append((f"{c.name}:email", email_sql(value)))
         checks.append((f"{c.name}:street", street_sql(value)))
+        if c.guard == "prose":
+            checks.append((f"{c.name}:contact_handle", contact_handle_sql(value)))
         if c.guard == "location" or LOCATION_NAME_RE.search(c.name):
             checks.append((f"{c.name}:digit", f"{value} ~ '[0-9@]'"))
         if relation.own is not None:
