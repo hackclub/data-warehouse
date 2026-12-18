@@ -10,6 +10,7 @@ dependencies = [
     "mcp>=1.0.0,<2",
     "psycopg[binary]>=3.1.0",
     "psycopg-pool>=3.1.0",
+    "pglast>=7.0,<8",
     "uvicorn>=0.30.0",
     "starlette>=0.38.0",
     "sse-starlette>=2.0.0",

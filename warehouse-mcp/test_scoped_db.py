@@ -11,7 +11,7 @@ It needs the repo-root environment (psycopg2, dagster) and warehouse-mcp's own
 packages, so run it from the repo root:
 
     uv run --frozen --extra dev --with 'psycopg[binary]==3.3.4' --with psycopg-pool==3.3.1 \\
-        --with mcp==1.30.0 pytest warehouse-mcp/test_scoped_db.py
+        --with mcp==1.30.0 --with pglast==7.25 pytest warehouse-mcp/test_scoped_db.py
 
 Every address is made up.
 """

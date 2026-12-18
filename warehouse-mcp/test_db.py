@@ -4,7 +4,7 @@ Run it from the repo root. It needs the root environment for the login's real SQ
 the tool's psycopg, so a plain root `pytest` skips this file:
 
     uv run --extra dev --with 'psycopg[binary]==3.3.4' --with psycopg-pool==3.3.1 \
-        pytest warehouse-mcp/test_db.py
+        --with pglast==7.25 pytest warehouse-mcp/test_db.py
 
 The versions are the ones in warehouse-mcp/uv.lock. The Dockerfile copies named files,
 so this file never ships.

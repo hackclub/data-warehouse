@@ -17,6 +17,8 @@ from psycopg import sql as pgsql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
+import pglast
+from pglast import ast as pg_ast, enums as pg_enums, visitors as pg_visitors
 
 from discovery import (
     CATALOG_SCHEMAS, DLT_COLUMNS, LAYER_PREFIXES, MATCH_DESCRIPTION, SchemaEntry, search_terms,
@@ -690,15 +692,10 @@ def leading_statement_keyword(sql: str) -> Optional[str]:
 # reads. These checks add what privileges cannot: no session or role change, no
 # SQL run from text, no catalog reads (the catalog is readable by every role and
 # names every schema), and a reference to a schema outside the scope reads the
-# same as one that does not exist. Every check depends only on the query text,
-# never on what exists, so the guard itself answers no question about the catalog.
+# same as one that does not exist. Every check depends only on the query's real
+# PostgreSQL parse tree (via libpg_query / pglast), never on what exists, so
+# the guard itself answers no question about the catalog.
 
-SCOPED_STATEMENTS = frozenset({'select', 'with', 'values', 'table'})
-# Unquoted, these are commands, wherever they appear. Quote a column of that name.
-SCOPED_FORBIDDEN_WORDS = frozenset({
-    'set', 'reset', 'show', 'do', 'copy', 'explain', 'listen', 'notify', 'load',
-    'discard', 'call', 'prepare', 'execute', 'deallocate', 'declare',
-})
 # Object-identifier types: a cast turns a name into an OID or back without a
 # privilege check, and so does a cast to the type's array (_regclass, ...).
 _OBJECT_IDENTIFIER_TYPES = (
@@ -762,349 +759,13 @@ def _scoped_schema_shaped(name: str) -> bool:
     return bool(SCOPED_SCHEMA_SHAPED.search(name)) or name in SCOPED_CATALOG_UNPREFIXED_SCHEMAS
 
 
-# Unquoted SQL keywords that can precede "(" without being a function call.
-SCOPED_NON_CALL_KEYWORDS = frozenset({
-    'all', 'and', 'any', 'array', 'as', 'at', 'between', 'by', 'case', 'check',
-    'collate', 'constraint', 'cube', 'default', 'distinct', 'else', 'escape',
-    'except', 'exclude', 'exists', 'false', 'fetch', 'filter', 'for', 'foreign',
-    'from', 'group', 'groups', 'having', 'ilike', 'in', 'index', 'intersect',
-    'into', 'is', 'join', 'lateral', 'like', 'limit', 'not', 'null', 'nulls',
-    'of', 'offset', 'on', 'only', 'or', 'order', 'ordinality', 'over',
-    'partition', 'primary', 'range', 'recursive', 'references', 'returning',
-    'returns', 'rollup', 'row', 'rows', 'select', 'set', 'sets', 'similar',
-    'some', 'table', 'then', 'true', 'union', 'unique', 'using', 'values',
-    'variadic', 'when', 'where', 'window', 'with', 'within', 'zone',
-})
-# Standard SQL data types that accept a parenthesized type modifier (e.g. ::varchar(255)).
-SCOPED_TYPE_MODIFIER_NAMES = frozenset({
-    'bit', 'bpchar', 'char', 'character', 'decimal', 'float', 'interval',
-    'numeric', 'time', 'timestamp', 'timestamptz', 'timetz', 'varbit', 'varchar',
-})
 # Built-in TABLESAMPLE sampling methods (not user functions).
 SCOPED_TABLESAMPLE_METHODS = frozenset({'system', 'bernoulli'})
-_FROM_END_KEYWORDS = frozenset({
-    'where', 'group', 'having', 'window', 'union', 'intersect', 'except',
-    'order', 'limit', 'offset', 'fetch', 'for',
+# SQLValueFunction ops that expose the current database/schema name (matching PG_CATALOG_EXCLUDED_FUNCTIONS).
+_SCOPED_FORBIDDEN_SQL_VALUE_OPS = frozenset({
+    pg_enums.SQLValueFunctionOp.SVFOP_CURRENT_CATALOG,
+    pg_enums.SQLValueFunctionOp.SVFOP_CURRENT_SCHEMA,
 })
-# Words after a FROM item that are never a bare alias (JOIN sequences are matched by _consume_join_start).
-_FROM_NON_ALIAS_KEYWORDS = _FROM_END_KEYWORDS | frozenset({
-    'join', 'inner', 'left', 'right', 'full', 'cross', 'natural', 'lateral', 'only',
-    'on', 'using', 'as', 'tablesample', 'with', 'ordinality',
-})
-# Unquoted SQL reserved/expression keywords that cannot be a table name in a FROM item.
-_FROM_RESERVED_TABLE_KEYWORDS = _FROM_NON_ALIAS_KEYWORDS | frozenset({
-    'all', 'and', 'any', 'array', 'between', 'both', 'case', 'cast', 'default',
-    'distinct', 'else', 'end', 'exists', 'false', 'from', 'ilike', 'in', 'into',
-    'is', 'leading', 'like', 'not', 'null', 'or', 'placing', 'row', 'rows',
-    'select', 'similar', 'some', 'symmetric', 'then', 'to', 'trailing', 'true',
-    'values', 'when',
-})
-
-
-def _is_distinct_from(tokens: list, from_idx: int) -> bool:
-    """True when ``FROM`` at ``from_idx`` is part of ``IS [NOT] DISTINCT FROM``."""
-    if from_idx >= 2 and tokens[from_idx - 2:from_idx] == [('word', 'is'), ('word', 'distinct')]:
-        return True
-    if from_idx >= 3 and tokens[from_idx - 3:from_idx] == [('word', 'is'), ('word', 'not'), ('word', 'distinct')]:
-        return True
-    return False
-
-
-def _consume_join_start(tokens: list, i: int) -> Optional[int]:
-    """If ``tokens[i:]`` begins an actual JOIN keyword sequence, return the index after ``JOIN``.
-
-    Matches ``JOIN``, ``(INNER|CROSS) JOIN``, ``(LEFT|RIGHT|FULL) [OUTER] JOIN``,
-    and ``NATURAL [INNER|LEFT|RIGHT|FULL] [OUTER] JOIN``. Never matches bare
-    ``left(...)`` / ``right(...)`` function calls inside a JOIN ``ON`` expression.
-    """
-    n = len(tokens)
-    j = i
-    if j < n and tokens[j] == ('word', 'natural'):
-        j += 1
-    if j < n and tokens[j][0] == 'word' and tokens[j][1] in ('inner', 'cross'):
-        j += 1
-    elif j < n and tokens[j][0] == 'word' and tokens[j][1] in ('left', 'right', 'full'):
-        j += 1
-        if j < n and tokens[j] == ('word', 'outer'):
-            j += 1
-    if j < n and tokens[j] == ('word', 'join'):
-        return j + 1
-    return None
-
-
-def _matching_paren(tokens: list, open_idx: int) -> Optional[int]:
-    """Index of the ')' matching '(' at ``open_idx``, or None if unbalanced."""
-    depth = 0
-    for j in range(open_idx, len(tokens)):
-        kind, text = tokens[j]
-        if kind == 'punct' and text == '(':
-            depth += 1
-        elif kind == 'punct' and text == ')':
-            depth -= 1
-            if depth == 0:
-                return j
-    return None
-
-
-def _is_ident_list_parens(tokens: list, open_idx: int) -> Optional[int]:
-    """If ``tokens[open_idx]`` is ``(ident, ident, ...)``, return the closing ')' index, else None."""
-    if open_idx >= len(tokens) or tokens[open_idx] != ('punct', '('):
-        return None
-    j = open_idx + 1
-    expect_ident = True
-    count = 0
-    while j < len(tokens):
-        kind, text = tokens[j]
-        if kind == 'punct' and text == ')':
-            return j if (count > 0 and not expect_ident) else None
-        if expect_ident:
-            if kind not in ('word', 'quoted'):
-                return None
-            count += 1
-            expect_ident = False
-        else:
-            if (kind, text) != ('punct', ','):
-                return None
-            expect_ident = True
-        j += 1
-    return None
-
-
-def _cte_header_indices(tokens: list, offset: int = 0) -> set[int]:
-    """Exact token indices of CTE names that have a column list: ``WITH [RECURSIVE] name(a, b) AS (...)``.
-
-    Matches only real CTE headers after ``WITH``/``RECURSIVE`` or a comma between CTEs,
-    never a function call with a column definition list like ``FROM f('x') AS (t text)``.
-    """
-    headers: set[int] = set()
-    n = len(tokens)
-    i = 0
-    while i < n:
-        if tokens[i] != ('word', 'with'):
-            i += 1
-            continue
-        if i > 0 and tokens[i - 1][0] == 'word' and tokens[i - 1][1] in ('time', 'timestamp', 'without'):
-            i += 1
-            continue
-        j = i + 1
-        if j < n and tokens[j] == ('word', 'recursive'):
-            j += 1
-        if j >= n or tokens[j][0] not in ('word', 'quoted'):
-            i += 1
-            continue
-        while j < n:
-            if tokens[j][0] not in ('word', 'quoted'):
-                break
-            name_idx = j
-            j += 1
-            has_cols = False
-            if j < n and tokens[j] == ('punct', '('):
-                close_cols = _matching_paren(tokens, j)
-                if close_cols is None:
-                    break
-                has_cols = True
-                j = close_cols + 1
-            if j >= n or tokens[j] != ('word', 'as'):
-                break
-            j += 1
-            if j < n and tokens[j] == ('word', 'not'):
-                j += 1
-            if j < n and tokens[j] == ('word', 'materialized'):
-                j += 1
-            if j >= n or tokens[j] != ('punct', '('):
-                break
-            close_body = _matching_paren(tokens, j)
-            if close_body is None:
-                break
-            if has_cols:
-                headers.add(offset + name_idx)
-            headers.update(_cte_header_indices(tokens[j + 1:close_body], offset + j + 1))
-            j = close_body + 1
-            while j < n and tokens[j][0] == 'word' and tokens[j][1] in ('search', 'cycle'):
-                end_word = 'set' if tokens[j][1] == 'search' else 'using'
-                while j < n and tokens[j] != ('word', end_word):
-                    j += 1
-                j += 2
-            if j < n and tokens[j] == ('punct', ','):
-                j += 1
-                continue
-            break
-        i = j if j > i else i + 1
-    return headers
-
-
-def _from_non_call_indices(tokens: list, offset: int = 0) -> set[int]:
-    """Exact token indices of ``alias(col, ...)`` and ``TABLESAMPLE SYSTEM/BERNOULLI (...)``
-    in actual ``FROM``/``JOIN`` item positions.
-
-    Never matches function calls in ``SELECT``, ``WHERE``, ``ON``, ``HAVING``, ``FETCH``,
-    ``OVERLAY(... PLACING ...)``, ``BETWEEN SYMMETRIC``, ``SIMILAR TO``, ``TRIM(BOTH ...)``,
-    or arbitrary ``(1) f(1)`` expressions.
-    """
-    exempt: set[int] = set()
-    n = len(tokens)
-    can_start_from = False
-    mode = 'other'  # 'other' | 'from_expect' | 'from_after_ref' | 'from_after_alias' | 'on_expr'
-    i = 0
-    while i < n:
-        kind, text = tokens[i]
-        if kind == 'punct' and text == '(':
-            close = _matching_paren(tokens, i)
-            if close is None:
-                break
-            exempt.update(_from_non_call_indices(tokens[i + 1:close], offset + i + 1))
-            if mode == 'from_expect':
-                mode = 'from_after_ref'
-            i = close + 1
-            continue
-
-        if kind == 'word' and text == 'select':
-            can_start_from = True
-            mode = 'other'
-            i += 1
-            continue
-
-        if mode == 'other':
-            if kind == 'word' and text == 'from' and can_start_from and not _is_distinct_from(tokens, i):
-                can_start_from = False
-                mode = 'from_expect'
-            i += 1
-            continue
-
-        # Inside a FROM / JOIN clause (from_expect, from_after_ref, from_after_alias, on_expr).
-        if kind == 'word' and text in _FROM_END_KEYWORDS:
-            mode = 'other'
-            i += 1
-            continue
-        join_end = _consume_join_start(tokens, i)
-        if join_end is not None:
-            mode = 'from_expect'
-            i = join_end
-            continue
-        if (kind, text) == ('punct', ','):
-            mode = 'from_expect'
-            i += 1
-            continue
-
-        if mode == 'on_expr':
-            i += 1
-            continue
-
-        if mode == 'from_expect':
-            if kind == 'word' and text in ('lateral', 'only'):
-                i += 1
-                continue
-            if kind in ('word', 'quoted'):
-                # Never treat an unquoted reserved/expression keyword as a table name.
-                if kind == 'word' and text in _FROM_RESERVED_TABLE_KEYWORDS:
-                    i += 1
-                    continue
-                # Consume [catalog.][schema.]name.
-                j = i
-                while j + 2 < n and tokens[j + 1] == ('punct', '.') and tokens[j + 2][0] in ('word', 'quoted'):
-                    j += 2
-                # If followed by "(", this is a table function call: recurse into its args,
-                # do NOT exempt the function name itself, and move to from_after_ref.
-                if j + 1 < n and tokens[j + 1] == ('punct', '('):
-                    close = _matching_paren(tokens, j + 1)
-                    if close is None:
-                        break
-                    exempt.update(_from_non_call_indices(tokens[j + 2:close], offset + j + 2))
-                    mode = 'from_after_ref'
-                    i = close + 1
-                    continue
-                mode = 'from_after_ref'
-                i = j + 1
-                continue
-            i += 1
-            continue
-
-        if mode == 'from_after_ref':
-            if kind == 'word' and text == 'on':
-                mode = 'on_expr'
-                i += 1
-                continue
-            if kind == 'word' and text == 'using':
-                if i + 1 < n and tokens[i + 1] == ('punct', '('):
-                    close = _matching_paren(tokens, i + 1)
-                    if close is None:
-                        break
-                    mode = 'from_after_alias'
-                    i = close + 1
-                    continue
-                mode = 'on_expr'
-                i += 1
-                continue
-            if kind == 'word' and text == 'tablesample':
-                if (
-                    i + 2 < n
-                    and tokens[i + 1][0] == 'word'
-                    and tokens[i + 1][1] in SCOPED_TABLESAMPLE_METHODS
-                    and tokens[i + 2] == ('punct', '(')
-                ):
-                    close = _matching_paren(tokens, i + 2)
-                    if close is None:
-                        break
-                    exempt.add(offset + i + 1)
-                    exempt.update(_from_non_call_indices(tokens[i + 3:close], offset + i + 3))
-                    i = close + 1
-                    continue
-                i += 1
-                continue
-            if kind == 'word' and text == 'with' and i + 1 < n and tokens[i + 1] == ('word', 'ordinality'):
-                i += 2
-                continue
-            if kind == 'word' and text == 'as':
-                if i + 1 < n and tokens[i + 1][0] in ('word', 'quoted'):
-                    if i + 2 < n and tokens[i + 2] == ('punct', '('):
-                        close = _matching_paren(tokens, i + 2)
-                        if close is None:
-                            break
-                        exempt.add(offset + i + 1)
-                        mode = 'from_after_alias'
-                        i = close + 1
-                        continue
-                    mode = 'from_after_alias'
-                    i += 2
-                    continue
-                # AS (col type, ...) column definition list after a table function.
-                if i + 1 < n and tokens[i + 1] == ('punct', '('):
-                    close = _matching_paren(tokens, i + 1)
-                    if close is None:
-                        break
-                    mode = 'from_after_alias'
-                    i = close + 1
-                    continue
-                i += 1
-                continue
-            # Bare alias (no AS): ``FROM tbl alias(col1, col2)`` or ``FROM (SELECT 1) s(n)``.
-            if kind == 'quoted' or (kind == 'word' and text not in _FROM_NON_ALIAS_KEYWORDS):
-                if i + 1 < n and tokens[i + 1] == ('punct', '('):
-                    close = _is_ident_list_parens(tokens, i + 1)
-                    if close is not None:
-                        exempt.add(offset + i)
-                        mode = 'from_after_alias'
-                        i = close + 1
-                        continue
-                mode = 'from_after_alias'
-                i += 1
-                continue
-            # Any other token (e.g. an operator such as || or =) ends alias position.
-            mode = 'from_after_alias'
-            i += 1
-            continue
-
-        # mode == 'from_after_alias'
-        if kind == 'word' and text == 'on':
-            mode = 'on_expr'
-        elif kind == 'word' and text == 'using' and i + 1 < n and tokens[i + 1] == ('punct', '('):
-            close = _matching_paren(tokens, i + 1)
-            if close is None:
-                break
-            i = close + 1
-            continue
-        i += 1
-    return exempt
 
 
 def _scoped_forbidden_name(name: str) -> bool:
@@ -1117,80 +778,257 @@ def _scoped_forbidden_name(name: str) -> bool:
     )
 
 
+def _raise_scoped_forbidden_name(name: str) -> None:
+    raise SQLValidationError(
+        f"Scoped access cannot read the system catalog or look objects up by name: "
+        f"{name}. Use list_schemas, list_tables, list_columns and search_catalog."
+    )
+
+
+def _string_parts(nodes: Any) -> list[str]:
+    if not nodes:
+        return []
+    return [n.sval for n in nodes if isinstance(n, pg_ast.String)]
+
+
+class _ScopedSQLVisitor(pg_visitors.Visitor):
+    """Walks a parsed PostgreSQL SelectStmt AST and enforces scoped-caller restrictions."""
+
+    def __init__(self, allowed_schemas: frozenset) -> None:
+        self.allowed_schemas = allowed_schemas
+
+    def visit_SelectStmt(self, ancestors, node: pg_ast.SelectStmt) -> None:
+        if node.intoClause is not None:
+            raise SQLValidationError(
+                "SQL contains a forbidden clause: INTO (SELECT ... INTO creates a table;"
+                " the warehouse is read-only)"
+            )
+        if node.lockingClause:
+            raise SQLValidationError(
+                "Row-locking clauses (FOR UPDATE, FOR SHARE) are not allowed: queries"
+                " are read-only and must not lock rows other users are loading"
+            )
+
+    def visit_CommonTableExpr(self, ancestors, node: pg_ast.CommonTableExpr) -> None:
+        if not isinstance(node.ctequery, pg_ast.SelectStmt):
+            raise SQLValidationError(
+                "Scoped access runs only SELECT, WITH, VALUES or TABLE queries"
+            )
+        if node.ctename and _scoped_forbidden_name(node.ctename):
+            _raise_scoped_forbidden_name(node.ctename)
+
+    def visit_RangeVar(self, ancestors, node: pg_ast.RangeVar) -> None:
+        for part in (node.catalogname, node.schemaname, node.relname):
+            if part and _scoped_forbidden_name(part):
+                _raise_scoped_forbidden_name(part)
+        if node.schemaname is not None:
+            if node.schemaname not in self.allowed_schemas:
+                raise ScopedNotPermitted()
+        elif node.catalogname is not None:
+            raise ScopedNotPermitted()
+
+    def visit_FuncCall(self, ancestors, node: pg_ast.FuncCall) -> None:
+        parts = _string_parts(node.funcname)
+        if not parts:
+            return
+        if len(parts) == 1:
+            fn = parts[0]
+            if _scoped_forbidden_name(fn):
+                _raise_scoped_forbidden_name(fn)
+            if fn not in SCOPED_BUILTIN_FUNCTIONS:
+                raise SQLValidationError(
+                    "Scoped access allows only built-in SQL functions or schema-qualified "
+                    f"functions in your allowed schemas: {fn}"
+                )
+            return
+        if len(parts) == 2:
+            schema, fn = parts
+            if _scoped_forbidden_name(fn):
+                _raise_scoped_forbidden_name(fn)
+            if schema == 'pg_catalog':
+                # Built-in SQL grammar constructs (trim, overlay, substring, extract,
+                # position, etc.) parse as pg_catalog.<fn>, as do explicit pg_catalog.* calls.
+                if fn not in SCOPED_BUILTIN_FUNCTIONS:
+                    raise SQLValidationError(
+                        "Scoped access allows only built-in SQL functions or schema-qualified "
+                        f"functions in your allowed schemas: {fn}"
+                    )
+                return
+            if _scoped_forbidden_name(schema):
+                _raise_scoped_forbidden_name(schema)
+            if schema not in self.allowed_schemas:
+                raise ScopedNotPermitted()
+            return
+        # 3+ part function name (catalog.schema.fn): refuse catalog reads or unpermitted schemas.
+        for part in parts:
+            if _scoped_forbidden_name(part):
+                _raise_scoped_forbidden_name(part)
+        raise ScopedNotPermitted()
+
+    def visit_TypeName(self, ancestors, node: pg_ast.TypeName) -> None:
+        parts = _string_parts(node.names)
+        if not parts:
+            return
+        if len(parts) == 1:
+            tname = parts[0]
+            if _scoped_forbidden_name(tname):
+                _raise_scoped_forbidden_name(tname)
+            return
+        if len(parts) == 2:
+            schema, tname = parts
+            if _scoped_forbidden_name(tname):
+                _raise_scoped_forbidden_name(tname)
+            if schema == 'pg_catalog':
+                # Standard SQL types (int4, varchar, numeric, timestamp, etc.) parse as pg_catalog.<type>.
+                return
+            if _scoped_forbidden_name(schema):
+                _raise_scoped_forbidden_name(schema)
+            if schema not in self.allowed_schemas:
+                raise ScopedNotPermitted()
+            return
+        for part in parts:
+            if _scoped_forbidden_name(part):
+                _raise_scoped_forbidden_name(part)
+        raise ScopedNotPermitted()
+
+    def visit_RangeTableSample(self, ancestors, node: pg_ast.RangeTableSample) -> None:
+        parts = _string_parts(node.method)
+        if not parts:
+            return
+        if len(parts) == 1:
+            method = parts[0]
+            if _scoped_forbidden_name(method):
+                _raise_scoped_forbidden_name(method)
+            if method.lower() not in SCOPED_TABLESAMPLE_METHODS:
+                raise SQLValidationError(
+                    "Scoped access allows only built-in SQL functions or schema-qualified "
+                    f"functions in your allowed schemas: {method}"
+                )
+            return
+        if len(parts) == 2:
+            schema, method = parts
+            if _scoped_forbidden_name(method):
+                _raise_scoped_forbidden_name(method)
+            if schema == 'pg_catalog':
+                if method.lower() not in SCOPED_TABLESAMPLE_METHODS:
+                    raise SQLValidationError(
+                        "Scoped access allows only built-in SQL functions or schema-qualified "
+                        f"functions in your allowed schemas: {method}"
+                    )
+                return
+            if _scoped_forbidden_name(schema):
+                _raise_scoped_forbidden_name(schema)
+            if schema not in self.allowed_schemas:
+                raise ScopedNotPermitted()
+            return
+        for part in parts:
+            if _scoped_forbidden_name(part):
+                _raise_scoped_forbidden_name(part)
+        raise ScopedNotPermitted()
+
+    def _check_operator_name(self, name: Any) -> None:
+        parts = _string_parts(name)
+        if len(parts) < 2:
+            return
+        if len(parts) > 2:
+            for part in parts:
+                if _scoped_forbidden_name(part):
+                    _raise_scoped_forbidden_name(part)
+            raise ScopedNotPermitted()
+        schema = parts[0]
+        if schema != 'pg_catalog':
+            if _scoped_forbidden_name(schema):
+                _raise_scoped_forbidden_name(schema)
+            if schema not in self.allowed_schemas:
+                raise ScopedNotPermitted()
+
+    def visit_A_Expr(self, ancestors, node: pg_ast.A_Expr) -> None:
+        self._check_operator_name(node.name)
+
+    def visit_SortBy(self, ancestors, node: pg_ast.SortBy) -> None:
+        self._check_operator_name(node.useOp)
+
+    def visit_CollateClause(self, ancestors, node: pg_ast.CollateClause) -> None:
+        parts = _string_parts(node.collname)
+        if len(parts) == 1:
+            if _scoped_forbidden_name(parts[0]):
+                _raise_scoped_forbidden_name(parts[0])
+        elif len(parts) >= 2:
+            schema = parts[0]
+            if len(parts) > 2:
+                for part in parts:
+                    if _scoped_forbidden_name(part):
+                        _raise_scoped_forbidden_name(part)
+                raise ScopedNotPermitted()
+            if _scoped_forbidden_name(parts[1]):
+                _raise_scoped_forbidden_name(parts[1])
+            if schema != 'pg_catalog':
+                if _scoped_forbidden_name(schema):
+                    _raise_scoped_forbidden_name(schema)
+                if schema not in self.allowed_schemas:
+                    raise ScopedNotPermitted()
+
+    def visit_ColumnRef(self, ancestors, node: pg_ast.ColumnRef) -> None:
+        fields = _string_parts(node.fields)
+        for field in fields:
+            if _scoped_forbidden_name(field):
+                _raise_scoped_forbidden_name(field)
+        if len(fields) == 2:
+            qualifier = fields[0]
+            if qualifier not in self.allowed_schemas and _scoped_schema_shaped(qualifier):
+                raise ScopedNotPermitted()
+        elif len(fields) == 3:
+            schema = fields[0]
+            if schema not in self.allowed_schemas:
+                raise ScopedNotPermitted()
+        elif len(fields) >= 4:
+            schema = fields[1]
+            if schema not in self.allowed_schemas:
+                raise ScopedNotPermitted()
+
+    def visit_SQLValueFunction(self, ancestors, node: pg_ast.SQLValueFunction) -> None:
+        if node.op in _SCOPED_FORBIDDEN_SQL_VALUE_OPS:
+            name = node.op.name.removeprefix('SVFOP_').lower()
+            raise SQLValidationError(
+                "Scoped access allows only built-in SQL functions or schema-qualified "
+                f"functions in your allowed schemas: {name}"
+            )
+
+
 def validate_scoped_sql(sql: str, allowed_schemas: frozenset) -> None:
     """Refuse what a scoped caller's query may not do (on top of validate_sql).
 
-    Raises SQLValidationError for a forbidden statement, word or name, and
-    ScopedNotPermitted for a schema outside ``allowed_schemas``.
+    Parses the query with PostgreSQL's own parser (libpg_query via pglast) and
+    walks the AST for function calls, relations, types, sampling methods,
+    qualified operators/collations, column references and CTEs. Raises
+    SQLValidationError for unparseable SQL, multiple statements, non-read
+    statements, or forbidden catalog/function names, and ScopedNotPermitted
+    for any schema outside ``allowed_schemas``.
     """
     validate_sql(sql)
-    tokens = _lex(sql).tokens
-    first = next((text for kind, text in tokens if not (kind == 'punct' and text == '(')), None)
-    if first not in SCOPED_STATEMENTS:
+    try:
+        scan_tokens = pglast.parser.scan(sql)
+    except pglast.Error as exc:
+        raise SQLValidationError(f"SQL syntax error: {exc}") from exc
+    semicolons = [i for i, tok in enumerate(scan_tokens) if tok.name == 'ASCII_59']
+    if semicolons and (len(semicolons) > 1 or semicolons[0] != len(scan_tokens) - 1):
+        raise SQLValidationError("Only one SQL statement is allowed per query")
+    try:
+        stmts = pglast.parse_sql(sql)
+    except pglast.Error as exc:
+        raise SQLValidationError(f"SQL syntax error: {exc}") from exc
+    if len(stmts) == 0:
         raise SQLValidationError(
             "Scoped access runs only SELECT, WITH, VALUES or TABLE queries"
         )
-    semicolons = [i for i, (kind, text) in enumerate(tokens) if kind == 'punct' and text == ';']
-    if semicolons and (len(semicolons) > 1 or semicolons[0] != len(tokens) - 1):
+    if len(stmts) > 1:
         raise SQLValidationError("Only one SQL statement is allowed per query")
-    for kind, text in tokens:
-        if kind == 'word' and text in SCOPED_FORBIDDEN_WORDS:
-            raise SQLValidationError(
-                f"Scoped access does not allow {text.upper()} (to use a column with that"
-                f' name, double-quote it: "{text}")'
-            )
-        if kind in ('word', 'quoted') and _scoped_forbidden_name(text):
-            raise SQLValidationError(
-                f"Scoped access cannot read the system catalog or look objects up by name: "
-                f"{text}. Use list_schemas, list_tables, list_columns and search_catalog."
-            )
-    # Every name before a "." (schema.table, schema.function(), alias.column): one
-    # shaped like a schema must be in the scope.
-    for i, (kind, text) in enumerate(tokens[:-1]):
-        if kind not in ('word', 'quoted') or tokens[i + 1] != ('punct', '.'):
-            continue
-        if text in allowed_schemas:
-            continue
-        if _scoped_schema_shaped(text):
-            raise ScopedNotPermitted()
-    # Every function call must resolve to a pg_catalog built-in (unqualified) or a
-    # schema in allowed_schemas (qualified). Checked from the query text alone so the
-    # guard never answers whether a function exists in public or another schema.
-    non_call_positions = _cte_header_indices(tokens) | _from_non_call_indices(tokens)
-    for i, (kind, text) in enumerate(tokens[:-1]):
-        if kind not in ('word', 'quoted') or tokens[i + 1] != ('punct', '('):
-            continue
-        if i > 0 and tokens[i - 1] == ('punct', '.'):
-            schema_tok = tokens[i - 2] if i >= 2 else None
-            if schema_tok and schema_tok[0] in ('word', 'quoted') and schema_tok[1] in allowed_schemas:
-                continue
-            raise ScopedNotPermitted()
-        if i in non_call_positions:
-            continue
-        if kind == 'word' and text in SCOPED_NON_CALL_KEYWORDS:
-            continue
-        if (
-            kind == 'word'
-            and text in SCOPED_TYPE_MODIFIER_NAMES
-            and (
-                (i >= 2 and tokens[i - 2] == ('punct', ':') and tokens[i - 1] == ('punct', ':'))
-                or (i >= 1 and tokens[i - 1] == ('word', 'as'))
-            )
-        ):
-            continue
-        if (
-            kind == 'word'
-            and text == 'varying'
-            and i > 0
-            and tokens[i - 1][0] == 'word'
-            and tokens[i - 1][1] in ('character', 'bit')
-        ):
-            continue
-        if text not in SCOPED_BUILTIN_FUNCTIONS:
-            raise SQLValidationError(
-                "Scoped access allows only built-in SQL functions or schema-qualified "
-                f"functions in your allowed schemas: {text}"
-            )
+    stmt = stmts[0].stmt
+    if not isinstance(stmt, pg_ast.SelectStmt):
+        raise SQLValidationError(
+            "Scoped access runs only SELECT, WITH, VALUES or TABLE queries"
+        )
+    _ScopedSQLVisitor(allowed_schemas)(stmt)
 
 
 def _forbidden_statement(word: str) -> SQLValidationError:

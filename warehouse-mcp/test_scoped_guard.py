@@ -48,8 +48,13 @@ def check(sql: str) -> None:
     "SELECT json_extract_path_text('{\"a\": 1}'::json, 'a'), jsonb_extract_path('{\"a\": 1}'::jsonb, 'a'), jsonb_extract_path_text('{\"a\": 1}'::jsonb, 'a')",
     "SELECT * FROM base_orchard_alpha.projects TABLESAMPLE SYSTEM (10)",
     "SELECT * FROM base_orchard_alpha.projects TABLESAMPLE BERNOULLI (10)",
+    "SELECT * FROM base_orchard_alpha.projects TABLESAMPLE SYSTEM (10) REPEATABLE (42)",
     "SELECT * FROM base_orchard_alpha.projects p(id, created_at)",
     "SELECT * FROM (SELECT 1) s(n) JOIN (SELECT 1) t(m) ON s.n = t.m",
+    "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT n FROM t",
+    "WITH c(a) AS MATERIALIZED (SELECT id FROM base_orchard_alpha.projects) SELECT a FROM c",
+    "WITH c(a) AS NOT MATERIALIZED (SELECT id FROM base_orchard_alpha.projects) SELECT a FROM c",
+    "SELECT * FROM ROWS FROM (unnest(ARRAY[1, 2]), generate_series(1, 2)) WITH ORDINALITY AS t(a, b, ord)",
 ])
 def test_plain_reads_of_allowed_schemas_pass(sql):
     check(sql)
@@ -133,6 +138,25 @@ def test_plain_reads_of_allowed_schemas_pass(sql):
     "SELECT 'x' FROM (SELECT 'a' s) q JOIN (SELECT 'y' t) r ON left(s, 0) || util_schema_markdown(s) = 'x'",
     "SELECT 'x' FROM (SELECT 'a' s) q JOIN (SELECT 'y' t) r ON right(s, 0) || util_schema_markdown(s) = 'x'",
     "SELECT 'x' FROM (SELECT 'a' s) q JOIN (SELECT 'y' t) r ON q.s = r.t || left(s, 1) || util_schema_markdown(s)",
+    # Additional AST forms: typed literals, array casts, coldeflist types, ROWS FROM, LATERAL, XMLTABLE.
+    "SELECT regclass 'base_hcb.t'",
+    "SELECT ARRAY['base_hcb.t']::regclass[]",
+    "SELECT CAST(ARRAY['base_hcb.t'] AS regclass[])",
+    "SELECT * FROM json_to_record('{\"a\": 1}') AS t(a regclass)",
+    "SELECT * FROM ROWS FROM (util_schema_markdown('base_hcb') AS (t text))",
+    "SELECT * FROM LATERAL (SELECT util_schema_markdown('base_hcb')) sub",
+    "SELECT * FROM XMLTABLE('/a' PASSING (util_schema_markdown('base_hcb')::xml) COLUMNS x text PATH '.')",
+    "SELECT * FROM JSON_TABLE(util_schema_markdown('base_hcb'), '$' COLUMNS (a int PATH '$.a'))",
+    "SELECT XMLSERIALIZE(CONTENT x AS regclass) FROM base_orchard_alpha.projects",
+    "SELECT JSON_VALUE(util_schema_markdown('x'), '$' RETURNING regclass)",
+    "SELECT CURRENT_CATALOG",
+    "SELECT CURRENT_SCHEMA",
+    "SELECT pg_catalog.version()",
+    "SELECT * FROM base_orchard_alpha.projects TABLESAMPLE SYSTEM (10) REPEATABLE (util_schema_markdown('base_hcb'))",
+    # Unparseable / malformed SQL must be refused rather than slipping through.
+    "SELECT FROM",
+    "SELECT (1",
+    "SELECT 1 +",
 ])
 def test_session_catalog_and_text_execution_escapes_are_refused(sql):
     with pytest.raises(SQLValidationError):
@@ -168,6 +192,15 @@ def test_session_catalog_and_text_execution_escapes_are_refused(sql):
     "SELECT * FROM review.t",
     "SELECT * FROM loops_staging.t",
     "SELECT * FROM ops_metabase_uploads.t",
+    # Arbitrary non-schema-shaped schema names in RangeVar / TypeName / OPERATOR must also be refused.
+    "SELECT * FROM other_schema.secret_table",
+    "SELECT * FROM base_orchard_alpha.projects JOIN analytics.secret_table ON true",
+    "TABLE analytics.secret_table",
+    "SELECT NULL::analytics.custom_type",
+    "SELECT 1 OPERATOR(public.+) 2",
+    "SELECT 1 OPERATOR(public.=) ANY(ARRAY[1])",
+    "SELECT id FROM base_orchard_alpha.projects ORDER BY id USING OPERATOR(public.<)",
+    "SELECT 'a' COLLATE public.\"C\"",
 ])
 def test_schemas_outside_the_scope_read_as_not_found(sql):
     with pytest.raises(ScopedNotPermitted) as caught:
