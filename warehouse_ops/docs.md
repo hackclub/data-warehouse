@@ -270,8 +270,9 @@ For each event, `email` is resolved in this order:
 4. The event's `actor_ref` (event-level `actor_ref` or source-level
    `entities.actor_ref`), looked up in `participants` when set. An event that
    resolves through `participants` (`email_ref` or `actor_ref`) may also set
-   `"email_fallback": "<column>"` to fall back to a row or adapter email column
-   when the `participants` lookup yields NULL.
+   `"email_fallback": "<column>"`: a row or adapter email column used only when
+   the event's actor ID is NULL. An actor ID with no participant email (an
+   erased or unmirrored user) stays NULL and never falls back.
 5. Source-level `"entities": {"email": "<column>"}` or `"participant_via"`,
    when every remaining event on that source is performed by that person.
 6. Otherwise NULL.

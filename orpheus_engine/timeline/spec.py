@@ -218,7 +218,7 @@ class Event:
     email: str | None = None  # direct actor email column on this event's row
     email_ref: str | None = None  # actor ID column looked up in participants
     email_via: tuple[Via, ...] = ()  # indirect actor link(s) through a parent row
-    email_fallback: str | None = None  # fallback actor email column when participants lookup is NULL
+    email_fallback: str | None = None  # actor email column read only when the actor ID is NULL
 
     def columns(self) -> list[tuple[str, tuple[str, ...]]]:
         """Each column this event reads and the type families it may have (empty: any)."""

@@ -169,6 +169,18 @@ INSERT INTO base_orchard_phantom.submission_transitions VALUES
     ('{PT[13]}', '{PSUB}', 'approved', NULL, '{{"ari":{{"id":"sub-bad-slack","deliveryId":"od-bad-slack","automatic":false,"anonymous":false,"reviewerSlackId":"U999DIFF"}}}}'::jsonb, '2026-01-14+00'),
     -- 14: blank Ari User email stays NULL
     ('{PT[14]}', '{PSUB}', 'approved', NULL, '{{"ari":{{"id":"sub-blank-email","deliveryId":"od-blank-email","automatic":false,"anonymous":false,"reviewerSlackId":"U000REV3"}}}}'::jsonb, '2026-01-15+00');
+
+-- A plain source whose fallback column is set on every row: the compiler, not
+-- the source, keeps an actor with no participant email at NULL.
+CREATE SCHEMA base_orchard_fbdemo;
+CREATE TABLE base_orchard_fbdemo.users(id text, email text);
+CREATE TABLE base_orchard_fbdemo.items(id text, actor_id text, alt_email text, created_at timestamp);
+INSERT INTO base_orchard_fbdemo.users VALUES ('fb-known', 'Known@Example.com'), ('fb-erased', NULL);
+INSERT INTO base_orchard_fbdemo.items VALUES
+    ('1', 'fb-known', 'alt1@example.com', '2026-01-01'),
+    ('2', 'fb-erased', 'alt2@example.com', '2026-01-02'),
+    ('3', 'fb-unmirrored', 'alt3@example.com', '2026-01-03'),
+    ('4', NULL, ' Alt4@Example.com ', '2026-01-04');
 """
 
 READERS = ("role_all", "role_no_lookup", "role_no_users", "role_source_only", "role_none")
@@ -297,6 +309,20 @@ def _phantom() -> dict:
     }
 
 
+def _fbdemo() -> dict:
+    return {
+        "spec_version": 2,
+        "program": "fbdemo",
+        "participants": {"relation": "base_orchard_fbdemo.users", "key": "id", "email": "email"},
+        "sources": {
+            "base_orchard_fbdemo.items": {
+                "entities": {"actor_ref": "actor_id"},
+                "events": {"item_done": {"at": "created_at", "email_fallback": "alt_email"}},
+            },
+        },
+    }
+
+
 def _apply(pg: Pg, doc: dict, **kwargs):
     with closing(pg.connect(OPS_ROLE)) as conn:
         return manage.apply(conn, doc, ops_run_ref=RUN_REF, applied_by="test", reason="test",
@@ -309,6 +335,7 @@ def applied(pg):
         "macondo": _apply(pg, _macondo()),
         "terra": _apply(pg, _terra()),
         "phantom": _apply(pg, _phantom()),
+        "fbdemo": _apply(pg, _fbdemo()),
     }
     assert all(r["applied"] for r in results.values())
     return results
@@ -454,6 +481,16 @@ def test_phantom_ari_reviewer_respects_anonymity_and_delivery(pg, applied):
         f"phantom:submission_state_changed:{PT[14]}": (None, None),  # blank Ari email
     }
     assert _events_for(pg, "role_all", "phantom") == view
+
+
+@pytest.mark.parametrize("read", [_rows, _events_for])
+def test_email_fallback_applies_only_without_an_actor_id(pg, applied, read):
+    assert read(pg, "role_all", "fbdemo") == {
+        "fbdemo:item_done:1": ("fb-known", "known@example.com"),
+        "fbdemo:item_done:2": ("fb-erased", None),  # erased participant never falls back
+        "fbdemo:item_done:3": ("fb-unmirrored", None),  # no participant row never falls back
+        "fbdemo:item_done:4": (None, "alt4@example.com"),
+    }
 
 
 @pytest.mark.parametrize("read", [_rows, _events_for])

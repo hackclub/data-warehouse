@@ -12,7 +12,8 @@ mapping was applied. If not, that source adds no rows: no error, no notice.
 event to be emitted): from an email column on the source row, from the
 program's participant table (:class:`spec.Participants`) by the event's actor
 ID (``email_ref`` or ``actor_ref``), or through an indirect parent link
-(``email_via`` / ``participant_via``). It never falls back to ``user_ref``. The
+(``email_via`` / ``participant_via``). An event with ``email_fallback`` reads
+that column only when its actor ID is NULL. It never falls back to ``user_ref``. The
 participant table has its own gate: a caller who may read a source but not the
 participant table gets that source's rows with a NULL email, so the timeline
 never shows an address its reader could not select. An indirect link gates its
@@ -321,7 +322,11 @@ def _direct_event_email_sql(plan: Plan, source: Source, event: Event, fps: dict[
         return normalized_email(f"r.{ident(target)}"), ""
     if kind != "participants":
         return None
-    fallback = normalized_email(f"r.{ident(event.email_fallback)}") if event.email_fallback else None
+    # The fallback applies only when the event has no actor ID: an actor whose
+    # participant row is missing or erased keeps a NULL email.
+    fallback = (f"CASE WHEN r.{ident(target)} IS NULL THEN "
+                f"{normalized_email(f'r.{ident(event.email_fallback)}')} END"
+                if event.email_fallback else None)
     if not allow_participants:
         return (fallback, "") if fallback else None
     part = plan.participants
