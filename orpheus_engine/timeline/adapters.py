@@ -655,6 +655,235 @@ _register(Adapter(
     plain_requires=_PHANTOM_TRANSITIONS_REQUIRES,
 ))
 
+# Drydock verdict provenance shared by the YSWS spotcheck and fine adapters.
+#
+# Drydock records each Airtable write as an immutable completed AirtableIntent
+# inside an AirtableIntentGroup keyed by projectId (orderingKey). The
+# authenticated reviewer email is written to AuditResult.reviewedByEmail, which
+# is mutable and overwritten on any later verdict for the same project
+# (including same-verdict re-clicks swallowed by ProcessedEvent deduplication).
+# To verify event-time identity without guessing, we require:
+#   1. The intent group is the project's latest completed spotchecks/fines
+#      intent group;
+#   2. Every AuditResult row for that project agrees on reviewedByEmail,
+#      thirdReviewStatus and eliminated, and matches the intent's event-time
+#      status_third_review (fldx0XjQx9ayd48ZY);
+#   3. reviewedByEmail belongs to an unambiguous Employee row whose name
+#      matches the intent's event-time second_review_by (fldc3OkgnpXOgkQjt)
+#      exactly (case-insensitive, trimmed).
+# Anything overwritten, ambiguous, or missing stays NULL.
+_DRYDOCK_VERDICT_CTES = """unambiguous_employees AS MATERIALIZED (
+    SELECT email, name
+    FROM (
+        SELECT lower(btrim(email)) AS email,
+               lower(btrim(name)) AS name,
+               count(*) OVER (PARTITION BY lower(btrim(email))) AS email_cnt,
+               count(*) OVER (PARTITION BY lower(btrim(name))) AS name_cnt
+        FROM base_orchard_drydock."Employee"
+        WHERE email IS NOT NULL AND strpos(btrim(email), '@') > 1
+          AND name IS NOT NULL AND btrim(name) <> ''
+    ) e
+    WHERE e.email_cnt = 1 AND e.name_cnt = 1
+), unique_audits AS MATERIALIZED (
+    SELECT "projectId" AS project_id,
+           min(lower(btrim("reviewedByEmail"))) AS reviewed_by_email,
+           min("thirdReviewStatus") AS third_review_status,
+           bool_and(eliminated) AS eliminated
+    FROM base_orchard_drydock."AuditResult"
+    WHERE "projectId" IS NOT NULL
+    GROUP BY "projectId"
+    HAVING count(*) = count(NULLIF(btrim("reviewedByEmail"), ''))
+       AND bool_and(strpos(btrim("reviewedByEmail"), '@') > 1)
+       AND min(lower(btrim("reviewedByEmail"))) = max(lower(btrim("reviewedByEmail")))
+       AND count(*) = count("thirdReviewStatus")
+       AND min("thirdReviewStatus") = max("thirdReviewStatus")
+       AND count(*) = count(eliminated)
+       AND bool_and(eliminated) = bool_or(eliminated)
+), project_latest_group AS MATERIALIZED (
+    SELECT DISTINCT ON (g."orderingKey")
+           g."orderingKey" AS project_id,
+           g.id AS latest_group_id
+    FROM base_orchard_drydock."AirtableIntentGroup" g
+    JOIN (
+        SELECT DISTINCT "groupId"
+        FROM base_orchard_drydock."AirtableIntent"
+        WHERE "table" IN ('spotchecks', 'fines') AND status = 'completed'
+    ) vg ON vg."groupId" = g.id
+    WHERE g."orderingKey" IS NOT NULL
+    ORDER BY g."orderingKey", g."createdAt" DESC, g.id DESC
+)"""
+
+_DRYDOCK_VERDICT_REQUIRES = {
+    "base_orchard_drydock.AirtableIntentGroup": {
+        "id": KEYLIKE, "orderingKey": (TEXT,), "createdAt": (TIMESTAMP, TIMESTAMPTZ),
+    },
+    "base_orchard_drydock.AuditResult": {
+        "projectId": (TEXT,), "reviewedByEmail": (TEXT,),
+        "thirdReviewStatus": (TEXT,), "eliminated": (BOOLEAN,),
+    },
+    "base_orchard_drydock.Employee": {"email": (TEXT,), "name": (TEXT,)},
+}
+
+_YSWS_SPOTCHECKS_PLAIN_REQUIRES = {
+    "base_airtable_unified_ysws_projects_db.ysws_spotchecks": {
+        "record_id": (TEXT,),
+        "first_review_at": (TIMESTAMP, TIMESTAMPTZ),
+        "second_review_at": (TIMESTAMP, TIMESTAMPTZ),
+    },
+}
+
+# spotcheck_first_review rows are bot-generated or auto-created placeholders
+# (ensureSpotcheck) and carry no actor email. spotcheck_second_review resolves
+# only when a unique completed Drydock spotchecks intent matches record_id,
+# second_review_by and exact second_review_at, and passes the event-time
+# AuditResult + Employee verification above.
+_register(Adapter(
+    name="ysws_spotchecks",
+    program="ysws",
+    source="base_airtable_unified_ysws_projects_db.ysws_spotchecks",
+    sql=f"""WITH {_DRYDOCK_VERDICT_CTES},
+spotcheck_pass_intents AS MATERIALIZED (
+    SELECT g.project_id,
+           i."recordId" AS spotcheck_id,
+           i.fields->>'fldc3OkgnpXOgkQjt' AS reviewer_name,
+           CASE WHEN pg_input_is_valid(i.fields->>'fldPbKjZb6iu9fCl4', 'timestamptz')
+                THEN (i.fields->>'fldPbKjZb6iu9fCl4')::timestamptz END AS review_at,
+           i.fields->>'fldx0XjQx9ayd48ZY' AS status_third
+    FROM base_orchard_drydock."AirtableIntent" i
+    JOIN project_latest_group g ON g.latest_group_id = i."groupId"
+    WHERE i."table" = 'spotchecks' AND i.status = 'completed'
+      AND i."recordId" IS NOT NULL
+      AND i.fields ? 'fldPbKjZb6iu9fCl4'
+      AND pg_input_is_valid(i.fields->>'fldPbKjZb6iu9fCl4', 'timestamptz')
+      AND NULLIF(btrim(i.fields->>'fldc3OkgnpXOgkQjt'), '') IS NOT NULL
+), verified_spotchecks AS MATERIALIZED (
+    SELECT i.spotcheck_id,
+           min(i.reviewer_name) AS reviewer_name,
+           min(i.review_at) AS review_at,
+           (array_agg(e.email))[1] AS verified_email
+    FROM spotcheck_pass_intents i
+    JOIN unique_audits a ON a.project_id = i.project_id
+    JOIN unambiguous_employees e
+      ON e.email = a.reviewed_by_email
+     AND e.name = lower(btrim(i.reviewer_name))
+    WHERE a.third_review_status = i.status_third
+      AND a.eliminated = (i.status_third IS DISTINCT FROM 'Passed')
+    GROUP BY i.spotcheck_id
+    HAVING count(*) = 1
+), ysws_spotchecks AS (
+    SELECT sc.record_id, sc.first_review_at, sc.second_review_at,
+           m.verified_email AS second_review_email
+    FROM base_airtable_unified_ysws_projects_db.ysws_spotchecks sc
+    LEFT JOIN verified_spotchecks m
+      ON m.spotcheck_id = sc.record_id
+     AND m.reviewer_name = sc.second_review_by
+     AND m.review_at = sc.second_review_at
+)""",
+    requires={
+        "base_airtable_unified_ysws_projects_db.ysws_spotchecks": {
+            **_YSWS_SPOTCHECKS_PLAIN_REQUIRES["base_airtable_unified_ysws_projects_db.ysws_spotchecks"],
+            "second_review_by": (TEXT,),
+        },
+        "base_orchard_drydock.AirtableIntent": {
+            "groupId": KEYLIKE, "table": (TEXT,), "status": (TEXT,),
+            "recordId": (TEXT,), "fields": (JSONB,),
+        },
+        **_DRYDOCK_VERDICT_REQUIRES,
+    },
+    outputs={
+        "record_id": "base_airtable_unified_ysws_projects_db.ysws_spotchecks.record_id",
+        "first_review_at": "base_airtable_unified_ysws_projects_db.ysws_spotchecks.first_review_at",
+        "second_review_at": "base_airtable_unified_ysws_projects_db.ysws_spotchecks.second_review_at",
+        "second_review_email": "base_orchard_drydock.Employee.email",
+    },
+    plain_sql="""WITH ysws_spotchecks AS (
+    SELECT sc.record_id, sc.first_review_at, sc.second_review_at,
+           NULL::text AS second_review_email
+    FROM base_airtable_unified_ysws_projects_db.ysws_spotchecks sc
+)""",
+    plain_requires=_YSWS_SPOTCHECKS_PLAIN_REQUIRES,
+))
+
+_YSWS_PROJECT_FINES_PLAIN_REQUIRES = {
+    "base_airtable_unified_ysws_projects_db.project_fines": {
+        "record_id": (TEXT,),
+        "created": (TIMESTAMP, TIMESTAMPTZ),
+    },
+}
+
+# project_fine_created resolves via the completed Drydock fines intent
+# (resolvedId = record_id) and its sibling spotchecks intent in the same intent
+# group (recordId = the sole element of ysws_spotchecks), verified against the
+# latest verdict's AuditResult and unambiguous Employee row.
+_register(Adapter(
+    name="ysws_project_fines",
+    program="ysws",
+    source="base_airtable_unified_ysws_projects_db.project_fines",
+    sql=f"""WITH {_DRYDOCK_VERDICT_CTES},
+fine_intents AS MATERIALIZED (
+    SELECT f."resolvedId" AS fine_id, f."groupId" AS group_id, g.project_id
+    FROM base_orchard_drydock."AirtableIntent" f
+    JOIN project_latest_group g ON g.latest_group_id = f."groupId"
+    WHERE f."table" = 'fines' AND f.status = 'completed'
+      AND f."resolvedId" IS NOT NULL
+), spotcheck_intents AS MATERIALIZED (
+    SELECT "groupId" AS group_id,
+           "recordId" AS spotcheck_id,
+           fields->>'fldc3OkgnpXOgkQjt' AS reviewer_name,
+           fields->>'fldx0XjQx9ayd48ZY' AS status_third
+    FROM base_orchard_drydock."AirtableIntent"
+    WHERE "table" = 'spotchecks' AND status = 'completed'
+      AND "recordId" IS NOT NULL
+      AND NULLIF(btrim(fields->>'fldc3OkgnpXOgkQjt'), '') IS NOT NULL
+), verified_fines AS MATERIALIZED (
+    SELECT f.fine_id,
+           min(s.spotcheck_id) AS spotcheck_id,
+           (array_agg(e.email))[1] AS verified_email
+    FROM fine_intents f
+    JOIN spotcheck_intents s ON s.group_id = f.group_id
+    JOIN unique_audits a ON a.project_id = f.project_id
+    JOIN unambiguous_employees e
+      ON e.email = a.reviewed_by_email
+     AND e.name = lower(btrim(s.reviewer_name))
+    WHERE a.third_review_status = s.status_third
+      AND a.eliminated = (s.status_third IS DISTINCT FROM 'Passed')
+    GROUP BY f.fine_id
+    HAVING count(*) = 1
+), ysws_project_fines AS (
+    SELECT pf.record_id, pf.created,
+           m.verified_email AS created_by_email
+    FROM base_airtable_unified_ysws_projects_db.project_fines pf
+    LEFT JOIN verified_fines m
+      ON m.fine_id = pf.record_id
+     AND m.spotcheck_id = (
+         CASE WHEN jsonb_typeof(pf.ysws_spotchecks) = 'array' THEN
+             CASE WHEN jsonb_array_length(pf.ysws_spotchecks) = 1 THEN pf.ysws_spotchecks->>0 END
+         END
+     )
+)""",
+    requires={
+        "base_airtable_unified_ysws_projects_db.project_fines": {
+            **_YSWS_PROJECT_FINES_PLAIN_REQUIRES["base_airtable_unified_ysws_projects_db.project_fines"],
+            "ysws_spotchecks": (JSONB,),
+        },
+        "base_orchard_drydock.AirtableIntent": {
+            "groupId": KEYLIKE, "table": (TEXT,), "status": (TEXT,),
+            "recordId": (TEXT,), "resolvedId": (TEXT,), "fields": (JSONB,),
+        },
+        **_DRYDOCK_VERDICT_REQUIRES,
+    },
+    outputs={
+        "record_id": "base_airtable_unified_ysws_projects_db.project_fines.record_id",
+        "created": "base_airtable_unified_ysws_projects_db.project_fines.created",
+        "created_by_email": "base_orchard_drydock.Employee.email",
+    },
+    plain_sql="""WITH ysws_project_fines AS (
+    SELECT pf.record_id, pf.created, NULL::text AS created_by_email
+    FROM base_airtable_unified_ysws_projects_db.project_fines pf
+)""",
+    plain_requires=_YSWS_PROJECT_FINES_PLAIN_REQUIRES,
+))
+
 # The experiment's adapter names (compile.py ADAPTERS) and the names here.
 LEGACY_ADAPTER_NAMES = {
     "ari_submissions": "macondo_ari_submissions",
