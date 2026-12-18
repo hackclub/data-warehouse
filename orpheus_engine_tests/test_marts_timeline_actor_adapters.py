@@ -31,8 +31,14 @@ M2 = "22222222-2222-4222-8222-222222222222"  # Terra maker without an address
 RV = "44444444-4444-4444-8444-444444444444"  # Terra reviewer
 S1 = "aaaaaaaa-0000-4000-8000-000000000001"
 S2 = "aaaaaaaa-0000-4000-8000-000000000002"
+S3 = "aaaaaaaa-0000-4000-8000-000000000003"  # multi-round Telescreen shipment
+S4 = "aaaaaaaa-0000-4000-8000-000000000004"  # Telescreen edge-case shipment
+S5 = "aaaaaaaa-0000-4000-8000-000000000005"  # Telescreen ambiguous shipment
 S9 = "aaaaaaaa-0000-4000-8000-000000000009"  # no shipment row
-D = {n: f"dddddddd-0000-4000-8000-00000000000{n}" for n in range(1, 8)}
+D = {n: f"dddddddd-0000-4000-8000-0000000000{n:02d}" for n in range(1, 20)}
+EV_TERRA = "eeeeeeee-0000-4000-8000-000000000001"
+EV_OTHER = "eeeeeeee-0000-4000-8000-000000000002"
+P = {n: f"pppppppp-0000-4000-8000-0000000000{n:02d}".replace("p", "b") for n in range(1, 13)}
 
 # Phantom synthetic IDs (UUIDs and Slack IDs, never real people).
 PU_DIRECT = "55555555-5555-4555-8555-555555555551"
@@ -80,23 +86,105 @@ INSERT INTO base_orchard_macondo.audit_logs VALUES
 
 CREATE SCHEMA base_orchard_terra;
 CREATE TABLE base_orchard_terra.users(id uuid, email varchar(200), created_at timestamp);
-CREATE TABLE base_orchard_terra.ysws_shipments(id uuid, user_id uuid, submitted_at timestamp);
+CREATE TABLE base_orchard_terra.ysws_shipments(id uuid, user_id uuid, robert_project_id uuid, submitted_at timestamp);
 CREATE TABLE base_orchard_terra.review_decisions(
     id uuid, shipment_id uuid, reviewer_id uuid, queue varchar(40), decision varchar(40),
-    source varchar(40), created_at timestamp
+    source varchar(40), trust_score integer, external_reviewer varchar(200), created_at timestamp
 );
 INSERT INTO base_orchard_terra.users VALUES
     ('{M1}', 'Maker@Example.com', '2026-01-01'), ('{M2}', NULL, '2026-01-01'),
     ('{RV}', 'reviewer@example.com', '2026-01-01');
-INSERT INTO base_orchard_terra.ysws_shipments VALUES ('{S1}', '{M1}', '2026-01-02'), ('{S2}', '{M2}', '2026-01-02');
+INSERT INTO base_orchard_terra.ysws_shipments VALUES
+    ('{S1}', '{M1}', '{P[1]}', '2026-01-02'),
+    ('{S2}', '{M2}', '{P[2]}', '2026-01-02'),
+    ('{S3}', '{M1}', '{P[4]}', '2026-01-02'),
+    ('{S4}', '{M1}', '{P[5]}', '2026-01-02'),
+    ('{S5}', '{M1}', '{P[11]}', '2026-01-02');
 INSERT INTO base_orchard_terra.review_decisions VALUES
-    ('{D[1]}', '{S1}', '{RV}', 'review', 'changes', 'terra', '2026-01-03'),
-    ('{D[2]}', '{S1}', NULL, 'system', 'resubmit', 'terra', '2026-01-04'),
-    ('{D[3]}', '{S1}', NULL, 'system', 'changes_expired', 'terra', '2026-01-05'),
-    ('{D[4]}', '{S1}', NULL, 'system', 'resubmit', 'telescreen', '2026-01-06'),
-    ('{D[5]}', '{S1}', NULL, 'review', 'resubmit', 'terra', '2026-01-07'),
-    ('{D[6]}', '{S2}', NULL, 'system', 'resubmit', NULL, '2026-01-08'),
-    ('{D[7]}', '{S9}', NULL, 'system', 'resubmit', 'terra', '2026-01-09');
+    ('{D[1]}', '{S1}', '{RV}', 'review', 'changes', 'terra', NULL, NULL, '2026-01-03 00:00:00'),
+    ('{D[2]}', '{S1}', NULL, 'system', 'resubmit', 'terra', NULL, NULL, '2026-01-04 00:00:00'),
+    ('{D[3]}', '{S1}', NULL, 'system', 'changes_expired', 'terra', NULL, NULL, '2026-01-05 00:00:00'),
+    ('{D[4]}', '{S1}', NULL, 'system', 'resubmit', 'telescreen', NULL, NULL, '2026-01-06 00:00:00'),
+    ('{D[5]}', '{S1}', NULL, 'review', 'resubmit', 'terra', NULL, NULL, '2026-01-07 00:00:00'),
+    ('{D[6]}', '{S2}', NULL, 'system', 'resubmit', NULL, NULL, NULL, '2026-01-08 00:00:00'),
+    ('{D[7]}', '{S9}', NULL, 'system', 'resubmit', 'terra', NULL, NULL, '2026-01-09 00:00:00'),
+    -- Telescreen current round: fraud_pass via outcome_at/outcome_by
+    ('{D[8]}', '{S1}', NULL, 'fraud', 'fraud_pass', 'telescreen', 9, 'Reviewer One', '2026-01-10 12:00:30'),
+    -- Telescreen current round: fraud_fail via reviewed_at/reviewed_by (no outcome_at, NULL external_reviewer)
+    ('{D[9]}', '{S2}', NULL, 'fraud', 'fraud_fail', 'telescreen', 1, NULL, '2026-01-11 12:00:15'),
+    -- Telescreen historical round :1 after robert_project_id moved to :2
+    ('{D[10]}', '{S3}', NULL, 'fraud', 'fraud_pass', 'telescreen', 8, 'Round One', '2026-01-12 12:00:20'),
+    -- Telescreen current round :2 on same shipment
+    ('{D[11]}', '{S3}', NULL, 'fraud', 'fraud_pass', 'telescreen', 10, 'Round Two', '2026-01-15 12:00:20'),
+    -- Later outcome (postdates decision by 1 hour): must stay NULL
+    ('{D[12]}', '{S4}', NULL, 'fraud', 'fraud_pass', 'telescreen', 7, 'Later Rev', '2026-01-16 12:00:00'),
+    -- Overwritten project row (project reviewed_at/outcome_at no longer matches webhook): must stay NULL
+    ('{D[13]}', '{S4}', NULL, 'fraud', 'fraud_pass', 'telescreen', 6, 'Old Rev', '2026-01-17 12:00:10'),
+    -- Conflicting reviewed_by vs outcome_by on same timestamp: must stay NULL
+    ('{D[14]}', '{S4}', NULL, 'fraud', 'fraud_pass', 'telescreen', 5, 'Conflict Rev', '2026-01-18 12:00:10'),
+    -- Mismatched external_reviewer: must stay NULL
+    ('{D[15]}', '{S1}', NULL, 'fraud', 'fraud_pass', 'telescreen', 9, 'Wrong Name', '2026-01-10 12:00:30'),
+    -- Mismatched trust_score: must stay NULL
+    ('{D[16]}', '{S1}', NULL, 'fraud', 'fraud_pass', 'telescreen', 4, 'Reviewer One', '2026-01-10 12:00:30'),
+    -- Non-email reviewed_by: must stay NULL
+    ('{D[17]}', '{S4}', NULL, 'fraud', 'fraud_fail', 'telescreen', 2, 'Bot', '2026-01-19 12:00:10'),
+    -- Ambiguous two matching webhooks with different emails: must stay NULL
+    ('{D[18]}', '{S5}', NULL, 'fraud', 'fraud_pass', 'telescreen', 8, 'Dup Name', '2026-01-20 12:00:10'),
+    -- Automated system holds: must stay NULL
+    ('{D[19]}', '{S1}', NULL, 'system', 'send_admin', 'terra', NULL, NULL, '2026-01-21 00:00:00');
+
+CREATE SCHEMA base_orchard_telescreen_db1;
+CREATE TABLE base_orchard_telescreen_db1.ysws_events(id uuid, slug text);
+CREATE TABLE base_orchard_telescreen_db1.ysws_projects(
+    id uuid, event_id uuid, external_id text,
+    reviewed_by text, reviewed_at timestamptz,
+    outcome_by text, outcome_at timestamptz
+);
+CREATE TABLE base_orchard_telescreen_db1.ysws_webhook_deliveries(
+    id uuid, event_id uuid, project_id uuid, kind text, status text, payload jsonb
+);
+INSERT INTO base_orchard_telescreen_db1.ysws_events VALUES
+    ('{EV_TERRA}', 'terra'), ('{EV_OTHER}', 'other');
+INSERT INTO base_orchard_telescreen_db1.ysws_projects VALUES
+    ('{P[1]}', '{EV_TERRA}', '{S1}:1', 'ts-rev@example.com', '2026-01-10 12:00:00+00', ' TS-Rev@Example.com ', '2026-01-10 12:00:05.123456+00'),
+    ('{P[2]}', '{EV_TERRA}', '{S2}:1', 'ts-fail@example.com', '2026-01-11 12:00:05.500123+00', NULL, NULL),
+    ('{P[3]}', '{EV_TERRA}', '{S3}:1', 'ts-round1@example.com', '2026-01-12 12:00:00+00', 'ts-round1@example.com', '2026-01-12 12:00:02+00'),
+    ('{P[4]}', '{EV_TERRA}', '{S3}:2', 'ts-round2@example.com', '2026-01-15 12:00:00+00', 'ts-round2@example.com', '2026-01-15 12:00:02+00'),
+    ('{P[5]}', '{EV_TERRA}', '{S4}:1', 'ts-later@example.com', '2026-01-16 13:00:00+00', 'ts-later@example.com', '2026-01-16 13:00:00+00'),
+    ('{P[6]}', '{EV_TERRA}', '{S4}:2', 'ts-new@example.com', '2026-01-17 15:00:00+00', 'ts-new@example.com', '2026-01-17 15:00:00+00'),
+    ('{P[7]}', '{EV_TERRA}', '{S4}:3', 'ts-a@example.com', '2026-01-18 12:00:00+00', 'ts-b@example.com', '2026-01-18 12:00:00+00'),
+    ('{P[8]}', '{EV_TERRA}', '{S4}:4', 'system-bot', '2026-01-19 12:00:00+00', NULL, NULL),
+    -- Wrong event slug: must be ignored
+    ('{P[9]}', '{EV_OTHER}', '{S4}:5', 'wrong-event@example.com', '2026-01-16 12:00:00+00', 'wrong-event@example.com', '2026-01-16 12:00:00+00'),
+    -- Ambiguous two projects matching D[18] with different emails
+    ('{P[10]}', '{EV_TERRA}', '{S5}:1', 'dup-a@example.com', '2026-01-20 12:00:00+00', 'dup-a@example.com', '2026-01-20 12:00:00+00'),
+    ('{P[11]}', '{EV_TERRA}', '{S5}:2', 'dup-b@example.com', '2026-01-20 12:00:00+00', 'dup-b@example.com', '2026-01-20 12:00:00+00');
+INSERT INTO base_orchard_telescreen_db1.ysws_webhook_deliveries VALUES
+    ('{P[1]}', '{EV_TERRA}', '{P[1]}', 'outcome.set', 'delivered',
+     '{{"outcome":{{"status":"approved","trustScore":9,"reviewerName":"Reviewer One","reviewedAt":"2026-01-10T12:00:05.123Z"}}}}'::jsonb),
+    -- Invalid reviewedAt timestamp must be ignored safely without raising
+    ('{P[1]}', '{EV_TERRA}', '{P[1]}', 'outcome.set', 'delivered',
+     '{{"outcome":{{"status":"approved","trustScore":9,"reviewerName":"Reviewer One","reviewedAt":"not-a-timestamp"}}}}'::jsonb),
+    ('{P[2]}', '{EV_TERRA}', '{P[2]}', 'outcome.set', 'delivered',
+     '{{"outcome":{{"status":"rejected","trustScore":1,"reviewerName":"Fail Rev","reviewedAt":"2026-01-11T12:00:05.500Z"}}}}'::jsonb),
+    ('{P[3]}', '{EV_TERRA}', '{P[3]}', 'outcome.set', 'delivered',
+     '{{"outcome":{{"status":"approved","trustScore":8,"reviewerName":"Round One","reviewedAt":"2026-01-12T12:00:02.000Z"}}}}'::jsonb),
+    ('{P[4]}', '{EV_TERRA}', '{P[4]}', 'outcome.set', 'delivered',
+     '{{"outcome":{{"status":"approved","trustScore":10,"reviewerName":"Round Two","reviewedAt":"2026-01-15T12:00:02.000Z"}}}}'::jsonb),
+    ('{P[5]}', '{EV_TERRA}', '{P[5]}', 'outcome.set', 'delivered',
+     '{{"outcome":{{"status":"approved","trustScore":7,"reviewerName":"Later Rev","reviewedAt":"2026-01-16T13:00:00.000Z"}}}}'::jsonb),
+    ('{P[6]}', '{EV_TERRA}', '{P[6]}', 'outcome.set', 'delivered',
+     '{{"outcome":{{"status":"approved","trustScore":6,"reviewerName":"Old Rev","reviewedAt":"2026-01-17T12:00:00.000Z"}}}}'::jsonb),
+    ('{P[7]}', '{EV_TERRA}', '{P[7]}', 'outcome.set', 'delivered',
+     '{{"outcome":{{"status":"approved","trustScore":5,"reviewerName":"Conflict Rev","reviewedAt":"2026-01-18T12:00:00.000Z"}}}}'::jsonb),
+    ('{P[8]}', '{EV_TERRA}', '{P[8]}', 'outcome.set', 'delivered',
+     '{{"outcome":{{"status":"rejected","trustScore":2,"reviewerName":"Bot","reviewedAt":"2026-01-19T12:00:00.000Z"}}}}'::jsonb),
+    ('{P[9]}', '{EV_OTHER}', '{P[9]}', 'outcome.set', 'delivered',
+     '{{"outcome":{{"status":"approved","trustScore":7,"reviewerName":"Later Rev","reviewedAt":"2026-01-16T12:00:00.000Z"}}}}'::jsonb),
+    ('{P[10]}', '{EV_TERRA}', '{P[10]}', 'outcome.set', 'delivered',
+     '{{"outcome":{{"status":"approved","trustScore":8,"reviewerName":"Dup Name","reviewedAt":"2026-01-20T12:00:00.000Z"}}}}'::jsonb),
+    ('{P[11]}', '{EV_TERRA}', '{P[11]}', 'outcome.set', 'delivered',
+     '{{"outcome":{{"status":"approved","trustScore":8,"reviewerName":"Dup Name","reviewedAt":"2026-01-20T12:00:00.000Z"}}}}'::jsonb);
 
 CREATE SCHEMA base_orchard_phantom;
 CREATE TABLE base_orchard_phantom.users(id uuid, email text, created_at timestamptz);
@@ -183,7 +271,7 @@ INSERT INTO base_orchard_fbdemo.items VALUES
     ('4', NULL, ' Alt4@Example.com ', '2026-01-04');
 """
 
-READERS = ("role_all", "role_no_lookup", "role_no_users", "role_source_only", "role_none")
+READERS = ("role_all", "role_terra_only", "role_no_lookup", "role_no_users", "role_source_only", "role_none")
 
 
 def _readers_sql() -> str:
@@ -194,6 +282,10 @@ def _readers_sql() -> str:
                   f"GRANT SELECT ON {EVENTS} TO {role}"]
     lines += [
         "GRANT pg_read_all_data TO role_all",
+        # Full Terra access, but no Telescreen access.
+        "GRANT USAGE ON SCHEMA base_orchard_terra TO role_terra_only",
+        "GRANT SELECT ON base_orchard_terra.review_decisions, base_orchard_terra.ysws_shipments, "
+        "base_orchard_terra.users TO role_terra_only",
         # The source and the participant table, but not the actor lookup tables.
         "GRANT USAGE ON SCHEMA base_orchard_macondo, base_orchard_terra, base_orchard_phantom "
         "TO role_no_lookup, role_no_users, role_source_only",
@@ -274,15 +366,16 @@ def _terra() -> dict:
     return {
         "spec_version": 2,
         "program": "terra",
-        "participants": {"relation": "base_orchard_terra.users", "key": "id", "email": "email"},
         "sources": {
             "base_orchard_terra.review_decisions": {
                 "adapter": "terra_review_decisions",
                 "entities": {"actor_ref": "actor_id", "refs": {"ship_id": "shipment_id"}},
                 "events": {"review_decided": {
                     "at": "created_at",
+                    "email": "actor_email",
                     "summary": {"outcome": {"column": "decision",
-                                            "values": ["changes", "resubmit", "changes_expired"]}},
+                                            "values": ["changes", "resubmit", "changes_expired",
+                                                       "fraud_pass", "fraud_fail", "send_admin"]}},
                 }},
             },
         },
@@ -404,6 +497,9 @@ def test_adapters_with_a_plain_variant_read_a_subset():
         adapter = adapters.ADAPTERS[name]
         assert adapter.plain_sql and f"{name} AS (" in adapter.plain_sql
         assert set(adapter.plain_requires) < set(adapter.requires)
+        for variant in adapter.variants:
+            assert f"{name} AS (" in variant.sql
+            assert set(variant.requires) <= set(adapter.requires)
     with pytest.raises(ValueError, match="beyond requires"):
         adapters._register(adapters.Adapter(
             name="bad", program="demo", source="base_x.t", sql="", requires={"base_x.t": {"id": ("text",)}},
@@ -411,6 +507,15 @@ def test_adapters_with_a_plain_variant_read_a_subset():
     with pytest.raises(ValueError, match="go together"):
         adapters._register(adapters.Adapter(
             name="bad", program="demo", source="base_x.t", sql="", requires={}, plain_sql=""))
+    with pytest.raises(ValueError, match="variants require"):
+        adapters._register(adapters.Adapter(
+            name="bad", program="demo", source="base_x.t", sql="", requires={"base_x.t": {"id": ("text",)}},
+            variants=(adapters.AdapterVariant(sql="", requires={"base_x.t": {"id": ("text",)}}),)))
+    with pytest.raises(ValueError, match="variant reads"):
+        adapters._register(adapters.Adapter(
+            name="bad", program="demo", source="base_x.t", sql="", requires={"base_x.t": {"id": ("text",)}},
+            plain_sql="", plain_requires={"base_x.t": {"id": ("text",)}},
+            variants=(adapters.AdapterVariant(sql="", requires={"base_x.u": {"id": ("text",)}}),)))
     assert "bad" not in adapters.ADAPTERS
 
 
@@ -447,7 +552,7 @@ def test_other_grant_events_keep_their_own_actor(pg, applied):
         "macondo:grant_cancelled:5": ("admin", "admin@example.com")}
 
 
-def test_only_a_system_resubmit_names_the_maker(pg, applied):
+def test_terra_review_decisions_resolves_resubmit_and_verified_telescreen(pg, applied):
     view = _rows(pg, "role_all", "terra")
     assert view == {
         f"terra:review_decided:{D[1]}": (RV, "reviewer@example.com"),
@@ -457,6 +562,18 @@ def test_only_a_system_resubmit_names_the_maker(pg, applied):
         f"terra:review_decided:{D[5]}": (None, None),  # not the system queue
         f"terra:review_decided:{D[6]}": (M2, None),  # the maker has no address
         f"terra:review_decided:{D[7]}": (None, None),  # no shipment row
+        f"terra:review_decided:{D[8]}": (None, "ts-rev@example.com"),  # Telescreen current round fraud_pass
+        f"terra:review_decided:{D[9]}": (None, "ts-fail@example.com"),  # Telescreen fraud_fail, NULL ext_rev
+        f"terra:review_decided:{D[10]}": (None, "ts-round1@example.com"),  # Telescreen historical round :1
+        f"terra:review_decided:{D[11]}": (None, "ts-round2@example.com"),  # Telescreen current round :2
+        f"terra:review_decided:{D[12]}": (None, None),  # later outcome postdating decision
+        f"terra:review_decided:{D[13]}": (None, None),  # overwritten project timestamp
+        f"terra:review_decided:{D[14]}": (None, None),  # conflicting reviewed_by vs outcome_by
+        f"terra:review_decided:{D[15]}": (None, None),  # mismatched external_reviewer
+        f"terra:review_decided:{D[16]}": (None, None),  # mismatched trust_score
+        f"terra:review_decided:{D[17]}": (None, None),  # non-email reviewed_by
+        f"terra:review_decided:{D[18]}": (None, None),  # ambiguous two emails
+        f"terra:review_decided:{D[19]}": (None, None),  # automated send_admin
     }
     assert _events_for(pg, "role_all", "terra") == view
 
@@ -494,6 +611,17 @@ def test_email_fallback_applies_only_without_an_actor_id(pg, applied, read):
 
 
 @pytest.mark.parametrize("read", [_rows, _events_for])
+def test_terra_only_reader_keeps_terra_emails_without_telescreen(pg, applied, read):
+    decisions = read(pg, "role_terra_only", "terra")
+    assert len(decisions) == 19
+    assert decisions[f"terra:review_decided:{D[1]}"] == (RV, "reviewer@example.com")
+    assert decisions[f"terra:review_decided:{D[2]}"] == (M1, "maker@example.com")
+    # Telescreen emails are withheld when Telescreen tables are unreadable.
+    for n in (8, 9, 10, 11):
+        assert decisions[f"terra:review_decided:{D[n]}"] == (None, None)
+
+
+@pytest.mark.parametrize("read", [_rows, _events_for])
 def test_reader_without_the_lookup_tables_keeps_every_event(pg, applied, read):
     grants = {k: v for k, v in read(pg, "role_no_lookup", "macondo").items()}
     assert grants["macondo:grant_created:1"] == (None, None)
@@ -502,7 +630,8 @@ def test_reader_without_the_lookup_tables_keeps_every_event(pg, applied, read):
     decisions = read(pg, "role_no_lookup", "terra")
     assert decisions[f"terra:review_decided:{D[1]}"] == (RV, "reviewer@example.com")
     assert decisions[f"terra:review_decided:{D[2]}"] == (None, None)
-    assert len(decisions) == 7
+    assert decisions[f"terra:review_decided:{D[8]}"] == (None, None)
+    assert len(decisions) == 19
     transitions = read(pg, "role_no_lookup", "phantom")
     assert transitions[f"phantom:submission_state_changed:{PT[1]}"] == (PU_DIRECT, "direct@example.com")
     assert transitions[f"phantom:submission_state_changed:{PT[3]}"] == (None, None)
@@ -517,8 +646,10 @@ def test_reader_without_the_participant_table_gets_actors_without_emails(pg, app
     assert grants["macondo:grant_created:2"] == (None, None)
     assert len(grants) == 9
     decisions = read(pg, "role_no_users", "terra")
+    assert decisions[f"terra:review_decided:{D[1]}"] == (RV, None)
     assert decisions[f"terra:review_decided:{D[2]}"] == (M1, None)
-    assert len(decisions) == 7
+    assert decisions[f"terra:review_decided:{D[8]}"] == (None, None)
+    assert len(decisions) == 19
     transitions = read(pg, "role_no_users", "phantom")
     assert transitions[f"phantom:submission_state_changed:{PT[1]}"] == (PU_DIRECT, None)
     assert transitions[f"phantom:submission_state_changed:{PT[3]}"] == (None, "ari.rev1@example.com")
@@ -562,3 +693,16 @@ def test_a_changed_ari_table_drops_ari_emails_not_phantom_events(pg, applied):
         assert transitions[f"phantom:submission_state_changed:{PT[4]}"] == (None, None)
     finally:
         pg.q('ALTER TABLE base_orchard_ari."OutboundDelivery" RENAME COLUMN delivery_status TO status')
+
+
+def test_a_changed_telescreen_column_drops_only_telescreen_emails(pg, applied):
+    pg.q("ALTER TABLE base_orchard_telescreen_db1.ysws_projects RENAME COLUMN outcome_by TO outcome_actor")
+    try:
+        decisions = _rows(pg, "role_all", "terra")
+        assert len(decisions) == 19
+        assert decisions[f"terra:review_decided:{D[1]}"] == (RV, "reviewer@example.com")
+        assert decisions[f"terra:review_decided:{D[2]}"] == (M1, "maker@example.com")
+        assert decisions[f"terra:review_decided:{D[8]}"] == (None, None)
+        assert decisions[f"terra:review_decided:{D[10]}"] == (None, None)
+    finally:
+        pg.q("ALTER TABLE base_orchard_telescreen_db1.ysws_projects RENAME COLUMN outcome_actor TO outcome_by")

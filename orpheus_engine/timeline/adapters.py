@@ -59,6 +59,14 @@ KEYLIKE = (TEXT, INTEGER, UUID)
 
 
 @dataclass(frozen=True)
+class AdapterVariant:
+    """An intermediate fallback between ``sql`` and ``plain_sql`` using fewer tables."""
+
+    sql: str
+    requires: dict[str, dict[str, tuple[str, ...]]]
+
+
+@dataclass(frozen=True)
 class Adapter:
     name: str
     program: str
@@ -68,6 +76,7 @@ class Adapter:
     outputs: dict[str, str] = field(default_factory=dict)
     plain_sql: str | None = None
     plain_requires: dict[str, dict[str, tuple[str, ...]]] | None = None
+    variants: tuple[AdapterVariant, ...] = ()
 
 
 _SHIPS = """ships AS (
@@ -98,11 +107,17 @@ ADAPTERS: dict[str, Adapter] = {}
 def _register(adapter: Adapter) -> None:
     if (adapter.plain_sql is None) != (adapter.plain_requires is None):
         raise ValueError(f"{adapter.name}: plain_sql and plain_requires go together")
+    if adapter.variants and adapter.plain_sql is None:
+        raise ValueError(f"{adapter.name}: variants require plain_sql and plain_requires")
     for relation, cols in (adapter.plain_requires or {}).items():
         # The plain query reads a subset of what the full one reads, so the
         # fingerprints recorded for the full one type its columns.
         if not set(cols) <= set(adapter.requires.get(relation, {})):
             raise ValueError(f"{adapter.name}: plain_requires reads {relation} beyond requires")
+    for variant in adapter.variants:
+        for relation, cols in variant.requires.items():
+            if not set(cols) <= set(adapter.requires.get(relation, {})):
+                raise ValueError(f"{adapter.name}: variant reads {relation} beyond requires")
     ADAPTERS[adapter.name] = adapter
 
 
@@ -326,34 +341,143 @@ _DECISIONS_REQUIRES = {
     },
 }
 
+_TERRA_SHIPMENTS_REQUIRES = {
+    "base_orchard_terra.review_decisions": {
+        **_DECISIONS_REQUIRES["base_orchard_terra.review_decisions"],
+        "queue": (TEXT,), "source": (TEXT,),
+    },
+    "base_orchard_terra.ysws_shipments": {"id": KEYLIKE, "user_id": KEYLIKE},
+}
+
+_TERRA_USERS_REQUIRES = {
+    "base_orchard_terra.users": {"id": KEYLIKE, "email": (TEXT,)},
+}
+
+_TELESCREEN_REQUIRES = {
+    "base_orchard_terra.review_decisions": {
+        **_DECISIONS_REQUIRES["base_orchard_terra.review_decisions"],
+        "source": (TEXT,), "trust_score": (INTEGER,), "external_reviewer": (TEXT,),
+    },
+    "base_orchard_telescreen_db1.ysws_events": {"id": KEYLIKE, "slug": (TEXT,)},
+    "base_orchard_telescreen_db1.ysws_projects": {
+        "id": KEYLIKE, "event_id": KEYLIKE, "external_id": (TEXT,),
+        "reviewed_by": (TEXT,), "reviewed_at": (TIMESTAMP, TIMESTAMPTZ),
+        "outcome_by": (TEXT,), "outcome_at": (TIMESTAMP, TIMESTAMPTZ),
+    },
+    "base_orchard_telescreen_db1.ysws_webhook_deliveries": {
+        "event_id": KEYLIKE, "project_id": KEYLIKE, "kind": (TEXT,),
+        "status": (TEXT,), "payload": (JSONB,),
+    },
+}
+
+_TERRA_SHIPMENTS_CTE = """terra_shipments AS (
+    SELECT id, (array_agg(user_id))[1] AS user_id
+    FROM base_orchard_terra.ysws_shipments
+    GROUP BY id HAVING count(*) = 1
+)"""
+
+_TERRA_USERS_CTE = """terra_users AS (
+    SELECT id, NULLIF(lower(btrim((array_agg(email))[1]::text)), '') AS email
+    FROM base_orchard_terra.users
+    WHERE id IS NOT NULL
+    GROUP BY id HAVING count(*) = 1
+)"""
+
+_TERRA_RESUBMIT_ACTOR = """coalesce(d.reviewer_id,
+    CASE WHEN d.queue = 'system' AND d.decision = 'resubmit'
+              AND coalesce(d.source, 'terra') = 'terra'
+         THEN s.user_id END)"""
+
+_TELESCREEN_ACTORS_CTE = """telescreen_outcomes AS MATERIALIZED (
+    SELECT split_part(p.external_id, ':', 1) AS shipment_id,
+           w.payload->'outcome'->>'status' AS status,
+           NULLIF(lower(btrim(w.payload->'outcome'->>'reviewerName')), '') AS reviewer_name,
+           w.payload->'outcome'->>'trustScore' AS trust_score,
+           (w.payload->'outcome'->>'reviewedAt')::timestamptz AS reviewed_at,
+           CASE
+               WHEN p.reviewed_at IS NOT NULL AND p.outcome_at IS NOT NULL
+                AND abs(extract(epoch FROM ((w.payload->'outcome'->>'reviewedAt')::timestamptz - p.reviewed_at))) < 0.01
+                AND abs(extract(epoch FROM ((w.payload->'outcome'->>'reviewedAt')::timestamptz - p.outcome_at))) < 0.01
+                AND NULLIF(lower(btrim(p.reviewed_by)), '') IS NOT NULL
+                AND NULLIF(lower(btrim(p.outcome_by)), '') IS NOT NULL
+                AND lower(btrim(p.reviewed_by)) <> lower(btrim(p.outcome_by))
+               THEN NULL
+               WHEN p.outcome_at IS NOT NULL
+                AND abs(extract(epoch FROM ((w.payload->'outcome'->>'reviewedAt')::timestamptz - p.outcome_at))) < 0.01
+                AND strpos(lower(btrim(p.outcome_by)), '@') > 0
+               THEN lower(btrim(p.outcome_by))
+               WHEN p.reviewed_at IS NOT NULL
+                AND abs(extract(epoch FROM ((w.payload->'outcome'->>'reviewedAt')::timestamptz - p.reviewed_at))) < 0.01
+                AND strpos(lower(btrim(p.reviewed_by)), '@') > 0
+               THEN lower(btrim(p.reviewed_by))
+           END AS email
+    FROM base_orchard_telescreen_db1.ysws_events e
+    JOIN base_orchard_telescreen_db1.ysws_projects p ON p.event_id = e.id
+    JOIN base_orchard_telescreen_db1.ysws_webhook_deliveries w
+      ON w.event_id = e.id AND w.project_id = p.id
+    WHERE e.slug = 'terra'
+      AND p.external_id IS NOT NULL
+      AND w.kind = 'outcome.set'
+      AND w.status = 'delivered'
+      AND pg_input_is_valid(w.payload->'outcome'->>'reviewedAt', 'timestamptz')
+), telescreen_actors AS (
+    SELECT d.id AS decision_id, min(o.email) AS email
+    FROM base_orchard_terra.review_decisions d
+    JOIN telescreen_outcomes o ON o.shipment_id = d.shipment_id::text
+    WHERE d.reviewer_id IS NULL
+      AND d.source = 'telescreen'
+      AND o.email IS NOT NULL
+      AND (o.reviewed_at AT TIME ZONE 'UTC')
+          BETWEEN d.created_at - interval '120 seconds' AND d.created_at + interval '2 seconds'
+      AND (
+          (d.decision = 'fraud_pass' AND o.status = 'approved')
+          OR (d.decision = 'fraud_fail' AND o.status = 'rejected')
+      )
+      AND d.trust_score::text IS NOT DISTINCT FROM o.trust_score
+      AND (
+          NULLIF(lower(btrim(d.external_reviewer)), '') IS NULL
+          OR o.reviewer_name = lower(btrim(d.external_reviewer))
+      )
+    GROUP BY d.id
+    HAVING count(DISTINCT o.email) = 1
+)"""
+
 # A review decision's actor is its reviewer. Terra writes a reviewer-less
 # 'system' 'resubmit' decision only in reshipShipment
 # (packages/api/src/routes/ysws-projects.ts), which first checks that the
 # shipment belongs to the signed-in caller: that row's actor is the shipment's
-# maker. Every other reviewer-less decision (changes_expired, send_admin,
+# maker. For reviewer-less Telescreen decisions (source = 'telescreen'), we
+# match the Terra shipment's Telescreen project round (external_id prefix
+# '<shipment_id>:', covering both current robert_project_id and historical
+# rounds) and its delivered 'outcome.set' webhook on outcome status, trust
+# score, reviewer name (when recorded) and reviewedAt matching the project's
+# outcome_at or reviewed_at (guarding against later overwrites and later
+# reviews). Every other reviewer-less decision (changes_expired, send_admin,
 # hackatime_ban, ...) is automated or unlogged and keeps a NULL actor.
 _register(Adapter(
     name="terra_review_decisions",
     program="terra",
     source="base_orchard_terra.review_decisions",
-    sql="""WITH terra_review_decisions AS (
+    sql=f"""WITH {_TERRA_SHIPMENTS_CTE},
+{_TERRA_USERS_CTE},
+{_TELESCREEN_ACTORS_CTE},
+terra_review_decisions AS (
     SELECT d.id, d.created_at, d.decision, d.shipment_id, d.reviewer_id,
-           coalesce(d.reviewer_id,
-                    CASE WHEN d.queue = 'system' AND d.decision = 'resubmit'
-                              AND coalesce(d.source, 'terra') = 'terra'
-                         THEN s.user_id END) AS actor_id
+           {_TERRA_RESUBMIT_ACTOR} AS actor_id,
+           coalesce(u.email, ts.email) AS actor_email
     FROM base_orchard_terra.review_decisions d
-    LEFT JOIN (
-        SELECT id, (array_agg(user_id))[1] AS user_id
-        FROM base_orchard_terra.ysws_shipments GROUP BY id HAVING count(*) = 1
-    ) s ON s.id = d.shipment_id
+    LEFT JOIN terra_shipments s ON s.id = d.shipment_id
+    LEFT JOIN terra_users u ON u.id = {_TERRA_RESUBMIT_ACTOR}
+    LEFT JOIN telescreen_actors ts ON ts.decision_id = d.id
 )""",
     requires={
         "base_orchard_terra.review_decisions": {
-            **_DECISIONS_REQUIRES["base_orchard_terra.review_decisions"],
-            "queue": (TEXT,), "source": (TEXT,),
+            **_TERRA_SHIPMENTS_REQUIRES["base_orchard_terra.review_decisions"],
+            "trust_score": (INTEGER,), "external_reviewer": (TEXT,),
         },
-        "base_orchard_terra.ysws_shipments": {"id": KEYLIKE, "user_id": KEYLIKE},
+        "base_orchard_terra.ysws_shipments": _TERRA_SHIPMENTS_REQUIRES["base_orchard_terra.ysws_shipments"],
+        **_TERRA_USERS_REQUIRES,
+        **{k: v for k, v in _TELESCREEN_REQUIRES.items() if k != "base_orchard_terra.review_decisions"},
     },
     outputs={
         "id": "base_orchard_terra.review_decisions.id",
@@ -362,9 +486,63 @@ _register(Adapter(
         "shipment_id": "base_orchard_terra.review_decisions.shipment_id",
         "reviewer_id": "base_orchard_terra.review_decisions.reviewer_id",
         "actor_id": "base_orchard_terra.review_decisions.reviewer_id",
+        "actor_email": "base_orchard_terra.users.email",
     },
+    variants=(
+        # Reader with Terra (shipments + users) but not Telescreen.
+        AdapterVariant(
+            sql=f"""WITH {_TERRA_SHIPMENTS_CTE},
+{_TERRA_USERS_CTE},
+terra_review_decisions AS (
+    SELECT d.id, d.created_at, d.decision, d.shipment_id, d.reviewer_id,
+           {_TERRA_RESUBMIT_ACTOR} AS actor_id,
+           u.email AS actor_email
+    FROM base_orchard_terra.review_decisions d
+    LEFT JOIN terra_shipments s ON s.id = d.shipment_id
+    LEFT JOIN terra_users u ON u.id = {_TERRA_RESUBMIT_ACTOR}
+)""",
+            requires={**_TERRA_SHIPMENTS_REQUIRES, **_TERRA_USERS_REQUIRES},
+        ),
+        # Reader with Terra decisions + users, without shipments or Telescreen.
+        AdapterVariant(
+            sql=f"""WITH {_TERRA_USERS_CTE},
+terra_review_decisions AS (
+    SELECT d.id, d.created_at, d.decision, d.shipment_id, d.reviewer_id,
+           d.reviewer_id AS actor_id,
+           u.email AS actor_email
+    FROM base_orchard_terra.review_decisions d
+    LEFT JOIN terra_users u ON u.id = d.reviewer_id
+)""",
+            requires={**_DECISIONS_REQUIRES, **_TERRA_USERS_REQUIRES},
+        ),
+        # Reader with Terra decisions + shipments, without users or Telescreen.
+        AdapterVariant(
+            sql=f"""WITH {_TERRA_SHIPMENTS_CTE},
+terra_review_decisions AS (
+    SELECT d.id, d.created_at, d.decision, d.shipment_id, d.reviewer_id,
+           {_TERRA_RESUBMIT_ACTOR} AS actor_id,
+           NULL::text AS actor_email
+    FROM base_orchard_terra.review_decisions d
+    LEFT JOIN terra_shipments s ON s.id = d.shipment_id
+)""",
+            requires=_TERRA_SHIPMENTS_REQUIRES,
+        ),
+        # Reader with Terra decisions + Telescreen, without Terra shipments or users.
+        AdapterVariant(
+            sql=f"""WITH {_TELESCREEN_ACTORS_CTE},
+terra_review_decisions AS (
+    SELECT d.id, d.created_at, d.decision, d.shipment_id, d.reviewer_id,
+           d.reviewer_id AS actor_id,
+           ts.email AS actor_email
+    FROM base_orchard_terra.review_decisions d
+    LEFT JOIN telescreen_actors ts ON ts.decision_id = d.id
+)""",
+            requires=_TELESCREEN_REQUIRES,
+        ),
+    ),
     plain_sql="""WITH terra_review_decisions AS (
-    SELECT d.id, d.created_at, d.decision, d.shipment_id, d.reviewer_id, d.reviewer_id AS actor_id
+    SELECT d.id, d.created_at, d.decision, d.shipment_id, d.reviewer_id,
+           d.reviewer_id AS actor_id, NULL::text AS actor_email
     FROM base_orchard_terra.review_decisions d
 )""",
     plain_requires=_DECISIONS_REQUIRES,

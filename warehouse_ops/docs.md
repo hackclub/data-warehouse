@@ -303,17 +303,21 @@ adapters chosen by name (`macondo_ari_submissions`, `macondo_ari_reviews`,
 `macondo_project_grants` adds `created_by_user_id`: the actor of the grant's one
 `enqueue_project_grant` or `reissue_project_grant` audit row, NULL when it is
 the grant's recipient or the ship's owner (Macondo's fallback when it cannot map
-the reviewer). `terra_review_decisions` adds `actor_id`: the reviewer, or for a
+the reviewer). `terra_review_decisions` adds `actor_id` and `actor_email`: the reviewer, for a
 reviewer-less `system` `resubmit` (written only when the shipment's own maker
-reships it) the shipment's maker; other reviewer-less decisions stay NULL.
+reships it) the shipment's maker, and for a reviewer-less `telescreen` decision
+the Telescreen reviewer email verified against the shipment's Terra Telescreen
+project round (current or historical) and delivered `outcome.set` webhook;
+other reviewer-less decisions stay NULL.
 `phantom_submission_transitions` adds `ari_reviewer_email`: for a transition
 with no `actor_id` where `metadata.ari.automatic` is `'false'` and
 `metadata.ari.anonymous` is absent or `'false'`, the Ari reviewer's email when
 corroborated by a unique `DELIVERED` `OutboundDelivery`, a unique matching Ari
 `Review` and `reviewerSlackId`; automatic transitions, anonymous reviews and
-rows with an `actor_id` stay NULL. A reader who may read the source but not the
-extra tables (`audit_logs`, `ysws_shipments`, `base_orchard_ari.*`) gets the
-same events with that actor and its email NULL.
+rows with an `actor_id` stay NULL. A reader who may read the source but not an
+extra table (`audit_logs`, `ysws_shipments`, `base_orchard_telescreen_db1`,
+`base_orchard_ari.*`) gets the same events with only the unreadable actor
+lookup left NULL.
 The document format is in
 `orpheus_engine/timeline/spec.py`; validate one offline with
 `python -m orpheus_engine.timeline validate mapping.json`.

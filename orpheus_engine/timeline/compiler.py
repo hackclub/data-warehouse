@@ -440,6 +440,7 @@ def compile_plan(plan: Plan, fingerprints: dict[str, dict[str, Any]]) -> list[Co
         # actor_gates: what the adapter's actor lookup reads beyond plain_prefix's tables.
         actor_gates: tuple[str, ...] = ()
         plain_prefix = ""
+        adapter_variants: list[tuple[tuple[str, ...], str]] = []
         if source.adapter is None:
             gates = (_gate(source.name, source.columns(), fingerprints),)
             prefix = ""
@@ -453,6 +454,12 @@ def compile_plan(plan: Plan, fingerprints: dict[str, dict[str, Any]]) -> list[Co
                 actor_gates = tuple(g for g in gates if g not in plain_gates)
                 if actor_gates:
                     gates, plain_prefix = plain_gates, source.adapter.plain_sql + "\n"
+                    for variant in source.adapter.variants:
+                        v_all = tuple(_gate(rel, cols, fingerprints)
+                                      for rel, cols in sorted(variant.requires.items()))
+                        v_gates = tuple(g for g in v_all if g not in plain_gates)
+                        if v_gates and v_gates != actor_gates:
+                            adapter_variants.append((v_gates, variant.sql + "\n"))
 
         direct_events: list[Event] = []
         via_groups: dict[tuple[Via, ...], list[Event]] = {}
@@ -483,15 +490,39 @@ def compile_plan(plan: Plan, fingerprints: dict[str, dict[str, Any]]) -> list[Co
                 if needs_part:
                     part = plan.participants
                     part_gate = _gate(part.relation, (part.key, part.email), fingerprints)
+                    full_gates = (*actor_gates, part_gate) if part_gate not in actor_gates else actor_gates
+                    partial: list[tuple[tuple[str, ...], str]] = []
+                    seen: set[frozenset[str]] = {frozenset(full_gates)}
+
+                    def _add_partial(g: tuple[str, ...], q: str) -> None:
+                        key = frozenset(g)
+                        if g and key not in seen:
+                            seen.add(key)
+                            partial.append((g, q))
+
+                    for v_gates, v_prefix in adapter_variants:
+                        vg = (*v_gates, part_gate) if part_gate not in v_gates else v_gates
+                        _add_partial(vg, direct_query(True, v_prefix))
+                    _add_partial((part_gate,), direct_query(True, plain_prefix))
+                    _add_partial(actor_gates, direct_query(False))
+                    for v_gates, v_prefix in adapter_variants:
+                        _add_partial(v_gates, direct_query(False, v_prefix))
                     out.append(CompiledSource(
-                        gates, direct_query(True), (*actor_gates, part_gate),
-                        direct_query(False, plain_prefix),
-                        (((part_gate,), direct_query(True, plain_prefix)),  # direct actors only
-                         (actor_gates, direct_query(False))),  # actors, no participant emails
+                        gates, direct_query(True), full_gates,
+                        direct_query(False, plain_prefix), tuple(partial),
                     ))
                 else:
-                    out.append(CompiledSource(gates, direct_query(False), actor_gates,
-                                              direct_query(False, plain_prefix)))
+                    partial_no_part: list[tuple[tuple[str, ...], str]] = []
+                    seen_np: set[frozenset[str]] = {frozenset(actor_gates)}
+                    for v_gates, v_prefix in adapter_variants:
+                        key = frozenset(v_gates)
+                        if v_gates and key not in seen_np:
+                            seen_np.add(key)
+                            partial_no_part.append((v_gates, direct_query(False, v_prefix)))
+                    out.append(CompiledSource(
+                        gates, direct_query(False), actor_gates,
+                        direct_query(False, plain_prefix), tuple(partial_no_part),
+                    ))
             elif needs_part:
                 part = plan.participants
                 email_gates = (_gate(part.relation, (part.key, part.email), fingerprints),)
