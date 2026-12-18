@@ -34,6 +34,12 @@ S2 = "aaaaaaaa-0000-4000-8000-000000000002"
 S9 = "aaaaaaaa-0000-4000-8000-000000000009"  # no shipment row
 D = {n: f"dddddddd-0000-4000-8000-00000000000{n}" for n in range(1, 8)}
 
+# Phantom synthetic IDs (UUIDs and Slack IDs, never real people).
+PU_DIRECT = "55555555-5555-4555-8555-555555555551"
+PU_ERASED = "55555555-5555-4555-8555-555555555552"
+PSUB = "bbbbbbbb-0000-4000-8000-000000000001"
+PT = {n: f"cccccccc-0000-4000-8000-0000000000{n:02d}" for n in range(1, 15)}
+
 MIRRORS_SQL = f"""
 CREATE SCHEMA base_orchard_macondo;
 CREATE TABLE base_orchard_macondo.users(id text, email text, created_at timestamp);
@@ -91,9 +97,81 @@ INSERT INTO base_orchard_terra.review_decisions VALUES
     ('{D[5]}', '{S1}', NULL, 'review', 'resubmit', 'terra', '2026-01-07'),
     ('{D[6]}', '{S2}', NULL, 'system', 'resubmit', NULL, '2026-01-08'),
     ('{D[7]}', '{S9}', NULL, 'system', 'resubmit', 'terra', '2026-01-09');
+
+CREATE SCHEMA base_orchard_phantom;
+CREATE TABLE base_orchard_phantom.users(id uuid, email text, created_at timestamptz);
+CREATE TABLE base_orchard_phantom.submission_transitions(
+    id uuid, submission_id uuid, to_state text, actor_id uuid, metadata jsonb, created_at timestamptz
+);
+CREATE SCHEMA base_orchard_ari;
+CREATE TABLE base_orchard_ari."OutboundDelivery"(id text, "submissionId" text, event text, status text);
+CREATE TABLE base_orchard_ari."Review"(id text, "submissionId" text, decision text, "reviewerId" text);
+CREATE TABLE base_orchard_ari."User"(id text, email text, "slackId" text);
+
+INSERT INTO base_orchard_phantom.users VALUES
+    ('{PU_DIRECT}', ' Direct@Example.com ', '2026-01-01+00'),
+    ('{PU_ERASED}', NULL, '2026-01-01+00');
+INSERT INTO base_orchard_ari."User" VALUES
+    ('ari-u1', ' Ari.Rev1@Example.com ', 'U000REV1'),
+    ('ari-u2', 'ari.rev2@example.com', 'U000REV2'),
+    ('ari-u3', '   ', 'U000REV3');
+INSERT INTO base_orchard_ari."Review" VALUES
+    ('rev-1', 'sub-legacy', 'approved', 'ari-u1'),
+    ('rev-2', 'sub-explicit', 'changes', 'ari-u2'),
+    ('rev-3', 'sub-rejected', 'rejected', 'ari-u1'),
+    ('rev-4', 'sub-anon', 'approved', 'ari-u1'),
+    ('rev-5', 'sub-failed-od', 'approved', 'ari-u1'),
+    ('rev-6', 'sub-wrong-event', 'approved', 'ari-u1'),
+    ('rev-7', 'sub-wrong-sub', 'approved', 'ari-u1'),
+    ('rev-8a', 'sub-ambig', 'approved', 'ari-u1'),
+    ('rev-8b', 'sub-ambig', 'approved', 'ari-u2'),
+    ('rev-9', 'sub-bad-slack', 'approved', 'ari-u1'),
+    ('rev-10', 'sub-blank-email', 'approved', 'ari-u3'),
+    ('rev-11', 'sub-erased', 'approved', 'ari-u1');
+INSERT INTO base_orchard_ari."OutboundDelivery" VALUES
+    ('od-legacy', 'sub-legacy', 'review.approved', 'DELIVERED'),
+    ('od-explicit', 'sub-explicit', 'review.changes', 'DELIVERED'),
+    ('od-rejected', 'sub-rejected', 'review.rejected', 'DELIVERED'),
+    ('od-anon', 'sub-anon', 'review.approved', 'DELIVERED'),
+    ('od-failed', 'sub-failed-od', 'review.approved', 'FAILED'),
+    ('od-wrong-event', 'sub-wrong-event', 'review.rejected', 'DELIVERED'),
+    ('od-wrong-sub', 'sub-other', 'review.approved', 'DELIVERED'),
+    ('od-ambig', 'sub-ambig', 'review.approved', 'DELIVERED'),
+    ('od-bad-slack', 'sub-bad-slack', 'review.approved', 'DELIVERED'),
+    ('od-blank-email', 'sub-blank-email', 'review.approved', 'DELIVERED'),
+    ('od-erased', 'sub-erased', 'review.approved', 'DELIVERED');
+INSERT INTO base_orchard_phantom.submission_transitions VALUES
+    -- 1: direct actor_id uses Phantom user email
+    ('{PT[1]}', '{PSUB}', 'approved', '{PU_DIRECT}', '{{"ari":{{"id":"sub-legacy","deliveryId":"od-legacy","automatic":false,"anonymous":false,"reviewerSlackId":"U000REV1"}}}}'::jsonb, '2026-01-02+00'),
+    -- 2: erased Phantom user with actor_id stays NULL (never falls back to Ari)
+    ('{PT[2]}', '{PSUB}', 'approved', '{PU_ERASED}', '{{"ari":{{"id":"sub-erased","deliveryId":"od-erased","automatic":false,"anonymous":false,"reviewerSlackId":"U000REV1"}}}}'::jsonb, '2026-01-03+00'),
+    -- 3: legacy pre-flag row (no anonymous key) resolves via Ari
+    ('{PT[3]}', '{PSUB}', 'approved', NULL, '{{"ari":{{"id":"sub-legacy","deliveryId":"od-legacy","automatic":false,"reviewerSlackId":"U000REV1"}}}}'::jsonb, '2026-01-04+00'),
+    -- 4: explicit anonymous=false changes_requested resolves via Ari
+    ('{PT[4]}', '{PSUB}', 'changes_requested', NULL, '{{"ari":{{"id":"sub-explicit","deliveryId":"od-explicit","automatic":false,"anonymous":false,"reviewerSlackId":"U000REV2"}}}}'::jsonb, '2026-01-05+00'),
+    -- 5: explicit anonymous=false rejected resolves via Ari
+    ('{PT[5]}', '{PSUB}', 'rejected', NULL, '{{"ari":{{"id":"sub-rejected","deliveryId":"od-rejected","automatic":false,"anonymous":false,"reviewerSlackId":"U000REV1"}}}}'::jsonb, '2026-01-06+00'),
+    -- 6: anonymous=true stays NULL
+    ('{PT[6]}', '{PSUB}', 'approved', NULL, '{{"ari":{{"id":"sub-anon","deliveryId":"od-anon","automatic":false,"anonymous":true,"reviewerSlackId":"U000REV1"}}}}'::jsonb, '2026-01-07+00'),
+    -- 7: automatic=true stays NULL
+    ('{PT[7]}', '{PSUB}', 'rejected', NULL, '{{"ari":{{"id":"sub-rejected","deliveryId":"od-rejected","automatic":true,"anonymous":false,"reviewerSlackId":"U000REV1"}}}}'::jsonb, '2026-01-08+00'),
+    -- 8: automatic missing stays NULL
+    ('{PT[8]}', '{PSUB}', 'approved', NULL, '{{"ari":{{"id":"sub-legacy","deliveryId":"od-legacy","anonymous":false,"reviewerSlackId":"U000REV1"}}}}'::jsonb, '2026-01-09+00'),
+    -- 9: OutboundDelivery FAILED stays NULL
+    ('{PT[9]}', '{PSUB}', 'approved', NULL, '{{"ari":{{"id":"sub-failed-od","deliveryId":"od-failed","automatic":false,"anonymous":false,"reviewerSlackId":"U000REV1"}}}}'::jsonb, '2026-01-10+00'),
+    -- 10: OutboundDelivery event disagrees with to_state stays NULL
+    ('{PT[10]}', '{PSUB}', 'approved', NULL, '{{"ari":{{"id":"sub-wrong-event","deliveryId":"od-wrong-event","automatic":false,"anonymous":false,"reviewerSlackId":"U000REV1"}}}}'::jsonb, '2026-01-11+00'),
+    -- 11: OutboundDelivery submissionId disagrees with metadata.ari.id stays NULL
+    ('{PT[11]}', '{PSUB}', 'approved', NULL, '{{"ari":{{"id":"sub-wrong-sub","deliveryId":"od-wrong-sub","automatic":false,"anonymous":false,"reviewerSlackId":"U000REV1"}}}}'::jsonb, '2026-01-12+00'),
+    -- 12: multiple matching Ari Reviews (ambiguous) stays NULL
+    ('{PT[12]}', '{PSUB}', 'approved', NULL, '{{"ari":{{"id":"sub-ambig","deliveryId":"od-ambig","automatic":false,"anonymous":false,"reviewerSlackId":"U000REV1"}}}}'::jsonb, '2026-01-13+00'),
+    -- 13: reviewerSlackId disagrees with Ari User slackId stays NULL
+    ('{PT[13]}', '{PSUB}', 'approved', NULL, '{{"ari":{{"id":"sub-bad-slack","deliveryId":"od-bad-slack","automatic":false,"anonymous":false,"reviewerSlackId":"U999DIFF"}}}}'::jsonb, '2026-01-14+00'),
+    -- 14: blank Ari User email stays NULL
+    ('{PT[14]}', '{PSUB}', 'approved', NULL, '{{"ari":{{"id":"sub-blank-email","deliveryId":"od-blank-email","automatic":false,"anonymous":false,"reviewerSlackId":"U000REV3"}}}}'::jsonb, '2026-01-15+00');
 """
 
-READERS = ("role_all", "role_no_lookup", "role_no_users", "role_none")
+READERS = ("role_all", "role_no_lookup", "role_no_users", "role_source_only", "role_none")
 
 
 def _readers_sql() -> str:
@@ -105,14 +183,21 @@ def _readers_sql() -> str:
     lines += [
         "GRANT pg_read_all_data TO role_all",
         # The source and the participant table, but not the actor lookup tables.
-        "GRANT USAGE ON SCHEMA base_orchard_macondo, base_orchard_terra TO role_no_lookup, role_no_users",
+        "GRANT USAGE ON SCHEMA base_orchard_macondo, base_orchard_terra, base_orchard_phantom "
+        "TO role_no_lookup, role_no_users, role_source_only",
+        "GRANT USAGE ON SCHEMA base_orchard_ari TO role_no_users",
         "GRANT SELECT ON base_orchard_macondo.project_grants, base_orchard_macondo.users, "
-        "base_orchard_macondo.ships, base_orchard_terra.review_decisions, base_orchard_terra.users "
+        "base_orchard_macondo.ships, base_orchard_terra.review_decisions, base_orchard_terra.users, "
+        "base_orchard_phantom.submission_transitions, base_orchard_phantom.users "
         "TO role_no_lookup",
         # The source and the actor lookup tables, but not the participant table.
         "GRANT SELECT ON base_orchard_macondo.project_grants, base_orchard_macondo.audit_logs, "
         "base_orchard_macondo.ships, base_orchard_terra.review_decisions, "
-        "base_orchard_terra.ysws_shipments TO role_no_users",
+        "base_orchard_terra.ysws_shipments, base_orchard_phantom.submission_transitions, "
+        'base_orchard_ari."OutboundDelivery", base_orchard_ari."Review", base_orchard_ari."User" '
+        "TO role_no_users",
+        # Only the primary source table: neither participants nor lookup tables.
+        "GRANT SELECT ON base_orchard_phantom.submission_transitions TO role_source_only",
     ]
     return ";\n".join(lines) + ";"
 
@@ -192,6 +277,26 @@ def _terra() -> dict:
     }
 
 
+def _phantom() -> dict:
+    return {
+        "spec_version": 2,
+        "program": "phantom",
+        "participants": {"relation": "base_orchard_phantom.users", "key": "id", "email": "email"},
+        "sources": {
+            "base_orchard_phantom.submission_transitions": {
+                "adapter": "phantom_submission_transitions",
+                "entities": {"actor_ref": "actor_id", "refs": {"submission_id": "submission_id"}},
+                "events": {"submission_state_changed": {
+                    "at": "created_at",
+                    "email_fallback": "ari_reviewer_email",
+                    "summary": {"outcome": {"column": "to_state",
+                                            "values": ["changes_requested", "approved", "rejected"]}},
+                }},
+            },
+        },
+    }
+
+
 def _apply(pg: Pg, doc: dict, **kwargs):
     with closing(pg.connect(OPS_ROLE)) as conn:
         return manage.apply(conn, doc, ops_run_ref=RUN_REF, applied_by="test", reason="test",
@@ -200,7 +305,11 @@ def _apply(pg: Pg, doc: dict, **kwargs):
 
 @pytest.fixture(scope="module")
 def applied(pg):
-    results = {"macondo": _apply(pg, _macondo()), "terra": _apply(pg, _terra())}
+    results = {
+        "macondo": _apply(pg, _macondo()),
+        "terra": _apply(pg, _terra()),
+        "phantom": _apply(pg, _phantom()),
+    }
     assert all(r["applied"] for r in results.values())
     return results
 
@@ -225,12 +334,46 @@ def _events_for(pg: Pg, user: str, program: str) -> dict[str, tuple]:
 def test_mappings_plan_and_keep_their_source_tables():
     grants = spec.plan(_macondo()).sources[0]
     decisions = spec.plan(_terra()).sources[0]
+    transitions = spec.plan(_phantom()).sources[0]
     assert (grants.schema, grants.table, grants.key) == ("base_orchard_macondo", "project_grants", "id")
     assert (decisions.schema, decisions.table, decisions.key) == ("base_orchard_terra", "review_decisions", "id")
+    assert (transitions.schema, transitions.table, transitions.key) == (
+        "base_orchard_phantom", "submission_transitions", "id")
+
+
+def test_email_fallback_validation():
+    base = {
+        "spec_version": 2,
+        "program": "demo",
+        "participants": {"relation": "base_demo.users", "key": "id", "email": "email"},
+        "sources": {
+            "base_demo.items": {
+                "entities": {"actor_ref": "actor_id"},
+                "events": {"done": {"at": "created_at", "email_fallback": "alt_email"}},
+            },
+        },
+    }
+    assert spec.plan(base).sources[0].events[0].email_fallback == "alt_email"
+
+    no_part = {k: v for k, v in base.items() if k != "participants"}
+    with pytest.raises(spec.SpecError, match="email_fallback needs a participants actor lookup"):
+        spec.plan(no_part)
+
+    with_email = {
+        **base,
+        "sources": {
+            "base_demo.items": {
+                "entities": {"actor_ref": "actor_id"},
+                "events": {"done": {"at": "created_at", "email": "direct_email", "email_fallback": "alt_email"}},
+            },
+        },
+    }
+    with pytest.raises(spec.SpecError, match="cannot be combined"):
+        spec.plan(with_email)
 
 
 def test_adapters_with_a_plain_variant_read_a_subset():
-    for name in ("macondo_project_grants", "terra_review_decisions"):
+    for name in ("macondo_project_grants", "terra_review_decisions", "phantom_submission_transitions"):
         adapter = adapters.ADAPTERS[name]
         assert adapter.plain_sql and f"{name} AS (" in adapter.plain_sql
         assert set(adapter.plain_requires) < set(adapter.requires)
@@ -291,6 +434,28 @@ def test_only_a_system_resubmit_names_the_maker(pg, applied):
     assert _events_for(pg, "role_all", "terra") == view
 
 
+def test_phantom_ari_reviewer_respects_anonymity_and_delivery(pg, applied):
+    assert applied["phantom"]["counts"]["submission_state_changed"]["after_with_email"] == 4
+    view = _rows(pg, "role_all", "phantom")
+    assert view == {
+        f"phantom:submission_state_changed:{PT[1]}": (PU_DIRECT, "direct@example.com"),
+        f"phantom:submission_state_changed:{PT[2]}": (PU_ERASED, None),  # erased Phantom user never falls back
+        f"phantom:submission_state_changed:{PT[3]}": (None, "ari.rev1@example.com"),  # legacy pre-flag
+        f"phantom:submission_state_changed:{PT[4]}": (None, "ari.rev2@example.com"),  # explicit anonymous=false changes
+        f"phantom:submission_state_changed:{PT[5]}": (None, "ari.rev1@example.com"),  # explicit anonymous=false rejected
+        f"phantom:submission_state_changed:{PT[6]}": (None, None),  # anonymous=true withheld
+        f"phantom:submission_state_changed:{PT[7]}": (None, None),  # automatic=true withheld
+        f"phantom:submission_state_changed:{PT[8]}": (None, None),  # automatic missing withheld
+        f"phantom:submission_state_changed:{PT[9]}": (None, None),  # delivery FAILED
+        f"phantom:submission_state_changed:{PT[10]}": (None, None),  # delivery event mismatch
+        f"phantom:submission_state_changed:{PT[11]}": (None, None),  # delivery submissionId mismatch
+        f"phantom:submission_state_changed:{PT[12]}": (None, None),  # ambiguous Ari reviews
+        f"phantom:submission_state_changed:{PT[13]}": (None, None),  # reviewerSlackId mismatch
+        f"phantom:submission_state_changed:{PT[14]}": (None, None),  # blank Ari email
+    }
+    assert _events_for(pg, "role_all", "phantom") == view
+
+
 @pytest.mark.parametrize("read", [_rows, _events_for])
 def test_reader_without_the_lookup_tables_keeps_every_event(pg, applied, read):
     grants = {k: v for k, v in read(pg, "role_no_lookup", "macondo").items()}
@@ -301,6 +466,11 @@ def test_reader_without_the_lookup_tables_keeps_every_event(pg, applied, read):
     assert decisions[f"terra:review_decided:{D[1]}"] == (RV, "reviewer@example.com")
     assert decisions[f"terra:review_decided:{D[2]}"] == (None, None)
     assert len(decisions) == 7
+    transitions = read(pg, "role_no_lookup", "phantom")
+    assert transitions[f"phantom:submission_state_changed:{PT[1]}"] == (PU_DIRECT, "direct@example.com")
+    assert transitions[f"phantom:submission_state_changed:{PT[3]}"] == (None, None)
+    assert transitions[f"phantom:submission_state_changed:{PT[4]}"] == (None, None)
+    assert len(transitions) == 14
 
 
 @pytest.mark.parametrize("read", [_rows, _events_for])
@@ -312,12 +482,26 @@ def test_reader_without_the_participant_table_gets_actors_without_emails(pg, app
     decisions = read(pg, "role_no_users", "terra")
     assert decisions[f"terra:review_decided:{D[2]}"] == (M1, None)
     assert len(decisions) == 7
+    transitions = read(pg, "role_no_users", "phantom")
+    assert transitions[f"phantom:submission_state_changed:{PT[1]}"] == (PU_DIRECT, None)
+    assert transitions[f"phantom:submission_state_changed:{PT[3]}"] == (None, "ari.rev1@example.com")
+    assert transitions[f"phantom:submission_state_changed:{PT[6]}"] == (None, None)
+    assert len(transitions) == 14
+
+
+@pytest.mark.parametrize("read", [_rows, _events_for])
+def test_reader_with_only_source_gets_null_emails_and_every_event(pg, applied, read):
+    transitions = read(pg, "role_source_only", "phantom")
+    assert len(transitions) == 14
+    assert all(email is None for _, email in transitions.values())
+    assert transitions[f"phantom:submission_state_changed:{PT[1]}"] == (PU_DIRECT, None)
 
 
 @pytest.mark.parametrize("read", [_rows, _events_for])
 def test_reader_without_the_source_sees_nothing(pg, applied, read):
     assert read(pg, "role_none", "macondo") == {}
     assert read(pg, "role_none", "terra") == {}
+    assert read(pg, "role_none", "phantom") == {}
 
 
 def test_a_changed_audit_log_drops_actors_not_events(pg, applied):
@@ -329,3 +513,15 @@ def test_a_changed_audit_log_drops_actors_not_events(pg, applied):
         assert grants["macondo:grant_sent:1"] == ("admin", "admin@example.com")
     finally:
         pg.q("ALTER TABLE base_orchard_macondo.audit_logs RENAME COLUMN actor TO actor_id")
+
+
+def test_a_changed_ari_table_drops_ari_emails_not_phantom_events(pg, applied):
+    pg.q('ALTER TABLE base_orchard_ari."OutboundDelivery" RENAME COLUMN status TO delivery_status')
+    try:
+        transitions = _rows(pg, "role_all", "phantom")
+        assert len(transitions) == 14
+        assert transitions[f"phantom:submission_state_changed:{PT[1]}"] == (PU_DIRECT, "direct@example.com")
+        assert transitions[f"phantom:submission_state_changed:{PT[3]}"] == (None, None)
+        assert transitions[f"phantom:submission_state_changed:{PT[4]}"] == (None, None)
+    finally:
+        pg.q('ALTER TABLE base_orchard_ari."OutboundDelivery" RENAME COLUMN delivery_status TO status')

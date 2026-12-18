@@ -218,6 +218,7 @@ class Event:
     email: str | None = None  # direct actor email column on this event's row
     email_ref: str | None = None  # actor ID column looked up in participants
     email_via: tuple[Via, ...] = ()  # indirect actor link(s) through a parent row
+    email_fallback: str | None = None  # fallback actor email column when participants lookup is NULL
 
     def columns(self) -> list[tuple[str, tuple[str, ...]]]:
         """Each column this event reads and the type families it may have (empty: any)."""
@@ -234,6 +235,8 @@ class Event:
             cols.append((self.email_ref, KEYLIKE))
         for via in self.email_via:
             cols.append((via.ref, REF_SHAPES[via.shape]))
+        if self.email_fallback:
+            cols.append((self.email_fallback, EMAIL_FAMILIES))
         if self.when:
             test, col = self.when
             cols.append((col, {"positive": (NUMBER,), "is_true": (BOOLEAN,), "not_null": ()}[test]))
@@ -393,7 +396,8 @@ class Plan:
 
 
 def _event(kind: str, raw: Any, where: str, source: str = "") -> Event:
-    raw = _keys(raw, where, set(), {"at", "day", "actor_ref", "email", "email_ref", "email_via", "when", "summary"})
+    raw = _keys(raw, where, set(), {"at", "day", "actor_ref", "email", "email_ref", "email_via",
+                                    "email_fallback", "when", "summary"})
     require(("at" in raw) != ("day" in raw), f"{where} needs exactly one of at or day")
     at = _column(raw["at"], f"{where}.at") if "at" in raw else None
     day = _column(raw["day"], f"{where}.day") if "day" in raw else None
@@ -403,6 +407,10 @@ def _event(kind: str, raw: Any, where: str, source: str = "") -> Event:
     email = _column(raw["email"], f"{where}.email") if "email" in raw else None
     email_ref = _column(raw["email_ref"], f"{where}.email_ref") if "email_ref" in raw else None
     email_via = _vias(raw["email_via"], where, source, field_name="email_via") if "email_via" in raw else ()
+    email_fallback = _column(raw["email_fallback"], f"{where}.email_fallback") if "email_fallback" in raw else None
+    if email_fallback:
+        require(email is None and not email_via,
+                f"{where}.email_fallback cannot be combined with email or email_via")
     when = None
     if "when" in raw:
         cond = raw["when"]
@@ -432,7 +440,7 @@ def _event(kind: str, raw: Any, where: str, source: str = "") -> Event:
             outcome = (_column(body["column"], f"{where}.summary.outcome.column"), tuple(values))
         else:
             raise SpecError(f"{where}.summary must be quantity or outcome")
-    return Event(kind, at, day, actor, when, quantity, outcome, email, email_ref, email_via)
+    return Event(kind, at, day, actor, when, quantity, outcome, email, email_ref, email_via, email_fallback)
 
 
 def _participants(raw: Any) -> Participants:
@@ -547,6 +555,10 @@ def plan(doc: Any) -> Plan:
             if ev.email_via:
                 require(all(v.email for v in ev.email_via) or participants is not None,
                         f"{ewhere}.email_via.user_ref needs the mapping's participants table")
+            if ev.email_fallback:
+                link = result.event_email_link(source, ev)
+                require(link is not None and link[0] == "participants",
+                        f"{ewhere}.email_fallback needs a participants actor lookup (actor_ref or email_ref)")
     if participants is not None:
         uses_participants = False
         for source in sources:

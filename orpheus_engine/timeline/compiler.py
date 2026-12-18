@@ -319,13 +319,21 @@ def _direct_event_email_sql(plan: Plan, source: Source, event: Event, fps: dict[
     kind, target = link
     if kind == "row":
         return normalized_email(f"r.{ident(target)}"), ""
-    if kind != "participants" or not allow_participants:
+    if kind != "participants":
         return None
+    fallback = normalized_email(f"r.{ident(event.email_fallback)}") if event.email_fallback else None
+    if not allow_participants:
+        return (fallback, "") if fallback else None
     part = plan.participants
     if source.adapter is None and source.name == part.relation and target == part.key:
-        return normalized_email(f"r.{ident(part.email)}"), ""  # the participant table itself
-    return f"{PARTICIPANT_ALIAS}.email", _participant_join(
-        plan, f"r.{ident(target)}", _column_type(source, target, fps), fps)
+        email_expr = normalized_email(f"r.{ident(part.email)}")  # the participant table itself
+        join = ""
+    else:
+        email_expr = f"{PARTICIPANT_ALIAS}.email"
+        join = _participant_join(plan, f"r.{ident(target)}", _column_type(source, target, fps), fps)
+    if fallback:
+        email_expr = f"coalesce({email_expr}, {fallback})"
+    return email_expr, join
 
 
 def _event_sql(program: str, source: Source, event: Event, fps: dict[str, dict[str, Any]],

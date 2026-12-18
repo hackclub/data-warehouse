@@ -268,7 +268,10 @@ For each event, `email` is resolved in this order:
    links, tried in order) when the actor is reached only through a parent row
    (for example a shipment's submitter through its project).
 4. The event's `actor_ref` (event-level `actor_ref` or source-level
-   `entities.actor_ref`), looked up in `participants` when set.
+   `entities.actor_ref`), looked up in `participants` when set. An event that
+   resolves through `participants` (`email_ref` or `actor_ref`) may also set
+   `"email_fallback": "<column>"` to fall back to a row or adapter email column
+   when the `participants` lookup yields NULL.
 5. Source-level `"entities": {"email": "<column>"}` or `"participant_via"`,
    when every remaining event on that source is performed by that person.
 6. Otherwise NULL.
@@ -294,15 +297,22 @@ Each program has one mapping in `ops.timeline_mappings` (history in
 columns and event kinds, and never SQL. Cross-source joins are reviewed
 adapters chosen by name (`macondo_ari_submissions`, `macondo_ari_reviews`,
 `macondo_ari_reviews_with_reviewer`, `macondo_ysws_approvals`,
-`macondo_order_letters`, `macondo_project_grants`, `terra_review_decisions`).
+`macondo_order_letters`, `macondo_project_grants`, `terra_review_decisions`,
+`phantom_submission_transitions`).
 `macondo_project_grants` adds `created_by_user_id`: the actor of the grant's one
 `enqueue_project_grant` or `reissue_project_grant` audit row, NULL when it is
 the grant's recipient or the ship's owner (Macondo's fallback when it cannot map
 the reviewer). `terra_review_decisions` adds `actor_id`: the reviewer, or for a
 reviewer-less `system` `resubmit` (written only when the shipment's own maker
-reships it) the shipment's maker; other reviewer-less decisions stay NULL. A
-reader who may read the source but not the extra table (`audit_logs`,
-`ysws_shipments`) gets the same events with that actor and its email NULL.
+reships it) the shipment's maker; other reviewer-less decisions stay NULL.
+`phantom_submission_transitions` adds `ari_reviewer_email`: for a transition
+with no `actor_id` where `metadata.ari.automatic` is `'false'` and
+`metadata.ari.anonymous` is absent or `'false'`, the Ari reviewer's email when
+corroborated by a unique `DELIVERED` `OutboundDelivery`, a unique matching Ari
+`Review` and `reviewerSlackId`; automatic transitions, anonymous reviews and
+rows with an `actor_id` stay NULL. A reader who may read the source but not the
+extra tables (`audit_logs`, `ysws_shipments`, `base_orchard_ari.*`) gets the
+same events with that actor and its email NULL.
 The document format is in
 `orpheus_engine/timeline/spec.py`; validate one offline with
 `python -m orpheus_engine.timeline validate mapping.json`.

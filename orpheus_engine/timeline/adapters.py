@@ -370,6 +370,113 @@ _register(Adapter(
     plain_requires=_DECISIONS_REQUIRES,
 ))
 
+_PHANTOM_TRANSITIONS_REQUIRES = {
+    "base_orchard_phantom.submission_transitions": {
+        "id": KEYLIKE, "submission_id": KEYLIKE, "to_state": (TEXT,),
+        "actor_id": KEYLIKE, "created_at": (TIMESTAMP, TIMESTAMPTZ),
+    },
+}
+
+# A Phantom submission transition's actor is its actor_id (a Phantom user).
+# When an Ari review webhook arrived for a reviewer without a Phantom account,
+# actor_id is NULL and metadata.ari carries the deliveryId, submission id and
+# reviewerSlackId. Resolve ari_reviewer_email only when actor_id is NULL,
+# automatic is explicitly 'false', anonymous is absent (legacy pre-flag rows)
+# or 'false', a unique DELIVERED OutboundDelivery matches deliveryId,
+# submissionId and to_state's event, a unique Ari Review matches submissionId
+# and decision, and its Ari User's slackId agrees with reviewerSlackId.
+# Automatic transitions, anonymous reviews and erased Phantom users stay NULL.
+_register(Adapter(
+    name="phantom_submission_transitions",
+    program="phantom",
+    source="base_orchard_phantom.submission_transitions",
+    sql="""WITH ari_deliveries AS (
+    SELECT d.id,
+           (array_agg(d."submissionId"))[1] AS submission_id,
+           (array_agg(d.event))[1] AS event,
+           (array_agg(d.status))[1] AS status
+    FROM base_orchard_ari."OutboundDelivery" d
+    WHERE d.id IS NOT NULL
+    GROUP BY d.id
+    HAVING count(*) = 1
+), ari_reviews AS (
+    SELECT r."submissionId" AS submission_id,
+           r.decision::text AS decision,
+           (array_agg(r."reviewerId"))[1] AS reviewer_id
+    FROM base_orchard_ari."Review" r
+    WHERE r."submissionId" IS NOT NULL
+      AND r.decision::text IN ('approved', 'changes', 'rejected')
+    GROUP BY r."submissionId", r.decision::text
+    HAVING count(*) = 1
+), ari_reviewers AS (
+    SELECT u.id,
+           (array_agg(u.email))[1] AS email,
+           (array_agg(u."slackId"))[1] AS slack_id
+    FROM base_orchard_ari."User" u
+    WHERE u.id IS NOT NULL
+    GROUP BY u.id
+    HAVING count(*) = 1
+), phantom_submission_transitions AS (
+    SELECT t.id, t.submission_id, t.to_state, t.actor_id, t.created_at,
+           CASE WHEN t.actor_id IS NULL
+                 AND t.metadata->'ari'->>'automatic' = 'false'
+                 AND (t.metadata->'ari'->>'anonymous' IS NULL
+                      OR t.metadata->'ari'->>'anonymous' = 'false')
+                 AND NULLIF(t.metadata->'ari'->>'id', '') IS NOT NULL
+                 AND NULLIF(t.metadata->'ari'->>'deliveryId', '') IS NOT NULL
+                 AND NULLIF(t.metadata->'ari'->>'reviewerSlackId', '') IS NOT NULL
+                 AND d.id IS NOT NULL
+                 AND d.status = 'DELIVERED'
+                 AND d.submission_id = t.metadata->'ari'->>'id'
+                 AND d.event = CASE t.to_state
+                         WHEN 'approved' THEN 'review.approved'
+                         WHEN 'changes_requested' THEN 'review.changes'
+                         WHEN 'rejected' THEN 'review.rejected'
+                     END
+                 AND rv.reviewer_id IS NOT NULL
+                 AND u.slack_id = t.metadata->'ari'->>'reviewerSlackId'
+                THEN u.email END AS ari_reviewer_email
+    FROM base_orchard_phantom.submission_transitions t
+    LEFT JOIN ari_deliveries d ON d.id = t.metadata->'ari'->>'deliveryId'
+    LEFT JOIN ari_reviews rv
+      ON rv.submission_id = d.submission_id
+     AND rv.decision = CASE t.to_state
+             WHEN 'changes_requested' THEN 'changes'
+             ELSE t.to_state
+         END
+    LEFT JOIN ari_reviewers u ON u.id = rv.reviewer_id
+)""",
+    requires={
+        "base_orchard_phantom.submission_transitions": {
+            **_PHANTOM_TRANSITIONS_REQUIRES["base_orchard_phantom.submission_transitions"],
+            "metadata": (JSONB,),
+        },
+        "base_orchard_ari.OutboundDelivery": {
+            "id": KEYLIKE, "submissionId": KEYLIKE, "event": (TEXT,), "status": (TEXT,),
+        },
+        "base_orchard_ari.Review": {
+            "submissionId": KEYLIKE, "decision": (TEXT,), "reviewerId": KEYLIKE,
+        },
+        "base_orchard_ari.User": {
+            "id": KEYLIKE, "email": (TEXT,), "slackId": (TEXT,),
+        },
+    },
+    outputs={
+        "id": "base_orchard_phantom.submission_transitions.id",
+        "submission_id": "base_orchard_phantom.submission_transitions.submission_id",
+        "to_state": "base_orchard_phantom.submission_transitions.to_state",
+        "actor_id": "base_orchard_phantom.submission_transitions.actor_id",
+        "created_at": "base_orchard_phantom.submission_transitions.created_at",
+        "ari_reviewer_email": "base_orchard_ari.User.email",
+    },
+    plain_sql="""WITH phantom_submission_transitions AS (
+    SELECT t.id, t.submission_id, t.to_state, t.actor_id, t.created_at,
+           NULL::text AS ari_reviewer_email
+    FROM base_orchard_phantom.submission_transitions t
+)""",
+    plain_requires=_PHANTOM_TRANSITIONS_REQUIRES,
+))
+
 # The experiment's adapter names (compile.py ADAPTERS) and the names here.
 LEGACY_ADAPTER_NAMES = {
     "ari_submissions": "macondo_ari_submissions",
