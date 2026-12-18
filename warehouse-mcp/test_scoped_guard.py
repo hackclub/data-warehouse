@@ -59,6 +59,13 @@ def check(sql: str) -> None:
     "SELECT p.version FROM base_orchard_alpha.projects p",
     "SELECT version, p.current_user FROM base_orchard_alpha.projects p",
     "SELECT base_orchard_alpha.projects.version FROM base_orchard_alpha.projects",
+    # Legitimate composite field selection via A_Indirection must still pass.
+    "SELECT (p).id FROM base_orchard_alpha.projects p",
+    "SELECT ((p)).id FROM base_orchard_alpha.projects p",
+    "SELECT (jsonb_each(p.data)).key FROM base_orchard_alpha.projects p",
+    "SELECT (jsonb_populate_record(NULL::base_orchard_alpha.projects, '{}')).id",
+    "SELECT (ROW(1,2)).f1",
+    "SELECT (p.addr).city FROM base_orchard_alpha.projects p",
 ])
 def test_plain_reads_of_allowed_schemas_pass(sql):
     check(sql)

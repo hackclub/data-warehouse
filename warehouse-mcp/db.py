@@ -785,6 +785,11 @@ def _scoped_forbidden_name(name: str) -> bool:
     )
 
 
+def _is_excluded_attr_function(name: str) -> bool:
+    low = name.lower()
+    return low in _SCOPED_EXCLUDED_ATTR_FUNCTIONS or low.startswith('util_')
+
+
 def _raise_scoped_forbidden_name(name: str) -> None:
     raise SQLValidationError(
         f"Scoped access cannot read the system catalog or look objects up by name: "
@@ -976,15 +981,18 @@ class _ScopedSQLVisitor(pg_visitors.Visitor):
                     raise ScopedNotPermitted()
 
     def visit_A_Indirection(self, ancestors, node: pg_ast.A_Indirection) -> None:
-        # In PostgreSQL, attribute notation ``(expr).fn`` invokes a 1-argument function
+        # In PostgreSQL, attribute notation ``(expr).fn`` can invoke a 1-argument function
         # ``fn(expr)`` and parses as A_Indirection with a String element rather than a FuncCall.
+        # Apply the same field policy as ColumnRef so ordinary composite field selection
+        # ((p).id, (jsonb_each(...)).key, (ROW(1, 2)).f1) stays allowed while forbidden
+        # catalog/helper names and 1-arg excluded built-ins are refused.
         for item in node.indirection or ():
             if not isinstance(item, pg_ast.String):
                 continue
             name = item.sval
             if _scoped_forbidden_name(name):
                 _raise_scoped_forbidden_name(name)
-            if name not in SCOPED_BUILTIN_FUNCTIONS:
+            if _is_excluded_attr_function(name):
                 raise SQLValidationError(
                     "Scoped access allows only built-in SQL functions or schema-qualified "
                     f"functions in your allowed schemas: {name}"
@@ -995,7 +1003,7 @@ class _ScopedSQLVisitor(pg_visitors.Visitor):
         for field in fields:
             if _scoped_forbidden_name(field):
                 _raise_scoped_forbidden_name(field)
-        if len(fields) >= 2 and fields[-1].lower() in _SCOPED_EXCLUDED_ATTR_FUNCTIONS:
+        if len(fields) >= 2 and _is_excluded_attr_function(fields[-1]):
             raise SQLValidationError(
                 "Scoped access allows only built-in SQL functions or schema-qualified "
                 f"functions in your allowed schemas: {fields[-1]}"
