@@ -26,7 +26,9 @@ Each adapter declares
 The Ari, YSWS and letter adapters' SQL is the Macondo experiment's
 ``adapters.sql``, split so each adapter stands alone
 (``experiments/one_off_timeline/adapters.sql``); the actor adapters after them
-(``macondo_project_grants``, ``terra_review_decisions``) are new here.
+(``macondo_project_grants``, ``terra_review_decisions``,
+``phantom_submission_transitions``, ``ysws_spotchecks``,
+``ysws_project_fines``) are new here.
 """
 
 from __future__ import annotations
@@ -742,7 +744,7 @@ _register(Adapter(
     program="ysws",
     source="base_airtable_unified_ysws_projects_db.ysws_spotchecks",
     sql=f"""WITH {_DRYDOCK_VERDICT_CTES},
-spotcheck_pass_intents AS MATERIALIZED (
+spotcheck_review_intents AS MATERIALIZED (
     SELECT g.project_id,
            i."recordId" AS spotcheck_id,
            i.fields->>'fldc3OkgnpXOgkQjt' AS reviewer_name,
@@ -761,7 +763,7 @@ spotcheck_pass_intents AS MATERIALIZED (
            min(i.reviewer_name) AS reviewer_name,
            min(i.review_at) AS review_at,
            (array_agg(e.email))[1] AS verified_email
-    FROM spotcheck_pass_intents i
+    FROM spotcheck_review_intents i
     JOIN unique_audits a ON a.project_id = i.project_id
     JOIN unambiguous_employees e
       ON e.email = a.reviewed_by_email
