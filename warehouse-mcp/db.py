@@ -766,6 +766,13 @@ _SCOPED_FORBIDDEN_SQL_VALUE_OPS = frozenset({
     pg_enums.SQLValueFunctionOp.SVFOP_CURRENT_CATALOG,
     pg_enums.SQLValueFunctionOp.SVFOP_CURRENT_SCHEMA,
 })
+# Single-argument (or 1-arg-callable) functions in PG_CATALOG_EXCLUDED_FUNCTIONS that are not
+# already in FORBIDDEN_FUNCTIONS / SCOPED_FORBIDDEN_NAMES. Checked on multi-part ColumnRefs
+# (t.fn) without blocking ordinary column names that collide with 0-arg functions (e.g. t.version).
+_SCOPED_EXCLUDED_ATTR_FUNCTIONS = frozenset({
+    'amvalidate', 'current_schemas', 'current_setting', 'mxid_age',
+    'oidvectortypes', 'ts_debug', 'ts_token_type',
+})
 
 
 def _scoped_forbidden_name(name: str) -> bool:
@@ -968,11 +975,31 @@ class _ScopedSQLVisitor(pg_visitors.Visitor):
                 if schema not in self.allowed_schemas:
                     raise ScopedNotPermitted()
 
+    def visit_A_Indirection(self, ancestors, node: pg_ast.A_Indirection) -> None:
+        # In PostgreSQL, attribute notation ``(expr).fn`` invokes a 1-argument function
+        # ``fn(expr)`` and parses as A_Indirection with a String element rather than a FuncCall.
+        for item in node.indirection or ():
+            if not isinstance(item, pg_ast.String):
+                continue
+            name = item.sval
+            if _scoped_forbidden_name(name):
+                _raise_scoped_forbidden_name(name)
+            if name not in SCOPED_BUILTIN_FUNCTIONS:
+                raise SQLValidationError(
+                    "Scoped access allows only built-in SQL functions or schema-qualified "
+                    f"functions in your allowed schemas: {name}"
+                )
+
     def visit_ColumnRef(self, ancestors, node: pg_ast.ColumnRef) -> None:
         fields = _string_parts(node.fields)
         for field in fields:
             if _scoped_forbidden_name(field):
                 _raise_scoped_forbidden_name(field)
+        if len(fields) >= 2 and fields[-1].lower() in _SCOPED_EXCLUDED_ATTR_FUNCTIONS:
+            raise SQLValidationError(
+                "Scoped access allows only built-in SQL functions or schema-qualified "
+                f"functions in your allowed schemas: {fields[-1]}"
+            )
         if len(fields) == 2:
             qualifier = fields[0]
             if qualifier not in self.allowed_schemas and _scoped_schema_shaped(qualifier):

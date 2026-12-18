@@ -55,6 +55,10 @@ def check(sql: str) -> None:
     "WITH c(a) AS MATERIALIZED (SELECT id FROM base_orchard_alpha.projects) SELECT a FROM c",
     "WITH c(a) AS NOT MATERIALIZED (SELECT id FROM base_orchard_alpha.projects) SELECT a FROM c",
     "SELECT * FROM ROWS FROM (unnest(ARRAY[1, 2]), generate_series(1, 2)) WITH ORDINALITY AS t(a, b, ord)",
+    # Ordinary column names that collide with 0-arg excluded functions must still pass.
+    "SELECT p.version FROM base_orchard_alpha.projects p",
+    "SELECT version, p.current_user FROM base_orchard_alpha.projects p",
+    "SELECT base_orchard_alpha.projects.version FROM base_orchard_alpha.projects",
 ])
 def test_plain_reads_of_allowed_schemas_pass(sql):
     check(sql)
@@ -153,6 +157,15 @@ def test_plain_reads_of_allowed_schemas_pass(sql):
     "SELECT CURRENT_SCHEMA",
     "SELECT pg_catalog.version()",
     "SELECT * FROM base_orchard_alpha.projects TABLESAMPLE SYSTEM (10) REPEATABLE (util_schema_markdown('base_hcb'))",
+    # Attribute notation (expr).fn invokes fn(expr) in Postgres without parsing as FuncCall.
+    "SELECT ('search_path').current_setting",
+    "SELECT ('server_version').current_setting",
+    "SELECT ('default').ts_token_type",
+    "SELECT ('1'::xid).mxid_age",
+    'SELECT (\'x\')."current_setting"',
+    "SELECT ('base_hcb').util_schema_markdown",
+    "SELECT (q.s).util_schema_markdown FROM (SELECT 'base_hcb' s) q",
+    "SELECT p.current_setting FROM base_orchard_alpha.projects p",
     # Unparseable / malformed SQL must be refused rather than slipping through.
     "SELECT FROM",
     "SELECT (1",
