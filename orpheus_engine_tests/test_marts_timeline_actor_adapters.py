@@ -706,3 +706,18 @@ def test_a_changed_telescreen_column_drops_only_telescreen_emails(pg, applied):
         assert decisions[f"terra:review_decided:{D[10]}"] == (None, None)
     finally:
         pg.q("ALTER TABLE base_orchard_telescreen_db1.ysws_projects RENAME COLUMN outcome_actor TO outcome_by")
+
+
+def test_changed_terra_lookups_keep_telescreen_emails(pg, applied):
+    pg.q("ALTER TABLE base_orchard_terra.users RENAME COLUMN email TO email_address")
+    pg.q("ALTER TABLE base_orchard_terra.ysws_shipments RENAME COLUMN user_id TO maker_id")
+    try:
+        decisions = _rows(pg, "role_all", "terra")
+        assert len(decisions) == 19
+        assert decisions[f"terra:review_decided:{D[1]}"] == (RV, None)
+        assert decisions[f"terra:review_decided:{D[2]}"] == (None, None)
+        assert decisions[f"terra:review_decided:{D[8]}"] == (None, "ts-rev@example.com")
+        assert decisions[f"terra:review_decided:{D[12]}"] == (None, None)
+    finally:
+        pg.q("ALTER TABLE base_orchard_terra.ysws_shipments RENAME COLUMN maker_id TO user_id")
+        pg.q("ALTER TABLE base_orchard_terra.users RENAME COLUMN email_address TO email")

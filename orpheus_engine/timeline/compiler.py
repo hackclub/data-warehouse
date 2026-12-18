@@ -423,7 +423,9 @@ class CompiledSource:
     An adapter with a plain variant works the same way: ``gates`` are its
     plain tables, ``email_gates`` add the tables only its actor lookup reads,
     and a reader who may not read those gets the rows with actor and email
-    NULL. Without either, ``email_gates`` is empty and ``plain`` is None.
+    NULL, unless one of the adapter's ``variants`` (fewer lookup tables) is in
+    ``partial`` and its gates pass. Without either, ``email_gates`` is empty
+    and ``plain`` is None.
     """
 
     gates: tuple[str, ...]

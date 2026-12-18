@@ -315,9 +315,11 @@ with no `actor_id` where `metadata.ari.automatic` is `'false'` and
 corroborated by a unique `DELIVERED` `OutboundDelivery`, a unique matching Ari
 `Review` and `reviewerSlackId`; automatic transitions, anonymous reviews and
 rows with an `actor_id` stay NULL. A reader who may read the source but not an
-extra table (`audit_logs`, `ysws_shipments`, `base_orchard_telescreen_db1`,
-`base_orchard_ari.*`) gets the same events with only the unreadable actor
-lookup left NULL.
+extra table (`audit_logs`, `ysws_shipments`, `users`, `base_orchard_telescreen_db1`,
+`base_orchard_ari.*`) gets the same events with that lookup's actor and email
+NULL. For `terra_review_decisions` the reader gets the first fallback it can
+read, in order: `users` and `ysws_shipments` without Telescreen, `users` only,
+`ysws_shipments` only, Telescreen only; lookups outside that fallback stay NULL.
 The document format is in
 `orpheus_engine/timeline/spec.py`; validate one offline with
 `python -m orpheus_engine.timeline validate mapping.json`.
