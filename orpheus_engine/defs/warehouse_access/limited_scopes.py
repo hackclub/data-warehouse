@@ -64,11 +64,11 @@ from typing import Any, Callable, Iterable
 from psycopg2 import sql
 
 from orpheus_engine.defs.warehouse_access import geo_allowlists as geo
-from orpheus_engine.warehouse_reader_grants import FULL_READER_ROLES
 from orpheus_engine.defs.warehouse_access.reconcile import (
     ALLOWED_PUBLIC_FUNCTION_EXTENSIONS,
     LOGIN_ROLE,
 )
+from orpheus_engine.warehouse_reader_grants import FULL_READER_ROLES
 
 SCOPE_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,40}$")
 ROLE_PREFIX = "wh_s_"
