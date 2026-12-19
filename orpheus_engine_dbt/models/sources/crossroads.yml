@@ -1,0 +1,18 @@
+version: 2
+
+sources:
+  - name: crossroads
+    schema: crossroads
+    tables:
+      - name: project_hackatime_projects
+        description: "Crossroads project_hackatime_projects table."
+        meta: {dagster: {deps: [crossroads_warehouse_mirror]}}
+      - name: projects
+        description: "Crossroads projects table."
+        meta: {dagster: {deps: [crossroads_warehouse_mirror]}}
+      - name: submissions
+        description: "Crossroads submissions table."
+        meta: {dagster: {deps: [crossroads_warehouse_mirror]}}
+      - name: users
+        description: "Crossroads users table."
+        meta: {dagster: {deps: [crossroads_warehouse_mirror]}}
