@@ -7,7 +7,6 @@ Uses incremental upserts based on primary keys to efficiently handle updates.
 
 import io
 import json
-import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -23,6 +22,7 @@ from dagster import (
 )
 
 from .resources import ZenventoryResource
+from orpheus_engine.defs.shared.warehouse import WarehouseResource
 
 
 SCHEMA_NAME = "base_zenventory"
@@ -34,14 +34,6 @@ TABLE_CUSTOMER_ORDERS = "customer_orders"
 TABLE_PURCHASE_ORDERS = "purchase_orders"
 TABLE_SHIPMENTS = "shipments"
 TABLE_LABOR_COSTS = "labor_costs"
-
-
-def get_db_connection() -> "psycopg2.extensions.connection":
-    """Get a connection to the warehouse database."""
-    conn_string = os.getenv("WAREHOUSE_COOLIFY_URL")
-    if not conn_string:
-        raise ValueError("WAREHOUSE_COOLIFY_URL environment variable is not set")
-    return psycopg2.connect(conn_string)
 
 
 def ensure_schema_exists(conn) -> None:
@@ -829,6 +821,7 @@ def upsert_records(
 def agh_fulfillment_zenventory_items(
     context: AssetExecutionContext,
     zenventory: ZenventoryResource,
+    warehouse: WarehouseResource,
 ) -> Output[None]:
     """
     Fetch items from Zenventory and upsert to the warehouse.
@@ -837,8 +830,7 @@ def agh_fulfillment_zenventory_items(
     """
     log = context.log
 
-    conn = get_db_connection()
-    try:
+    with warehouse.get_connection() as conn:
         ensure_schema_exists(conn)
         create_table_with_schema(conn, TABLE_ITEMS, ITEMS_SCHEMA, "id")
 
@@ -883,8 +875,6 @@ def agh_fulfillment_zenventory_items(
                 "table": MetadataValue.text(f"{SCHEMA_NAME}.{TABLE_ITEMS}"),
             }
         )
-    finally:
-        conn.close()
 
 
 @asset(
@@ -895,6 +885,7 @@ def agh_fulfillment_zenventory_items(
 def agh_fulfillment_zenventory_inventory(
     context: AssetExecutionContext,
     zenventory: ZenventoryResource,
+    warehouse: WarehouseResource,
 ) -> Output[None]:
     """
     Fetch all inventory levels from Zenventory and upsert to the warehouse.
@@ -904,8 +895,7 @@ def agh_fulfillment_zenventory_inventory(
     """
     log = context.log
 
-    conn = get_db_connection()
-    try:
+    with warehouse.get_connection() as conn:
         ensure_schema_exists(conn)
         # Use composite primary key for inventory
         create_table_with_schema(conn, TABLE_INVENTORY, INVENTORY_SCHEMA, ["item_id", "lot_number"])
@@ -931,8 +921,6 @@ def agh_fulfillment_zenventory_inventory(
                 "table": MetadataValue.text(f"{SCHEMA_NAME}.{TABLE_INVENTORY}"),
             }
         )
-    finally:
-        conn.close()
 
 
 @asset(
@@ -943,6 +931,7 @@ def agh_fulfillment_zenventory_inventory(
 def agh_fulfillment_zenventory_customer_orders(
     context: AssetExecutionContext,
     zenventory: ZenventoryResource,
+    warehouse: WarehouseResource,
 ) -> Output[None]:
     """
     Fetch customer orders from Zenventory and upsert to the warehouse.
@@ -959,8 +948,7 @@ def agh_fulfillment_zenventory_customer_orders(
     """
     log = context.log
 
-    conn = get_db_connection()
-    try:
+    with warehouse.get_connection() as conn:
         ensure_schema_exists(conn)
         create_table_with_schema(conn, TABLE_CUSTOMER_ORDERS, CUSTOMER_ORDERS_SCHEMA, "id")
 
@@ -1105,8 +1093,6 @@ def agh_fulfillment_zenventory_customer_orders(
                 "table": MetadataValue.text(f"{SCHEMA_NAME}.{TABLE_CUSTOMER_ORDERS}"),
             }
         )
-    finally:
-        conn.close()
 
 
 @asset(
@@ -1117,14 +1103,14 @@ def agh_fulfillment_zenventory_customer_orders(
 def agh_fulfillment_zenventory_purchase_orders(
     context: AssetExecutionContext,
     zenventory: ZenventoryResource,
+    warehouse: WarehouseResource,
 ) -> Output[None]:
     """
     Fetch all purchase orders from Zenventory and upsert to the warehouse.
     """
     log = context.log
 
-    conn = get_db_connection()
-    try:
+    with warehouse.get_connection() as conn:
         ensure_schema_exists(conn)
         create_table_with_schema(conn, TABLE_PURCHASE_ORDERS, PURCHASE_ORDERS_SCHEMA, "id")
 
@@ -1149,8 +1135,6 @@ def agh_fulfillment_zenventory_purchase_orders(
                 "table": MetadataValue.text(f"{SCHEMA_NAME}.{TABLE_PURCHASE_ORDERS}"),
             }
         )
-    finally:
-        conn.close()
 
 
 def get_max_shipped_date(conn) -> Optional[str]:
@@ -1179,6 +1163,7 @@ def get_max_shipped_date(conn) -> Optional[str]:
 def agh_fulfillment_zenventory_shipments(
     context: AssetExecutionContext,
     zenventory: ZenventoryResource,
+    warehouse: WarehouseResource,
 ) -> Output[None]:
     """
     Fetch shipment report from Zenventory and upsert to the warehouse.
@@ -1191,8 +1176,7 @@ def agh_fulfillment_zenventory_shipments(
     """
     log = context.log
 
-    conn = get_db_connection()
-    try:
+    with warehouse.get_connection() as conn:
         ensure_schema_exists(conn)
         create_table_with_schema(conn, TABLE_SHIPMENTS, SHIPMENTS_SCHEMA, ["order_number", "tracking_number"])
 
@@ -1254,8 +1238,6 @@ def agh_fulfillment_zenventory_shipments(
                 "table": MetadataValue.text(f"{SCHEMA_NAME}.{TABLE_SHIPMENTS}"),
             }
         )
-    finally:
-        conn.close()
 
 
 @asset(
@@ -1266,6 +1248,7 @@ def agh_fulfillment_zenventory_shipments(
 )
 def agh_fulfillment_labor_costs(
     context: AssetExecutionContext,
+    warehouse: WarehouseResource,
 ) -> Output[None]:
     """
     Calculate labor costs for each order based on item count.
@@ -1276,8 +1259,7 @@ def agh_fulfillment_labor_costs(
     """
     log = context.log
 
-    conn = get_db_connection()
-    try:
+    with warehouse.get_connection() as conn:
         ensure_schema_exists(conn)
         create_table_with_schema(conn, TABLE_LABOR_COSTS, LABOR_COSTS_SCHEMA, "order_number")
 
@@ -1316,8 +1298,6 @@ def agh_fulfillment_labor_costs(
                 "table": MetadataValue.text(f"{SCHEMA_NAME}.{TABLE_LABOR_COSTS}"),
             }
         )
-    finally:
-        conn.close()
 
 
 # Create the resource instance

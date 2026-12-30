@@ -1,15 +1,14 @@
 import json
-import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-import psycopg2
 from psycopg2 import sql
 from psycopg2.extras import execute_values
 
 import dagster as dg
 
 from orpheus_engine.defs.shared.airtable_enterprise import AirtableEnterpriseResource
+from orpheus_engine.defs.shared.warehouse import WarehouseResource
 
 
 SCHEMA_NAME = "base_airtable_audit_logs"
@@ -19,13 +18,6 @@ BATCH_SIZE = 1000
 
 class AuditLogSyncConfig(dg.Config):
     start_time_override: Optional[str] = None
-
-
-def _get_db_connection():
-    conn_string = os.getenv("WAREHOUSE_COOLIFY_URL")
-    if not conn_string:
-        raise ValueError("WAREHOUSE_COOLIFY_URL environment variable is not set")
-    return psycopg2.connect(conn_string)
 
 
 def _ensure_events_table(conn):
@@ -123,6 +115,7 @@ def airtable_audit_log_events(
     context: dg.AssetExecutionContext,
     config: AuditLogSyncConfig,
     airtable_enterprise: AirtableEnterpriseResource,
+    warehouse: WarehouseResource,
 ) -> dg.MaterializeResult:
     log = context.log
     run_ts = datetime.now(timezone.utc)
@@ -146,11 +139,8 @@ def airtable_audit_log_events(
     if not start_time:
         log.info("No previous materialization — fetching all available events (180-day retention)")
 
-    conn = _get_db_connection()
-    try:
+    with warehouse.get_connection() as conn:
         _ensure_events_table(conn)
-    finally:
-        conn.close()
 
     batch: List[tuple] = []
     total_events = 0
@@ -164,21 +154,15 @@ def airtable_audit_log_events(
             latest_timestamp = ts
 
         if len(batch) >= BATCH_SIZE:
-            conn = _get_db_connection()
-            try:
+            with warehouse.get_connection() as conn:
                 _upsert_events(conn, batch)
-            finally:
-                conn.close()
             total_events += len(batch)
             log.info(f"Upserted {total_events} events so far...")
             batch = []
 
     if batch:
-        conn = _get_db_connection()
-        try:
+        with warehouse.get_connection() as conn:
             _upsert_events(conn, batch)
-        finally:
-            conn.close()
         total_events += len(batch)
 
     log.info(f"Sync complete: {total_events} events upserted")

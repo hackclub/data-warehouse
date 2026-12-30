@@ -9,7 +9,6 @@ or backfills from today backwards on first run.
 import csv
 import io
 import json
-import os
 from datetime import date, timedelta
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -24,6 +23,7 @@ from dagster import (
 )
 
 from .resources import SlackAnalyticsResource, SlackAnalyticsApiError, SlackRateLimitError
+from orpheus_engine.defs.shared.warehouse import WarehouseResource
 
 
 # Schema definitions for table creation
@@ -242,14 +242,6 @@ AUDIT_LOGS_COLUMNS = [
 ]
 
 
-def get_db_connection():
-    """Get a connection to the warehouse database."""
-    conn_string = os.getenv("WAREHOUSE_COOLIFY_URL")
-    if not conn_string:
-        raise ValueError("WAREHOUSE_COOLIFY_URL environment variable is not set")
-    return psycopg2.connect(conn_string)
-
-
 def ensure_schema_exists(conn):
     """Ensure the base_slack schema exists."""
     with conn.cursor() as cur:
@@ -372,6 +364,7 @@ def copy_records_to_table(
 def slack_public_channel_analytics(
     context: AssetExecutionContext,
     slack_analytics: SlackAnalyticsResource,
+    warehouse: WarehouseResource,
 ) -> Output[None]:
     """
     Incrementally fetches Slack public channel analytics.
@@ -381,8 +374,7 @@ def slack_public_channel_analytics(
     """
     log = context.log
     
-    conn = get_db_connection()
-    try:
+    with warehouse.get_connection() as conn:
         ensure_schema_exists(conn)
         
         # Create table if needed
@@ -470,8 +462,6 @@ def slack_public_channel_analytics(
                 "table": MetadataValue.text("base_slack.public_channel_analytics"),
             }
         )
-    finally:
-        conn.close()
 
 
 @asset(
@@ -482,6 +472,7 @@ def slack_public_channel_analytics(
 def slack_member_analytics(
     context: AssetExecutionContext,
     slack_analytics: SlackAnalyticsResource,
+    warehouse: WarehouseResource,
 ) -> Output[None]:
     """
     Incrementally fetches Slack member analytics.
@@ -493,8 +484,7 @@ def slack_member_analytics(
     """
     log = context.log
     
-    conn = get_db_connection()
-    try:
+    with warehouse.get_connection() as conn:
         ensure_schema_exists(conn)
         
         # Create table if needed
@@ -584,8 +574,6 @@ def slack_member_analytics(
                 "table": MetadataValue.text("base_slack.member_analytics"),
             }
         )
-    finally:
-        conn.close()
 
 
 @asset(
@@ -596,6 +584,7 @@ def slack_member_analytics(
 def slack_public_channel_metadata(
     context: AssetExecutionContext,
     slack_analytics: SlackAnalyticsResource,
+    warehouse: WarehouseResource,
 ) -> Output[None]:
     """
     Fetches metadata for all public Slack channels and upserts to the database.
@@ -607,8 +596,7 @@ def slack_public_channel_metadata(
     """
     log = context.log
     
-    conn = get_db_connection()
-    try:
+    with warehouse.get_connection() as conn:
         ensure_schema_exists(conn)
         
         # Create main table if needed
@@ -674,8 +662,6 @@ def slack_public_channel_metadata(
                 "table": MetadataValue.text("base_slack.public_channel_metadata"),
             }
         )
-    finally:
-        conn.close()
 
 
 def _transform_user_record(record: Dict[str, Any]) -> Dict[str, Any]:
@@ -833,6 +819,7 @@ def _upsert_user_batch(conn, records: List[Dict[str, Any]], log):
 def slack_member_metadata(
     context: AssetExecutionContext,
     slack_analytics: SlackAnalyticsResource,
+    warehouse: WarehouseResource,
 ) -> Output[None]:
     """
     Fetches metadata for all Slack members and upserts to the database.
@@ -846,12 +833,11 @@ def slack_member_metadata(
     log = context.log
     
     # Ensure table exists
-    conn = get_db_connection()
-    ensure_schema_exists(conn)
-    with conn.cursor() as cur:
-        cur.execute(MEMBER_METADATA_SCHEMA)
-    conn.commit()
-    conn.close()
+    with warehouse.get_connection() as conn:
+        ensure_schema_exists(conn)
+        with conn.cursor() as cur:
+            cur.execute(MEMBER_METADATA_SCHEMA)
+        conn.commit()
     
     # Step 1: Get all teams
     log.info("Step 1: Listing teams via admin.teams.list...")
@@ -881,13 +867,10 @@ def slack_member_metadata(
             
             if new_users:
                 # Fresh connection for each batch
-                conn = get_db_connection()
-                try:
+                with warehouse.get_connection() as conn:
                     upserted = _upsert_user_batch(conn, new_users, log)
                     total_users += len(new_users)
                     log.info(f"    Page {page}: {len(batch)} fetched, {len(new_users)} new, upserted {upserted}. Total: {total_users}")
-                finally:
-                    conn.close()
     
     log.info(f"Done! Total users upserted: {total_users}")
     
@@ -909,6 +892,7 @@ def slack_member_metadata(
 def slack_member_metadata_enrichment(
     context: AssetExecutionContext,
     slack_analytics: SlackAnalyticsResource,
+    warehouse: WarehouseResource,
 ) -> Output[None]:
     """
     Enriches base_slack.member_metadata with custom profile fields.
@@ -929,11 +913,10 @@ def slack_member_metadata_enrichment(
     log.info(f"Found {len(field_id_to_label)} profile field definitions")
     
     # Step 2: Get all user IDs
-    conn = get_db_connection()
-    with conn.cursor() as cur:
-        cur.execute("SELECT user_id FROM base_slack.member_metadata WHERE deleted = false OR deleted IS NULL")
-        user_ids = [row[0] for row in cur.fetchall()]
-    conn.close()
+    with warehouse.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT user_id FROM base_slack.member_metadata WHERE deleted = false OR deleted IS NULL")
+            user_ids = [row[0] for row in cur.fetchall()]
     
     log.info(f"Enriching profile fields for {len(user_ids)} users...")
     
@@ -956,8 +939,7 @@ def slack_member_metadata_enrichment(
                         labeled_fields[label] = field_data.get("value", "")
                     
                     # Fresh connection for each update
-                    conn = get_db_connection()
-                    try:
+                    with warehouse.get_connection() as conn:
                         with conn.cursor() as cur:
                             cur.execute(
                                 "UPDATE base_slack.member_metadata SET profile_fields = %s WHERE user_id = %s",
@@ -966,8 +948,6 @@ def slack_member_metadata_enrichment(
                         conn.commit()
                         enriched_count += 1
                         log.info(f"Enriched user {user_id} with {len(labeled_fields)} fields: {list(labeled_fields.keys())}")
-                    finally:
-                        conn.close()
                 
                 break  # Success, exit retry loop
                 
@@ -1114,6 +1094,7 @@ def _get_high_water(conn) -> Optional[int]:
 def slack_audit_logs(
     context: AssetExecutionContext,
     slack_analytics: SlackAnalyticsResource,
+    warehouse: WarehouseResource,
 ) -> Output[None]:
     """
     Incrementally fetches Slack Audit Logs and upserts to the database.
@@ -1124,8 +1105,7 @@ def slack_audit_logs(
     """
     log = context.log
 
-    conn = get_db_connection()
-    try:
+    with warehouse.get_connection() as conn:
         ensure_schema_exists(conn)
         with conn.cursor() as cur:
             cur.execute(AUDIT_LOGS_SCHEMA)
@@ -1180,8 +1160,6 @@ def slack_audit_logs(
                 "table": MetadataValue.text("base_slack.audit_logs"),
             }
         )
-    finally:
-        conn.close()
 
 
 # Create the resource instance

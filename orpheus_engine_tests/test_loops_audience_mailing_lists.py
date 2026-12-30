@@ -22,6 +22,7 @@ from dlt.common.normalizers.naming.snake_case import NamingConvention
 from psycopg2 import sql as pgsql
 
 import orpheus_engine.defs.loops_campaign_and_metrics_export.definitions as loops_defs
+from orpheus_engine.defs.shared.warehouse import WarehouseResource
 from orpheus_engine.defs.dlt.assets import sanitize_postgres_column_name
 
 ANNOUNCEMENTS_ID = "cm03y2mi000ha0lmhff7pczm4"
@@ -204,6 +205,9 @@ class FakeConnection:
     def cursor(self):
         return self._cursor
 
+    def close(self):
+        pass
+
     def __enter__(self):
         return self
 
@@ -215,10 +219,11 @@ class FakeConnection:
 def test_asset_writes_announcements_members_whatever_the_column_order(monkeypatch, reverse):
     columns = [c for c in AUDIENCE.columns if c.startswith("loops_mailing_list_")]
     warehouse = FakeWarehouse(sorted(columns, reverse=reverse))
-    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgresql://fake")
     monkeypatch.setattr("psycopg2.connect", lambda *_a, **_k: FakeConnection(warehouse))
 
-    result = loops_defs.loops_audience_mailing_lists_to_warehouse(dg.build_asset_context())
+    result = loops_defs.loops_audience_mailing_lists_to_warehouse(
+        dg.build_asset_context(), WarehouseResource(connection_url="postgresql://fake")
+    )
 
     assert warehouse.committed
     assert sorted(warehouse.copied) == sorted(
