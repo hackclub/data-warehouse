@@ -6,18 +6,16 @@ Cost Per Hour and its existing formula are deliberately left unchanged.
 Keep this writer downstream of dbt and outside the pre-warehouse processing
 marker: feeding it back into that marker would create a Dagster asset cycle.
 """
-from contextlib import closing
 from datetime import datetime, timezone
-import os
 import re
 from urllib.parse import urlparse
 
 import polars as pl
-import psycopg2
 from dagster import AssetKey, AssetExecutionContext, Output, asset
 
 from ..airtable.generated_ids import AirtableIDs
 from ..ysws_true_spend_site.documents import page_slug
+from orpheus_engine.defs.shared.warehouse import WarehouseResource
 
 PROGRAMS = AirtableIDs.unified_ysws_projects_db.ysws_programs
 SPEND_FIELD = PROGRAMS.total_spent_from_hcb_fund
@@ -83,7 +81,7 @@ def build_true_spend_updates(programs: pl.DataFrame, costs: pl.DataFrame) -> pl.
     description="Read canonical true spend from the same mart as the website.",
     compute_kind="warehouse_query",
     deps=[SOURCE_ASSET],
-    required_resource_keys={"airtable"},
+    required_resource_keys={"airtable", "warehouse"},
 )
 def ysws_programs_hcb_stats(context: AssetExecutionContext) -> Output[pl.DataFrame]:
     event = context.instance.get_latest_materialization_event(SOURCE_ASSET)
@@ -92,10 +90,11 @@ def ysws_programs_hcb_stats(context: AssetExecutionContext) -> Output[pl.DataFra
     programs = context.resources.airtable.get_all_records_as_polars(
         context=context, base_key="unified_ysws_projects_db", table_key="ysws_programs",
     )
-    with closing(psycopg2.connect(
-        os.environ["WAREHOUSE_COOLIFY_URL"], connect_timeout=15,
+    warehouse: WarehouseResource = context.resources.warehouse
+    with warehouse.get_connection(
+        connect_timeout=15,
         options="-c statement_timeout=120000 -c lock_timeout=10000",
-    )) as conn:
+    ) as conn:
         costs = pl.read_database(SOURCE_SQL, conn)
     updates = build_true_spend_updates(programs, costs)
     return Output(updates, metadata={

@@ -15,10 +15,8 @@ weighted_referral_count = sum(min(user_hours, 10)) / 10
 """
 
 import math
-import os
 from typing import Any, Dict, List
 
-import psycopg2
 from dagster import (
     AssetExecutionContext,
     Definitions,
@@ -28,6 +26,7 @@ from dagster import (
 )
 
 from ..airtable.resources import AirtableResource
+from orpheus_engine.defs.shared.warehouse import WarehouseResource
 
 # ─── CONFIGURE THIS ───────────────────────────────────────────────────────────
 # After creating the "Weighted Referral Count" field in the ysws_programs
@@ -179,13 +178,6 @@ LEFT JOIN program_totals pt ON pt.program_id = ap.program_id
 """
 
 
-def _get_db_connection():
-    conn_string = os.getenv("WAREHOUSE_COOLIFY_URL")
-    if not conn_string:
-        raise ValueError("WAREHOUSE_COOLIFY_URL environment variable is not set")
-    return psycopg2.connect(conn_string)
-
-
 def _is_valid_number(value: Any) -> bool:
     """Returns True only for finite real numbers. Rejects strings, None, NaN, Inf."""
     if not isinstance(value, (int, float)):
@@ -208,6 +200,7 @@ def _is_valid_number(value: Any) -> bool:
 def sync_ysws_programs_weighted_referral_count(
     context: AssetExecutionContext,
     airtable: AirtableResource,
+    warehouse: WarehouseResource,
 ) -> Output[None]:
     if WEIGHTED_REFERRAL_COUNT_FIELD_ID.startswith("FILL_IN"):
         raise ValueError(
@@ -220,14 +213,11 @@ def sync_ysws_programs_weighted_referral_count(
 
     # Step 1: Query warehouse for computed values
     log.info(f"Querying warehouse for weighted_referral_count (activity since {ACTIVITY_START_DATE})...")
-    conn = _get_db_connection()
-    try:
+    with warehouse.get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(_SQL)
             rows = cur.fetchall()
             columns = [desc[0] for desc in cur.description]
-    finally:
-        conn.close()
 
     log.info(f"Query returned {len(rows)} program rows")
 

@@ -21,6 +21,7 @@ from orpheus_engine.defs.shared.loops_session import (
     LoopsRedirectError,
     loops_session_request,
 )
+from orpheus_engine.defs.shared.warehouse import WarehouseResource
 
 # --- Pydantic Models for AI Response Schema ---
 
@@ -694,24 +695,20 @@ def _html_to_markdown(html: str) -> str:
 )
 def loops_campaigns_to_warehouse(
     context: AssetExecutionContext,
-    loops_campaign_names_and_ids: pl.DataFrame
+    loops_campaign_names_and_ids: pl.DataFrame,
+    warehouse: WarehouseResource,
 ) -> Output[None]:
     """
     Upserts campaign names/IDs to warehouse.loops.campaigns table.
     Only updates id, name, and emoji columns - does not touch other fields.
     """
     log = context.log
-    import psycopg2
     from psycopg2.extras import execute_values
-    
-    conn_string = os.getenv("WAREHOUSE_COOLIFY_URL")
-    if not conn_string:
-        raise ValueError("Environment variable WAREHOUSE_COOLIFY_URL is not set")
     
     log.info(f"Upserting {loops_campaign_names_and_ids.height} campaigns to base_loops.campaigns table")
     
     try:
-        with psycopg2.connect(conn_string) as conn:
+        with warehouse.get_connection() as conn, conn:
             with conn.cursor() as cursor:
                 # Ensure schema exists
                 cursor.execute("CREATE SCHEMA IF NOT EXISTS base_loops")
@@ -815,23 +812,19 @@ def loops_campaigns_to_warehouse(
 )
 def loops_mailing_lists_to_warehouse(
     context: AssetExecutionContext,
-    loops_mailing_lists: pl.DataFrame
+    loops_mailing_lists: pl.DataFrame,
+    warehouse: WarehouseResource,
 ) -> Output[None]:
     """
     Upserts mailing lists to warehouse.loops.mailing_lists table.
     """
     log = context.log
-    import psycopg2
     from psycopg2.extras import execute_values
-    
-    conn_string = os.getenv("WAREHOUSE_COOLIFY_URL")
-    if not conn_string:
-        raise ValueError("Environment variable WAREHOUSE_COOLIFY_URL is not set")
     
     log.info(f"Upserting {loops_mailing_lists.height} mailing lists to base_loops.mailing_lists table")
     
     try:
-        with psycopg2.connect(conn_string) as conn:
+        with warehouse.get_connection() as conn, conn:
             with conn.cursor() as cursor:
                 # Ensure schema exists
                 cursor.execute("CREATE SCHEMA IF NOT EXISTS base_loops")
@@ -910,7 +903,8 @@ def loops_mailing_lists_to_warehouse(
     deps=["loops_campaigns_to_warehouse"]  # Ensure warehouse is updated first
 )
 def loops_campaigns_needing_content_fetch(
-    context: AssetExecutionContext
+    context: AssetExecutionContext,
+    warehouse: WarehouseResource,
 ) -> pl.DataFrame:
     """
     Queries warehouse for campaigns that need content enrichment.
@@ -922,11 +916,6 @@ def loops_campaigns_needing_content_fetch(
     - Sent >= 1 year ago: every 90 days
     """
     log = context.log
-    import psycopg2
-    
-    conn_string = os.getenv("WAREHOUSE_COOLIFY_URL")
-    if not conn_string:
-        raise ValueError("Environment variable WAREHOUSE_COOLIFY_URL is not set")
     
     # Build query with time-based content enrichment logic
     query = """
@@ -971,7 +960,7 @@ def loops_campaigns_needing_content_fetch(
         log.info("No limit on campaigns (processing all that need content enrichment)")
     
     try:
-        with psycopg2.connect(conn_string) as conn:
+        with warehouse.get_connection() as conn, conn:
             df = pl.read_database(query, connection=conn)
         
         log.info(f"Found {df.height} campaigns needing content enrichment")
@@ -999,7 +988,8 @@ def loops_campaigns_needing_content_fetch(
     deps=["loops_campaigns_to_warehouse"]  # Ensure warehouse is updated first
 )
 def loops_campaigns_needing_metrics_fetch(
-    context: AssetExecutionContext
+    context: AssetExecutionContext,
+    warehouse: WarehouseResource,
 ) -> pl.DataFrame:
     """
     Queries warehouse for campaigns that need metrics enrichment.
@@ -1013,11 +1003,6 @@ def loops_campaigns_needing_metrics_fetch(
       an expired cookie mid-campaign): every 24 hours until complete
     """
     log = context.log
-    import psycopg2
-    
-    conn_string = os.getenv("WAREHOUSE_COOLIFY_URL")
-    if not conn_string:
-        raise ValueError("Environment variable WAREHOUSE_COOLIFY_URL is not set")
     
     # Build query with time-based metrics enrichment logic
     query = """
@@ -1073,7 +1058,7 @@ def loops_campaigns_needing_metrics_fetch(
         log.info("No limit on campaigns (processing all that need metrics enrichment)")
     
     try:
-        with psycopg2.connect(conn_string) as conn:
+        with warehouse.get_connection() as conn, conn:
             df = pl.read_database(query, connection=conn)
         
         log.info(f"Found {df.height} campaigns needing metrics enrichment")
@@ -1101,21 +1086,17 @@ def loops_campaigns_needing_metrics_fetch(
     deps=["loops_campaign_contents_to_warehouse"]  # Ensure campaign contents are fetched and stored first
 )
 def loops_campaigns_needing_publishable_content_analysis(
-    context: AssetExecutionContext
+    context: AssetExecutionContext,
+    warehouse: WarehouseResource,
 ) -> pl.DataFrame:
     """
     Queries warehouse for sent campaigns that need AI publishable content analysis.
     Only processes sent campaigns that have email_html but haven't been AI-processed yet.
     """
     log = context.log
-    import psycopg2
-    
-    conn_string = os.getenv("WAREHOUSE_COOLIFY_URL")
-    if not conn_string:
-        raise ValueError("Environment variable WAREHOUSE_COOLIFY_URL is not set")
     
     try:
-        with psycopg2.connect(conn_string) as conn:
+        with warehouse.get_connection() as conn, conn:
             with conn.cursor() as cursor:
                 # Ensure ai_publishable_processed_at column exists
                 cursor.execute("""
@@ -1460,14 +1441,14 @@ def loops_campaign_email_contents(
 )
 def loops_campaign_contents_to_warehouse(
     context: AssetExecutionContext,
-    loops_campaign_email_contents: pl.DataFrame
+    loops_campaign_email_contents: pl.DataFrame,
+    warehouse: WarehouseResource,
 ) -> Output[None]:
     """
     Upserts enriched campaign content to base_loops.campaigns table.
     Updates all enrichment fields and sets content_last_fetched_at = NOW().
     """
     log = context.log
-    import psycopg2
     from psycopg2.extras import execute_values
     
     if loops_campaign_email_contents.height == 0:
@@ -1480,15 +1461,11 @@ def loops_campaign_contents_to_warehouse(
             }
         )
     
-    conn_string = os.getenv("WAREHOUSE_COOLIFY_URL")
-    if not conn_string:
-        raise ValueError("Environment variable WAREHOUSE_COOLIFY_URL is not set")
-    
     enrichment_timestamp = datetime.now()
     log.info(f"Upserting {loops_campaign_email_contents.height} enriched campaigns to base_loops.campaigns table")
     
     try:
-        with psycopg2.connect(conn_string) as conn:
+        with warehouse.get_connection() as conn, conn:
             with conn.cursor() as cursor:
                 # Ensure all enrichment columns exist
                 enrichment_columns = [
@@ -1939,14 +1916,14 @@ If a spacer sits **between two KEEP blocks** that originally had a single separa
 )
 def loops_campaign_publishable_content_to_warehouse(
     context: AssetExecutionContext,
-    loops_campaign_publishable_content: pl.DataFrame
+    loops_campaign_publishable_content: pl.DataFrame,
+    warehouse: WarehouseResource,
 ) -> Output[None]:
     """
     Upserts AI analysis results to base_loops.campaigns table.
     Updates AI fields and sets ai_publishable_processed_at = NOW().
     """
     log = context.log
-    import psycopg2
     from psycopg2.extras import execute_values
     
     if loops_campaign_publishable_content.height == 0:
@@ -1959,15 +1936,11 @@ def loops_campaign_publishable_content_to_warehouse(
             }
         )
     
-    conn_string = os.getenv("WAREHOUSE_COOLIFY_URL")
-    if not conn_string:
-        raise ValueError("Environment variable WAREHOUSE_COOLIFY_URL is not set")
-    
     processing_timestamp = datetime.now()
     log.info(f"Upserting {loops_campaign_publishable_content.height} AI analysis results to base_loops.campaigns table")
     
     try:
-        with psycopg2.connect(conn_string) as conn:
+        with warehouse.get_connection() as conn, conn:
             with conn.cursor() as cursor:
                 # Ensure all AI columns exist
                 ai_columns = [
@@ -2231,7 +2204,7 @@ def _ensure_campaign_metrics_table(cursor) -> None:
 
 
 def _persist_campaign_metrics(
-    conn_string: str,
+    warehouse: WarehouseResource,
     campaign_id: str,
     records: List[Dict[str, Any]],
 ) -> None:
@@ -2240,11 +2213,9 @@ def _persist_campaign_metrics(
     metrics_last_fetched_at, in a single transaction. Called right after each
     campaign's fetch completes, so a killed run keeps every finished campaign.
     """
-    import psycopg2
-    from contextlib import closing
     from psycopg2.extras import execute_values
 
-    with closing(psycopg2.connect(conn_string)) as conn:
+    with warehouse.get_connection() as conn:
         with conn.cursor() as cursor:
             if records:
                 execute_values(
@@ -2423,7 +2394,7 @@ def _metrics_fetch_deadline(context: AssetExecutionContext, asset_start: float) 
 
 @asset(
     group_name="loops_campaign_and_metrics_export",
-    required_resource_keys={"loops_session_token"},
+    required_resource_keys={"loops_session_token", "warehouse"},
     compute_kind="loops_trpc",
     description=(
         "Fetches recipient-level metrics for campaigns needing enrichment and writes each "
@@ -2454,14 +2425,9 @@ def loops_campaign_recipient_metrics(
         return pl.DataFrame(schema=CAMPAIGN_METRICS_SUMMARY_SCHEMA)
 
     session_token = context.resources.loops_session_token.get_value()
+    warehouse: WarehouseResource = context.resources.warehouse
 
-    conn_string = os.getenv("WAREHOUSE_COOLIFY_URL")
-    if not conn_string:
-        raise ValueError("Environment variable WAREHOUSE_COOLIFY_URL is not set")
-
-    import psycopg2
-    from contextlib import closing
-    with closing(psycopg2.connect(conn_string)) as conn:
+    with warehouse.get_connection() as conn:
         with conn.cursor() as cursor:
             _ensure_campaign_metrics_table(cursor)
         conn.commit()
@@ -2503,7 +2469,7 @@ def loops_campaign_recipient_metrics(
 
         # Outside the try above: a warehouse write error should fail the run,
         # not be skipped like a per-campaign fetch error.
-        _persist_campaign_metrics(conn_string, campaign_id, records)
+        _persist_campaign_metrics(warehouse, campaign_id, records)
         written.append({"campaign_id": campaign_id, "recipients": len(records)})
         log.info(
             f"Wrote {len(records)} recipients for campaign {campaign_name} "
@@ -2615,22 +2581,18 @@ def mailing_list_membership_query(columns: List[str]):
     deps=["loops_audience", "loops_mailing_lists_to_warehouse"]  # Depend on DLT audience asset and mailing lists asset
 )
 def loops_audience_mailing_lists_to_warehouse(
-    context: AssetExecutionContext
+    context: AssetExecutionContext,
+    warehouse: WarehouseResource,
 ) -> Output[None]:
     """
     Creates base_loops.audience_mailing_lists table by unpivoting mailing list columns.
     Extracts mailing list memberships from audience table and creates normalized join table.
     """
     log = context.log
-    import psycopg2
     import tempfile
     import os
     import re
     import csv
-    
-    conn_string = os.getenv("WAREHOUSE_COOLIFY_URL")
-    if not conn_string:
-        raise ValueError("Environment variable WAREHOUSE_COOLIFY_URL is not set")
     
     log.info("Starting audience mailing lists join table creation")
 
@@ -2638,10 +2600,9 @@ def loops_audience_mailing_lists_to_warehouse(
         # lock_timeout: never wait long for a table lock while readers queue
         # behind us. client_connection_check_interval: a killed step process
         # cannot leave its backend, and its locks, behind.
-        with psycopg2.connect(
-            conn_string,
+        with warehouse.get_connection(
             options=sync_session_timeout_options(),
-        ) as conn:
+        ) as conn, conn:
             with conn.cursor() as cursor:
                 # Ensure schema exists
                 cursor.execute("CREATE SCHEMA IF NOT EXISTS base_loops")

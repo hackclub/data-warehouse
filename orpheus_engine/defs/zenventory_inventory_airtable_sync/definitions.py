@@ -17,7 +17,6 @@ import time
 from datetime import datetime, timezone
 from typing import Dict, Optional
 
-import psycopg2
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -38,6 +37,7 @@ from orpheus_engine.defs.agh_fulfillment_zenventory.definitions import (
     agh_fulfillment_zenventory_purchase_orders,
     agh_fulfillment_zenventory_shipments,
 )
+from orpheus_engine.defs.shared.warehouse import WarehouseResource
 
 AIRTABLE_BASE_ID = "appK53aN0fz3sgJ4w"
 AIRTABLE_TABLE_ID = "tblvSJMqoXnQyN7co"
@@ -302,6 +302,7 @@ def resolve_unit_cost(
 )
 def zenventory_inventory_airtable_sync(
     context: AssetExecutionContext,
+    warehouse: WarehouseResource,
 ) -> Output[None]:
     """
     Read items + inventory from the warehouse, fetch image URLs from
@@ -313,12 +314,7 @@ def zenventory_inventory_airtable_sync(
     log = context.log
 
     # Read joined data from warehouse
-    conn_string = os.getenv("WAREHOUSE_COOLIFY_URL")
-    if not conn_string:
-        raise ValueError("WAREHOUSE_COOLIFY_URL environment variable is not set")
-
-    conn = psycopg2.connect(conn_string)
-    try:
+    with warehouse.get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(INVENTORY_QUERY)
             inventory_rows = cur.fetchall()
@@ -342,8 +338,6 @@ def zenventory_inventory_airtable_sync(
                 }
                 for row in cur.fetchall()
             }
-    finally:
-        conn.close()
 
     log.info(
         f"Read {len(inventory_rows)} items, "

@@ -13,13 +13,11 @@ Uses a smart diff approach:
 6. Create new records
 """
 
-import os
 import time
 from datetime import datetime, timezone
 from itertools import chain
 from typing import Any, Callable, Dict, List, Tuple
 
-import psycopg2
 from dagster import (
     AssetExecutionContext,
     Definitions,
@@ -30,6 +28,7 @@ from dagster import (
 
 from ..airtable.resources import AirtableResource
 from ..airtable.generated_ids import AirtableIDs
+from orpheus_engine.defs.shared.warehouse import WarehouseResource
 
 # Alias for convenience
 SlackUsersTable = AirtableIDs.synced_data_warehouse_slack_users.slack_users
@@ -55,14 +54,6 @@ DIFF_FIELDS = {
     SlackUsersTable.first_seen_at,
     SlackUsersTable.first_sign_in_at,
 }
-
-
-def get_db_connection():
-    """Get a connection to the warehouse database."""
-    conn_string = os.getenv("WAREHOUSE_COOLIFY_URL")
-    if not conn_string:
-        raise ValueError("WAREHOUSE_COOLIFY_URL environment variable is not set")
-    return psycopg2.connect(conn_string)
 
 
 def determine_user_type(pg_user: Dict[str, Any]) -> str:
@@ -298,6 +289,7 @@ def _batch_operation(
 def sync_slack_users_to_airtable(
     context: AssetExecutionContext,
     airtable: AirtableResource,
+    warehouse: WarehouseResource,
 ) -> Output[None]:
     """
     Syncs Slack users from the warehouse to Airtable.
@@ -360,8 +352,7 @@ def sync_slack_users_to_airtable(
     log.info("=" * 60)
     step_start = time.monotonic()
     source_users: Dict[str, Dict[str, Any]] = {}
-    conn = get_db_connection()
-    try:
+    with warehouse.get_connection() as conn:
         with conn.cursor(name="slack_users_sync") as cur:
             cur.itersize = 50000
             cur.execute("""
@@ -407,8 +398,6 @@ def sync_slack_users_to_airtable(
                     user_id = user_data.get("user_id")
                     if user_id:
                         source_users[user_id] = user_data
-    finally:
-        conn.close()
 
     pg_time = time.monotonic() - step_start
     log.info(f"Fetched {len(source_users):,} active users from PostgreSQL in {_fmt_duration(pg_time)}")

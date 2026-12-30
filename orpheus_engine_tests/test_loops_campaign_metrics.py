@@ -16,6 +16,7 @@ import pytest
 import dagster as dg
 
 import orpheus_engine.defs.loops_campaign_and_metrics_export.definitions as loops_defs
+from orpheus_engine.defs.shared.warehouse import WarehouseResource
 
 
 class FakeCursor:
@@ -66,7 +67,6 @@ def harness(monkeypatch):
     events = []
     state = SimpleNamespace(events=events, fail_on=None, raise_on_fetch={})
 
-    monkeypatch.setenv("WAREHOUSE_COOLIFY_URL", "postgresql://fake")
     monkeypatch.delenv("LOOPS_METRICS_TIME_BUDGET_SECONDS", raising=False)
     monkeypatch.setattr(loops_defs.time, "sleep", lambda _s: None)
 
@@ -115,7 +115,10 @@ def _due(*campaign_ids):
 
 def _run(due):
     context = dg.build_asset_context(
-        resources={"loops_session_token": SimpleNamespace(get_value=lambda: "token")}
+        resources={
+            "loops_session_token": SimpleNamespace(get_value=lambda: "token"),
+            "warehouse": WarehouseResource(connection_url="postgresql://fake"),
+        }
     )
     return loops_defs.loops_campaign_recipient_metrics(context, due)
 

@@ -31,6 +31,7 @@ import orpheus_engine.defs.ysws_true_spend_site.definitions as ysws_true_spend_s
 import orpheus_engine.schedules as schedules
 
 from orpheus_engine.defs.shared.airtable_enterprise import AirtableEnterpriseResource
+from orpheus_engine.defs.shared.warehouse import WarehouseResource
 from orpheus_engine.defs.shared.zoom import ZoomResource
 
 # Import the DuckLake row hash asset factory and sync asset
@@ -76,6 +77,9 @@ def _build_definitions() -> dg.Definitions:
         airtable_sync_defs.defs,
         schedules.defs,
         dg.Definitions(resources={
+            "warehouse": WarehouseResource(
+                connection_url=dg.EnvVar("WAREHOUSE_COOLIFY_URL"),
+            ),
             "airtable_enterprise": AirtableEnterpriseResource(
                 enterprise_account_id=dg.EnvVar("AIRTABLE_ENTERPRISE_ACCOUNT_ID"),
             ),

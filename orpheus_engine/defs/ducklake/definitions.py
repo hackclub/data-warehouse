@@ -26,6 +26,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import dagster as dg
 import psycopg2
 
+from orpheus_engine.defs.shared.warehouse import WarehouseResource
+
 # Module-level logger - Dagster automatically captures standard logging
 logger = logging.getLogger(__name__)
 
@@ -236,16 +238,7 @@ class GlobalProgress:
             }
 
 
-def get_warehouse_connection():
-    """Get a connection to the warehouse database."""
-    conn_string = os.environ.get("WAREHOUSE_COOLIFY_URL")
-    if not conn_string:
-        raise ValueError("WAREHOUSE_COOLIFY_URL environment variable not set")
-    conn_string = conn_string.replace('\n', '').replace('\r', '').strip()
-    return psycopg2.connect(conn_string)
-
-
-def get_warehouse_connection_with_retry(attempts: int = 6, base_delay: float = 2.0, log=None):
+def get_warehouse_connection_with_retry(warehouse: WarehouseResource, attempts: int = 6, base_delay: float = 2.0, log=None):
     """Open a warehouse connection, retrying transient failures with backoff.
 
     The warehouse drops SSL connections under load / on Coolify redeploys
@@ -257,7 +250,7 @@ def get_warehouse_connection_with_retry(attempts: int = 6, base_delay: float = 2
     delay = base_delay
     for attempt in range(1, attempts + 1):
         try:
-            return get_warehouse_connection()
+            return warehouse.connect()
         except Exception as e:
             msg = f"warehouse connect attempt {attempt}/{attempts} failed: {str(e)[:120]}"
             if log:
@@ -444,6 +437,7 @@ def worker_process_table(
     schema: str,
     table: str,
     progress: GlobalProgress,
+    warehouse: WarehouseResource,
 ) -> dict:
     """
     Worker function to process a single table.
@@ -470,7 +464,7 @@ def worker_process_table(
     
     conn = None
     try:
-        conn = get_warehouse_connection()
+        conn = warehouse.connect()
         # Register connection so it can be cancelled on termination
         progress.register_connection(worker_id, conn)
         target_table = f'"{schema}"."{table}"'
@@ -619,6 +613,7 @@ def worker_loop(
     progress: GlobalProgress,
     results: list,
     results_lock: threading.Lock,
+    warehouse: WarehouseResource,
 ):
     """
     Worker loop that continuously pulls tables from the queue and processes them.
@@ -638,14 +633,14 @@ def worker_loop(
             continue
         
         try:
-            stats = worker_process_table(worker_id, schema, table, progress)
+            stats = worker_process_table(worker_id, schema, table, progress, warehouse)
             with results_lock:
                 results.append(stats)
         finally:
             table_queue.task_done()
 
 
-def _warehouse_row_hashes_impl(context: dg.AssetExecutionContext) -> dg.Output[None]:
+def _warehouse_row_hashes_impl(context: dg.AssetExecutionContext, warehouse: WarehouseResource) -> dg.Output[None]:
     """
     Implementation of DuckLake row hash computation with parallel workers.
     """
@@ -655,8 +650,7 @@ def _warehouse_row_hashes_impl(context: dg.AssetExecutionContext) -> dg.Output[N
     log.info("")
     
     # Get initial connection to query settings and tables
-    conn = get_warehouse_connection()
-    try:
+    with warehouse.get_connection() as conn:
         # Ensure extension is available
         ensure_rowhash_extension(conn)
         log.info("✓ rowhash extension verified")
@@ -669,10 +663,7 @@ def _warehouse_row_hashes_impl(context: dg.AssetExecutionContext) -> dg.Output[N
         tables = get_all_tables(conn)
         log.info(f"✓ Found {len(tables)} tables to process")
         log.info("")
-        
-    finally:
-        conn.close()
-    
+
     if not tables:
         log.info("No tables to process!")
         return dg.Output(
@@ -750,7 +741,7 @@ def _warehouse_row_hashes_impl(context: dg.AssetExecutionContext) -> dg.Output[N
         for worker_id in range(num_workers):
             t = threading.Thread(
                 target=worker_loop,
-                args=(worker_id, table_queue, progress, results, results_lock),
+                args=(worker_id, table_queue, progress, results, results_lock, warehouse),
             )
             t.start()
             workers.append(t)
@@ -852,7 +843,7 @@ def create_warehouse_row_hashes_asset(
         ),
         deps=list(dep_asset_keys) if dep_asset_keys else None,
     )
-    def warehouse_row_hashes(context: dg.AssetExecutionContext) -> dg.Output[None]:
+    def warehouse_row_hashes(context: dg.AssetExecutionContext, warehouse: WarehouseResource) -> dg.Output[None]:
         """
         DuckLake row hash computation for the warehouse database.
         
@@ -862,7 +853,7 @@ def create_warehouse_row_hashes_asset(
         
         Processing is parallelized based on Postgres max_parallel_workers.
         """
-        return _warehouse_row_hashes_impl(context)
+        return _warehouse_row_hashes_impl(context, warehouse)
     
     return warehouse_row_hashes
 
@@ -2662,6 +2653,7 @@ def sync_worker_loop(
     results: list,
     results_lock: threading.Lock,
     num_workers: int,
+    warehouse: WarehouseResource,
 ):
     """
     Worker loop for syncing tables to DuckLake.
@@ -2671,7 +2663,7 @@ def sync_worker_loop(
     duck_conn = None
     
     try:
-        pg_conn = get_warehouse_connection_with_retry(log=logger)
+        pg_conn = get_warehouse_connection_with_retry(warehouse, log=logger)
         duck_conn = get_ducklake_connection(num_workers=num_workers)
 
         # Register connection so it can be interrupted on termination
@@ -2700,7 +2692,7 @@ def sync_worker_loop(
                 # ultimately fails, requeue the table and back off rather than dying.
                 if pg_conn is None or pg_conn.closed:
                     logger.warning(f"[Worker {worker_id}] warehouse connection closed; reconnecting")
-                    pg_conn = get_warehouse_connection_with_retry(log=logger)
+                    pg_conn = get_warehouse_connection_with_retry(warehouse, log=logger)
                     if pg_conn is None:
                         logger.warning(f"[Worker {worker_id}] reconnect failed; requeueing {schema}.{table}")
                         table_queue.put((schema, table))
@@ -2712,7 +2704,7 @@ def sync_worker_loop(
                         f"[Worker {worker_id}] warehouse connection dropped during "
                         f"{schema}.{table}; reconnecting and retrying once"
                     )
-                    pg_conn = get_warehouse_connection_with_retry(log=logger)
+                    pg_conn = get_warehouse_connection_with_retry(warehouse, log=logger)
                     if pg_conn is not None:
                         stats = sync_table(pg_conn, duck_conn, schema, table, progress, worker_id)
                 with results_lock:
@@ -2818,7 +2810,7 @@ def sync_progress_monitor(progress: SyncGlobalProgress, log):
             log.info(line)
 
 
-def _ducklake_sync_impl(context: dg.AssetExecutionContext) -> dg.Output[None]:
+def _ducklake_sync_impl(context: dg.AssetExecutionContext, warehouse: WarehouseResource) -> dg.Output[None]:
     """
     Implementation of DuckLake sync with partition-based change detection.
     """
@@ -2830,12 +2822,9 @@ def _ducklake_sync_impl(context: dg.AssetExecutionContext) -> dg.Output[None]:
     # Verify connections
     log.info("Verifying connections...")
     
-    pg_conn = get_warehouse_connection()
-    try:
+    with warehouse.get_connection() as pg_conn:
         tables = get_all_tables(pg_conn)
         log.info(f"✓ PostgreSQL warehouse: {len(tables)} tables found")
-    finally:
-        pg_conn.close()
     
     # Apply debug filter if enabled
     if DEBUG_SYNC_TABLE_PATTERNS is not None:
@@ -2881,11 +2870,8 @@ def _ducklake_sync_impl(context: dg.AssetExecutionContext) -> dg.Output[None]:
     # Get worker count (use same logic as row hash computation), but cap it:
     # each sync worker is a DuckDB connection doing local joins/buffers, so
     # the Postgres-derived count is an upper bound, not a target.
-    pg_conn = get_warehouse_connection()
-    try:
+    with warehouse.get_connection() as pg_conn:
         num_workers = get_postgres_worker_count(pg_conn)
-    finally:
-        pg_conn.close()
     max_workers = int(os.environ.get("DUCKLAKE_SYNC_MAX_WORKERS", str(DEFAULT_SYNC_MAX_WORKERS)))
     num_workers = max(1, min(num_workers, max_workers))
     
@@ -2966,7 +2952,7 @@ def _ducklake_sync_impl(context: dg.AssetExecutionContext) -> dg.Output[None]:
         for worker_id in range(num_workers):
             t = threading.Thread(
                 target=sync_worker_loop,
-                args=(worker_id, table_queue, progress, results, results_lock, num_workers),
+                args=(worker_id, table_queue, progress, results, results_lock, num_workers, warehouse),
             )
             t.start()
             workers.append(t)
@@ -2991,11 +2977,8 @@ def _ducklake_sync_impl(context: dg.AssetExecutionContext) -> dg.Output[None]:
     # The marts_* views over the derived_* tables just synced.
     mart_view_result: Dict[str, Any] = {"published": 0, "missing": [], "failed": []}
     if not progress.terminated and DEBUG_SYNC_TABLE_PATTERNS is None:
-        pg_conn = get_warehouse_connection()
-        try:
+        with warehouse.get_connection() as pg_conn:
             mart_views = get_mart_views(pg_conn)
-        finally:
-            pg_conn.close()
         duck_conn = get_ducklake_connection()
         try:
             mart_view_result = publish_mart_views_ducklake(duck_conn, mart_views, log)
@@ -3094,7 +3077,7 @@ def _ducklake_sync_impl(context: dg.AssetExecutionContext) -> dg.Output[None]:
         "Handles inserts, deletions, modifications, and schema changes."
     ),
 )
-def ducklake_sync(context: dg.AssetExecutionContext) -> dg.Output[None]:
+def ducklake_sync(context: dg.AssetExecutionContext, warehouse: WarehouseResource) -> dg.Output[None]:
     """
     DuckLake sync: Incrementally syncs warehouse data to DuckLake.
     
@@ -3104,4 +3087,4 @@ def ducklake_sync(context: dg.AssetExecutionContext) -> dg.Output[None]:
     
     Depends on warehouse_row_hashes to ensure all rows have computed hashes.
     """
-    return _ducklake_sync_impl(context)
+    return _ducklake_sync_impl(context, warehouse)
