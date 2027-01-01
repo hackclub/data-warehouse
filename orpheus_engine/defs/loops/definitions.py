@@ -12,8 +12,6 @@ from dlt.destinations import postgres
 from datetime import date, datetime
 from dagster import asset, EnvVar, DagsterLogManager, AssetExecutionContext, Output, Failure, MetadataValue, TableColumn, TableSchema, TableRecord, DagsterInvariantViolationError
 from typing import List, Dict, Any, Optional
-from enum import Enum
-from pydantic import BaseModel
 
 import dagster as dg
 
@@ -520,85 +518,50 @@ def _categorize_gender_of_name(
         log.error(f"Unexpected error during gender categorization for name '{name}': {e}", exc_info=True)
         return GENDERIZE_ERROR
 
-# Define AI response model
-class GenderOptionAI(str, Enum):
-    MALE = "male"
-    FEMALE = "female"
-    NONBINARY = "nonbinary"
-
-class BestKnownGenderResponse(BaseModel):
-    gender: Optional[GenderOptionAI] = None # Make optional to handle null case
-    unableToCategorizeGenderWithGivenInformation: bool
+# Self-reported answers, lowercased with spaces, hyphens and dots removed
+SELF_REPORTED_GENDERS = {
+    "male": "male", "m": "male", "man": "male", "boy": "male", "he/him": "male",
+    "female": "female", "f": "female", "woman": "female", "girl": "female", "she/her": "female",
+    "nonbinary": "nonbinary", "nb": "nonbinary", "enby": "nonbinary", "they/them": "nonbinary",
+}
 
 def _determine_best_known_gender(
     first_name_gender: Optional[str], 
     gender_self_reported: Optional[str], 
-    ai_client: AIResource, 
     log: DagsterLogManager
 ) -> Optional[str]:
     """
-    Calls AI to determine the best known gender based on inputs, following JS logic.
+    Self-reported gender always wins over the first-name guess. Returns 'male', 'female', 'nonbinary' or None.
+    An answer that isn't recognised (e.g. "prefer not to say") gives None: the name is not used to override it.
     """
-    # Prepare inputs for prompt, matching JS logic where "error" or "gender-neutral" become empty
-    prompt_first_name_gender = first_name_gender if first_name_gender in [GENDERIZE_MALE, GENDERIZE_FEMALE] else ""
-    prompt_gender_self_reported = gender_self_reported or "" # Use empty string if None/empty
+    self_reported = (gender_self_reported or "").strip()
+    if self_reported:
+        key = re.sub(r"[\s.\-_]", "", self_reported.lower())
+        gender = SELF_REPORTED_GENDERS.get(key)
+        if gender is None:
+            log.info("Unrecognised self-reported gender, leaving best known gender empty.")
+        return gender
 
-    # Only proceed if there's some information
-    if not prompt_first_name_gender and not prompt_gender_self_reported:
-        log.debug("Skipping best known gender determination: no valid inputs.")
-        return None # Cannot determine without any input
-
-    options = [o.value for o in GenderOptionAI]
-    prompt = f"""
-Categorize the user's gender into one of the following options: {', '.join(options)}
-
-User provided information (empty quotes indicate that the user didn't provide that information):
-
-Self-reported gender: "{prompt_gender_self_reported}"
-Gender of user's first name: "{prompt_first_name_gender}"
-
-Instructions:
-
-1. If the user self-reported their gender, use this. Self-reported gender always takes precedent over gender of first name.
-2. If the user didn't self-report their gender, use the gender of their first name.
-3. If unable to determine based on the rules and information, indicate inability to categorize.
-"""
-
-    try:
-        response = ai_client.generate_structured_response(
-            prompt=prompt,
-            response_schema=BestKnownGenderResponse
-        )
-        
-        if response.unableToCategorizeGenderWithGivenInformation or response.gender is None:
-            log.info(f"AI indicated inability to categorize gender. Inputs: Self='{prompt_gender_self_reported}', First Name='{prompt_first_name_gender}'")
-            return None
-        
-        # Return the string value of the enum
-        return response.gender.value 
-        
-    except Exception as e:
-        log.error(f"AI call failed for best known gender determination: {e}", exc_info=True)
-        log.error(f"Inputs were: Self='{prompt_gender_self_reported}', First Name='{prompt_first_name_gender}'")
-        return None # Return None on AI error
+    if first_name_gender in [GENDERIZE_MALE, GENDERIZE_FEMALE]:
+        return first_name_gender
+    return None
 
 
 @asset(
     group_name="loops",
-    description="Categorizes gender of contacts using Genderize for name and AI for best-known, based on hash checks.",
-    required_resource_keys={"ai_client", "genderize_client"}
+    description="Categorizes gender of contacts using Genderize for name; best-known prefers the self-reported answer.",
+    required_resource_keys={"genderize_client"}
 )
 def loops_gender_categorized_audience(context: AssetExecutionContext, loops_raw_audience: pl.DataFrame) -> Output[pl.DataFrame]:
     """
     Identifies contacts needing gender updates based on hash comparisons for full name 
-    and best-known gender inputs. Calls Genderize API for name gender and an AI model 
-    to determine the best-known gender, prioritizing self-reported data.
+    and best-known gender inputs. Calls Genderize API for name gender and picks the
+    best-known gender, prioritizing self-reported data.
 
     Returns a DataFrame with `email` and the calculated fields for contacts 
     that had at least one field updated.
     """
     log = context.log
-    ai_client: AIResource = context.resources.ai_client
     genderize_client: GenderizeResource = context.resources.genderize_client
     input_df = loops_raw_audience.clone() # Clone to avoid modifying the input
 
@@ -625,7 +588,7 @@ def loops_gender_categorized_audience(context: AssetExecutionContext, loops_raw_
         email_col: pl.Utf8,
         output_fn_gender_col: pl.Utf8,         # Note: Genderize returns str
         output_fn_gender_hash_col: pl.Utf8,
-        output_best_known_col: pl.Utf8,        # Note: AI returns str enum value or None
+        output_best_known_col: pl.Utf8,        # male / female / nonbinary or None
         output_best_known_hash_col: pl.Utf8,
     }
 
@@ -762,11 +725,10 @@ def loops_gender_categorized_audience(context: AssetExecutionContext, loops_raw_
             calculated_best_known = _determine_best_known_gender(
                 fn_gender_for_calc,
                 gender_self_reported,
-                ai_client,
                 log
             )
             # Store the calculated best known gender and the *new* hash
-            new_best_known_gender = calculated_best_known # Could be None if AI fails/cannot determine
+            new_best_known_gender = calculated_best_known # Could be None if it cannot be determined
             new_best_known_hash = current_best_known_hash
             row_updates[output_best_known_col] = new_best_known_gender
             row_updates[output_best_known_hash_col] = new_best_known_hash
