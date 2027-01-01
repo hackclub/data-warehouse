@@ -17,7 +17,7 @@ import dagster as dg
 
 from orpheus_engine.defs.geocoder.resources import GeocoderResource, GeocodingError
 from orpheus_engine.defs.ai.resources import AIResource
-from orpheus_engine.defs.genderize.resources import GenderizeResource, GenderizeApiError
+from orpheus_engine.defs.name_gender.names import gender_of_name, MALE as NAME_MALE, FEMALE as NAME_FEMALE, UNKNOWN as NAME_UNKNOWN
 from orpheus_engine.defs.shared.address_utils import build_address_string_from_loops_row
 from orpheus_engine.defs.shared.daily_backups import (
     ParquetBackupFile,
@@ -483,41 +483,6 @@ def _calculate_hash(text: str) -> str:
     text_to_hash = text or "" 
     return hashlib.sha256(text_to_hash.encode('utf-8')).hexdigest()
 
-# Define Genderize mappings - These match the GenderizeResult enum values from the resource
-GENDERIZE_MALE = "male"
-GENDERIZE_FEMALE = "female"
-GENDERIZE_NEUTRAL = "gender-neutral"
-GENDERIZE_ERROR = "error" # Represents API error or null response
-
-def _categorize_gender_of_name(
-    name: str, 
-    genderize_client: GenderizeResource, 
-    log: DagsterLogManager
-) -> str:
-    """
-    Calls the GenderizeResource to get the gender category for a name.
-    The resource itself handles probability checks and error mapping.
-    Returns one of: 'male', 'female', 'gender-neutral', 'error'.
-    """
-    if not name:
-        log.warning("Attempted to categorize gender for empty name.")
-        return GENDERIZE_ERROR 
-    
-    try:
-        # The get_gender method returns a GenderizeResult enum member directly
-        # The enum members have string values matching our constants.
-        result_enum = genderize_client.get_gender(name) # No country code as requested
-        return result_enum.value # Return the string value ('male', 'error', etc.)
-            
-    except GenderizeApiError as e:
-        # Catch specific errors raised by the resource
-        log.error(f"Genderize API call failed for name '{name}': {e}")
-        return GENDERIZE_ERROR
-    except Exception as e: 
-        # Catch any other unexpected errors during the call
-        log.error(f"Unexpected error during gender categorization for name '{name}': {e}", exc_info=True)
-        return GENDERIZE_ERROR
-
 # Self-reported answers, lowercased with spaces, hyphens and dots removed
 SELF_REPORTED_GENDERS = {
     "male": "male", "m": "male", "man": "male", "boy": "male", "he/him": "male",
@@ -542,27 +507,25 @@ def _determine_best_known_gender(
             log.info("Unrecognised self-reported gender, leaving best known gender empty.")
         return gender
 
-    if first_name_gender in [GENDERIZE_MALE, GENDERIZE_FEMALE]:
+    if first_name_gender in [NAME_MALE, NAME_FEMALE]:
         return first_name_gender
     return None
 
 
 @asset(
     group_name="loops",
-    description="Categorizes gender of contacts using Genderize for name; best-known prefers the self-reported answer.",
-    required_resource_keys={"genderize_client"}
+    description="Categorizes gender of contacts using a local name table; best-known prefers the self-reported answer.",
 )
 def loops_gender_categorized_audience(context: AssetExecutionContext, loops_raw_audience: pl.DataFrame) -> Output[pl.DataFrame]:
     """
     Identifies contacts needing gender updates based on hash comparisons for full name 
-    and best-known gender inputs. Calls Genderize API for name gender and picks the
+    and best-known gender inputs. Looks the first name up locally and picks the
     best-known gender, prioritizing self-reported data.
 
     Returns a DataFrame with `email` and the calculated fields for contacts 
     that had at least one field updated.
     """
     log = context.log
-    genderize_client: GenderizeResource = context.resources.genderize_client
     input_df = loops_raw_audience.clone() # Clone to avoid modifying the input
 
     # --- Column Definitions ---
@@ -586,7 +549,7 @@ def loops_gender_categorized_audience(context: AssetExecutionContext, loops_raw_
 
     output_schema = {
         email_col: pl.Utf8,
-        output_fn_gender_col: pl.Utf8,         # Note: Genderize returns str
+        output_fn_gender_col: pl.Utf8,         # male / female / gender-neutral / error
         output_fn_gender_hash_col: pl.Utf8,
         output_best_known_col: pl.Utf8,        # male / female / nonbinary or None
         output_best_known_hash_col: pl.Utf8,
@@ -647,7 +610,7 @@ def loops_gender_categorized_audience(context: AssetExecutionContext, loops_raw_
         # Determine if we *can* calculate best known gender (pre-check)
         can_calculate_best_known_estimate = pl.col(gender_self_reported_col).is_not_null() | 
                                             (pl.col(existing_fn_gender_col).is_not_null() & 
-                                             (pl.col(existing_fn_gender_col) != GENDERIZE_ERROR))
+                                             (pl.col(existing_fn_gender_col) != NAME_UNKNOWN))
     ).drop("best_known_input_str_expr") # Drop intermediate column
     
     # --- Identify Rows Needing Updates (Counts based on pre-calculation) ---
@@ -688,7 +651,7 @@ def loops_gender_categorized_audience(context: AssetExecutionContext, loops_raw_
             full_name = row.get("fullName")
             current_name_hash = row.get("currentFullNameHash")
             log.debug(f"Processing FN Gender for {email}: Name='{full_name}'")
-            calculated_gender = _categorize_gender_of_name(full_name, genderize_client, log)
+            calculated_gender = gender_of_name(full_name)
             
             # Store the calculated gender and the *new* hash if calculation was successful
             # We store the hash regardless of the result of categorization (error/neutral etc)
@@ -718,7 +681,7 @@ def loops_gender_categorized_audience(context: AssetExecutionContext, loops_raw_
         needs_best_known_update = (current_best_known_hash != existing_best_known_hash) or existing_best_known_hash is None
         
         # Only update if hash differs AND there is input info (either self-reported or a valid first name gender)
-        can_calculate_best_known = gender_self_reported or (fn_gender_for_calc and fn_gender_for_calc != GENDERIZE_ERROR)
+        can_calculate_best_known = gender_self_reported or (fn_gender_for_calc and fn_gender_for_calc != NAME_UNKNOWN)
 
         if needs_best_known_update and can_calculate_best_known:
             log.debug(f"Processing Best Known Gender for {email}: FN='{fn_gender_for_calc}', Self='{gender_self_reported}'")
@@ -1205,7 +1168,6 @@ defs = dg.Definitions(
         "loops_session_token": EnvVar("LOOPS_SESSION_TOKEN"),
         "geocoder_client": GeocoderResource(),
         "ai_client": AIResource(),
-        "genderize_client": GenderizeResource(),
         "loops_client": LoopsResource(),
     }
 )
