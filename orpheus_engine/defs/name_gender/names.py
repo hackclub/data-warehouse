@@ -1,9 +1,9 @@
 """
 Guesses gender from a first name using a bundled table. Nothing leaves the machine.
 
-`first_names.tsv.gz` is `name<TAB>female count<TAB>male count`, built from the UCI "Gender by Name" dataset
-(https://archive.ics.uci.edu/dataset/591/gender+by+name, CC BY 4.0: government birth records from the US, UK,
-Canada and Australia), keeping names with at least 20 records.
+`first_names.tsv.gz` is `name<TAB>F|M|N` (female, male, or neither side reaches 75%), sorted by UTF-8 bytes.
+It combines the UCI "Gender by Name" dataset (CC BY 4.0) with WGND 2.0 from WIPO (CC0 1.0).
+Rebuild it with `scripts/build_name_table.py`.
 """
 import gzip
 import unicodedata
@@ -15,13 +15,30 @@ FEMALE = "female"
 GENDER_NEUTRAL = "gender-neutral"  # neither side reaches the threshold
 UNKNOWN = "error"  # not in the table; the value the old API integration stored for this case
 
-PROBABILITY_THRESHOLD = 0.75
+_LABELS = {b"F": FEMALE, b"M": MALE, b"N": GENDER_NEUTRAL}
 
 
 @lru_cache(maxsize=1)
-def _table() -> dict:
-    with gzip.open(Path(__file__).with_name("first_names.tsv.gz"), "rt", encoding="utf-8") as f:
-        return {name: (int(female), int(male)) for name, female, male in (line.split("\t") for line in f)}
+def _table() -> bytes:
+    # Millions of names: kept as one sorted blob (~45 MB) because a dict would take hundreds of MB
+    return gzip.decompress(Path(__file__).with_name("first_names.tsv.gz").read_bytes())
+
+
+def _find(name: str):
+    """Binary search over the sorted lines. Returns the gender, or None if the name isn't there."""
+    table, key = _table(), name.encode("utf-8")
+    low, high = 0, len(table)
+    while low < high:
+        start = table.rfind(b"\n", 0, (low + high) // 2) + 1
+        end = table.index(b"\n", start)
+        found, label = table[start:end].split(b"\t")
+        if found == key:
+            return _LABELS[label]
+        if found < key:
+            low = end + 1
+        else:
+            high = start
+    return None
 
 
 def gender_of_name(name: str) -> str:
@@ -31,12 +48,4 @@ def gender_of_name(name: str) -> str:
         return UNKNOWN
     first = unicodedata.normalize("NFC", words[0]).lower()
     plain = "".join(c for c in unicodedata.normalize("NFKD", first) if not unicodedata.combining(c))
-    counts = _table().get(first) or _table().get(plain)
-    if counts is None:
-        return UNKNOWN
-    female, male = counts
-    if female / (female + male) >= PROBABILITY_THRESHOLD:
-        return FEMALE
-    if male / (female + male) >= PROBABILITY_THRESHOLD:
-        return MALE
-    return GENDER_NEUTRAL
+    return _find(first) or _find(plain) or UNKNOWN
