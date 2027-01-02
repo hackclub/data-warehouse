@@ -10,7 +10,7 @@ Some other tasks it does are:
 
 To illustrate, here’s what happens when you submit a project that gets approved for YSWS:
 
-- If we don’t already have a gender on file for you, we use the Genderize API to try and guess your gender using the name you provided. We use this to try and understand how many girls are shipping projects, since we don’t want to have to ask for gender across every form and care about helping more girls make projects. If you have self-reported gender before, we always default to your self reported gender (male / female / or nonbinary)
+- If we don’t already have a gender on file for you, we try to guess your gender from your first name, using a name list stored with this code (your name is not sent anywhere for this). We use this to try and understand how many girls are shipping projects, since we don’t want to have to ask for gender across every form and care about helping more girls make projects. If you have self-reported gender before, we always default to your self reported gender (male / female / or nonbinary)
 
 - We geocode your address using the Google Maps API to convert it into a latitude and longitude. We use this for map visualizations and also to understand how many Hack Clubbers are participating from different regions (ex. USA vs. Europe).
 
@@ -18,3 +18,4 @@ To illustrate, here’s what happens when you submit a project that gets approve
 
 - We use archive.hackclub.com (https://github.com/hackclub/arker) to archive the public deployed page for your project and your git repo. Occasionally this is helpful for fraud detection (sometimes people ship a project, get approved, them immediately private their repo because they did fraud and we can’t retroactively go and check to see what was in their repo once it’s gone). It’s also for generally a historic record - some of the coolest projects made years ago in Hack Club are sadly no longer online and it’s sad that we can no longer see them. This only pulls public information from your public git repo and your public deployed page. I’m planning to add Wayback Machine support for this too.
 
+First-name gender data: [Gender by Name](https://archive.ics.uci.edu/dataset/591/gender+by+name), UCI Machine Learning Repository, CC BY 4.0, and the [World Gender-Name Dictionary 2.0](https://doi.org/10.7910/DVN/MSEGSJ), WIPO, CC0 1.0. Some non-Latin spellings come from [Wikidata](https://www.wikidata.org/), CC0 1.0.
