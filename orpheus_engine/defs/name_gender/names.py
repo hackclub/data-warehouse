@@ -2,7 +2,8 @@
 Guesses gender from a first name using a bundled table. Nothing leaves the machine.
 
 `first_names.tsv.gz` is `name<TAB>F|M|N` (female, male, or neither side reaches 75%), sorted by UTF-8 bytes.
-It combines the UCI "Gender by Name" dataset (CC BY 4.0) with WGND 2.0 from WIPO (CC0 1.0).
+It combines the UCI "Gender by Name" dataset (CC BY 4.0), WGND 2.0 from WIPO (CC0 1.0) and,
+for non-Latin spellings, Wikidata (CC0).
 Rebuild it with `scripts/build_name_table.py`.
 """
 import gzip
@@ -48,4 +49,6 @@ def gender_of_name(name: str) -> str:
         return UNKNOWN
     first = unicodedata.normalize("NFC", words[0]).lower()
     plain = "".join(c for c in unicodedata.normalize("NFKD", first) if not unicodedata.combining(c))
-    return _find(first) or _find(plain) or UNKNOWN
+    # Dropping marks changes the name in some scripts (Japanese kana, for one), so only do it where it's safe
+    strip_ok = unicodedata.name(first[0], "").startswith(("LATIN", "GREEK", "ARABIC"))
+    return _find(first) or (strip_ok and _find(plain)) or UNKNOWN
